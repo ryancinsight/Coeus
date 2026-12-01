@@ -149,6 +149,11 @@ jobs:
         physical_units: [disabled, enabled]
     env:
       PHYSICAL_UNITS_ARGS: ${{ matrix.physical_units == 'enabled' && '--features coeus-autograd/physical-units' || '' }}
+      # Every shard builds the same test binaries before partitioning execution.
+      # Test harness codegen is not covered by the library sccache hit rate.
+      # Keep assertions, test selection, both feature modes, doctests and the
+      # runner deadline unchanged; skip LLVM optimization in this job only.
+      CARGO_PROFILE_TEST_OPT_LEVEL: "0"
       # Content-keyed compiler cache (mozilla-actions/sccache-action, GHA
       # backend): sccache hashes source content plus compiler flags, so it
       # stays safe across the workspace-crate freshness hazard that ruled
