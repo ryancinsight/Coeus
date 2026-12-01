@@ -216,6 +216,11 @@ jobs:
       # linking fails with `undefined symbol: _Py_DecRef`. It builds on Windows,
       # which links pythonXY.lib regardless, which is why this passed locally
       # and not here. `python-release.yml` owns that crate's verification.
+      - name: Record free disk before native tests
+        if: needs.changed_scope.outputs.test_path == 'native'
+        continue-on-error: true
+        run: df -Pk .
+
       - name: Native tests
         if: needs.changed_scope.outputs.test_path == 'native'
         run: |
@@ -231,6 +236,13 @@ jobs:
         run: |
           read -r -a features <<< "$PHYSICAL_UNITS_ARGS"
           cargo test --locked --doc --workspace --exclude coeus-python --exclude coeus-wgpu "${features[@]}"
+
+      - name: Record disk after native tests and doctests
+        if: always() && needs.changed_scope.outputs.test_path == 'native'
+        continue-on-error: true
+        run: |
+          df -Pk .
+          if [ -d target ]; then du -sk target; fi
 
       - name: sccache stats
         if: always() && needs.changed_scope.outputs.test_path == 'native'
