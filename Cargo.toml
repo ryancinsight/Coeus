@@ -68,7 +68,7 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 criterion = "0.5"
 
 # ── Python ──
-pyo3 = { version = "0.23", features = ["extension-module"] }
+pyo3 = { version = "0.23" }
 
 # ── Local ──
 coeus-core     = { version = "0.15.0", path = "crates/coeus-core" }
