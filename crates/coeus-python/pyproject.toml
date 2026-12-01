@@ -53,6 +53,8 @@ Repository = "https://github.com/ryancinsight/Coeus"
 Issues = "https://github.com/ryancinsight/Coeus/issues"
 
 [tool.maturin]
+# Wheels resolve Python symbols from the host interpreter; native tests link libpython.
+features = ["pyo3/extension-module"]
 module-name = "pycoeus"
 # The stub is not a PEP 561 inline-stub distribution — a single top-level
 # extension module has no package directory to hold `py.typed` — but shipping

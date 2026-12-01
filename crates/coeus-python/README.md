@@ -68,6 +68,23 @@ the Rust crates it wraps. One implementation means one place to verify, and
 the suite differences the bindings against PyTorch, JAX, and MLX on identical
 inputs rather than against themselves.
 
+## Testing Python linkage and PyTorch parity
+
+Native binding tests embed Python and link to libpython. The optional PyTorch
+comparison runs inside that same interpreter. If using a virtual environment,
+set `PYO3_PYTHON` to its interpreter and expose its site-packages on `PYTHONPATH`.
+The comparison prints a verification message when it actually compares results.
+
+Build installable extensions with Maturin instead of importing a raw Cargo
+library. Maturin reads the wheel-only PyO3 feature from `pyproject.toml`. If
+passing an explicit Maturin `--features` list, include `pyo3/extension-module`.
+After installing the wheel, verify its linear/autodiff behavior from the repo
+root with:
+
+```sh
+python -m pytest --import-mode=importlib crates/coeus-python/tests/test_pytorch_parity.py::test_linear_matches_pytorch
+```
+
 ## Testing the CTC binding
 
 Use an environment containing the wheel built from the current source and its

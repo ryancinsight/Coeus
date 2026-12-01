@@ -6,7 +6,7 @@ use std::ffi::CString;
 
 use crate::common;
 
-pub(super) fn run_script(script: &str) {
+pub(crate) fn run_script(script: &str) {
     let _guard = common::python_test_lock()
         .lock()
         .expect("python test lock poisoned");

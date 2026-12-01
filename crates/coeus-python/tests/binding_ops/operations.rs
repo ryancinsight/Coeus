@@ -27,4 +27,4 @@ mod reductions;
 #[path = "operations/statistics.rs"]
 mod statistics;
 #[path = "operations/support.rs"]
-mod support;
+pub(crate) mod support;
