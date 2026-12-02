@@ -21,10 +21,12 @@ SPEC = importlib.util.spec_from_file_location(
 assert SPEC is not None and SPEC.loader is not None
 lockfile = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(lockfile)
+CHECKOUT = Path(__file__).resolve().parents[2]
 
 
 class CargoResolutionTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.observe_fixture_locations()
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
@@ -239,38 +241,61 @@ class CargoResolutionTests(unittest.TestCase):
                     else:
                         os.environ[name] = value
 
+    def observe_fixture_locations(self) -> None:
+        """Record where each test creates temporary directories and runs cargo.
 
-    def test_build_fixtures_are_rooted_outside_the_checkout(self) -> None:
-        checkout = Path(__file__).resolve().parents[2]
-        real_directory = tempfile.TemporaryDirectory
-        roots: list[Path] = []
+        Wrapping `tempfile.mkdtemp` sees every `TemporaryDirectory` made by
+        name lookup in `tempfile`, whichever helper or alias asks for it, and
+        records the path actually created. Wrapping `run_command` reads
+        `CARGO_HOME` at each cargo spawn, so reassignments are all seen. Not
+        seen: a name bound before the patch (`from tempfile import mkdtemp`),
+        `mkstemp`, `NamedTemporaryFile`, and tests outside this class. The
+        working directory is the checkout, as in the `ci.yml` step, so a
+        relative `dir` resolves there.
+        """
+        self.fixture_roots: list[Path] = []
+        self.cargo_homes: list[Path | None] = []
+        real_mkdtemp, real_run_command = tempfile.mkdtemp, lockfile.run_command
 
-        class FixtureRooted(Exception):
-            """Raised at the first fixture directory so the body builds nothing."""
+        def mkdtemp(*arguments, **options):
+            created = real_mkdtemp(*arguments, **options)
+            self.fixture_roots.append(Path(os.fsdecode(created)).resolve())
+            return created
 
-        def recorder(suffix=None, prefix=None, dir=None, **options):
-            caller = sys._getframe(1)
-            if (
-                Path(caller.f_code.co_filename).resolve() != Path(__file__).resolve()
-                or not caller.f_code.co_name.startswith("test_")
-            ):
-                return real_directory(suffix, prefix, dir, **options)
-            roots.append(Path(dir or tempfile.gettempdir()).resolve())
-            raise FixtureRooted
+        def run_command(arguments, **options):
+            if arguments[0] == "cargo":
+                home = os.environ.get("CARGO_HOME")
+                base = Path(options.get("cwd") or os.getcwd())
+                self.cargo_homes.append(None if home is None else (base / home).resolve())
+            return real_run_command(arguments, **options)
 
-        # setUp has already run with the real constructor, cargo call included.
-        bodies = (
-            CargoResolutionTests.test_cold_git_cache_hydrates_without_changing_the_lock,
-            CargoResolutionTests.test_uncached_optional_package_fails_only_all_features,
-        )
-        with mock.patch.object(tempfile, "TemporaryDirectory", recorder):
-            for body in bodies:
-                with self.assertRaises(FixtureRooted):
-                    body(self)
-        self.assertEqual(len(roots), len(bodies))
-        for root in roots:
-            self.assertFalse(root.is_relative_to(checkout), f"{root} lies inside {checkout}")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(CHECKOUT)
+        for module, name, wrapper in (
+            (tempfile, "mkdtemp", mkdtemp),
+            (lockfile, "run_command", run_command),
+        ):
+            patch = mock.patch.object(module, name, wrapper)
+            patch.start()
+            self.addCleanup(patch.stop)
 
+    def assert_outside_the_checkout(self) -> None:
+        for path in (*self.fixture_roots, *(h for h in self.cargo_homes if h is not None)):
+            self.assertFalse(path.is_relative_to(CHECKOUT), f"{path} lies inside {CHECKOUT}")
+
+    def tearDown(self) -> None:
+        # The patches are live only if setUp's own directory and cargo call were seen.
+        self.assertIn(Path(self.directory.name).resolve(), self.fixture_roots)
+        self.assertGreaterEqual(len(self.cargo_homes), 1)
+        self.assert_outside_the_checkout()
+
+    def test_guard_rejects_paths_inside_the_checkout(self) -> None:
+        for inside in (CHECKOUT / "scripts" / "tests", CHECKOUT):
+            for observed in (self.fixture_roots, self.cargo_homes):
+                observed.append(inside)
+                with self.assertRaises(AssertionError):
+                    self.assert_outside_the_checkout()
+                observed.pop()
 
 class CommandDeadlineTests(unittest.TestCase):
     def test_blocked_child_is_terminated_at_its_deadline(self) -> None:
