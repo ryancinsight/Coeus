@@ -22,10 +22,28 @@ assert SPEC is not None and SPEC.loader is not None
 lockfile = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(lockfile)
 CHECKOUT = Path(__file__).resolve().parents[2]
+UNTRACKED_NAMES = frozenset({".git", "__pycache__"})
+
+
+def entries_under(root: Path) -> set[Path]:
+    """List every file and directory below `root`, relative to it.
+
+    Git metadata and bytecode caches are skipped: git rewrites its own files
+    and the interpreter its caches while tests run.
+    """
+    found: set[Path] = set()
+    for directory, directories, files in os.walk(root):
+        directories[:] = [name for name in directories if name not in UNTRACKED_NAMES]
+        parent = Path(directory).relative_to(root)
+        found.update(parent / name for name in (*directories, *files) if name not in UNTRACKED_NAMES)
+    return found
 
 
 class CargoResolutionTests(unittest.TestCase):
+    checkout = CHECKOUT
+
     def setUp(self) -> None:
+        self.entries_before = entries_under(self.checkout)
         self.observe_fixture_locations()
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -249,9 +267,10 @@ class CargoResolutionTests(unittest.TestCase):
         records the path actually created. Wrapping `run_command` reads
         `CARGO_HOME` at each cargo spawn, so reassignments are all seen. Not
         seen: a name bound before the patch (`from tempfile import mkdtemp`),
-        `mkstemp`, `NamedTemporaryFile`, and tests outside this class. The
-        working directory is the checkout, as in the `ci.yml` step, so a
-        relative `dir` resolves there.
+        `mkstemp`, `NamedTemporaryFile`, and tests outside this class; the
+        snapshot of the checkout taken in `setUp` sees what such a fixture
+        leaves behind. The working directory is the checkout, as in the
+        `ci.yml` step, so a relative `dir` resolves there.
         """
         self.fixture_roots: list[Path] = []
         self.cargo_homes: list[Path | None] = []
@@ -270,7 +289,7 @@ class CargoResolutionTests(unittest.TestCase):
             return real_run_command(arguments, **options)
 
         self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(CHECKOUT)
+        os.chdir(self.checkout)
         for module, name, wrapper in (
             (tempfile, "mkdtemp", mkdtemp),
             (lockfile, "run_command", run_command),
@@ -281,21 +300,54 @@ class CargoResolutionTests(unittest.TestCase):
 
     def assert_outside_the_checkout(self) -> None:
         for path in (*self.fixture_roots, *(h for h in self.cargo_homes if h is not None)):
-            self.assertFalse(path.is_relative_to(CHECKOUT), f"{path} lies inside {CHECKOUT}")
+            self.assertFalse(
+                path.is_relative_to(self.checkout), f"{path} lies inside {self.checkout}"
+            )
 
     def tearDown(self) -> None:
         # The patches are live only if setUp's own directory and cargo call were seen.
         self.assertIn(Path(self.directory.name).resolve(), self.fixture_roots)
         self.assertGreaterEqual(len(self.cargo_homes), 1)
         self.assert_outside_the_checkout()
+        appeared = sorted(map(str, entries_under(self.checkout) - self.entries_before))
+        self.assertEqual(appeared, [], f"entries appeared under {self.checkout}")
 
     def test_guard_rejects_paths_inside_the_checkout(self) -> None:
-        for inside in (CHECKOUT / "scripts" / "tests", CHECKOUT):
+        for inside in (self.checkout / "scripts" / "tests", self.checkout):
             for observed in (self.fixture_roots, self.cargo_homes):
                 observed.append(inside)
                 with self.assertRaises(AssertionError):
                     self.assert_outside_the_checkout()
                 observed.pop()
+
+    def test_teardown_checks_what_the_guard_promises(self) -> None:
+        # Each probe is a test of this class run against a throwaway checkout,
+        # so a tearDown that stops calling a check lets its probe pass.
+        def write_into_the_checkout(probe) -> None:
+            (probe.checkout / "left-behind").write_text("x", encoding="utf-8")
+
+        def record_a_root_inside_the_checkout(probe) -> None:
+            probe.fixture_roots.append(probe.checkout / "fixture")
+
+        for body, expected in (
+            (lambda probe: None, None),
+            (write_into_the_checkout, "entries appeared under"),
+            (record_a_root_inside_the_checkout, "lies inside"),
+        ):
+            with tempfile.TemporaryDirectory() as directory:
+                class Probe(CargoResolutionTests):
+                    checkout = Path(directory).resolve()
+                    test_probe = body
+
+                result = unittest.TestResult()
+                unittest.TestSuite([Probe("test_probe")]).run(result)
+            self.assertEqual(result.errors, [])
+            if expected is None:
+                self.assertEqual(result.failures, [])
+            else:
+                self.assertEqual(len(result.failures), 1, expected)
+                self.assertIn(expected, result.failures[0][1])
+
 
 class CommandDeadlineTests(unittest.TestCase):
     def test_blocked_child_is_terminated_at_its_deadline(self) -> None:
