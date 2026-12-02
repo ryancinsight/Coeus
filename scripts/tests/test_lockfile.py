@@ -321,20 +321,28 @@ class CargoResolutionTests(unittest.TestCase):
                 observed.pop()
 
     def test_teardown_checks_what_the_guard_promises(self) -> None:
-        # Each probe is a test of this class run against a throwaway checkout,
-        # so a tearDown that stops calling a check lets its probe pass.
+        # Each probe is a test of this class run against a throwaway checkout
+        # holding a `tests` directory, so a tearDown that stops calling a check
+        # lets the probe that trips it pass.
         def write_into_the_checkout(probe) -> None:
-            (probe.checkout / "left-behind").write_text("x", encoding="utf-8")
+            (probe.checkout / "tests" / "left-behind").write_text("x", encoding="utf-8")
+
+        def write_only_untracked_names(probe) -> None:
+            (probe.checkout / "tests" / "__pycache__").mkdir()
+            (probe.checkout / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
 
         def record_a_root_inside_the_checkout(probe) -> None:
             probe.fixture_roots.append(probe.checkout / "fixture")
 
         for body, expected in (
             (lambda probe: None, None),
+            (write_only_untracked_names, None),
             (write_into_the_checkout, "entries appeared under"),
             (record_a_root_inside_the_checkout, "lies inside"),
         ):
             with tempfile.TemporaryDirectory() as directory:
+                (Path(directory) / "tests").mkdir()
+
                 class Probe(CargoResolutionTests):
                     checkout = Path(directory).resolve()
                     test_probe = body
