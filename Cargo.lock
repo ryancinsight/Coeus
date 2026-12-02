@@ -553,6 +553,8 @@ dependencies = [
  "leto-ops 0.52.0",
  "smallvec",
  "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

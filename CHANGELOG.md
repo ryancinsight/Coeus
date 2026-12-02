@@ -4,6 +4,12 @@
 
 - [major] The WGPU, CUDA, Metal and ROCm adapters share published Hephaestus Core 0.32.0. Consumers that pass Hephaestus devices or buffers into Coeus must select the matching 0.32 backend and Core crates together.
 
+### Fixed
+
+- [patch] Reload SGD-updated weights and optional bias into Conv and
+  ConvTranspose modules across 1D, 2D and 3D, including layers nested in
+  sequential containers.
+
 ## [0.16.0] - CPU correctness and public scalar contract
 
 - [patch] Track CPU gradients for log-gamma in Rust autograd. Reverse mode multiplies the upstream gradient by the provider-owned real digamma. The Python `gammaln` and `lgamma` aliases use this operation in source; Python wheels are released separately.
