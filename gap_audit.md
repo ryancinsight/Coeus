@@ -457,6 +457,70 @@ type. Typed index tensors and external runtime differentials remain part
 of reference qualification. The existing Coeus scalar-to-index cast is
 retained in this patch.
 
+<a id="pytorch-indexed-views"></a>
+## PyTorch CPU differential for indexed views
+
+**v0.17.4 [patch].** A wheel built from
+`75a2509a75ee3f312f315a46cd4eb18c093cd50b` with Maturin 1.12.6 runs on
+CPython 3.13.13, macOS arm64, with the PyTorch 2.14.1 CPU reference.
+Seven existing selected cases and six new
+[indexed-view cases](crates/coeus-python/tests/pytorch_parity/test_indexed_views.py)
+pass. The new cases compare exact binary64 values and leaf gradients on
+transposed inputs with duplicate indices, plus upper-bound rejection
+through the Python bindings. PyTorch receives signed integer indices.
+Coeus receives binary64 indices through its current scalar-cast contract.
+PyTorch returns an indexing exception on the upper bound, while Coeus
+transports the range assertion as a PyO3 `PanicException`.
+
+The existing Coeus scalar cast maps a negative index to zero. A `-1`
+probe demonstrates the difference for gather, index-select and scatter-add.
+PyTorch rejects all three. Qualification of the other external runtimes
+and any approved change to the index contract remain open.
+
+<a id="cpu-csr-conversion"></a>
+## CPU dense-to-CSR allocation and duplicate densification
+
+**v0.17.5 [patch].** On the indexed-update baseline, converting CSR
+duplicates to dense kept only the last value at each column. The
+[regression](crates/coeus-ops/tests/sparse_csr.rs) sorts an unsorted COO
+fixture into CSR. Stable ordering keeps repeated coordinates in input
+order. Both dense formats now reduce from zero in that order. The case
+`[2^53, 1, -2^53]` at a single column distinguishes the required binary64
+left fold from reordering or last-write-wins. Another row checks exact
+agreement with the sparse matrix–vector product.
+
+Dense-to-CSR validates the incoming layout, counts nonzeros per row, and
+uses prefix sums to allocate the output columns and values exactly once.
+A second pass emits rows in logical order, with increasing column
+coordinates. A zero-size prefix interval needs no second scan. Strided
+views read their original storage. Each output interval has the length
+counted by the same predicate over the same immutable source row, so the
+three output buffers suffice. The tests check sliced transposes, broadcast
+and empty axes, typed out-of-range columns and allocation count. The allocation
+regression reports 18 Rust allocator calls against a three-call result
+control on the unchanged baseline. The revised source matches the
+result-only control at both sizes.
+
+Nine alternating baseline and candidate processes measure 48 conversions
+per fixture after six warm-ups on Apple Silicon macOS, Rust 1.97.0, and
+separate locked release builds. Each input has shape `[256, 512]`; every
+fourth or sixty-fourth physical element contributes one value. The
+allocator records requests through Rust's system allocator. This
+measurement excludes backend-native bytes and peak memory.
+
+| Layout and nonzero fraction | Baseline µs | Revised µs | Baseline Rust bytes | Revised Rust bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Contiguous, 1/4 | 627.97 | 56.11 | 3,145,864 | 120 |
+| Transposed, 1/4 | 716.29 | 111.74 | 5,243,056 | 120 |
+| Contiguous, 1/64 | 435.24 | 46.70 | 196,744 | 120 |
+| Transposed, 1/64 | 552.49 | 79.38 | 2,293,936 | 120 |
+
+Locked Nextest passes 1,224 tests across the eight CPU crates and leaves
+eight existing ignored tests unrun. The unoptimized macOS ops test
+binary retains its compact-unwind linker warning. Strict all-target
+operations Clippy and 24 doctests pass. The existing sparse product
+and gradient matrix remains the next qualification step.
+
 ## Slop pattern: stale local `*.pyd` shadows the installed extension
 
 pytest prepends the test directory to `sys.path`, so a leftover

@@ -3,9 +3,11 @@ use coeus_sparse::{CooTensor, CsrTensor};
 use coeus_tensor::Tensor;
 
 use super::validation::{
-    coo_index, csr_index, validate_coo_indices, validate_coo_layout, validate_csr,
-    validate_readable_layout,
+    coo_index, validate_coo_indices, validate_coo_layout, validate_readable_layout,
 };
+
+mod csr;
+pub use csr::{csr_to_dense, dense_to_csr};
 
 /// Convert a dense tensor to Sparse Coordinate List (COO) format.
 pub fn dense_to_coo<T: Scalar, B: Backend>(
@@ -231,81 +233,6 @@ where
         csr_col_indices,
         csr_row_offsets,
     ))
-}
-
-/// Convert a 2D dense tensor to Compressed Sparse Row (CSR) format.
-pub fn dense_to_csr<T: Scalar, B: Backend>(
-    dense: &Tensor<T, B>,
-    backend: &B,
-) -> Result<CsrTensor<T, B>, B::Error>
-where
-    B::DeviceBuffer<T>: CpuAddressableStorageMut<T>,
-    B::DeviceBuffer<i64>: CpuAddressableStorageMut<i64>,
-{
-    if dense.ndim() != 2 {
-        return Err(coeus_core::BackendError::UnsupportedRank {
-            operation: "dense to CSR conversion",
-            rank: dense.ndim(),
-            max_rank: 2,
-        }
-        .into());
-    }
-    let coo = dense_to_coo(dense, backend)?;
-    coo_to_csr(&coo, backend)
-}
-
-/// Convert a Compressed Sparse Row (CSR) tensor back to a dense tensor.
-pub fn csr_to_dense<T: Scalar, B: Backend>(
-    csr: &CsrTensor<T, B>,
-    backend: &B,
-) -> Result<Tensor<T, B>, B::Error>
-where
-    B::DeviceBuffer<T>: CpuAddressableStorageMut<T>,
-    B::DeviceBuffer<i64>: CpuAddressableStorageMut<i64>,
-{
-    validate_csr(csr, "CSR to dense conversion")?;
-    let rows = csr.shape()[0];
-    let cols = csr.shape()[1];
-    let mut dense = Tensor::<T, B>::zeros_on([rows, cols], backend)?;
-
-    let temp_val;
-    let val_cont = if csr.values().is_contiguous() && csr.values().layout().offset() == 0 {
-        csr.values()
-    } else {
-        temp_val = csr.values().to_contiguous_on(backend)?;
-        &temp_val
-    };
-    let temp_col;
-    let col_cont = if csr.col_indices().is_contiguous() && csr.col_indices().layout().offset() == 0
-    {
-        csr.col_indices()
-    } else {
-        temp_col = csr.col_indices().to_contiguous_on(backend)?;
-        &temp_col
-    };
-    let temp_row;
-    let row_cont = if csr.row_offsets().is_contiguous() && csr.row_offsets().layout().offset() == 0
-    {
-        csr.row_offsets()
-    } else {
-        temp_row = csr.row_offsets().to_contiguous_on(backend)?;
-        &temp_row
-    };
-
-    let val_slice = val_cont.as_slice();
-    let col_slice = col_cont.as_slice();
-    let row_slice = row_cont.as_slice();
-
-    for r in 0..rows {
-        let start = csr_index(row_slice[r]);
-        let end = csr_index(row_slice[r + 1]);
-        for i in start..end {
-            let c = csr_index(col_slice[i]);
-            dense.set(&[r, c], val_slice[i])?;
-        }
-    }
-
-    Ok(dense)
 }
 
 #[cfg(test)]

@@ -18,7 +18,13 @@
   Reject oversized non-axis scatter extents and apply signed-zero updates
   in row-major order.
 
+- [patch] Accumulate repeated CSR column entries during densification in
+  stored order, matching COO densification and sparse multiplication.
+
 ### Changed
+
+- [patch] Encode dense matrices directly into exact-sized CSR buffers
+  using logical row traversal, including transposed and broadcast views.
 
 - [patch] Traverse CPU gather, index-select and scatter-add views directly
   through a shared stride iterator and copy contiguous index-select spans.

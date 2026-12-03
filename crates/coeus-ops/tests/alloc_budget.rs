@@ -325,3 +325,6 @@ fn assert_size_independent(
 
 #[path = "alloc_budget/kernels.rs"]
 mod kernels;
+
+#[path = "alloc_budget/sparse.rs"]
+mod sparse;

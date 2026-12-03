@@ -1,6 +1,6 @@
 # Coeus release sprint checklist
 
-**Active development sprint v0.17.4 · Execution · CPU indexed updates [patch]**
+**Active development sprint v0.17.5 · Execution · CPU sparse conversion [patch]**
 
 **Active release target v0.16.0 · Closure · eight Rust CPU packages**
 
@@ -118,8 +118,15 @@ Keep Rust views and tracked Python reshape behavior explicit.
   inputs, duplicate updates and out-of-range coordinates. Validate the
   gather/scatter-add adjoint on the common shape contract.
   [CPU indexed-update evidence](../gap_audit.md#cpu-indexed-layout).
-- [ ] [patch] Finish the external-reference matrix for the supported
-  indexing variants and document shape and dtype differences.
+- [x] [patch] Run the PyTorch CPU reference slice for transposed operands,
+  repeated coordinates, gradients and upper bounds.
+  [PyTorch indexed evidence](../gap_audit.md#pytorch-indexed-views).
+- [ ] [patch] Finish the remaining external-reference matrix and record
+  dtype, extent and rejection differences.
+- [x] [patch] Qualify direct dense-to-CSR construction and duplicate-aware
+  CSR densification. Check exact metadata, strided and empty layouts,
+  typed rejection, allocation count and sparse product equivalence.
+  [CPU sparse conversion evidence](../gap_audit.md#cpu-csr-conversion).
 
 ## v0.18.0–v0.18.9+ · Accelerator bridge and native execution
 
