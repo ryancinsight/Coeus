@@ -182,6 +182,19 @@ implementation decisions stay in the Atlas register.
   regressions in the release matrix. Reclassify a change to the public
   loading contract before implementation.
 
+<a id="coeus-shape-coordinate-allocations"></a>
+## COEUS-SHAPE-COORDINATE-ALLOCATIONS — Reuse logical index scratch in CPU shape operations
+
+- Status: todo; priority: tightening; basis: 905d9406; [patch].
+- Follow-on for v0.17.4. The indexed-selection adjoint now scatters
+  contiguous suffixes through one scalar-generic kernel.
+  [Allocation and value evidence](gap_audit.md#index-select-adjoint-allocation).
+- Replace per-element `flat_to_nd` allocations in the CPU paths for
+  broadcast, flip, roll, triangular masks, nonzero and sort with one shared
+  decode into reusable scratch. Preserve strided layout behavior and
+  stable sorting. Qualify result allocation separately from coordinate
+  scratch with real backends and increasing workloads.
+
 <a id="coeus-benchmark-manifest-g043"></a>
 ## COEUS-BENCHMARK-MANIFEST-G043 — Close remaining partial rows in the every-family evidence manifest
 

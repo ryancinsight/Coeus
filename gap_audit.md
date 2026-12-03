@@ -246,14 +246,64 @@ reproduction passes, so no fix is confirmed; driver health inspection found
 no matching Windows driver event.
 Re-open trigger: a captured driver fault or a reproducible failing lifecycle.
 
-## Slop pattern: per-element coordinate buffer in flat-index decode loops
+<a id="index-select-adjoint-allocation"></a>
+## Indexed-selection adjoint allocation
 
-A kernel walking a flat output index and decoding it into coordinates through
-a `vec![0usize; ndim]` allocated *inside* the loop is waste: the buffer never
-outlives the iteration that fills it. Fix: fuse the decode into the
-accumulation instead of allocating per element.
-Check (no lint covers this yet): `rg --multiline 'for \w+ in 0\.\.[^\n]*\{[^}]{0,200}?vec!\[0usize;'`.
-Re-open trigger: the pattern recurs outside the five sites already fixed under the closed COEUS-OPS-INDEX-DECODE-ALLOC-001 — promote to a Clippy lint if so.
+In baseline `362f3bd2`, the CPU backward path allocates a coordinate
+vector per output element, three shape/stride vectors and a full-size
+host increment. It then copies the increment into a backend tensor.
+The revised [adjoint kernel](crates/coeus-autograd/src/ops/shape/select/index_select/adjoint.rs)
+writes into one zeroed backend tensor before acquiring the input gradient
+write guard.
+
+Flatten the logical input to `[P, D, S]`, where `P` and `S` are the
+products of the extents before and after the selected axis and `D` is
+its length. For prefix `p`, index `i` and suffix `s`, the source offset
+is `(p*D+i)*S+s`. The derivative routes each output suffix to the source
+suffix given by its selected index. For any destination, the loop adds
+seed values in selection order into zero, then applies the completed
+sum to the existing gradient. This preserves floating-point grouping
+and the empty-selection increment. Coordinate traversal allocates no
+scratch and performs one index conversion per nonempty suffix.
+
+The [regression](crates/coeus-autograd/tests/index_select_adjoint.rs)
+executes the real SequentialBackend adjoint 24 times per fixture after
+warm-up. Both fixtures use an input of shape `[4, 3, 64]` in binary64.
+The counter records Rust system allocator requests on the calling
+thread. Backend-native allocator accounting and peak memory are outside
+that count.
+
+| Selection length | Baseline calls | Revised calls | Baseline requested bytes | Revised requested bytes |
+| --- | ---: | ---: | ---: | ---: |
+| 4 | 24,720 | 24 | 740,544 | 960 |
+| 64 | 393,360 | 24 | 9,587,904 | 960 |
+
+The extra baseline calls equal `24 * 4 * (64 - 4) * 64 = 368,640`.
+Value checks cover the tracked forward and backward path, a strided
+seed, empty selection and empty suffix, and a cancellation case with an
+existing nonzero gradient.
+
+On Apple Silicon macOS with Rust 1.97.0 and the workspace test profile,
+11 alternating executable pairs timed the same 24 measured calls after
+one adjoint warm-up per shape. The timings include allocator instrumentation
+and characterize this local fixture. The median elapsed time for 64
+selections changes from 13.052 ms to 0.622 ms. The observed ranges are
+8.725–19.759 ms and 0.254–0.733 ms, respectively. For four selections
+the medians are 1.660 ms and 0.079 ms.
+
+The focused `index_select_adjoint` target reports one expected allocation
+failure and three value passes on the unchanged baseline, then four
+passes on the revised source. Bounded locked Nextest runs pass 383
+tests by default and 391 with `physical-units`. Both leave the eight
+existing ignored cache benchmarks unrun. All-target autograd Clippy
+with `physical-units`, 23 doctests, workspace formatting and the lockfile
+guard pass. Use separate Cargo target directories for the baseline and
+candidate. A baseline archive build reused the candidate test executable
+path in a shared target. Four focused tests pass in each feature mode
+after rebuilding the committed source in its own clean target.
+
+Remaining per-element coordinate allocations are tracked in
+[CPU shape operations](backlog.md#coeus-shape-coordinate-allocations).
 
 ## Slop pattern: stale local `*.pyd` shadows the installed extension
 

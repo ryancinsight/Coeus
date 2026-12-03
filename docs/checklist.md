@@ -100,6 +100,12 @@ Keep Rust views and tracked Python reshape behavior explicit.
 | `v0.17.9` [patch] | **Line exit.** Record the reviewed constructor, layout, dtype and index mapping evidence, Dist/FFT migration disposition, and dependent Cargo resolution. Ensure retained legal variants are either verified or tracked as named work before promotion. |
 | `v0.17.10+` [patch] | Close remaining compatible tensor/Dist/FFT gaps one family per patch. Route new API requirements into an approved minor slice. |
 
+- [x] [patch] Qualify the CPU indexed-selection adjoint for v0.17.4.
+  Verify duplicate-index rounding order, strided cotangents and empty
+  shapes. Check that Rust heap allocation count and requested bytes
+  remain constant when selection length increases with input shape fixed.
+  [Regression evidence](../gap_audit.md#index-select-adjoint-allocation).
+
 ## v0.18.0–v0.18.9+ · Accelerator bridge and native execution
 
 Requires the tensor/device contracts from v0.17. The common bridge owns

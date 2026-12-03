@@ -10,6 +10,12 @@
   ConvTranspose modules across 1D, 2D and 3D, including layers nested in
   sequential containers.
 
+### Changed
+
+- [patch] Accumulate indexed-selection gradients as contiguous suffix
+  slices in one backend-owned increment. Preserve duplicate-index addition
+  order while removing per-element coordinate allocations and host staging.
+
 ## [0.16.0] - CPU correctness and public scalar contract
 
 - [patch] Track CPU gradients for log-gamma in Rust autograd. Reverse mode multiplies the upstream gradient by the provider-owned real digamma. The Python `gammaln` and `lgamma` aliases use this operation in source; Python wheels are released separately.

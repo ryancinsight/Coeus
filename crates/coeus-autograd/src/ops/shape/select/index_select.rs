@@ -11,6 +11,8 @@ use coeus_core::Scalar;
 use coeus_tensor::Tensor;
 use std::sync::Arc;
 
+mod adjoint;
+
 pub struct IndexSelectNode<T: Scalar, B: coeus_ops::BackendOps<T> + Default>
 where
     B::DeviceBuffer<T>:
@@ -18,7 +20,7 @@ where
 {
     pub output_grad: Arc<GradBuffer<T, B>>,
     pub inputs: Vec<Var<T, B>>,
-    /// The index tensor (f64-encoded integer indices).
+    /// The selection indices stored in the tensor's scalar type.
     pub index_tensor: Tensor<T, B>,
     pub dim: usize,
     /// Input shape before selection (for scatter-back).
@@ -47,57 +49,17 @@ where
     ) -> Result<(), B::Error> {
         let backend = B::default();
         if let Some(Some(ref g)) = input_grads.first() {
-            // Scatter-add the output gradient back to input positions.
-            // For each output flat index, find which input index it came from
-            // and accumulate the gradient there.
-            let in_shape = &self.input_shape;
-            let ndim = in_shape.len();
-            let dim = self.dim;
-
-            let idx_cont = self.index_tensor.to_contiguous()?;
-            let idx_s = idx_cont.as_slice();
-            let go_cont = grad_out.to_contiguous()?;
-            let go_s = go_cont.as_slice();
-
-            // Build output shape from input_shape with dim replaced by k.
-            let k = idx_s.len();
-            let mut out_shape = in_shape.clone();
-            out_shape[dim] = k;
-
-            // Compute row-major strides for input and output.
-            let mut in_strides = vec![1usize; ndim];
-            for d in (0..ndim - 1).rev() {
-                in_strides[d] = in_strides[d + 1] * in_shape[d + 1];
-            }
-            let mut out_strides = vec![1usize; ndim];
-            for d in (0..ndim - 1).rev() {
-                out_strides[d] = out_strides[d + 1] * out_shape[d + 1];
-            }
-
-            let gl = g.write();
-
-            // Scatter output gradient back into input positions.
-            let in_numel: usize = in_shape.iter().product();
-            let mut gi_data = vec![T::ZERO; in_numel];
-            for (out_flat, &grad_out_element) in go_s.iter().enumerate() {
-                let mut coords = vec![0usize; ndim];
-                let mut rem = out_flat;
-                for d in 0..ndim {
-                    coords[d] = rem / out_strides[d];
-                    rem %= out_strides[d];
-                }
-                let sel = <T as coeus_core::NumericElement>::to_f64(idx_s[coords[dim]]) as usize;
-                let mut in_flat = 0usize;
-                for d in 0..ndim {
-                    let c = if d == dim { sel } else { coords[d] };
-                    in_flat += c * in_strides[d];
-                }
-                gi_data[in_flat] += grad_out_element;
-            }
-
-            // Accumulate increment into the gradient buffer.
-            let gi_increment = Tensor::from_slice_on(in_shape.clone(), &gi_data, &backend)?;
-            coeus_ops::add_assign(gl, &gi_increment, &backend)?;
+            let indices = self.index_tensor.to_contiguous()?;
+            let cotangent = grad_out.to_contiguous()?;
+            let mut increment = Tensor::zeros_on(self.input_shape.as_slice(), &backend)?;
+            adjoint::scatter_slices(
+                &self.input_shape,
+                self.dim,
+                indices.as_slice(),
+                cotangent.as_slice(),
+                increment.as_mut_slice()?,
+            );
+            coeus_ops::add_assign(g.write(), &increment, &backend)?;
         }
         Ok(())
     }
