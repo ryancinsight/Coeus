@@ -2,13 +2,12 @@
 // Concatenation, splitting, padding, flipping, sorting, gathering, and conditional select.
 
 mod concat_split_stack;
+mod coordinates;
 mod einsum;
 mod mask;
 mod select;
 mod transform;
 mod util;
-
-pub(crate) use select::flat_to_nd;
 
 pub use concat_split_stack::cat;
 pub use concat_split_stack::split;

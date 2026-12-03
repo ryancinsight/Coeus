@@ -30,6 +30,9 @@
 //! counting kernel-owned vectors. A per-element coordinate buffer therefore
 //! still fails while allocator size-class behavior cannot perturb the oracle.
 
+#[path = "alloc_budget/shape.rs"]
+mod shape;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};

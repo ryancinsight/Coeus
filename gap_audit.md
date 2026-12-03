@@ -302,8 +302,93 @@ candidate. A baseline archive build reused the candidate test executable
 path in a shared target. Four focused tests pass in each feature mode
 after rebuilding the committed source in its own clean target.
 
-Remaining per-element coordinate allocations are tracked in
-[CPU shape operations](backlog.md#coeus-shape-coordinate-allocations).
+The follow-on [CPU shape qualification](#cpu-shape-coordinate-allocations)
+covers broadcast, flip, masked fill, nonzero, roll, sort and triangular masks.
+
+<a id="cpu-shape-coordinate-allocations"></a>
+## CPU shape coordinate allocation and triangular offset qualification
+
+**v0.17.4 [patch].** Baseline `465973e9ba2611b484f7a5e98265230d4bf56285`.
+The unchanged shape kernels fail eight allocation budgets and panic on a
+large positive triangular offset. The revised kernels pass all eleven focused
+tests. Lower and upper masks specialize one generic implementation and
+compare columns to a checked mathematical `row + k`. If that sum lies
+below zero or above `usize::MAX`, every valid column lies on the same side.
+
+The checked kernels share one private row-major coordinate decoder. For each
+nonempty shape, Euclidean division by the final axis extent produces its
+coordinate and a flat index in the preceding axes. Repeating the step
+recovers the original logical index. The buffer fits inline through rank
+four and grows once with rank above four. Indexing still goes through the
+tensor layout, which applies physical strides and view offsets. Roll
+normalizes each shift before traversal. Sort decodes once per slice and
+reuses one values-and-indices vector while keeping the stable comparator.
+Broadcast uses a row-major carry over outer axes and copies each inner
+run directly from the source. An expanded singleton contributes zero to
+the physical offset. Other coordinates advance by the source stride.
+Copying contiguous runs and repeating zero-stride values avoids decoding
+each output position independently.
+
+The [allocation regressions](crates/coeus-ops/tests/alloc_budget/shape.rs)
+exercise the real SequentialBackend with strided binary64 tensors at 48
+and 1,536 logical positions. Counts subtract same-shape result
+construction after warm-up. They include Rust system allocator calls for
+output staging and temporary storage. Nonzero keeps two result rows at
+both sizes. Sort keeps its axis length at three.
+
+| Kernel | Baseline calls at 48 / 1,536 | Revised calls at 48 / 1,536 |
+| --- | ---: | ---: |
+| Broadcast | 98 / 3,074 | 1 / 1 |
+| Flip, roll, lower and upper triangular masks, masked fill (each) | 50 / 1,538 | 1 / 1 |
+| Nonzero | 51 / 1,539 | 2 / 2 |
+| Stable sort | 68 / 2,052 | 3 / 3 |
+
+The exact-value checks include repeated roll axes at both signed limits,
+masked replacement, a sliced broadcast with a nonzero view offset,
+nonzero coordinates in row-major order, and preserved tie order in sort
+values and indices. Boundary fixtures cover an empty extent, a scalar,
+ranks five and six, and both signed limits for triangular masks. These budgets
+cover Rust heap allocation requests on the measuring thread. Peak
+memory, native allocator internals, and the standard-library stable
+sort's workspace for longer axes are outside the measured fixture.
+
+On Apple Silicon macOS with Rust 1.97.0 and locked release builds in separate
+target directories, 11 alternating baseline and candidate process pairs
+measure 120 calls per operation after eight warm-ups. Each call produces and
+drops a result for a 12,288-position binary64 fixture with the same axis and
+stride patterns as the allocation tests. The medians are local observations.
+The first shared-decoder approach to broadcast took 156.98 µs against a
+23.31 µs baseline. The final strided-copy implementation takes 16.66 µs.
+
+| Kernel | Baseline µs per call | Revised µs per call |
+| --- | ---: | ---: |
+| Broadcast | 23.34 | 16.66 |
+| Flip | 200.53 | 177.51 |
+| Roll | 256.05 | 170.58 |
+| Lower triangular mask | 232.22 | 129.94 |
+| Upper triangular mask | 217.48 | 130.19 |
+| Nonzero | 164.75 | 130.02 |
+| Stable sort | 294.18 | 79.17 |
+| Masked fill | 219.80 | 133.87 |
+
+Locked, offline Nextest runs the eight Rust CPU crates on the revised
+source and passes 1,211 tests in 2.030 s under a 60-second run limit.
+Eight existing ignored tests remain skipped. The separate autograd
+Nextest run with `physical-units` passes 391 tests and skips the same
+eight. The compilation uses
+`CARGO_PROFILE_TEST_OPT_LEVEL=0` and `CARGO_PROFILE_TEST_DEBUG=0`
+after stopping the superseded optimized build while iterating on broadcast.
+The unoptimized macOS `ops` test binary exceeds the linker's compact
+unwind table range. The linker reports this warning and the binary runs
+successfully. The standard test profile passes all 16 allocation tests.
+Strict all-target `coeus-ops` Clippy, 24 doctests, workspace formatting,
+board ID lint and locked dependency validation pass. There is no
+GPU, wheel, fresh-consumer or publication qualification in this slice.
+
+Next, complete the indexed-update reference cases in the v0.17.4
+checklist, including duplicate and out-of-bounds behavior. v0.17.5 then
+qualifies sparse layouts, products and gradients.
+
 
 ## Slop pattern: stale local `*.pyd` shadows the installed extension
 

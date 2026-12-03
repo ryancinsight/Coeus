@@ -1,6 +1,8 @@
 # Coeus release sprint checklist
 
-**Active target v0.16.0 · Closure · eight Rust CPU packages**
+**Active development sprint v0.17.4 · Execution · CPU shape operations [patch]**
+
+**Active release target v0.16.0 · Closure · eight Rust CPU packages**
 
 The [backlog](../backlog.md#milestone-ladder) sets scope and dependencies.
 Each row here is one ordered sprint with an acceptance outcome. Start a
@@ -105,6 +107,12 @@ Keep Rust views and tracked Python reshape behavior explicit.
   shapes. Check that Rust heap allocation count and requested bytes
   remain constant when selection length increases with input shape fixed.
   [Regression evidence](../gap_audit.md#index-select-adjoint-allocation).
+
+- [x] [patch] Qualify reusable coordinate scratch for the v0.17.4 CPU shape
+  kernels. Check strided and offset views, stable sort indices, repeated
+  rolls, empty and scalar shapes, heap-backed ranks, and extreme triangular
+  offsets. Separate result storage from scratch allocation.
+  [CPU shape allocation evidence](../gap_audit.md#cpu-shape-coordinate-allocations).
 
 ## v0.18.0–v0.18.9+ · Accelerator bridge and native execution
 

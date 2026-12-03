@@ -10,7 +10,14 @@
   ConvTranspose modules across 1D, 2D and 3D, including layers nested in
   sequential containers.
 
+- [patch] Handle extreme diagonal offsets in CPU triangular masks using
+  checked index arithmetic.
+
 ### Changed
+
+- [patch] Reuse row-major coordinate scratch across CPU shape kernels.
+  Copy broadcasts in strided runs, normalize roll shifts once per call and
+  reuse stable-sort pairs across slices.
 
 - [patch] Accumulate indexed-selection gradients as contiguous suffix
   slices in one backend-owned increment. Preserve duplicate-index addition

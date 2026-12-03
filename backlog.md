@@ -10,7 +10,8 @@ verification, tightening, feature}.
 <a id="milestone-ladder"></a>
 ## Release sprint roadmap
 
-Active target **v0.16.0**. Stable target **v1.0.0**. The
+Active release target **v0.16.0**. Active development sprint **v0.17.4**.
+Stable target **v1.0.0**. The
 [release sprint checklist](docs/checklist.md) enumerates every prospective
 version from `.0` through `.9` per minor line. A line opens at `.0`,
 advances through nine ordered compatible patch sprints, and takes
@@ -33,7 +34,7 @@ pre-1.0 breaking-change policy when classifying each candidate.
 | Version line and entry class | Scope and promotion gate |
 | --- | --- |
 | **v0.16.0–v0.16.9+** [major] | Close the CPU cohort and harden published interfaces. Establish registry and locked-source distinctions, one type identity at exchanged boundaries, numerical and ownership equivalence, clean consumers and artifact provenance. |
-| **v0.17.0–v0.17.9+** [minor] | Tensor semantics, host collectives and FFT. Close approved source-mapped layout and indexing slices before promoting dependent device and binding work. Own Dist host communication in Coeus and FFT numerics in Apollo. |
+| **v0.17.0–v0.17.9+** [minor] | Tensor semantics, host collectives and FFT. Close approved source-mapped layout and indexing slices before promoting dependent device and binding work. See [CPU shape allocation evidence](gap_audit.md#cpu-shape-coordinate-allocations). Own Dist host communication in Coeus and FFT numerics in Apollo. |
 | **v0.18.0–v0.18.9+** [minor] | Accelerator bridge and WGPU/CUDA/ROCm/Metal. Qualify each permitted native route on an acquired device and reconcile per-package publication and SemVer baselines. |
 | **v0.19.0–v0.19.9+** [minor] | Python distribution and NN. Verify the installed wheel matrix, binding parity, parameter write-back, model-family gradients and all outstanding NN reference rows. Keep PyPI versioning with the Python Cargo manifest. |
 | **v0.20.0–v0.20.9+** [minor] | Autodiff modes and graph qualification. Stage an approved derivative slice, then close evidence for supported transform, tracing, compilation, export and profiling variants. Keep claims tied to real execution, graph state and provider ownership. |
@@ -181,19 +182,6 @@ implementation decisions stay in the Atlas register.
   malformed inventory rejection. Keep the Conv and ConvTranspose
   regressions in the release matrix. Reclassify a change to the public
   loading contract before implementation.
-
-<a id="coeus-shape-coordinate-allocations"></a>
-## COEUS-SHAPE-COORDINATE-ALLOCATIONS — Reuse logical index scratch in CPU shape operations
-
-- Status: todo; priority: tightening; basis: 905d9406; [patch].
-- Follow-on for v0.17.4. The indexed-selection adjoint now scatters
-  contiguous suffixes through one scalar-generic kernel.
-  [Allocation and value evidence](gap_audit.md#index-select-adjoint-allocation).
-- Replace per-element `flat_to_nd` allocations in the CPU paths for
-  broadcast, flip, roll, triangular masks, nonzero and sort with one shared
-  decode into reusable scratch. Preserve strided layout behavior and
-  stable sorting. Qualify result allocation separately from coordinate
-  scratch with real backends and increasing workloads.
 
 <a id="coeus-benchmark-manifest-g043"></a>
 ## COEUS-BENCHMARK-MANIFEST-G043 — Close remaining partial rows in the every-family evidence manifest
