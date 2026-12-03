@@ -7,27 +7,108 @@ closed them (`git log --grep='^Item:'` or the cited PR); this file never
 restates their play-by-play. Priority is one of {correctness, architecture,
 verification, tightening, feature}.
 
-<a id="coeus-stable-qualification"></a>
-## COEUS-STABLE-QUALIFICATION — coeus stable-release qualification [patch] — todo
-- priority: verification; basis: `f560da2521b4`.
-- Outcome: Qualify the physical-autodiff cohort and settle the meaning of the local tensor milestone. Follow the [release scope](docs/adr/0083-release-scope.md) and `M-tensor-stack`. See the [proposed decision](docs/adr/0088-external-reference-qualification.md). Planning targets for `coeus-core` are 0.15.1 if CPU repairs are needed, then 0.16.0 if reviewed additions are needed, then 1.0.0. Verification alone can advance the current version. Use Hephaestus 0.32.0 for the [verified downstream contract](gap_audit.md#verified-downstream-provider-migration).
-- Representative manifest `coeus-core 0.15.0`. Target 1.0.0. The current release plan selects eight CPU packages. Seven other publish-enabled workspace packages need separate qualification.
-- [x] [patch] The eight CPU packages are published at 0.15.0. A clean registry consumer verified gradients with physical units enabled and disabled on Rust 1.95. The [release record](docs/adr/0087-physical-quantity-autodiff.md#release-record) holds archive checksums and the source revision.
-- [ ] [arch] Review the proposed external-oracle protocol alongside accepted ADR 0083 and proposed ADR 0085. Record which additional operations require provider designs before scheduling implementation.
-- [ ] [major] Re-run the nine local tensor exits on a candidate and satisfy the owned Atlas tensor, AD, graph and distributed obligations with reference and native-device evidence. Keep the next-major proposal under its separate approval.
-- [ ] [patch] **0.15.1 if CPU repairs are needed.** Use the released eight-package CPU cohort as the comparator. Re-run the physical-gradient quotient with units enabled and the ordinary gradient with units disabled in a fresh caller. [Source and baseline](gap_audit.md#incremental-release-baseline).
-- [ ] [minor] **0.16.0 if reviewed additions are needed.** After the external-reference decision, select one owned tensor family, map its operators and shapes to the reference, then compare forward values and gradients on each claimed device. Record unsupported routes and the seven separately qualified packages.
-- [x] [patch] Verify Hephaestus 0.32.0 through the real consumer and independent dependency resolution. [Executed coverage](gap_audit.md#verified-downstream-provider-migration).
-- [ ] [major] **1.0.0-beta.1 → 1.0.0-rc.1 → 1.0.0.** Freeze the supported surface at beta. The nine tensor exits and owned Atlas evidence identify the same candidate and feature graph. A next-major proposal stays with its own decision. Repeat the applicable exits on the exact RC before stable promotion. Attach exact-revision evidence for the local exits and this member’s [Atlas qualification criteria](https://github.com/ryancinsight/atlas/blob/17b0124a7548ad81e817284afc5cb115c1d1bc78/docs/parity/repositories.json). Require complete implementations and passing product-path acceptance for all critical features.
-
 <a id="milestone-ladder"></a>
-## Milestone ladder
+## Release sprint roadmap
 
-The `M-tensor-stack` milestone closed with its nine exits green at
-`7db0beba`; its block is deleted. The scope that follows is proposed in
-[ADR 0085](docs/adr/0085-release-scope.md). No ladder is drafted until that
-proposal is answered, so the repository takes only non-feature items; the open
-items carry no milestone until then.
+Active target **v0.16.0**. Stable target **v1.0.0**. The
+[release sprint checklist](docs/checklist.md) enumerates every prospective
+version from `.0` through `.9` per minor line. A line opens at `.0`,
+advances through nine ordered compatible patch sprints, and takes
+`.10+` until its exit is met. A subsequent minor resets the patch position
+to `.0`. A verified test, documentation or compatible diagnostic change
+can fill a patch sprint. Publishing any selected cohort follows the
+existing separate authorization and package gates. See
+[historical version evidence](gap_audit.md#version-history) for the
+already traversed v0.1–v0.15 lines.
+
+[ADR 0083](docs/adr/0083-release-scope.md) defines the local
+`M-tensor-stack` milestone. Repeat its nine exits on the stable candidate.
+[ADR 0088](docs/adr/0088-external-reference-qualification.md) governs the
+proposed external-reference protocol. Any required new contract that
+changes a provider boundary or breaks an API needs its own approval.
+[ADR 0085](docs/adr/0085-release-scope.md) retains the separate 2.0 proposal.
+Use [SemVer 2.0.0](https://semver.org/spec/v2.0.0.html) and the repository's
+pre-1.0 breaking-change policy when classifying each candidate.
+
+| Version line and entry class | Scope and promotion gate |
+| --- | --- |
+| **v0.16.0–v0.16.9+** [major] | Close the CPU cohort and harden published interfaces. Establish registry and locked-source distinctions, one type identity at exchanged boundaries, numerical and ownership equivalence, clean consumers and artifact provenance. |
+| **v0.17.0–v0.17.9+** [minor] | Tensor semantics, host collectives and FFT. Close approved source-mapped layout and indexing slices before promoting dependent device and binding work. Own Dist host communication in Coeus and FFT numerics in Apollo. |
+| **v0.18.0–v0.18.9+** [minor] | Accelerator bridge and WGPU/CUDA/ROCm/Metal. Qualify each permitted native route on an acquired device and reconcile per-package publication and SemVer baselines. |
+| **v0.19.0–v0.19.9+** [minor] | Python distribution and NN. Verify the installed wheel matrix, binding parity, parameter write-back, model-family gradients and all outstanding NN reference rows. Keep PyPI versioning with the Python Cargo manifest. |
+| **v0.20.0–v0.20.9+** [minor] | Autodiff modes and graph qualification. Stage an approved derivative slice, then close evidence for supported transform, tracing, compilation, export and profiling variants. Keep claims tied to real execution, graph state and provider ownership. |
+| **v0.21.0–v0.21.9+** [minor] | Training, checkpoint and interoperability. Verify end-to-end state continuation, distributed behavior and provider/version compatibility. Reconcile the entire Atlas capability inventory and retain any required open work. |
+| **v1.0.0-alpha.1 → beta.1 → rc.1 → v1.0.0** [major] | Assemble supported contracts, freeze after qualification, repeat on exact RC and stable revisions, and record authorized release/downstream evidence separately. Add a minor line first when required new API or architecture remains. |
+
+A `.0` line takes approved additive changes. Open `.1+` implementation
+only for compatible changes. A reviewed pre-1.0 break such as v0.16.0's
+`Scalar` change takes an incompatible minor and a Breaking changelog entry.
+The checklist rows are real engineering sprints. The manifests and registry
+version advance according to the approved version and publication route.
+
+### Workspace crate outcomes
+
+The version ranges are qualification assignments. Cargo's Rust workspace
+includes 15 publish-enabled members and the private wheel package. Registry
+publication follows a dependency-closed cohort from actual manifests.
+
+| Crate | Planned sprints | Contract and acceptance evidence |
+| --- | --- | --- |
+| `coeus-core` | v0.16–v0.17 | Sealed scalar/layout/storage, open unsafe `ComputeBackend`, initialized reads and equivalent sequential/Moirai values. |
+| `coeus-cpu` | v0.16–v0.17 | Leto rank adaptation, dtype and strides, digamma and typed rejection. |
+| `coeus-tensor` | v0.16–v0.17, v0.21 | Constructors, views, broadcast, copy-on-write, checkpoint archive reads and deterministic bytes. |
+| `coeus-sparse` | v0.17 | COO/CSR representation, duplicate/invalid-index contract and dense product equivalence through `coeus-ops`. |
+| `coeus-ops` | v0.17–v0.18, v0.20 | Promotion, broadcast, indexed/reduction kernels, dense products, provider dispatch and supported fused expression execution. |
+| `coeus-autograd` | v0.16, v0.18–v0.20 | CPU physical/log-gamma gradients, native provider derivatives, reverse-mode/cache identities and reviewed new differentiation modes. |
+| `coeus-nn` | v0.16, v0.19, v0.21 | Module weights, gradients, training/inference state, convolution, sequence, regularization and named optimizer inputs. |
+| `coeus-optim` | v0.16, v0.21 | State and update recurrences, training continuation, scheduler and independent nonlinear/batched minima. |
+| `coeus-dist` | v0.17, v0.21 | Local and TCP values, mismatch and failure behavior, gradient synchronization and separately resolved sharding obligations. |
+| `coeus-fft` | v0.17 | Apollo 1-D forward/inverse and adjoint, normalization and observable host staging. |
+| `coeus-accelerator` | v0.18 | Generic device storage, transfer, layout checks, first publication and renamed-crate migration. |
+| `coeus-wgpu` | v0.18 | Acquired adapter type, layout, math, fusion and device residency. |
+| `coeus-cuda` | v0.18 | Required NVIDIA execution with `cuda`, context lifecycle and historical API. |
+| `coeus-rocm` | v0.18 | Linux SDK/API baseline plus required AMD execution with `rocm`. |
+| `coeus-metal` | v0.18 | Apple Metal layout, stride, ownership and provider outputs. |
+| `coeus-python` | v0.19, v0.21 | Native binding and installed wheel contracts, Python/Rust shapes and errors, stubs, optimizer and state continuation. |
+
+### Atlas qualification ownership by sprint
+
+The [current Atlas inventory](https://github.com/ryancinsight/atlas/blob/e9b0cca63b8d2a8de92bb7a4e413c389eb1192dc/docs/parity/repositories.json)
+names the following 30 families. A family assignment is a review and
+verification target. Per-reference evidence and outstanding ownership or
+implementation decisions stay in the Atlas register.
+
+| Sprint line | Capability families |
+| --- | --- |
+| v0.17 | `TEN-CORE`, `TEN-OPS`, `TEN-SPARSE` |
+| v0.19 | `NN-BASIC`, `NN-LINEAR`, `NN-CONV`, `NN-NORM`, `NN-SEQUENCE`, `NN-MODULE`, `NN-INIT` |
+| v0.20 | `AD-REVERSE`, `AD-FORWARD`, `AD-HIGHER`, `AD-TRANSFORM`, `AD-TRANSFORMS`, `GRAPH-TRACE`, `GRAPH-COMPILE`, `GRAPH-EXPORT`, `TOOL-PROFILE` |
+| v0.21 | `TEN-RESOURCE`, `OPT-UPDATE`, `OPT-SCHED`, `PREC-MIXED`, `DIST-SHARD`, `DIST-TRAIN`, `IO-CHECKPOINT`, `INTEROP-TENSOR`, `DATA-PIPE`, `DEPLOY-SERVE`, `COMPAT-LEGACY` |
+
+<a id="coeus-stable-qualification"></a>
+## COEUS-STABLE-QUALIFICATION — Qualify the 1.0 tensor stack
+
+- Status: todo; priority: verification; basis: 941f58a793ab; [major].
+- Outcome. Close the roadmap and its [release sprint checklist](docs/checklist.md)
+  on exact candidate revisions. Report local Coeus qualification and Atlas
+  qualification as distinct evidence claims.
+- [ ] [patch] Reconcile the landed v0.16.0 candidate with the eight published
+  v0.15.0 baselines and any newly indexed artifacts. Confirm exact-revision
+  checks, the public Scalar migration, and dependency consumers before
+  advancing the release target.
+- [ ] [arch] Review ADR 0088 and inventory every Coeus-owned Atlas capability
+  and mapping. Assign each critical feature and each unresolved semantic
+  variant to an owner and product path. Require source-backed classification
+  for unknown, unsupported, externally owned, and inapplicable cases.
+- [ ] [minor] Sequence approved tensor and AD mappings by dependency, starting
+  with a reviewed construction/layout or matmul-to-gradient workflow.
+  Expand through NN/optimizer/state, native backends, and the remaining
+  approved graph/transform, distributed, interoperability, data, export,
+  deployment and tooling obligations. New contracts require the applicable decision.
+- [ ] [major] Repeat the nine `M-tensor-stack` exits, qualify every owned Atlas
+  mapping and approved critical product path, and verify per-package SemVer,
+  artifacts and clean downstream resolution. See the
+  [Atlas Coeus exit record](https://github.com/ryancinsight/atlas/blob/e9b0cca63b8d2a8de92bb7a4e413c389eb1192dc/docs/parity/repositories.json).
 
 <a id="atlas-coeus-backend-045"></a>
 ## ATLAS-COEUS-BACKEND-045 — Unseal ComputeBackend and unify matmul (residual)
@@ -36,8 +117,8 @@ items carry no milestone until then.
 - Outcome: matmul reaches every provider through one generic dispatch; no vendor crate carries a matmul kernel. Delivered: `ComputeBackend` unsealed, `coeus-accelerator::matmul` added over `DenseProductOps`, `CudaBackend`/`WgpuBackend` migrated, `MatmulProvider<f32>` declared for Metal/ROCm.
 - Residual 1 (external blocker): `HephaestusBackend<P>` still lacks `PoolOps`/`UnfoldFoldOps`, so it does not satisfy `BackendOps<f32>` for Metal/ROCm; re-open trigger is a `PoolOps<D,T>`/`UnfoldFoldOps<D,T>` seam landing upstream in `hephaestus-core`. ~2.8k pool + ~0.9k-1.0k unfold/fold lines per vendor crate stay forked until then.
 - Residual 2: device-side equivalence of the provider matmul kernel against the deleted consumer kernel needs a GPU-capable CI run (no adapter on the development host).
-- Residual 3: `cargo semver-checks` reports a pre-existing major break in `coeus-accelerator` against the published 0.10.0 baseline (five associated types added since publish) — needs a version decision before the next release; unrelated to this item's own change.
-- Links: [ADR 0066](adr/0066-computebackend-unseal-matmul.md).
+- Residual 3. A historical API comparison against the predecessor 0.10.0 surface reported five added associated types. Use the latest published `coeus-hephaestus` 0.11.0 archive for the migration comparison and qualify first publication separately for `coeus-accelerator`.
+- Links: [ADR 0066](docs/adr/0066-provider-owned-dense-product-bridge.md).
 
 <a id="coeus-hook-runtime-pin-test"></a>
 ## COEUS-HOOK-RUNTIME-PIN-TEST — Test that CI pins one Atlas checkout at the tested revision
@@ -60,7 +141,7 @@ items carry no milestone until then.
 - Scope: CPU test placement and monomorphization in existing integration harnesses; no assertion, scalar, workload or runtime-budget reduction.
 - Evidence: ownership RED compilation took 13m06s while native execution took 7.965s; `wgpu_ops` rustc was the last compiler in the integrated attempt and also instantiates CPU-only scalar matrices.
 - Acceptance: compiler timing/codegen evidence identifies the dominant work; an evidence-backed structural change preserves the enumerated test matrix and lowers its attributed compile cost, or records why the proposed partition does not help.
-- Needs: [kernel output correction](#coeus-device-output-ownership); keep compiler flags and shared target policy fixed for comparison.
+- Needs: the [merged kernel output correction](https://github.com/ryancinsight/Coeus/pull/605). Keep compiler flags and shared target policy fixed for comparison. [PR #709](https://github.com/ryancinsight/Coeus/pull/709) owns the current attempt.
 
 <a id="coeus-autograd-l1-provider-001"></a>
 ## COEUS-AUTOGRAD-L1-PROVIDER-001 — Collect hosted evidence for the provider-owned L1 loss
@@ -78,8 +159,28 @@ items carry no milestone until then.
 - Outcome: `norm_p`/`norm_p_axis` perform provider-resident forward/backward (CPU via Leto `PowfOp`, WGPU/CUDA/ROCm/Metal via Hephaestus scalar-strided `PowOp`) — already merged (`4b915102`, `d775cd90`, provider blocker resolved in `cd36ee64`).
 - Residual: collect workspace-doctest evidence against the delivered revision, and run SemVer against the intended baseline (existing published-0.9.0 comparison found three pre-existing cumulative-scan/fusion breaks unrelated to this item; classify Lp-norm-specific breaks separately).
 - Evidence so far: `cd36ee64` records passing locked provider checks, provider Clippy, Hephaestus regressions, and backend-parity run `31052471989` for WGPU/CUDA/ROCm/Metal.
-- Links: [ADR 0056](adr/0056-provider-owned-lp-norms.md).
+- Links: [ADR 0056](docs/adr/0056-provider-owned-lp-norms.md).
 - Next step: run the workspace doctest suite and `cargo-semver-checks` against the recorded baseline; record both in this item.
+
+<a id="coeus-nn-parameter-reload"></a>
+## COEUS-NN-PARAMETER-RELOAD — Qualify remaining trainable-module parameter write-back
+
+- Status: todo; priority: correctness; basis: 941f58a793ab; [patch].
+- v0.16.0 scope complete locally. Six SGD regressions fail on the
+  unchanged baseline and pass with the shared weight-then-bias loader
+  in Conv and ConvTranspose. All 328 NN package tests pass.
+  [Baseline evidence and regression](gap_audit.md#module-parameter-write-back).
+  [PR #711](https://github.com/ryancinsight/Coeus/pull/711) merged at
+  `cc9b1be73527c5c4982356feaf73c17258fa785a` after all five required
+  checks passed. The read-only CPU cohort gate passed on that SHA for
+  all eight v0.16.0 packages. The v0.19.7 work retains the wider matrix.
+  [Qualification evidence](gap_audit.md#cohort-write-back-verification).
+- Remaining scope for v0.19.7. Audit other trainable modules and binding
+  entry points for write-back. Require an actual optimizer update,
+  stored values and changed forward results on any affected path, plus
+  malformed inventory rejection. Keep the Conv and ConvTranspose
+  regressions in the release matrix. Reclassify a change to the public
+  loading contract before implementation.
 
 <a id="coeus-benchmark-manifest-g043"></a>
 ## COEUS-BENCHMARK-MANIFEST-G043 — Close remaining partial rows in the every-family evidence manifest
@@ -105,12 +206,18 @@ items carry no milestone until then.
 ## COEUS-RELEASE-1-0-0-001 — Release Coeus 1.0.0
 
 - Status: blocked; priority: verification; [major]; owner: root.
-- Blocker: release authority. Re-open trigger: the user grants release authority for the 1.0.0 release.
-- Outcome: the workspace version becomes 1.0.0, the changelog records the milestone's delivered surface, and the release tag carries the published artifacts.
-- Closing commit: `7db0beba` closes `M-tensor-stack`; its nine exits pass there and the `oversized_files` standing target holds at seven files.
-- Scope: the workspace version fields, `CHANGELOG.md`, the release tag and the publish pipelines; no source change.
-- Acceptance: the SemVer gate and the publish dry run pass at the release commit, the crates.io and PyPI publications succeed under OIDC, and the tag resolves the release notes.
-- Links: [ADR 0083](docs/adr/0083-release-scope.md), [ADR 0085](docs/adr/0085-release-scope.md).
+- Blocker. Separate release authorization. Reopen after the stable candidate
+  passes its checklist and publication is authorized.
+- Outcome. The exact v1.0.0 source, versioned public contracts, migration notes
+  and selected artifacts are traceable. Set Rust workspace and dependency
+  versions together. If the approved Python release coincides, version the
+  wheel from its separate manifest.
+- Acceptance. Record passing package API gates, validated package and wheel
+  contents, and the authorized release routes. Verify registry receipts,
+  artifact digests and clean Rust/Python consumers in dependency order.
+- Scope decision. [ADR 0083](docs/adr/0083-release-scope.md) governs the
+  local milestone. [ADR 0085](docs/adr/0085-release-scope.md) governs the
+  separately proposed next major when accepted.
 
 <a id="ms-445-python-release-wheels"></a>
 ## MS-445 — Python release wheels
@@ -119,7 +226,7 @@ items carry no milestone until then.
 - Blocker: release authority; publication is a non-goal of the 1.0 ladder ([ADR 0083](docs/adr/0083-release-scope.md)). Re-open trigger: the user grants release authority after the milestone closes.
 - Outcome: a GitHub Release tagged `coeus-python-v<version>` builds locked Linux/Windows/macOS wheels for CPython 3.9-3.13, installs and imports each as `pycoeus`, attests and attaches artifacts, then publishes to the `coeus-python` PyPI project through OIDC.
 - Delivered: the release workflow (`.github/workflows/python-release.yml`) and distribution contract are implemented; GitHub environment `pypi` accepts only `coeus-python-v*` tags; a locked CPython 3.13 wheel builds, installs, and imports as `pycoeus`.
-- Residual: hosted CI on the exact release-automation head, and PyPI pending-trusted-publisher registration, remain open.
+- Residual. Verify the full hosted wheel matrix on the selected head and confirm the PyPI trusted-publisher settings for that release route. Historical PyPI wheels exist at 0.10.0.
 - Non-goal: Python binding behavior changes.
 
 <a id="coeus-registry-package-1"></a>

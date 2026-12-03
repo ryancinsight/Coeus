@@ -6,13 +6,225 @@ A new external Cargo project resolved the consuming package without a pre-existi
 
 ## Incremental release baseline
 
-Reviewed [coeus-core 0.15.0](crates/coeus-core/Cargo.toml) at [f560da2521b4](https://github.com/ryancinsight/coeus/tree/f560da2521b4bd6be8186db10c7e00b802fcfddf). The exact version appears in the [registry](https://crates.io/crates/coeus-core/0.15.0).
+Reviewed Coeus `main` at
+[`941f58a793ab`](https://github.com/ryancinsight/Coeus/commit/941f58a793ab49c2d8f905ae939aef3c9cfff482)
+on 2026-12-02. Fifteen Rust members inherit 0.16.0. The private
+`coeus-python` manifest is 0.12.0. [PR #707](https://github.com/ryancinsight/Coeus/pull/707)
+selects eight Rust CPU members for the v0.16.0 release.
 
-The next [patch] checkpoint uses [physical units](crates/coeus-autograd/tests/physical_units.rs). [Target version and acceptance criteria](backlog.md#coeus-stable-qualification).
+| Package group | Highest non-yanked crates.io or public PyPI version observed |
+| --- | --- |
+| `coeus-core`, `coeus-cpu`, `coeus-tensor`, `coeus-sparse`, `coeus-ops`, `coeus-autograd`, `coeus-nn`, `coeus-optim` | 0.15.0 |
+| `coeus-wgpu`, `coeus-cuda` | 0.11.0 |
+| `coeus-rocm`, `coeus-metal`, `coeus-dist`, `coeus-fft` | 0.10.0 |
+| `coeus-accelerator` | No same-name crates.io index entry |
+| `coeus-python` | 0.10.0 on [PyPI](https://pypi.org/project/coeus-python/0.10.0/) |
 
-Risks nobody is actively fixing. A risk with a planned fix is a backlog item
-instead (see `backlog.md`); a closed risk's residue lives in its ADR or PR,
-not here.
+The landed [read-only release validation](https://github.com/ryancinsight/Coeus/actions/runs/46893873744)
+passed the eight-crate plan/compile and API jobs. Its upload job was skipped.
+[CI](https://github.com/ryancinsight/Coeus/actions/runs/46893771921) passed both
+physical-units modes and [lockfile validation](https://github.com/ryancinsight/Coeus/actions/runs/46893771623)
+passed. The [backend parity run](https://github.com/ryancinsight/Coeus/actions/runs/46893770062)
+passed the standard provider jobs and skipped the CUDA and ROCm required-device
+jobs. The eight v0.16.0 entries were absent in the index at review time.
+All eight v0.15.0 archive hashes and VCS receipts match the registry and the
+recorded release. Historical consumer evidence lives in
+[ADR 0087](docs/adr/0087-physical-quantity-autodiff.md#release-record).
+
+The individual Rust release workflow's SemVer list omits CUDA. ROCm's
+historical locked API comparison needs a Linux ROCm environment. Validate
+both cases before selecting the accelerator cohort. [Release sprint checklist](docs/checklist.md).
+
+<a id="version-history"></a>
+## Historical version lines
+
+Mainline manifest changes, changelog headings, remote Git tags and registry
+records are distinct observations. The current first-parent Cargo history
+contains every opening from v0.1.0 through v0.16.0. The table preserves
+recorded patch evidence for earlier lines. The explicit ten-sprint cadence
+applies from the active line forward. [Changelog](CHANGELOG.md).
+
+| Historical line | Mainline manifest evidence | Additional evidence |
+| --- | --- | --- |
+| v0.1 | v0.1.0 at `98f88f61` and `9e45bb85` | Initial and later root version markers. |
+| v0.2 | v0.2.0, .1, .2 and .3 | Changelog records .0–.3, .5, .10, .11, .17, .18, .20–.22, .25 and .28–.34. |
+| v0.3 | v0.3.0 at `46b2bd52` | Changelog v0.3.0. |
+| v0.4 | v0.4.0 at `46c66c68` | Changelog v0.4.0. |
+| v0.5 | v0.5.0, .1, .3–.6 and .8–.11 | Changelog also records .2. |
+| v0.6 | v0.6.0 at `397b3e5c` | Root manifest marker. |
+| v0.7 | v0.7.0 at `a801cbe5` | Root manifest marker. |
+| v0.8 | v0.8.0 at `2e4ee3d3` | Root manifest marker. |
+| v0.9 | v0.9.0 at `093f31f5` | 16 remote package tags. |
+| v0.10 | v0.10.0 at `393a464d` | 16 remote package tags; current PyPI distribution baseline. |
+| v0.11 | v0.11.0 at `ab2cd24c` | Eight remote package tags; current WGPU/CUDA registry baseline. |
+| v0.12 | v0.12.0 at `a9d39aff` | Five remote package tags; Python source still uses 0.12.0. |
+| v0.13 | v0.13.0 at `70910302` | Eight remote package tags including the first `coeus-cpu` cohort. |
+| v0.14 | v0.14.0 at `4196389a` | Eight remote package tags; Leto 0.52 cohort migration. |
+| v0.15 | v0.15.0 at `0f69d4a8` | Eight remote package tags and verified CPU archive receipts. |
+
+The early workspace also set `[workspace.package].version = "1.0.0"`
+at `19f92ab2`. The current remote has no repo-level `v1.0.0` or
+`1.0.0` tag. Stable readiness follows the current workspace and accepted
+release scope. History extraction uses
+`git log --first-parent -p -- Cargo.toml`, the changelog headings,
+and `git ls-remote --tags --refs origin`.
+
+<a id="provider-type-identity"></a>
+## Provider type identity and release graphs
+
+At `941f58a7`, the [lockfile](Cargo.lock) has one Eunomia 0.12.1 record
+and one Hephaestus Core 0.32.0 record. It has separate registry and Git
+records for Leto 0.52.0, Hermes SIMD 0.10.0, Mnemosyne Memory 0.10.2,
+Moirai Runtime 0.12.0 and Themis Topology 0.11.5. Leto Ops is 0.52.0 from
+the registry and 0.52.1 from Git. Direct CPU, Tensor and Hephaestus Core
+edges resolve to registry Leto. Apollo FFT's locked Git record resolves to
+Git Leto. Cargo source forms part of package identity, so equal version
+strings do not establish a shared concrete type.
+
+Verification needs two results. Inspect the locked runtime and development
+graphs for the public type-bearing seams, then build fresh registry
+consumers for the normalized archives. Preserve the same Eunomia scalar,
+Leto array or Hephaestus device handle wherever users exchange those
+types. Record expected private transitive splits with evidence. See
+[v0.16.1 and v0.18.0](docs/checklist.md).
+
+## Atlas stable qualification
+
+At [Atlas `e9b0cca6`](https://github.com/ryancinsight/atlas/blob/e9b0cca63b8d2a8de92bb7a4e413c389eb1192dc/docs/parity/repositories.json),
+Coeus is `not_qualified`, with 30 named capability families, no declared
+critical-feature entries and no qualification evidence. The
+[mapping snapshot](https://github.com/ryancinsight/atlas/blob/e9b0cca63b8d2a8de92bb7a4e413c389eb1192dc/docs/parity/mappings.json)
+has 55 Coeus-owned rows in six families. All 55 are `partial`, and all
+55 external results are `unrun`. `TEN-CORE` accounts for 39 rows, including
+27 constructor rows. The rest are `TEN-OPS` (11), `AD-REVERSE` (2),
+`TEN-RESOURCE` (1), `NN-INIT` (1) and `NN-MODULE` (1). The remaining
+24 named families need an explicit mapping and applicability review.
+The existing local milestone evidence retains its ADR 0083 scope.
+
+<a id="module-parameter-write-back"></a>
+## Module parameter write-back
+
+On baseline `941f58a793ab`, Conv and ConvTranspose inherit the
+parameterless no-op `load_parameters`. The named loader checks the
+inventory, delegates to the no-op and returns success. Six new CPU cases
+fail at the stored-weight assertion after successful reload. The
+optimizer holds `3.0` and the module retains `4.0`. The preceding SGD,
+initial forward and invalid-inventory checks pass.
+
+Both generic implementations now call the same
+[weight and bias loader](crates/coeus-nn/src/conv/parameters.rs). It
+validates the positional parameter count and copies the updated
+variables into their owned fields. The named loader continues to
+validate count and paths before dispatch. The
+[regression](crates/coeus-nn/tests/nn_ops/convolution/parameter_reload.rs)
+covers 1D, 2D and 3D, optional bias and direct, static and dynamic module
+paths.
+
+The one-window oracle uses `y = wx + b` with `x = 2`, `w = 4`,
+and a unit output cotangent. SGD at learning rate `1/2` gives
+`dw = 2`, `w' = 3`, and, with bias, `db = 1`, `b' = 3/2`
+from initial `b = 2`. Hence the next output is `15/2` with bias
+or `6` without bias. All values are exactly representable in binary64.
+
+Rust 1.97.0 on Apple Silicon macOS runs the targeted selector with
+`timeout 60s cargo nextest run --offline --locked -p coeus-nn --test nn_ops
+-E 'test(convolution::parameter_reload::)' --no-tests=fail --no-fail-fast`.
+It reports six failures on the unchanged production baseline and six
+passes after the fix. The bounded unfiltered `-p coeus-nn` run reports
+328 passes and zero skips. The six cases verify the stored parameters,
+both exact next-output values and rejection of invalid names/counts
+with unchanged storage and forward output. All-target NN Clippy passes
+with warnings denied. NN doctests report eight passes and two existing
+ignored examples. Workspace formatting, the lockfile guard in both
+feature modes, and Atlas board schema checks pass.
+
+The remaining trainable-module and binding matrix stays in
+[the backlog](backlog.md#coeus-nn-parameter-reload). Release acceptance
+still needs evidence on the exact landed candidate.
+
+<a id="cohort-write-back-verification"></a>
+## CPU cohort qualification after the reload correction
+
+[PR #711](https://github.com/ryancinsight/Coeus/pull/711) carries the
+correction. The exact PR head is `4905288eaca9f722cfbdcd5682c92bb49d2dc740`.
+All 328 local NN tests pass from that checkout. The
+[PR-head cohort run](https://github.com/ryancinsight/Coeus/actions/runs/46934493619)
+passes the eight-package plan and compile job and the release API check
+against the existing v0.15.0 baselines. The publish job is skipped.
+
+After GitHub Actions recovered, all five required checks passed on
+the PR head. [PR CI](https://github.com/ryancinsight/Coeus/actions/runs/47021621290)
+passed all six native shards across both physical-units modes. The
+[PR lockfile check](https://github.com/ryancinsight/Coeus/actions/runs/47021621805)
+also passed. The PR merged at
+[`cc9b1be73527c5c4982356feaf73c17258fa785a`](https://github.com/ryancinsight/Coeus/commit/cc9b1be73527c5c4982356feaf73c17258fa785a).
+The merge tree `0c1036ab4b72c68710b5c48547a531bde964591b` matches the
+tested PR tree.
+
+The [landed-commit CPU cohort run](https://github.com/ryancinsight/Coeus/actions/runs/47026743770)
+passed on the exact merge SHA. Dispatch used `main`,
+`package=coeus-cpu-cohort` and `version=0.16.0`.
+
+| Gate | Result |
+| --- | --- |
+| [Package plan and compile](https://github.com/ryancinsight/Coeus/actions/runs/47026743770/job/143986713502) | Passed for all eight v0.16.0 packages: core, tensor, CPU, autograd, ops, sparse, NN and optim. |
+| [Release API](https://github.com/ryancinsight/Coeus/actions/runs/47026743770/job/143987886307) | Passed across the same eight packages. The log records a checksum-verified registry archive for each v0.15.0 baseline. |
+| [Publish](https://github.com/ryancinsight/Coeus/actions/runs/47026743770/job/143986715342) | Skipped by the read-only route. The crates.io index still has zero v0.16.0 entries for this cohort. |
+| [Landed lockfile](https://github.com/ryancinsight/Coeus/actions/runs/47026729415) | Passed on the same merge SHA. |
+
+At evidence capture, the ordinary landed
+[CI](https://github.com/ryancinsight/Coeus/actions/runs/47026729452)
+and [backend parity](https://github.com/ryancinsight/Coeus/actions/runs/47026729245)
+runs were still queued. Qualification applies to `cc9b1be7`; the
+subsequent Atlas handoff documentation merge preserves the Rust source
+and lockfile. Registry receipts and fresh-consumer checks remain the
+publication exit.
+
+## Execution and format boundaries
+
+- The [autodiff crate exports](crates/coeus-autograd/src/lib.rs) and
+  [caching contract](docs/autodiff_caching.md) expose a reverse tape and
+  exact-live-root topology reuse. A rebuilt graph can reuse metadata.
+  The [fused expressions](crates/coeus-ops/src/fuse/mod.rs) supply an
+  explicit expression DAG. Forward AD, higher-order transforms and
+  general trace/compile/export each require their own source and
+  acceptance evidence.
+- [Dist](crates/coeus-dist/README.md) exports host-driven thread-local
+  and TCP collectives. Its tests exercise loopback, mismatched collectives
+  and peer loss. Sharding and device transports require separate scope
+  and provider evidence.
+- The [FFT wrapper](crates/coeus-fft/src/fft.rs) accepts one-dimensional
+  f32/f64 signals, materializes contiguous input for a host transfer,
+  calls Apollo, then constructs the returned tensor on the backend.
+  Native device-resident FFT claims need a distinct implemented and tested
+  route.
+- The [checkpoint tests](crates/coeus-tensor/tests/tensor_ops/checkpoint/checkpoint_tests.rs)
+  cover deterministic bytes, aligned borrowing, limits, truncation and
+  scalar mismatches on the current serializer. Historical archive
+  compatibility still needs versioned bytes and fresh-reader evidence.
+- The [CI configuration](.github/workflows/ci.yml) uses Rust 1.97 and
+  excludes WGPU and Python from native workspace test shards. Record the
+  Rust 1.95 compatibility run, WGPU backend lane, native Python/linkage
+  lane and installed wheel lane separately. The checkout contains 1,146
+  Rust files under `crates/`; the 645-line
+  [ConvOps trait](crates/coeus-ops/src/backend_ops/traits/conv.rs) is the
+  sole file over 500 lines in that scan. Its public request-structure
+  migration remains a separately reviewed change.
+
+Historical and open risks below retain their own re-open conditions.
+The [backlog](backlog.md) owns planned work.
+
+<a id="reshape-reference-slice"></a>
+## Reshape reference slice
+
+The Rust [tensor view](crates/coeus-tensor/src/views.rs) requires contiguous
+input. The [tracked reshape](crates/coeus-autograd/src/ops/shape/transform/reshape.rs)
+materializes noncontiguous input and is called by the
+[Python binding](crates/coeus-python/src/ops/shape.rs), which accepts unsigned
+shape dimensions. PyTorch supports a copy when it cannot form a view and
+accepts one inferred dimension written as `-1`. These are source observations.
+Runtime and error-domain comparison remains open.
+[PyTorch reshape contract](https://docs.pytorch.org/docs/2.14/generated/torch.reshape.html).
 
 ## Physical derivative qualification
 
@@ -53,14 +265,14 @@ Mitigation: keep built extensions out of `tests/`; the canonical module is the
 site-packages install.
 Re-open trigger: the artifact reappears (add a pre-test cleanup or a `.gitignore`/CI check if it recurs).
 
-## G-049 residual: `gammaln` backward blocked on upstream `digamma`
+## Log-gamma backward qualification
 
-`d/dx lgamma(x) = digamma(x)`, and Eunomia (pinned `0.8.0`) does not expose
-`digamma` yet — verified absent from the workspace. Python raises
-`NotImplementedError` for grad-tracked `gammaln` inputs rather than a fake or
-zero gradient, which is correct pending the upstream capability.
-Owning item: none in this repo (upstream Eunomia capability gap).
-Re-open trigger: Eunomia exposes `digamma`, then wire the CPU/Leto backward path.
+[PR #705](https://github.com/ryancinsight/Coeus/pull/705) closes the historical
+CPU digamma dependency gap. Rust autograd and the Python `gammaln`/`lgamma`
+bindings propagate `upstream * digamma(input)` in the v0.16.0 source. The
+[CPU release sprint](docs/checklist.md#cpu-release)
+tracks archive and consumer evidence. Review backend coverage for any
+additional device claim.
 
 ## Seq2Seq all-ones gradient has no convergent finite-difference oracle
 
