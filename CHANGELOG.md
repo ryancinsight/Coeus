@@ -18,7 +18,21 @@
   Reject oversized non-axis scatter extents and apply signed-zero updates
   in row-major order.
 
+- [patch] Accumulate repeated CSR column entries during densification in
+  stored order, matching COO densification and sparse multiplication.
+
+- [patch] Validate the contracting extent in the CSR values gradient before
+  reading the dense operand. Accept validated strided dense operands and
+  output cotangents in sparse matrix products and their gradients.
+
 ### Changed
+
+- [patch] Accumulate sparse matrix products and dense gradients directly in
+  their result buffers. Reuse CSR row traversal and scalar-generic updates
+  across independent output tiles.
+
+- [patch] Encode dense matrices directly into exact-sized CSR buffers
+  using logical row traversal, including transposed and broadcast views.
 
 - [patch] Traverse CPU gather, index-select and scatter-add views directly
   through a shared stride iterator and copy contiguous index-select spans.

@@ -11,11 +11,12 @@
 //! | `dense_to_coo`            | `alloc_on`   | writes every indices/values slot     |
 //! | `coo_to_dense`            | `zeros_on`   | sparse positions remain 0            |
 //! | `coo_to_csr`              | `alloc_on`   | writes all nnz + row offsets         |
+//! | `dense_to_csr`            | `zeros_on`   | writes exact-size CSR components      |
 //! | `csr_to_dense`            | `zeros_on`   | sparse positions remain 0            |
 //! | `spmv`                    | `alloc_on`   | writes every output row              |
-//! | `spmm`                    | `alloc_on`   | writes every (row, col) pair         |
-//! | `spmm_backward_values`    | `alloc_on`   | writes every nnz gradient            |
-//! | `spmm_backward_dense`     | `alloc_on`   | writes every (k, n) pair             |
+//! | `spmm`                    | `zeros_on`   | accumulates directly into the result |
+//! | `spmm_backward_values`    | `zeros_on`   | writes each stored gradient slot     |
+//! | `spmm_backward_dense`     | `zeros_on`   | accumulates directly into the result |
 
 // ── Sparse Tensor Operations Module ──
 

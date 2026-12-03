@@ -10,7 +10,7 @@ verification, tightening, feature}.
 <a id="milestone-ladder"></a>
 ## Release sprint roadmap
 
-Active release target **v0.16.0**. Active development sprint **v0.17.4**.
+Active release target **v0.16.0**. Active development sprint **v0.17.5**.
 Stable target **v1.0.0**. The
 [release sprint checklist](docs/checklist.md) enumerates every prospective
 version from `.0` through `.9` per minor line. A line opens at `.0`,
@@ -107,9 +107,15 @@ implementation decisions stay in the Atlas register.
   approved graph/transform, distributed, interoperability, data, export,
   deployment and tooling obligations. New contracts require the applicable decision.
 - [ ] [patch] Finish the v0.17.4 indexed-update reference matrix for the
-  supported Rust and Python variants. Document non-axis extents, integer
-  index dtypes, scalar conversion and empty-index error precedence per
-  reference. See [CPU indexed-update evidence](gap_audit.md#cpu-indexed-layout).
+  supported Rust and Python variants. The PyTorch CPU slice verifies
+  values, gradients and upper-bound rejection. Track the remaining
+  runtime references and classify scalar conversion, integer dtypes and
+  empty-index precedence before promotion.
+  [PyTorch indexed evidence](gap_audit.md#pytorch-indexed-views).
+- [ ] [patch] Carry the v0.17.5 sparse conversion and product evidence
+  into the promoted CPU graph. Close the v0.17.6 dense matrix, reductions,
+  scans and layout cases on Sequential and Moirai.
+  [Sparse product evidence](gap_audit.md#cpu-sparse-products).
 - [ ] [major] Repeat the nine `M-tensor-stack` exits, qualify every owned Atlas
   mapping and approved critical product path, and verify per-package SemVer,
   artifacts and clean downstream resolution. See the
