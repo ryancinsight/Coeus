@@ -1,7 +1,6 @@
 pub(crate) mod gather;
 mod index_put;
 mod index_select;
-mod offsets;
 mod scatter;
 mod selection;
 

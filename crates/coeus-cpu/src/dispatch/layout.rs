@@ -1,22 +1,21 @@
 use crate::convert::{to_leto_layout, to_leto_view};
-use coeus_core::Layout as CoeusLayout;
-use leto::{LetoError, Result, Storage};
+use coeus_core::{Layout as CoeusLayout, Shape, Strides};
+use leto::{application::transpose_copy, ArrayView, LetoError, Result};
 
 use super::{shape_n, MAX_DISPATCH_RANK};
 
 fn from_leto_layout<const N: usize>(layout: leto::Layout<N>) -> Result<CoeusLayout> {
-    let strides = layout
-        .strides()
-        .iter()
-        .map(|&stride| {
+    let mut strides = Strides::with_capacity(N);
+    for stride in layout.strides() {
+        strides.push(
             usize::try_from(stride).map_err(|_| LetoError::StorageError {
                 reason: format!("coeus layout cannot represent negative stride {stride}"),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+            })?,
+        );
+    }
     Ok(CoeusLayout::from_shape_strides(
-        layout.shape().to_vec().into(),
-        strides.as_slice().into(),
+        Shape::from(layout.shape()),
+        strides,
         layout.offset(),
     ))
 }
@@ -26,7 +25,54 @@ fn contiguous_values_n<T: Clone, const N: usize>(
     a: &[T],
 ) -> Result<Vec<T>> {
     let input = to_leto_view::<T, N>(a_layout, a)?;
-    Ok(input.to_contiguous().storage().as_slice().to_vec())
+    if let Some(values) = pack_transposed_matrices(&input)? {
+        return Ok(values);
+    }
+    Ok(input.to_contiguous().into_vec())
+}
+
+// A dense batch prefix over column-major matrices describes one physical
+// span. Reuse Leto's tiled rank-two copy for each plane.
+fn pack_transposed_matrices<T: Clone, const N: usize>(
+    view: &ArrayView<'_, T, N>,
+) -> Result<Option<Vec<T>>> {
+    if N < 3 {
+        return Ok(None);
+    }
+    let shape = view.shape();
+    let strides = view.strides();
+    let [rows, cols] = [shape[N - 2], shape[N - 1]];
+    if rows <= 1
+        || cols <= 1
+        || strides[N - 2] != 1
+        || usize::try_from(strides[N - 1]).ok() != Some(rows)
+    {
+        return Ok(None);
+    }
+
+    let plane = rows.checked_mul(cols).ok_or(LetoError::Overflow {
+        reason: "transpose plane size",
+    })?;
+    let mut size = plane;
+    for (&extent, &stride) in shape[..N - 2].iter().zip(&strides[..N - 2]).rev() {
+        if extent == 0 || (extent > 1 && usize::try_from(stride).ok() != Some(size)) {
+            return Ok(None);
+        }
+        size = size.checked_mul(extent).ok_or(LetoError::Overflow {
+            reason: "transpose batch size",
+        })?;
+    }
+
+    // to_leto_view has already checked the complete physical span.
+    let source = &view.data()[view.offset()..][..size];
+    let mut values = source.to_vec();
+    for (source, output) in source
+        .chunks_exact(plane)
+        .zip(values.chunks_exact_mut(plane))
+    {
+        transpose_copy(source, output, cols, rows)?;
+    }
+    Ok(Some(values))
 }
 
 /// Materialize a coeus CPU tensor view into C-contiguous row-major values,

@@ -12,7 +12,7 @@ struct Axis<const N: usize> {
 /// logical coordinates and strides. A carry removes the wrapped coordinate's
 /// contribution before advancing the preceding axis. Zero strides suppress
 /// a coordinate, including the axis supplied by an index tensor.
-pub(super) struct Offsets<const N: usize> {
+pub(crate) struct Offsets<const N: usize> {
     remaining: usize,
     position: [usize; N],
     axes: SmallVec<[Axis<N>; 4]>,
@@ -20,7 +20,7 @@ pub(super) struct Offsets<const N: usize> {
 
 impl<const N: usize> Offsets<N> {
     #[inline]
-    pub(super) fn new(
+    pub(crate) fn new(
         shape: &[usize],
         position: [usize; N],
         strides: impl Fn(usize) -> [usize; N],
