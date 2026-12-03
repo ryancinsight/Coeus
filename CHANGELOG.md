@@ -13,7 +13,15 @@
 - [patch] Handle extreme diagonal offsets in CPU triangular masks using
   checked index arithmetic.
 
+- [patch] Validate scatter-add bounds for zero-valued updates and validate
+  index-select bounds when the result has an empty non-selected axis.
+  Reject oversized non-axis scatter extents and apply signed-zero updates
+  in row-major order.
+
 ### Changed
+
+- [patch] Traverse CPU gather, index-select and scatter-add views directly
+  through a shared stride iterator and copy contiguous index-select spans.
 
 - [patch] Reuse row-major coordinate scratch across CPU shape kernels.
   Copy broadcasts in strided runs, normalize roll shifts once per call and

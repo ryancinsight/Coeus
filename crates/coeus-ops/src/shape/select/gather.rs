@@ -9,11 +9,13 @@
 // Shape contract:
 // - `input` and `index` must have the **same number of dimensions**.
 // - Every dimension other than `dim` must have the same size in `input` and `index`.
-// - The `dim`-dimension of `index` may be any size k (≥ 1).
+// - The `dim`-dimension of `index` may have any length.
 // - Output has the same shape as `index`.
 //
-// This is the exact semantic of `torch.gather(input, dim, index)`.
+// The element mapping follows `torch.gather` for the shape contract above.
 
+use super::checked_index;
+use super::offsets::Offsets;
 use crate::backend_ops::BackendOps;
 use coeus_core::{CpuAddressableStorage, CpuAddressableStorageMut, Scalar};
 use coeus_tensor::Tensor;
@@ -27,6 +29,7 @@ use coeus_tensor::Tensor;
 /// - `input` and `index` must have the same number of dimensions.
 /// - Every non-dim dimension must match between `input` and `index`.
 /// - `dim` must be < `input.ndim()`.
+/// - A converted index must identify a position along `dim`.
 #[inline]
 pub fn gather<T: Scalar, B: BackendOps<T> + Default>(
     input: &Tensor<T, B>,
@@ -60,78 +63,68 @@ where
         }
     }
 
-    // Zero-copy fast path: gather with an identity index returns the input.
-    // This preserves COW semantics and avoids allocating/initializing output.
-    if idx_shape == in_shape {
-        let idx_cont = index.to_contiguous()?;
-        let idx_s = idx_cont.as_slice();
-        let mut idx_strides = vec![1usize; ndim];
-        for d in (0..ndim - 1).rev() {
-            idx_strides[d] = idx_strides[d + 1] * idx_shape[d + 1];
+    let extent = in_shape[dim];
+    if index.numel() == 0 {
+        return Tensor::from_slice(idx_shape, &[]);
+    }
+
+    // A contiguous identity result can share the input's allocation.
+    if idx_shape == in_shape
+        && input.is_contiguous()
+        && input.layout().offset() == 0
+        && index.is_contiguous()
+    {
+        let suffix: usize = idx_shape[dim + 1..].iter().product();
+        if index
+            .as_slice()
+            .iter()
+            .enumerate()
+            .all(|(flat, raw)| raw.to_f64() as usize == (flat / suffix) % extent)
+        {
+            return Ok(input.clone());
         }
-        let idx_numel: usize = idx_shape.iter().product();
-        let mut is_identity = true;
-        for (flat, &raw) in idx_s.iter().enumerate().take(idx_numel) {
-            let coord_dim = (flat / idx_strides[dim]) % idx_shape[dim];
-            if (<T as coeus_core::NumericElement>::to_f64(raw) as usize) != coord_dim {
-                is_identity = false;
-                break;
+    }
+
+    if extent != 0 && input.is_contiguous() && index.is_contiguous() {
+        let suffix: usize = idx_shape[dim + 1..].iter().product();
+        let data = input.as_slice().chunks_exact(extent * suffix);
+        let index_blocks = index.as_slice().chunks_exact(idx_shape[dim] * suffix);
+        let mut values = Vec::with_capacity(index.numel());
+        for (source, block) in data.zip(index_blocks) {
+            for row in block.chunks_exact(suffix) {
+                values.extend(row.iter().enumerate().map(|(column, &raw)| {
+                    let selected = checked_index(raw, extent, "gather");
+                    source[selected * suffix + column]
+                }));
             }
         }
-        if is_identity {
-            return input.to_contiguous();
-        }
+        return Tensor::from_slice(idx_shape, &values);
     }
 
-    let in_cont = input.to_contiguous()?;
-    let idx_cont = index.to_contiguous()?;
-    let in_s = in_cont.as_slice();
-    let idx_s = idx_cont.as_slice();
-
-    // Compute strides for input (row-major).
-    let mut in_strides = vec![1usize; ndim];
-    for d in (0..ndim - 1).rev() {
-        in_strides[d] = in_strides[d + 1] * in_shape[d + 1];
-    }
-
-    let out_numel: usize = idx_shape.iter().product();
-
-    // Compute strides for index/output (row-major).
-    let mut idx_strides = vec![1usize; ndim];
-    for d in (0..ndim - 1).rev() {
-        idx_strides[d] = idx_strides[d + 1] * idx_shape[d + 1];
-    }
-
-    // Coordinate decode is fused into the offset accumulation: each coordinate
-    // is consumed by the same iteration that produces it, so no per-element
-    // coordinate buffer exists. Collecting rather than filling a zeroed vector
-    // also drops a full initialising pass over the output.
-    let out_data: Vec<T> = (0..out_numel)
-        .map(|flat| {
-            // Look up the gather index (stored as T, cast to usize).
-            let gather_idx = <T as coeus_core::NumericElement>::to_f64(idx_s[flat]) as usize;
-            assert!(
-                gather_idx < in_shape[dim],
-                "gather: index {gather_idx} out of bounds for dim {dim} size {}",
-                in_shape[dim]
-            );
-
-            // Decode `flat` against the index strides and accumulate the input
-            // offset in one pass; `dim` takes the gathered coordinate instead.
-            let mut rem = flat;
-            let mut in_flat = 0usize;
-            for d in 0..ndim {
-                let coord = rem / idx_strides[d];
-                rem %= idx_strides[d];
-                let c = if d == dim { gather_idx } else { coord };
-                in_flat += c * in_strides[d];
-            }
-
-            in_s[in_flat]
+    let data = input.storage().as_slice();
+    let indices = index.storage().as_slice();
+    let axis_stride = input.strides()[dim];
+    let offsets = Offsets::new(
+        idx_shape,
+        [input.layout().offset(), index.layout().offset()],
+        |axis| {
+            [
+                if axis == dim {
+                    0
+                } else {
+                    input.strides()[axis]
+                },
+                index.strides()[axis],
+            ]
+        },
+    );
+    let values: Vec<T> = offsets
+        .map(|[base, ix]| {
+            let selected = checked_index(indices[ix], extent, "gather");
+            data[base + selected * axis_stride]
         })
         .collect();
-
-    Tensor::from_slice(idx_shape.to_vec(), &out_data)
+    Tensor::from_slice(idx_shape, &values)
 }
 
 #[cfg(test)]

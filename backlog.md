@@ -106,6 +106,10 @@ implementation decisions stay in the Atlas register.
   Expand through NN/optimizer/state, native backends, and the remaining
   approved graph/transform, distributed, interoperability, data, export,
   deployment and tooling obligations. New contracts require the applicable decision.
+- [ ] [patch] Finish the v0.17.4 indexed-update reference matrix for the
+  supported Rust and Python variants. Document non-axis extents, integer
+  index dtypes, scalar conversion and empty-index error precedence per
+  reference. See [CPU indexed-update evidence](gap_audit.md#cpu-indexed-layout).
 - [ ] [major] Repeat the nine `M-tensor-stack` exits, qualify every owned Atlas
   mapping and approved critical product path, and verify per-package SemVer,
   artifacts and clean downstream resolution. See the

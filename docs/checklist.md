@@ -1,6 +1,6 @@
 # Coeus release sprint checklist
 
-**Active development sprint v0.17.4 · Execution · CPU shape operations [patch]**
+**Active development sprint v0.17.4 · Execution · CPU indexed updates [patch]**
 
 **Active release target v0.16.0 · Closure · eight Rust CPU packages**
 
@@ -113,6 +113,13 @@ Keep Rust views and tracked Python reshape behavior explicit.
   rolls, empty and scalar shapes, heap-backed ranks, and extreme triangular
   offsets. Separate result storage from scratch allocation.
   [CPU shape allocation evidence](../gap_audit.md#cpu-shape-coordinate-allocations).
+
+- [x] [patch] Verify the CPU indexed-update kernels on strided and offset
+  inputs, duplicate updates and out-of-range coordinates. Validate the
+  gather/scatter-add adjoint on the common shape contract.
+  [CPU indexed-update evidence](../gap_audit.md#cpu-indexed-layout).
+- [ ] [patch] Finish the external-reference matrix for the supported
+  indexing variants and document shape and dtype differences.
 
 ## v0.18.0–v0.18.9+ · Accelerator bridge and native execution
 

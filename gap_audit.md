@@ -390,6 +390,73 @@ checklist, including duplicate and out-of-bounds behavior. v0.17.5 then
 qualifies sparse layouts, products and gradients.
 
 
+<a id="cpu-indexed-layout"></a>
+## CPU indexed-update traversal and validation
+
+**v0.17.4 [patch].** Baseline `f7378912639d7775a988b758ae93c5aa8a8a77ab`
+fails four of the new regressions. Scatter accepts a too-large coordinate
+when updates are all zero, can alias the next row when a non-selected
+extent exceeds the destination, and drops an IEEE signed-zero update.
+Index-select skips coordinate validation when a non-selected extent is
+empty. All failures reproduce through the public CPU operations.
+
+A const-generic row-major iterator carries the physical offsets of the
+participating layouts in lockstep. A coordinate contributes its stride
+times its value. Rollover subtracts the old contribution before carrying
+to the preceding axis. Gather and scatter suppress the selected axis
+contribution until the index supplies it. Index-select copies complete
+contiguous suffixes when possible. Strided operands read directly from
+their storage. Scatter-add allocates one output and applies updates in
+logical source order. Its zero-update shortcut shares storage only if
+every index is valid and every addition preserves the exact destination
+bits.
+
+The [public-kernel regressions](crates/coeus-ops/tests/indexed_layout.rs)
+verify transposed and offset views, zero-stride indices, and duplicate
+updates. They check both sides of the gather/scatter-add inner-product
+identity against 61. A separate binary64 case distinguishes row-major
+accumulation from reordering at the first midpoint above two to the
+power 53. The [tracked gather test](crates/coeus-autograd/tests/gather_adjoint.rs)
+checks the same values and gradient through the tape with a strided
+backward seed.
+
+On Apple Silicon macOS with Rust 1.97.0 and separate locked release
+builds, nine alternating process pairs measure 64 calls per operation
+after six warm-ups. The input shape is `[64, 64, 32]`; the indexed
+update shape is `[64, 8, 32]`. All three kernels remove whole-input
+materialization on strided views. Scatter also reads its index and update
+views directly and writes to one initialized backend result. These
+properties count eliminated copies. The benchmark measures elapsed time
+and does not measure peak memory.
+
+| Kernel and layout | Baseline µs per call | Revised µs per call |
+| --- | ---: | ---: |
+| Gather contiguous | 42.24 | 13.89 |
+| Index-select contiguous | 33.37 | 4.92 |
+| Scatter-add contiguous | 62.65 | 51.99 |
+| Gather strided | 284.05 | 43.72 |
+| Index-select strided | 252.89 | 42.57 |
+| Scatter-add strided | 334.69 | 308.49 |
+
+The first offset-only gather regressed on contiguous inputs. The final
+kernel traverses those inputs in suffix-sized runs and keeps the shared
+offset iterator for strided views.
+
+Locked, offline Nextest passes 1,219 tests across the eight CPU crates
+and skips eight existing ignored tests. The unoptimized test build
+retains the macOS compact-unwind linker warning for the monolithic ops
+test binary. Strict all-target ops Clippy and the tracked gather test
+Clippy pass. The standard test profile covers the allocation budgets.
+
+The documented external contract was compared against [PyTorch gather](https://docs.pytorch.org/docs/2.15/generated/torch.gather.html),
+[scatter-add](https://docs.pytorch.org/docs/2.15/generated/torch.Tensor.scatter_add_.html),
+and [index-select](https://docs.pytorch.org/docs/2.15/generated/torch.index_select.html).
+Coeus requires equal non-axis extents for gather, equal index/source
+shapes for scatter-add, and represents indices in the value scalar
+type. Typed index tensors and external runtime differentials remain part
+of reference qualification. The existing Coeus scalar-to-index cast is
+retained in this patch.
+
 ## Slop pattern: stale local `*.pyd` shadows the installed extension
 
 pytest prepends the test directory to `sys.path`, so a leftover
