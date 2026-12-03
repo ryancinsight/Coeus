@@ -25,6 +25,7 @@ eunomia      = { workspace = true }
 [dev-dependencies]
 criterion = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 
 [[bench]]
 name = "index_ops_bench"

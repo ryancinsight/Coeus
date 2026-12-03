@@ -4,8 +4,10 @@
 // Elements that would be shifted beyond the boundary wrap around.
 
 use crate::backend_ops::BackendOps;
+use crate::shape::coordinates::Coordinates;
 use coeus_core::{CpuAddressableStorage, CpuAddressableStorageMut, Scalar};
 use coeus_tensor::Tensor;
+use smallvec::SmallVec;
 
 /// Circular shift `input` along each of `dims` by the corresponding `shifts`.
 ///
@@ -38,32 +40,47 @@ where
     let shape = input.shape();
     let numel: usize = shape.iter().product();
 
-    // Build a lookup table: output_flat_idx → input_flat_idx.
-    // We iterate output positions and compute the corresponding input position
-    // after reverse-rolling (each element at output_pos came from
-    // input_pos = (output_pos - shift + n) % n along that dim).
+    if numel == 0 {
+        return Tensor::from_slice(shape, &[]);
+    }
+
+    let mut steps = SmallVec::<[(usize, usize); 4]>::new();
+    for (&shift, &dim) in shifts.iter().zip(dims) {
+        assert!(
+            dim < ndim,
+            "roll: dim {dim} out of range for {ndim}-D tensor"
+        );
+        let extent = shape[dim];
+        let magnitude = shift.unsigned_abs() % extent;
+        if magnitude != 0 {
+            let distance = if shift.is_negative() {
+                extent - magnitude
+            } else {
+                magnitude
+            };
+            steps.push((dim, distance));
+        }
+    }
+
+    let mut coordinates = Coordinates::new(shape);
     let out_vec: Vec<T> = (0..numel)
         .map(|flat| {
-            let mut idx = crate::shape::flat_to_nd(flat, shape);
-            // Apply each (shift, dim) in reverse order to find source position.
-            for (&shift, &dim) in shifts.iter().zip(dims.iter()) {
-                assert!(
-                    dim < ndim,
-                    "roll: dim {dim} out of range for {ndim}-D tensor"
-                );
-                let n = shape[dim] as isize;
-                // Normalise shift to [0, n) to handle negatives and large values.
-                let eff_shift = ((shift % n) + n) % n;
-                // Source index: rolled-back by eff_shift (i.e. source is at
-                // (out_idx - shift + n) % n in the rolling direction).
-                let src = ((idx[dim] as isize - eff_shift + n) % n) as usize;
-                idx[dim] = src;
+            let index = coordinates.decode(flat);
+            // Read the source at (output - shift) mod extent. Applying shifts
+            // to the same axis composes by addition modulo that axis extent.
+            for &(dim, distance) in &steps {
+                let coordinate = index[dim];
+                index[dim] = if coordinate >= distance {
+                    coordinate - distance
+                } else {
+                    shape[dim] - (distance - coordinate)
+                };
             }
-            input.get(&idx)
+            input.get(index)
         })
         .collect();
 
-    Tensor::from_slice(shape.to_vec(), &out_vec)
+    Tensor::from_slice(shape, &out_vec)
 }
 
 #[cfg(test)]

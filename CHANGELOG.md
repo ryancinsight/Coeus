@@ -10,6 +10,27 @@
   ConvTranspose modules across 1D, 2D and 3D, including layers nested in
   sequential containers.
 
+- [patch] Handle extreme diagonal offsets in CPU triangular masks using
+  checked index arithmetic.
+
+- [patch] Validate scatter-add bounds for zero-valued updates and validate
+  index-select bounds when the result has an empty non-selected axis.
+  Reject oversized non-axis scatter extents and apply signed-zero updates
+  in row-major order.
+
+### Changed
+
+- [patch] Traverse CPU gather, index-select and scatter-add views directly
+  through a shared stride iterator and copy contiguous index-select spans.
+
+- [patch] Reuse row-major coordinate scratch across CPU shape kernels.
+  Copy broadcasts in strided runs, normalize roll shifts once per call and
+  reuse stable-sort pairs across slices.
+
+- [patch] Accumulate indexed-selection gradients as contiguous suffix
+  slices in one backend-owned increment. Preserve duplicate-index addition
+  order while removing per-element coordinate allocations and host staging.
+
 ## [0.16.0] - CPU correctness and public scalar contract
 
 - [patch] Track CPU gradients for log-gamma in Rust autograd. Reverse mode multiplies the upstream gradient by the provider-owned real digamma. The Python `gammaln` and `lgamma` aliases use this operation in source; Python wheels are released separately.

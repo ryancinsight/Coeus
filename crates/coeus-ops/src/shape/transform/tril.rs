@@ -4,6 +4,7 @@
 // matching `torch.tril(input, diagonal=k)` and `torch.triu(input, diagonal=k)`.
 
 use crate::backend_ops::BackendOps;
+use crate::shape::coordinates::Coordinates;
 use coeus_core::{CpuAddressableStorage, CpuAddressableStorageMut, Scalar};
 use coeus_tensor::Tensor;
 
@@ -29,33 +30,7 @@ pub fn tril<T: Scalar, B: BackendOps<T> + Default>(
 where
     B::DeviceBuffer<T>: CpuAddressableStorage<T> + CpuAddressableStorageMut<T>,
 {
-    let ndim = input.ndim();
-    assert!(
-        ndim >= 2,
-        "tril: requires at least a 2-D input, got {ndim}-D"
-    );
-
-    let shape = input.shape();
-    let rows = shape[ndim - 2];
-    let cols = shape[ndim - 1];
-    let numel: usize = shape.iter().product();
-
-    let out_vec: Vec<T> = (0..numel)
-        .map(|flat| {
-            let idx = crate::shape::flat_to_nd(flat, shape);
-            let row = idx[ndim - 2] as isize;
-            let col = idx[ndim - 1] as isize;
-            // Keep element only when col <= row + k (lower-triangular part).
-            if col <= row + k {
-                input.get(&idx)
-            } else {
-                T::ZERO
-            }
-        })
-        .collect();
-
-    let _ = (rows, cols);
-    Tensor::from_slice(shape.to_vec(), &out_vec)
+    triangular::<false, T, B>(input, k)
 }
 
 /// Return the upper-triangular part of `input`, zeroing elements below the
@@ -77,33 +52,47 @@ pub fn triu<T: Scalar, B: BackendOps<T> + Default>(
 where
     B::DeviceBuffer<T>: CpuAddressableStorage<T> + CpuAddressableStorageMut<T>,
 {
+    triangular::<true, T, B>(input, k)
+}
+
+#[inline]
+fn triangular<const UPPER: bool, T: Scalar, B: BackendOps<T> + Default>(
+    input: &Tensor<T, B>,
+    k: isize,
+) -> Result<Tensor<T, B>, B::Error>
+where
+    B::DeviceBuffer<T>: CpuAddressableStorage<T> + CpuAddressableStorageMut<T>,
+{
     let ndim = input.ndim();
+    let operation = if UPPER { "triu" } else { "tril" };
     assert!(
         ndim >= 2,
-        "triu: requires at least a 2-D input, got {ndim}-D"
+        "{operation}: requires at least a 2-D input, got {ndim}-D"
     );
 
     let shape = input.shape();
-    let rows = shape[ndim - 2];
-    let cols = shape[ndim - 1];
-    let numel: usize = shape.iter().product();
-
-    let out_vec: Vec<T> = (0..numel)
+    let mut coordinates = Coordinates::new(shape);
+    let out_vec: Vec<T> = (0..input.numel())
         .map(|flat| {
-            let idx = crate::shape::flat_to_nd(flat, shape);
-            let row = idx[ndim - 2] as isize;
-            let col = idx[ndim - 1] as isize;
-            // Keep element only when col >= row + k (upper-triangular part).
-            if col >= row + k {
-                input.get(&idx)
+            let index = coordinates.decode(flat);
+            let row = index[ndim - 2];
+            let col = index[ndim - 1];
+            // If row + k falls outside usize, every column is on the same
+            // side of that diagonal. The sign of k determines which side.
+            let keep = match row.checked_add_signed(k) {
+                Some(diagonal) if UPPER => col >= diagonal,
+                Some(diagonal) => col <= diagonal,
+                None => UPPER == k.is_negative(),
+            };
+            if keep {
+                input.get(index)
             } else {
                 T::ZERO
             }
         })
         .collect();
 
-    let _ = (rows, cols);
-    Tensor::from_slice(shape.to_vec(), &out_vec)
+    Tensor::from_slice(shape, &out_vec)
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 // ── flip — reverse a tensor along an axis ──
 
 use crate::backend_ops::BackendOps;
+use crate::shape::coordinates::Coordinates;
 use coeus_core::{CpuAddressableStorage, CpuAddressableStorageMut, Scalar};
 use coeus_tensor::Tensor;
 
@@ -14,7 +15,7 @@ use coeus_tensor::Tensor;
 pub fn flip<T: Scalar, B: BackendOps<T> + Default>(
     input: &Tensor<T, B>,
     axis: usize,
-    backend: &B,
+    _backend: &B,
 ) -> Result<Tensor<T, B>, B::Error>
 where
     B::DeviceBuffer<T>: CpuAddressableStorage<T> + CpuAddressableStorageMut<T>,
@@ -33,15 +34,15 @@ where
     // stride-negative view (Rust doesn't support negative strides in safe
     // slice indexing; the contiguous copy is O(numel) and cache-local).
     let numel: usize = shape.iter().product();
+    let mut coordinates = Coordinates::new(shape);
     let out_vec: Vec<T> = (0..numel)
         .map(|flat| {
             // Convert flat index → multi-dim, flip axis, → read from input.
-            let mut idx = crate::shape::flat_to_nd(flat, shape);
+            let idx = coordinates.decode(flat);
             idx[axis] = n - 1 - idx[axis];
-            input.get(&idx)
+            input.get(idx)
         })
         .collect();
 
-    let _ = backend;
-    Tensor::from_slice(shape.to_vec(), &out_vec)
+    Tensor::from_slice(shape, &out_vec)
 }
