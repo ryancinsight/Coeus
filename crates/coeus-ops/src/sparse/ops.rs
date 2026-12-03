@@ -4,8 +4,11 @@ use coeus_sparse::CsrTensor;
 use coeus_tensor::Tensor;
 
 use super::validation::{
-    csr_index, validate_csr, validate_csr_components, validate_csr_parts, validate_read,
+    csr_index, validate_csr, validate_csr_parts, validate_read, validate_readable_layout,
 };
+
+mod matrix;
+pub use matrix::{spmm, spmm_backward_dense};
 
 /// Sparse Matrix-Vector multiplication (SpMV): y = A x
 ///
@@ -62,82 +65,6 @@ where
     });
 
     Ok(y)
-}
-
-/// Sparse-Dense Matrix multiplication (SpMM): C = A B
-///
-/// Multiplies a sparse CSR matrix `A` [M, K] by a dense matrix `B` [K, N].
-/// Returns a dense matrix `C` [M, N].
-#[inline]
-pub fn spmm<T: Scalar, B: Backend>(
-    a: &CsrTensor<T, B>,
-    b: &Tensor<T, B>,
-    backend: &B,
-) -> Result<Tensor<T, B>, B::Error>
-where
-    B::DeviceBuffer<T>: CpuAddressableStorageMut<T>,
-    B::DeviceBuffer<i64>: CpuAddressableStorage<i64>,
-{
-    validate_csr(a, "sparse-dense matrix multiplication")?;
-    if b.ndim() != 2 {
-        return Err(coeus_core::BackendError::UnsupportedRank {
-            operation: "sparse-dense matrix multiplication",
-            rank: b.ndim(),
-            max_rank: 2,
-        }
-        .into());
-    }
-    let m = a.shape()[0];
-    let k = a.shape()[1];
-    let n = b.shape()[1];
-    validate_read(b, "sparse-dense matrix multiplication", Some(&[k, n]))?;
-
-    // alloc_on: parallel_for over rows writes every c[r,j] for j in 0..n — no zero-init needed.
-    // SAFETY: `validate_csr` and `validate_read` prove all inputs are valid;
-    // each row/column pair is written exactly once before success.
-    let mut c = unsafe { Tensor::<T, B>::alloc_on([m, n], backend)? };
-
-    let val_slice = a.values().as_slice();
-    let col_slice = a.col_indices().as_slice();
-    let row_slice = a.row_offsets().as_slice();
-
-    let val_ptr = Ptr(val_slice.as_ptr());
-    let col_ptr = Ptr(col_slice.as_ptr());
-    let row_ptr = Ptr(row_slice.as_ptr());
-    let c_ptr = MutPtr(c.as_mut_slice()?.as_mut_ptr());
-
-    let b_slice = b.storage().as_slice();
-    let b_ptr = Ptr(b_slice.as_ptr());
-    let b_stride_row = b.layout().strides()[0];
-    let b_stride_col = b.layout().strides()[1];
-    let b_offset = b.layout().offset();
-
-    let c_stride_row = c.layout().strides()[0];
-    let c_stride_col = c.layout().strides()[1];
-    let c_offset = c.layout().offset();
-
-    backend.parallel_for(0, m, move |r| unsafe {
-        let start = csr_index(row_ptr.read(r));
-        let end = csr_index(row_ptr.read(r + 1));
-        let mut row_accumulator = smallvec::SmallVec::<[T; 256]>::from_elem(T::ZERO, n);
-        for i in start..end {
-            let col = csr_index(col_ptr.read(i));
-            let val = val_ptr.read(i);
-            let b_col_offset = b_offset + col * b_stride_row;
-            for j in 0..n {
-                let bv = b_ptr.read(b_col_offset + j * b_stride_col);
-                row_accumulator[j] += val * bv;
-            }
-        }
-        for j in 0..n {
-            c_ptr.write(
-                c_offset + r * c_stride_row + j * c_stride_col,
-                row_accumulator[j],
-            );
-        }
-    });
-
-    Ok(c)
 }
 
 /// Sparse-Dense Matrix multiplication values backward pass.
@@ -199,7 +126,11 @@ where
         }
         .into());
     }
-    validate_read(b, "sparse-dense values backward", None)?;
+    validate_readable_layout(
+        b,
+        "sparse-dense values backward",
+        Some(&[a_shape[1], b.shape()[1]]),
+    )?;
     if grad_out.ndim() != 2 {
         return Err(coeus_core::BackendError::UnsupportedRank {
             operation: "sparse-dense values backward",
@@ -208,7 +139,7 @@ where
         }
         .into());
     }
-    validate_read(
+    validate_readable_layout(
         grad_out,
         "sparse-dense values backward",
         Some(&[a_shape[0], b.shape()[1]]),
@@ -219,12 +150,12 @@ where
         a_shape[1],
         "sparse-dense values backward",
     )?;
-    // alloc_on: every i in 0..nnz is written via grad_values_ptr.write(i, sum) — no zero-init needed.
-    // SAFETY: the validated CSR row ranges partition `[0, nnz)`, so every
-    // gradient slot is written exactly once before the kernel returns.
-    let mut grad_values = unsafe { Tensor::<T, B>::alloc_on([nnz], backend)? };
+    let mut grad_values = Tensor::<T, B>::zeros_on([nnz], backend)?;
     let m = a_shape[0];
     let n = b.shape()[1];
+    if n == 0 || nnz == 0 {
+        return Ok(grad_values);
+    }
 
     let col_slice = a_col_indices.as_slice();
     let row_slice = a_row_offsets.as_slice();
@@ -269,103 +200,6 @@ where
     });
 
     Ok(grad_values)
-}
-
-/// Sparse-Dense Matrix multiplication dense matrix backward pass.
-/// Computes the gradient with respect to dense matrix B.
-#[inline]
-pub fn spmm_backward_dense<T: Scalar, B: Backend>(
-    a_values: &Tensor<T, B>,
-    a_col_indices: &Tensor<i64, B>,
-    a_row_offsets: &Tensor<i64, B>,
-    a_shape: &[usize],
-    grad_out: &Tensor<T, B>,
-    backend: &B,
-) -> Result<Tensor<T, B>, B::Error>
-where
-    B::DeviceBuffer<T>: CpuAddressableStorageMut<T>,
-    B::DeviceBuffer<i64>: CpuAddressableStorage<i64>,
-{
-    if a_shape.len() != 2 {
-        return Err(coeus_core::BackendError::UnsupportedRank {
-            operation: "sparse-dense backward",
-            rank: a_shape.len(),
-            max_rank: 2,
-        }
-        .into());
-    }
-    let m = a_shape[0];
-    let k = a_shape[1];
-    if grad_out.ndim() != 2 {
-        return Err(coeus_core::BackendError::UnsupportedRank {
-            operation: "sparse-dense backward",
-            rank: grad_out.ndim(),
-            max_rank: 2,
-        }
-        .into());
-    }
-    let n = grad_out.shape()[1];
-    validate_csr_components(
-        a_values,
-        a_col_indices,
-        a_row_offsets,
-        a_shape,
-        "sparse-dense backward",
-    )?;
-    validate_read(grad_out, "sparse-dense backward", Some(&[m, n]))?;
-    // alloc_on: parallel_for over j writes every grad_b[col,j] for col in 0..k — no zero-init needed.
-    // SAFETY: each output column `j` writes every `[col, j]` exactly once;
-    // validated CSR metadata bounds all reads and accumulation indices.
-    let mut grad_b = unsafe { Tensor::<T, B>::alloc_on([k, n], backend)? };
-
-    let val_slice = a_values.as_slice();
-    let col_slice = a_col_indices.as_slice();
-    let row_slice = a_row_offsets.as_slice();
-    let grad_out_slice = grad_out.storage().as_slice();
-
-    let val_ptr = Ptr(val_slice.as_ptr());
-    let col_ptr = Ptr(col_slice.as_ptr());
-    let row_ptr = Ptr(row_slice.as_ptr());
-    let grad_out_ptr = Ptr(grad_out_slice.as_ptr());
-    let grad_b_ptr = MutPtr(grad_b.as_mut_slice()?.as_mut_ptr());
-
-    let gb_stride_row = grad_b.layout().strides()[0];
-    let gb_stride_col = grad_b.layout().strides()[1];
-    let gb_offset = grad_b.layout().offset();
-
-    let go_stride_row = grad_out.layout().strides()[0];
-    let go_stride_col = grad_out.layout().strides()[1];
-    let go_offset = grad_out.layout().offset();
-
-    backend.parallel_for(0, n, move |j| {
-        // SAFETY: The raw pointers `row_ptr`, `col_ptr`, `val_ptr`, `grad_out_ptr`, and `grad_b_ptr`
-        // point to valid memory buffers allocated by the tensor library. The parallel execution index `j`
-        // is guaranteed to be within [0, n), which is safe to read/write. Since each worker thread processes
-        // a unique column index `j`, there are no data race write conflicts on `grad_b`.
-        unsafe {
-            let mut col_accumulator = smallvec::SmallVec::<[T; 1024]>::from_elem(T::ZERO, k);
-            for r in 0..m {
-                let start = csr_index(row_ptr.read(r));
-                let end = csr_index(row_ptr.read(r + 1));
-                let go_idx = go_offset + r * go_stride_row + j * go_stride_col;
-                let go_v = grad_out_ptr.read(go_idx);
-                if go_v == T::ZERO {
-                    continue;
-                }
-                for i in start..end {
-                    let col = csr_index(col_ptr.read(i));
-                    let val = val_ptr.read(i);
-                    col_accumulator[col] += val * go_v;
-                }
-            }
-            for col in 0..k {
-                let gb_idx = gb_offset + col * gb_stride_row + j * gb_stride_col;
-                grad_b_ptr.write(gb_idx, col_accumulator[col]);
-            }
-        }
-    });
-
-    Ok(grad_b)
 }
 
 #[cfg(test)]

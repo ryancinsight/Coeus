@@ -1,6 +1,6 @@
 # Coeus release sprint checklist
 
-**Active development sprint v0.17.5 · Execution · CPU sparse conversion [patch]**
+**Active development sprint v0.17.5 · Execution · CPU sparse products [patch]**
 
 **Active release target v0.16.0 · Closure · eight Rust CPU packages**
 
@@ -127,6 +127,11 @@ Keep Rust views and tracked Python reshape behavior explicit.
   CSR densification. Check exact metadata, strided and empty layouts,
   typed rejection, allocation count and sparse product equivalence.
   [CPU sparse conversion evidence](../gap_audit.md#cpu-csr-conversion).
+
+- [x] [patch] Verify CPU sparse products and both gradients against exact
+  dense formulas. Check transposed operands, duplicate COO/CSR gradients,
+  zero-width products, typed shape rejection and wide-output allocation.
+  [CPU sparse product evidence](../gap_audit.md#cpu-sparse-products).
 
 ## v0.18.0–v0.18.9+ · Accelerator bridge and native execution
 

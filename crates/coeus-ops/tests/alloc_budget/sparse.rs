@@ -51,3 +51,73 @@ fn dense_to_csr_allocates_only_result_buffers() {
         }
     });
 }
+
+#[test]
+fn wide_sparse_product_and_adjoint_have_no_per_task_scratch() {
+    let subscriber = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::FULL)
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let _guard = oracle_guard();
+        let backend = SequentialBackend::new();
+        let (a, rhs, seed) = info_span!("arrange").in_scope(|| {
+            let a = coeus_sparse::CsrTensor::new(
+                [3, 1025].into(),
+                Tensor::from_slice_on([3], &[2.0f64, -1.0, 4.0], &backend).expect("values"),
+                Tensor::from_slice_on([3], &[0i64, 1024, 1024], &backend).expect("columns"),
+                Tensor::from_slice_on([4], &[0i64, 2, 2, 3], &backend).expect("offsets"),
+            );
+            let rhs = Tensor::full_on([1025, 257], 3.0, &backend).expect("RHS");
+            let seed = Tensor::full_on([3, 257], 5.0, &backend).expect("seed");
+            (a, rhs, seed)
+        });
+        let product = || coeus_ops::spmm(&a, &rhs, &backend).expect("product");
+        let adjoint = || {
+            coeus_ops::spmm_backward_dense(
+                a.values(),
+                a.col_indices(),
+                a.row_offsets(),
+                a.shape(),
+                &seed,
+                &backend,
+            )
+            .expect("adjoint")
+        };
+        let (product_counts, adjoint_counts, values, gradient) = info_span!("act").in_scope(|| {
+            (
+                output_budget(product, [3, 257], &backend),
+                output_budget(adjoint, [1025, 257], &backend),
+                product(),
+                adjoint(),
+            )
+        });
+        info_span!("assert").in_scope(|| {
+            let row = |value: f64| std::iter::repeat_n(value, 257);
+            let expected = row(3.0)
+                .chain(row(0.0))
+                .chain(row(12.0))
+                .collect::<Vec<_>>();
+            assert_eq!(values.as_slice(), expected);
+            assert_eq!(&gradient.as_slice()[..257], &[10.0; 257]);
+            assert!(gradient.as_slice()[257..1024 * 257]
+                .iter()
+                .all(|&v| v == 0.0));
+            assert_eq!(&gradient.as_slice()[1024 * 257..], &[15.0; 257]);
+            info!(?product_counts, ?adjoint_counts);
+            assert_eq!(product_counts.0, product_counts.1);
+            assert_eq!(adjoint_counts.0, adjoint_counts.1);
+        });
+    });
+}
+
+fn output_budget(
+    run: impl Fn() -> Tensor<f64, SequentialBackend>,
+    shape: [usize; 2],
+    backend: &SequentialBackend,
+) -> (usize, usize) {
+    let result_only = || Tensor::<f64, _>::zeros_on(shape, backend).expect("result");
+    drop(run());
+    drop(result_only());
+    (allocations_during(run), allocations_during(result_only))
+}

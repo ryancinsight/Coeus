@@ -457,6 +457,14 @@ type. Typed index tensors and external runtime differentials remain part
 of reference qualification. The existing Coeus scalar-to-index cast is
 retained in this patch.
 
+[PR #713](https://github.com/ryancinsight/Coeus/pull/713) passes all five
+required checks and lands on `3053552ca48eee820a9589a7d734645ad764107f`.
+A clean detached checkout of that revision passes 1,219 locked CPU
+Nextest tests in 2.068 s under the 60-second run limit, with eight
+existing ignored tests skipped. The unoptimized Apple Silicon test
+build retains the compact-unwind linker warning. This run qualifies
+the landed source and leaves registry releases separate.
+
 <a id="pytorch-indexed-views"></a>
 ## PyTorch CPU differential for indexed views
 
@@ -518,8 +526,64 @@ measurement excludes backend-native bytes and peak memory.
 Locked Nextest passes 1,224 tests across the eight CPU crates and leaves
 eight existing ignored tests unrun. The unoptimized macOS ops test
 binary retains its compact-unwind linker warning. Strict all-target
-operations Clippy and 24 doctests pass. The existing sparse product
-and gradient matrix remains the next qualification step.
+operations Clippy and 24 doctests pass. The follow-on [sparse product and gradient qualification](#cpu-sparse-products)
+closes the CPU product paths.
+
+<a id="cpu-sparse-products"></a>
+## Sparse matrix products and gradients on CPU
+
+**v0.17.5 [patch].** The unchanged baseline `9be8795e` returns a
+values gradient on an incompatible RHS row count. The
+[negative fixture](crates/coeus-ops/tests/sparse_products.rs)
+uses only column zero, so reproducing the missing validation never
+reads outside the supplied buffer. The revised kernel returns a typed
+shape error before any indexed read. The unchanged matrix product also
+rejects offset-transposed dense operands. The revised forward and both
+adjoints use the validated dense strides.
+
+The product and dense adjoint reuse one CSR row walker and one
+scalar-generic multiply-add routine. They start with initialized result
+storage and update one disjoint output span at a time. For the product,
+each element starts at zero and visits its CSR entries in stored order.
+For the dense adjoint, each column tile visits CSR rows and stored
+entries in the original order. Tile ownership prevents cross-task
+writes and the addition order within a lane is independent of tile
+width. The kernel preserves the existing zero-cotangent shortcut
+and uses separate multiplication and addition in the declared scalar.
+
+The new tests cover duplicate coordinates, an empty CSR row, a
+zero-width matrix, and a short final output tile. A wide Moirai case
+checks every output of 4,097 column tiles. The
+[tracked COO and CSR case](crates/coeus-autograd/tests/sparse_product_adjoint.rs)
+compares forward output, gradients in stored-value order, and the dense
+adjoint for a transposed operand and seed.
+
+The [allocation budget](crates/coeus-ops/tests/alloc_budget/sparse.rs)
+uses a three-row CSR with 1,025 contracting columns and a 257-column RHS.
+The baseline makes four Rust allocator requests for the product and
+258 for the dense adjoint. Both revised paths make one request, matching
+their separate result-only controls.
+
+Nine alternating locked release executable pairs on Apple Silicon macOS
+and Rust 1.97.0 measure 80 calls per path after eight warm-ups. The CSR
+has 64 rows with 12 stored entries each. Contracting width is 127 for
+32 output columns and 1,031 for the wider cases.
+
+| CPU operation and output columns | Baseline µs | Revised µs |
+| --- | ---: | ---: |
+| Product, 32 | 58.87 | 4.00 |
+| Product, 384 | 180.00 | 47.06 |
+| Product, 1,024 | 480.56 | 125.87 |
+| Dense adjoint, 32 | 27.40 | 9.77 |
+| Dense adjoint, 384 | 948.34 | 126.13 |
+| Dense adjoint, 1,024 | 4,340.90 | 361.70 |
+
+Locked Nextest passes 1,230 tests in the eight CPU crates and leaves
+eight existing ignored tests unrun. All 18 allocation tests, the four
+focused sparse product tests, and strict operations and tracked-adjoint
+Clippy pass. The unoptimized macOS test build still reports its
+compact-unwind warning. The next development slice is v0.17.6 dense
+operations. External indexing reference coverage stays open.
 
 ## Slop pattern: stale local `*.pyd` shadows the installed extension
 

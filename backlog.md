@@ -112,9 +112,10 @@ implementation decisions stay in the Atlas register.
   runtime references and classify scalar conversion, integer dtypes and
   empty-index precedence before promotion.
   [PyTorch indexed evidence](gap_audit.md#pytorch-indexed-views).
-- [ ] [patch] Finish the v0.17.5 sparse checklist with the declared
-  sparse product and gradient matrix. Carry forward the verified
-  [direct CSR conversion and duplicate policy](gap_audit.md#cpu-csr-conversion).
+- [ ] [patch] Carry the v0.17.5 sparse conversion and product evidence
+  into the promoted CPU graph. Close the v0.17.6 dense matrix, reductions,
+  scans and layout cases on Sequential and Moirai.
+  [Sparse product evidence](gap_audit.md#cpu-sparse-products).
 - [ ] [major] Repeat the nine `M-tensor-stack` exits, qualify every owned Atlas
   mapping and approved critical product path, and verify per-package SemVer,
   artifacts and clean downstream resolution. See the
