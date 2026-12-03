@@ -154,6 +154,10 @@ impl<T: Float, B: coeus_ops::BackendOps<T> + Default, D: ConvDim> Module<T, B> f
         p
     }
 
+    fn load_parameters(&mut self, parameters: &[Var<T, B>]) {
+        super::parameters::load_weight_and_bias(&mut self.weight, &mut self.bias, parameters);
+    }
+
     fn forward(&self, input: &Var<T, B>) -> Result<Var<T, B>, ModuleError<B::Error>> {
         let backend = B::default();
         let shape = input.tensor.shape();
