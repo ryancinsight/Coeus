@@ -1,6 +1,6 @@
 # Coeus release sprint checklist
 
-**Active development sprint v0.17.6 · Closure · Dense CPU operations [patch]**
+**Active development sprint v0.17.7 · Closure · Host collectives [patch]**
 
 **Active release target v0.16.0 · Closure · eight Rust CPU packages**
 
@@ -138,6 +138,18 @@ Keep Rust views and tracked Python reshape behavior explicit.
   empty products, axis reductions and scans, rank boundaries and
   allocation budgets.
   [Dense CPU evidence](../gap_audit.md#dense-cpu-layout-kernels).
+
+- [x] [patch] Qualify v0.17.7 thread-local and loopback TCP host
+  collectives. Compare unequal inputs with the serial rank order,
+  verify the per-rank staging budgets, and check TCP deadlines and
+  poisoned links for divergent operations, roots and peer loss.
+  [Host collective evidence](../gap_audit.md#host-collective-staging).
+- [ ] [patch] Verify protected integration for the exact v0.17.7 revision
+  and repeat the distributed slice on the landed tree.
+- [ ] [arch] Resolve the collective-identity and local participant
+  failure contracts under an accepted ADR before the distributed line
+  exit. The current wire handshake checks element counts and can accept
+  different operations with equivalent message sequences.
 
 ## v0.18.0–v0.18.9+ · Accelerator bridge and native execution
 

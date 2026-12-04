@@ -661,6 +661,67 @@ operations Clippy and targeted autograd Clippy pass. The unoptimized
 Apple Silicon test executable retains its compact-unwind linker warning.
 The next development sprint is v0.17.7 host collectives.
 
+### Host collective staging
+
+**v0.17.7 [patch].** Compared with `d2340962224822cea60d185ba2aab04482fcadbe`.
+Local and TCP reductions share one generic elementwise fold over the
+original scalar and operation tag. A rank's contribution advances each
+accumulator by one step in that transport's existing order. Local
+reductions keep ascending rank order even when a different rank receives
+the output. TCP keeps the root as its seed.
+
+The local coordinator folds into the uniquely owned rank-zero staging
+vector. In all-reduce it publishes shared references to that vector.
+Each rank takes its reference before the final barrier, so a subsequent
+scatter can safely replace all slots. Backend copies occur after the
+staging lock is released. For rooted reduction a second barrier
+suffices because only the root owns the completed buffer. TCP all-gather
+uses the same host slice for the local output row and the bytes sent to
+peers.
+
+Two allocation regressions fail on the baseline and pass on the revised
+code. With three ranks and a width of 4,093, local all-reduce and rooted
+reduce each allocate exactly one payload-sized vector per rank. The
+baseline also stages a three-rank snapshot, creates an accumulator and,
+for all-reduce, clones the result once per rank. Loopback TCP all-gather
+with a sliced `[509, 4]` input drops from two logical materializations
+to one per rank. The same change avoids one full-storage transfer buffer.
+The counters track matching Rust allocation sizes on the calling thread.
+
+On Apple Silicon with locked release builds and Rust 1.97.0, 15
+alternating process pairs use eight warm-ups per fixture. Reported time
+is the slowest rank's elapsed time per call, then the median across
+pairs. The first nine-pair run varied substantially under host load.
+The repeated samples show similar latency with less staging.
+
+| Workload | Calls per process | Baseline µs | Revised µs | Median paired ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Three-rank local all-reduce, 16 elements | 256 | 18.131 | 17.880 | 0.982 |
+| Three-rank local all-reduce, 131,072 elements | 96 | 113.057 | 112.827 | 1.001 |
+| Two-rank TCP all-gather, 65,536 strided elements per rank | 64 | 952.352 | 953.552 | 1.001 |
+
+The [host integration cases](crates/coeus-dist/tests/distributed/host_staging.rs)
+check unequal binary64 input against the rank-ordered sum, a following
+scatter with a different scalar and root, an empty round, and unchanged
+nonroot inputs. Divergent roots and broadcast versus barrier return a
+typed receive timeout or peer close and poison the mesh. The
+[peer-loss tests](crates/coeus-dist/tests/distributed/tcp/errors/peer_loss.rs)
+check both surviving ranks. With a 60-second execution limit,
+`cargo nextest run --locked -p coeus-dist` passes 94 tests, including 79
+`dist_ops` cases. Eleven doctests and strict all-target Clippy pass.
+
+The TCP handshake identifies element counts. A real two-rank baseline
+probe with root gather and peer reduce on equal counts returns success
+on both ranks because their message sequences coincide. The backlog
+tracks versioned collective identity and local participant failure
+semantics for design review. Thread-local collectives require all
+participants to agree on the call and remain active.
+
+A clean crates.io consumer requiring `coeus-dist = "=0.16.0"` cannot
+resolve that version. Cargo lists 0.10.0 and 0.9.0. This is a development
+qualification on the workspace graph. Protected integration and the
+landed distributed check remain open, followed by v0.17.8 Apollo.
+
 ## Slop pattern: stale local `*.pyd` shadows the installed extension
 
 pytest prepends the test directory to `sys.path`, so a leftover

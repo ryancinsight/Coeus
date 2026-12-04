@@ -5,6 +5,8 @@
     reason = "test/bench/example code asserts and reports by design"
 )]
 
+#[path = "distributed/host_staging.rs"]
+mod host_staging;
 #[path = "distributed/local/mod.rs"]
 mod local;
 #[path = "distributed/support.rs"]

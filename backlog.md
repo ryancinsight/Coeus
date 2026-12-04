@@ -10,7 +10,7 @@ verification, tightening, feature}.
 <a id="milestone-ladder"></a>
 ## Release sprint roadmap
 
-Active release target **v0.16.0**. Active development sprint **v0.17.6**.
+Active release target **v0.16.0**. Active development sprint **v0.17.7**.
 Stable target **v1.0.0**. The
 [release sprint checklist](docs/checklist.md) enumerates every prospective
 version from `.0` through `.9` per minor line. A line opens at `.0`,
@@ -112,10 +112,21 @@ implementation decisions stay in the Atlas register.
   runtime references and classify scalar conversion, integer dtypes and
   empty-index precedence before promotion.
   [PyTorch indexed evidence](gap_audit.md#pytorch-indexed-views).
-- [ ] [patch] Qualify v0.17.7 host collectives on thread-local and
-  loopback TCP paths, including unequal inputs, root and collective
-  mismatches, and bounded peer loss. Carry forward the
-  [v0.17.6 dense CPU evidence](gap_audit.md#dense-cpu-layout-kernels).
+- [x] [patch] Optimize and locally qualify v0.17.7 host collectives on
+  thread-local and loopback TCP paths. Verify ordered value results,
+  staging allocations, divergent collective/root deadlines and TCP peer
+  loss. [Host collective evidence](gap_audit.md#host-collective-staging).
+- [ ] [patch] Close the protected merge gates for v0.17.7 and carry the
+  host collective and [dense CPU evidence](gap_audit.md#dense-cpu-layout-kernels)
+  into v0.17.8 Apollo qualification.
+- [ ] [arch] Review a versioned collective-identity contract before the
+  distributed line exit. TCP gather and reduce share a frame shape and can
+  both succeed when ranks run different operations with the same count.
+  Specify how operation, root and scalar agreements are detected, and
+  review failure propagation for thread-local participants. Obtain an
+  accepted ADR and migration plan before changing the wire contract or
+  the local communicator's error type.
+  [Current transport limits](gap_audit.md#host-collective-staging).
 - [ ] [major] Repeat the nine `M-tensor-stack` exits, qualify every owned Atlas
   mapping and approved critical product path, and verify per-package SemVer,
   artifacts and clean downstream resolution. See the
