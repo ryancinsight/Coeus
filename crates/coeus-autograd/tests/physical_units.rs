@@ -374,6 +374,56 @@ fn recip_of_time_yields_reciprocal_time_with_inverse_square_gradient() {
 }
 
 #[test]
+fn cbrt_of_volume_yields_length_with_area_inverse_gradient() {
+    let _tracing = tracing();
+    let volume = info_span!("arrange").in_scope(|| field::<d::Volume>(&[8.0]));
+    let (side, derivative) = info_span!("act").in_scope(|| {
+        value_and_gradient(volume, |_scope, v| physical::cbrt(&v)).expect("cbrt gradient")
+    });
+    info_span!("assert").in_scope(|| {
+        let side: q::Length<Data> = side;
+        type LengthPerVolume =
+            <d::Length as aequitas::dimension::DivideDimension<d::Volume>>::Output;
+        let slope: Quantity<Data, LengthPerVolume> = derivative.into_base();
+        // cbrt(8) = 2; d(cbrt(V))/dV = 1/(3 cbrt(V)^2) = 1/12 at V = 8.
+        close(side.as_base().as_slice()[0], 2.0, 4);
+        close(slope.as_base().as_slice()[0], 1.0 / 12.0, 8);
+    });
+}
+
+#[test]
+fn sin_of_dimensionless_ratio_matches_closed_form() {
+    let _tracing = tracing();
+    let ratio = info_span!("arrange").in_scope(|| field::<d::Dimensionless>(&[0.5]));
+    let (value, derivative) = info_span!("act").in_scope(|| {
+        value_and_gradient(ratio, |_scope, x| physical::sin(&x)).expect("sin gradient")
+    });
+    info_span!("assert").in_scope(|| {
+        let value: q::Dimensionless<Data> = value;
+        let slope: q::Dimensionless<Data> = derivative.into_base();
+        // d/dx sin(x) = cos(x), dimensionless over dimensionless.
+        close(value.as_base().as_slice()[0], 0.5_f64.sin(), 4);
+        close(slope.as_base().as_slice()[0], 0.5_f64.cos(), 4);
+    });
+}
+
+#[test]
+fn cos_of_dimensionless_ratio_matches_closed_form() {
+    let _tracing = tracing();
+    let ratio = info_span!("arrange").in_scope(|| field::<d::Dimensionless>(&[0.5]));
+    let (value, derivative) = info_span!("act").in_scope(|| {
+        value_and_gradient(ratio, |_scope, x| physical::cos(&x)).expect("cos gradient")
+    });
+    info_span!("assert").in_scope(|| {
+        let value: q::Dimensionless<Data> = value;
+        let slope: q::Dimensionless<Data> = derivative.into_base();
+        // d/dx cos(x) = -sin(x), dimensionless over dimensionless.
+        close(value.as_base().as_slice()[0], 0.5_f64.cos(), 4);
+        close(slope.as_base().as_slice()[0], -0.5_f64.sin(), 4);
+    });
+}
+
+#[test]
 fn reciprocal_pressure_keeps_volume_in_the_denominator() {
     let _tracing = tracing();
     let volume = info_span!("arrange").in_scope(|| {

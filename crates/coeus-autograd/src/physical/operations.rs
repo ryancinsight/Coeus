@@ -1,7 +1,7 @@
 use core::ops::{Add, Sub};
 
 use aequitas::{
-    dimension::{DivideDimension, MultiplyDimension, SqrtDimension},
+    dimension::{CbrtDimension, DivideDimension, MultiplyDimension, SqrtDimension},
     systems::si::dimensions::Dimensionless,
     Quantity,
 };
@@ -244,6 +244,71 @@ where
 {
     require_recording()?;
     crate::pow(&value.inner, -1.0)
+        .map(Variable::new)
+        .map_err(Error::Backend)
+}
+
+/// Cube root of a physical quantity, thirding its SI exponents.
+///
+/// The output dimension is the type-level cube root of the input
+/// dimension, so a volume yields a length; dimensions with an exponent
+/// that is not a multiple of three do not implement the root and fail at
+/// the type boundary. Magnitudes follow the backend's `x^(1/3)` power
+/// semantics over the tracked inner op.
+///
+/// # Errors
+///
+/// Returns an error for disabled recording or backend failure.
+pub fn cbrt<'scope, T, B, D, O>(
+    value: &Variable<'scope, T, B, D>,
+) -> Result<Variable<'scope, T, B, O>, Error<B::Error>>
+where
+    T: Float + coeus_core::FloatElement + core::ops::Neg<Output = T>,
+    B: BackendOps<T> + Default,
+    B::DeviceBuffer<T>:
+        coeus_core::CpuAddressableStorage<T> + coeus_core::CpuAddressableStorageMut<T>,
+    D: CbrtDimension<Output = O>,
+{
+    require_recording()?;
+    crate::pow(&value.inner, 1.0 / 3.0)
+        .map(Variable::new)
+        .map_err(Error::Backend)
+}
+
+/// Sine of a dimensionless ratio (angle in radians).
+///
+/// # Errors
+///
+/// Returns an error for disabled recording or backend failure. Operand
+/// magnitudes follow the numerical backend's sine semantics.
+pub fn sin<'scope, T, B>(
+    value: &Variable<'scope, T, B, Dimensionless>,
+) -> Result<Variable<'scope, T, B, Dimensionless>, Error<B::Error>>
+where
+    T: Float,
+    B: BackendOps<T> + Default,
+{
+    require_recording()?;
+    crate::sin(&value.inner)
+        .map(Variable::new)
+        .map_err(Error::Backend)
+}
+
+/// Cosine of a dimensionless ratio (angle in radians).
+///
+/// # Errors
+///
+/// Returns an error for disabled recording or backend failure. Operand
+/// magnitudes follow the numerical backend's cosine semantics.
+pub fn cos<'scope, T, B>(
+    value: &Variable<'scope, T, B, Dimensionless>,
+) -> Result<Variable<'scope, T, B, Dimensionless>, Error<B::Error>>
+where
+    T: Float,
+    B: BackendOps<T> + Default,
+{
+    require_recording()?;
+    crate::cos(&value.inner)
         .map(Variable::new)
         .map_err(Error::Backend)
 }
