@@ -7,7 +7,7 @@
 //! back into the half spectrum (doubling interior lanes, singling the
 //! self-mirror corners).
 
-use crate::fft::{accumulate_grad, tensor_to_vec};
+use crate::fft::accumulate_grad;
 use crate::fft2d::{fft_2d, ifft_2d};
 use crate::fft3d::{fft_3d, ifft_3d};
 use crate::rfftn::{
@@ -28,12 +28,12 @@ where
     T: FftHalfNdScalar + crate::fft2d::Fft2DScalar,
     B: ComputeBackend + Default,
 {
-    let half_host = tensor_to_vec(grad_out)?;
+    let half_host = grad_out.host_cow()?;
     let full = mirror_complete_2d(&half_host, nx, ny);
     let full_tensor = Tensor::from_slice_on(vec![nx, ny], &full, &B::default())?;
     let n = T::from_count(nx * ny);
     let dx = ifft_2d(&full_tensor)?;
-    let mut host = tensor_to_vec(&dx)?;
+    let mut host = dx.to_vec()?;
     for value in &mut host {
         *value *= n;
     }
@@ -50,12 +50,12 @@ where
     T: FftHalfNdScalar + crate::fft3d::Fft3DScalar,
     B: ComputeBackend + Default,
 {
-    let half_host = tensor_to_vec(grad_out)?;
+    let half_host = grad_out.host_cow()?;
     let full = mirror_complete_3d(&half_host, nx, ny, nz);
     let full_tensor = Tensor::from_slice_on(vec![nx, ny, nz], &full, &B::default())?;
     let n = T::from_count(nx * ny * nz);
     let dx = ifft_3d(&full_tensor)?;
-    let mut host = tensor_to_vec(&dx)?;
+    let mut host = dx.to_vec()?;
     for value in &mut host {
         *value *= n;
     }
@@ -190,7 +190,7 @@ where
         _input_grads: &[Option<Arc<GradBuffer<T, B>>>],
     ) -> Result<(), B::Error> {
         let full = fft_2d(grad_out)?;
-        let full_host = tensor_to_vec(&full)?;
+        let full_host = full.host_cow()?;
         let scale = T::from_count(self.nx * self.ny);
         let half = fold_half_2d(&full_host, self.nx, self.ny, scale);
         let dy = Tensor::from_slice_on(vec![self.nx, self.ny / 2 + 1], &half, &B::default())?;
@@ -382,7 +382,7 @@ where
         _input_grads: &[Option<Arc<GradBuffer<T, B>>>],
     ) -> Result<(), B::Error> {
         let full = fft_3d(grad_out)?;
-        let full_host = tensor_to_vec(&full)?;
+        let full_host = full.host_cow()?;
         let scale = T::from_count(self.nx * self.ny * self.nz);
         let half = fold_half_3d(&full_host, self.nx, self.ny, self.nz, scale);
         let dy = Tensor::from_slice_on(

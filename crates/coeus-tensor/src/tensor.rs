@@ -5,9 +5,11 @@ use std::marker::PhantomData;
 
 use coeus_core::{
     BackendError, ComputeBackend, CpuAddressableStorage, CpuAddressableStorageMut, Layout,
-    MoiraiBackend, Scalar, Shape, Storage, StorageMut, Strides,
+    MoiraiBackend, Scalar, Shape, StorageMut, Strides,
 };
 use thiserror::Error;
+
+mod host;
 
 #[path = "tensor_storage.rs"]
 mod tensor_storage;
@@ -83,7 +85,7 @@ impl<T: Scalar, B: ComputeBackend> Clone for Tensor<T, B> {
 
 impl<T: Scalar, B: ComputeBackend> Tensor<T, B> {
     #[inline]
-    fn checked_numel(shape: &Shape, operation: &'static str) -> Result<usize, B::Error> {
+    fn checked_numel(shape: &[usize], operation: &'static str) -> Result<usize, B::Error> {
         shape.iter().try_fold(1usize, |product, &dimension| {
             product.checked_mul(dimension).ok_or_else(|| {
                 BackendError::Overflow {
@@ -216,50 +218,6 @@ impl<T: Scalar, B: ComputeBackend> Tensor<T, B> {
     #[inline]
     pub fn is_contiguous(&self) -> bool {
         self.layout.is_contiguous()
-    }
-
-    /// Materialize logical tensor values in row-major order on the host.
-    ///
-    /// The backend performs the device-to-host transfer when its storage is
-    /// not directly CPU-addressable. Views are compacted according to their
-    /// layout, so offsets and strides do not leak into the returned buffer.
-    pub fn to_vec_on(&self, backend: &B) -> Result<Vec<T>, B::Error> {
-        if let Some(host_slice) = self.storage.try_as_slice() {
-            return coeus_cpu::contiguous_values(&self.layout, host_slice).map_err(|error| {
-                BackendError::Storage {
-                    operation: "tensor host materialization",
-                    reason: error.to_string(),
-                }
-                .into()
-            });
-        }
-
-        let mut physical = vec![T::ZERO; Storage::len(&self.storage)];
-        backend.copy_to_host(&self.storage, &mut physical)?;
-        coeus_cpu::contiguous_values(&self.layout, &physical).map_err(|error| {
-            BackendError::Storage {
-                operation: "tensor host materialization",
-                reason: error.to_string(),
-            }
-            .into()
-        })
-    }
-
-    /// Expose logical row-major host values, borrowing when storage permits.
-    ///
-    /// Contiguous CPU-addressable views borrow their logical span, including
-    /// views with nonzero offsets. Strided views materialize in logical
-    /// order. Device-backed storage is read through the backend.
-    pub fn host_cow_on<'a>(&'a self, backend: &B) -> Result<std::borrow::Cow<'a, [T]>, B::Error> {
-        if self.is_contiguous() {
-            if let Some(host_slice) = self.storage.try_as_slice() {
-                let start = self.layout.offset();
-                return Ok(std::borrow::Cow::Borrowed(
-                    &host_slice[start..start + self.numel()],
-                ));
-            }
-        }
-        Ok(std::borrow::Cow::Owned(self.to_vec_on(backend)?))
     }
 }
 

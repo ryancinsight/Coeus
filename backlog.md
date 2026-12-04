@@ -10,7 +10,7 @@ verification, tightening, feature}.
 <a id="milestone-ladder"></a>
 ## Release sprint roadmap
 
-Active release target **v0.16.0**. Active development sprint **v0.17.8**.
+Active release target **v0.16.0**. Active development sprint **v0.17.9**.
 Stable target **v1.0.0**. The
 [release sprint checklist](docs/checklist.md) enumerates every prospective
 version from `.0` through `.9` per minor line. A line opens at `.0`,
@@ -116,16 +116,26 @@ implementation decisions stay in the Atlas register.
   thread-local and loopback TCP paths. Verify ordered value results,
   staging allocations, divergent collective/root deadlines and TCP peer
   loss. [Host collective evidence](gap_audit.md#host-collective-staging).
-- [ ] [patch] Close the protected merge gates for v0.17.7 and carry the
-  host collective and [dense CPU evidence](gap_audit.md#dense-cpu-layout-kernels)
-  into v0.17.8 Apollo qualification.
+- [x] [patch] Verify v0.17.7 on landed `1cc1d73d`. All six native test
+  shards and the aggregate gate passed.
+  [Host collective evidence](gap_audit.md#host-collective-staging).
 - [x] [patch] Qualify v0.17.8 Apollo 1-D staging and adjoints locally.
   Borrow contiguous inputs, limit strided staging to one host buffer,
   and preserve all bins of a general inverse and forward pullback.
   [Apollo evidence](gap_audit.md#apollo-fft-host-staging).
-- [ ] [patch] Verify protected integration and repeat the Apollo slice on
-  the landed commit. Carry its provider and host-staging evidence into the
-  v0.17.9 tensor, distributed and FFT line exit.
+- [x] [patch] Verify v0.17.8 on landed `a430e605`. All six native test
+  shards and the aggregate gate passed.
+  [Apollo evidence](gap_audit.md#apollo-fft-host-staging).
+- [x] [patch] Consolidate tensor, collective and spectral host reads.
+  Verify typed span rejection, scalar and empty reads, higher-rank
+  striding, and the eliminated TCP and FFT allocation requests.
+  [v0.17.9 evidence](gap_audit.md#tensor-dist-and-fft-line-exit).
+- [ ] [patch] Close protected integration for v0.17.9. At v0.17.10,
+  record the Dist/FFT archive migration disposition on the promoted
+  provider graph and verify an authorized published consumer.
+- [ ] [patch] Review the remaining TEN-CORE constructor, layout and dtype
+  mappings after ADR 0088 review. Carry the remaining indexed reference
+  variants as their own TEN-OPS increment before promotion.
 - [ ] [arch] Review a versioned collective-identity contract before the
   distributed line exit. TCP gather and reduce share a frame shape and can
   both succeed when ranks run different operations with the same count.

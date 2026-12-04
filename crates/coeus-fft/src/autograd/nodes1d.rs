@@ -1,6 +1,6 @@
 ﻿//! Reverse-mode autograd nodes for the Apollo-backed 1-D FFT.
 
-use crate::fft::{accumulate_grad, fft_1d, ifft_1d, tensor_to_vec, FftScalar};
+use crate::fft::{accumulate_grad, fft_1d, ifft_1d, FftScalar};
 use coeus_autograd::BackwardNode;
 use coeus_autograd::GradBuffer;
 use coeus_autograd::Var;
@@ -43,7 +43,7 @@ where
     ) -> Result<(), B::Error> {
         let n = T::from_count(grad_out.numel());
         let mut dx = ifft_1d(grad_out)?;
-        let mut host = tensor_to_vec(&dx)?;
+        let mut host = dx.to_vec()?;
         for value in &mut host {
             *value *= n;
         }
@@ -96,7 +96,7 @@ where
     ) -> Result<(), B::Error> {
         let n = T::from_count(grad_out.numel());
         let mut dy = fft_1d(grad_out)?;
-        let mut host = tensor_to_vec(&dy)?;
+        let mut host = dy.to_vec()?;
         for value in &mut host {
             value.re = value.re / n;
             value.im = value.im / n;

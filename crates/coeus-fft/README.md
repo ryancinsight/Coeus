@@ -16,9 +16,10 @@ by `apollo-fft`, which is a hard, non-optional dependency of this crate.
   `Fft1DNode` and `Ifft1DNode` autograd nodes.
 - `fft_energy`.
 
-The 1-D wrappers borrow contiguous CPU storage, including offset views.
-Strided CPU views materialize once in logical order. Device-backed inputs
-stage through the backend before Apollo executes on the host.
+The spectral wrappers share Tensor's host view. Read-only transforms
+borrow contiguous CPU storage, including offset views. Strided CPU views
+materialize once in logical order. Transforms that overwrite input scratch
+obtain owned values. Device-backed inputs stage through the backend.
 
 ## Documentation
 

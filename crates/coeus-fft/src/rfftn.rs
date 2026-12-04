@@ -317,7 +317,7 @@ where
     let backend = B::default();
     let shape = signal.shape();
     let (nx, ny) = (shape[0], shape[1]);
-    let input = crate::fft::tensor_to_vec(signal)?;
+    let input = signal.host_cow_on(&backend)?;
     let spectrum = T::rfft_2d_impl(&input, nx, ny);
     Tensor::from_slice_on(vec![nx, ny / 2 + 1], &spectrum, &backend)
 }
@@ -346,7 +346,7 @@ where
         "irfft_2d: half spectrum must have shape [nx, ny/2 + 1]"
     );
     let backend = B::default();
-    let input = crate::fft::tensor_to_vec(spectrum)?;
+    let input = spectrum.host_cow_on(&backend)?;
     let signal = T::irfft_2d_impl(&input, nx, ny);
     Tensor::from_slice_on(vec![nx, ny], &signal, &backend)
 }
@@ -368,7 +368,7 @@ where
     let backend = B::default();
     let shape = signal.shape();
     let (nx, ny, nz) = (shape[0], shape[1], shape[2]);
-    let input = crate::fft::tensor_to_vec(signal)?;
+    let input = signal.host_cow_on(&backend)?;
     let spectrum = T::rfft_3d_impl(&input, nx, ny, nz);
     Tensor::from_slice_on(vec![nx, ny, nz / 2 + 1], &spectrum, &backend)
 }
@@ -398,7 +398,7 @@ where
         "irfft_3d: half spectrum must have shape [nx, ny, nz/2 + 1]"
     );
     let backend = B::default();
-    let input = crate::fft::tensor_to_vec(spectrum)?;
+    let input = spectrum.host_cow_on(&backend)?;
     let signal = T::irfft_3d_impl(&input, nx, ny, nz);
     Tensor::from_slice_on(vec![nx, ny, nz], &signal, &backend)
 }

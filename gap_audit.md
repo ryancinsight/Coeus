@@ -724,8 +724,10 @@ participants to agree on the call and remain active.
 
 A clean crates.io consumer requiring `coeus-dist = "=0.16.0"` cannot
 resolve that version. Cargo lists 0.10.0 and 0.9.0. This is a development
-qualification on the workspace graph. Protected integration and the
-landed distributed check remain open, followed by v0.17.8 Apollo.
+qualification on the workspace graph. Protected integration passes on
+landed `1cc1d73df531241d786e6b40836140134b29726d`. All six native test
+shards, including both physical-units modes, and the aggregate check pass.
+[Landed host collective CI](https://github.com/ryancinsight/Coeus/actions/runs/47291361153).
 
 ### Apollo FFT host staging
 
@@ -781,9 +783,97 @@ The ratios are medians of paired times.
 Locked Nextest passes 11 FFT tests and strict all-target Clippy passes.
 Rustdoc runs successfully with zero examples. A clean crates.io
 consumer requiring `coeus-fft = "=0.16.0"` cannot resolve that version.
-Cargo lists 0.10.0 and 0.9.0. The v0.17.9 exit must carry forward the
-first-party provider graph, protected integration and the landed
-qualification evidence.
+Cargo lists 0.10.0 and 0.9.0. Protected integration passes on landed
+`a430e60543796d2ebeab8cb3d487f43dbaa850d3`. All six native test shards
+and the aggregate check pass.
+[Landed Apollo CI](https://github.com/ryancinsight/Coeus/actions/runs/47293062032).
+
+### Tensor, Dist and FFT line exit
+
+**v0.17.9 [patch].** Baseline `5f193f95d562953733fc2bce080b306d6fc06b08`
+includes the qualified v0.17.7 and v0.17.8 commits, the expanded spectral
+API, and the provider lock refresh. Tensor now owns one generic host-read
+path for collectives, spectral operations and tensor consumers. FFT reads
+borrow when possible and retain ownership for mutable transform scratch.
+The CPU path keeps Leto's const-rank materializer for ranks one through
+six and uses checked stride traversal for other ranks. A full contiguous
+device readback reuses its transfer buffer. Native device transfers are
+outside this CPU measurement.
+
+For a nonempty view with nonnegative strides the last logical coordinate
+maximizes the physical address. The dynamic traversal checks this span
+before reading and maintains
+`offset = base + sum(coordinate[axis] * stride[axis])` with each carry.
+An empty view touches no addresses even if its metadata offset exceeds
+the allocation. Nonempty contiguous reads check the end of the span and
+borrow the corresponding slice.
+
+The four new or extended regressions fail on the baseline and pass with
+the shared implementation. The tensor cases cover scalar reads, a
+strided rank-seven view, an empty slice with an offset past the backing
+allocation, and typed rejection of an invalid nonempty view. The
+distributed suite carries forward thread-local and Moirai loopback TCP
+transport contracts. In the two-rank TCP all-gather allocation witness with
+`[509, 4]` backing, the owned logical payload stays at one request per
+rank and the 8,144-byte physical copy falls from one to zero. In the
+`[2, 127]` binary64 forward FFT, one 2,032-byte input-stage request is
+eliminated. Both allocation checks also assert computed values. These
+counts report Rust requests of the selected size on the calling thread.
+
+Thirteen alternating Apple Silicon release-process pairs measure 512
+`[2, 127]` forward transforms and 256 `[64, 128]` transforms per process
+after 32 warm-ups. The Sequential median times change from 2.650 to
+2.547 µs and from 76.913 to 73.332 µs, respectively. Median paired
+candidate-to-baseline ratios are 0.958 and 0.951. The timed programs
+check the DC bin and the output shape.
+
+The local combined Tensor, Dist and FFT suite passes 234 tests. Strict
+all-target Clippy passes for CPU, Tensor, Dist and FFT.
+
+#### Source mapping and release disposition
+
+[Atlas main at `f6b7d700`](https://github.com/ryancinsight/atlas/blob/f6b7d7009dd505b8f77ec0c3927276a3482a62af/docs/parity/mappings.json)
+still records 55 Coeus-owned mappings and an external status of unrun
+for all 55. TEN-CORE contains 39 rows, including 27 constructor rows
+across JAX, PyTorch and TensorFlow. TEN-OPS has 11 rows. TEN-SPARSE is a
+named capability and has no mapping rows in that revision. ADR 0088
+remains proposed. These native witnesses retain their local scope.
+
+| Family | Local evidence and named follow-up |
+| --- | --- |
+| Construction | Tensor constructor differentials cover identity, arange, from-function order and linspace against Leto. The native contract suite checks endpoints, scalar shapes and empty values. Complete the remaining source-mapped constructor variants under the TEN-CORE review. |
+| Layout | Tensor view, broadcast, aliasing and host-read tests cover contiguous, offset and strided inputs. The prior reshape slice records the signed Python inference gap. Retain the framework-specific reshape and view rules in the TEN-CORE review. |
+| Dtype | The core scalar and ops elementwise suites cover native dtypes and admitted conversions. Framework-specific promotion, cast and rejection combinations remain part of TEN-CORE. |
+| Indexing and sparse | The indexed layout, scatter adjoint and sparse conversion/product witnesses retain offsets, duplicates and typed rejections. The existing PyTorch slice covers selected CPU variants. Complete the outstanding indexed references in TEN-OPS and assign TEN-SPARSE source mappings. |
+
+The `coeus-dist@0.10.0` and `coeus-fft@0.10.0` crates.io archives match
+the checksums in the index. Dist's historical collectives return unit.
+Current callers handle `Result`, and TCP mesh setup takes
+`MeshDeadlines`. The accepted [ADR 0075](docs/adr/0075-fallible-communicator-collectives.md)
+records the collective migration. The archived FFT already uses Apollo.
+Its wrappers return tensors or variables directly, while current callers
+handle `Result`. A custom `FftScalar` implementation also satisfies
+`FloatElement`. These are historical API differences to carry into
+release review. The internal host-read change introduces no public
+signature change.
+
+The locked graph has one registry Eunomia 0.12.1 and Hephaestus Core
+0.32.0. Atlas Apollo 0.31.0 at `aae8a6bd` uses Git Leto and Leto Ops
+0.52.1 at `562b7a39`. The direct CPU/Tensor and Hephaestus edges
+continue to use registry Leto 0.52.0 where declared. The split array
+types stay on their respective provider boundaries. The shared tensor
+host API presents the logical slice to callers.
+
+A clean copy of [Asclepius main `cac42d48`](https://github.com/ryancinsight/asclepius/tree/cac42d485adaa9ebe0ff3f6fa3302325b1b035b2)
+passes locked Cargo metadata. Its six Coeus packages all resolve to Git
+revision `941f58a7`. Atlas at `f6b7d700` records Coeus gitlink
+`4fb6400f` and Asclepius gitlink `135f625a`. Neither consumer
+observation establishes a published v0.16 graph. Separate fresh Cargo
+consumers requiring `coeus-dist = "=0.16.0"` and
+`coeus-fft = "=0.16.0"` each fail index resolution. The registry lists
+0.10.0 and 0.9.0 for both. Publication and release verification remain
+v0.17.10 work. The versioned collective-identity decision and external
+mapping variants remain open before promotion to v0.18.
 
 ## Slop pattern: stale local `*.pyd` shadows the installed extension
 

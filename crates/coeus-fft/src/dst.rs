@@ -101,7 +101,7 @@ where
 {
     assert_eq!(signal.ndim(), 1, "dst2 requires 1-D input");
     let backend = B::default();
-    let input = crate::fft::tensor_to_vec(signal)?;
+    let input = signal.host_cow_on(&backend)?;
     let spectrum = dst2_via_dct::<T>(&input);
     Tensor::from_slice_on(signal.shape_cloned(), &spectrum, &backend)
 }
@@ -121,7 +121,7 @@ where
 {
     assert_eq!(signal.ndim(), 1, "dst3 requires 1-D input");
     let backend = B::default();
-    let input = crate::fft::tensor_to_vec(signal)?;
+    let input = signal.host_cow_on(&backend)?;
     let spectrum = dst3_via_dct::<T>(&input);
     Tensor::from_slice_on(signal.shape_cloned(), &spectrum, &backend)
 }
@@ -148,7 +148,7 @@ where
 {
     assert_eq!(spectrum.ndim(), 1, "idst2 requires 1-D input");
     let backend = B::default();
-    let input = crate::fft::tensor_to_vec(spectrum)?;
+    let input = spectrum.host_cow_on(&backend)?;
     let n = input.len();
     let full = dst3_via_dct::<T>(&input);
     let scale = T::from_count(2) / T::from_count(n);
@@ -168,7 +168,7 @@ where
 {
     assert_eq!(spectrum.ndim(), 1, "idst3 requires 1-D input");
     let backend = B::default();
-    let input = crate::fft::tensor_to_vec(spectrum)?;
+    let input = spectrum.host_cow_on(&backend)?;
     let n = input.len();
     let full = dst2_via_dct::<T>(&input);
     let scale = T::from_count(2) / T::from_count(n);

@@ -15,7 +15,7 @@
 use crate::dst::{
     alternate_negate, double_first, dst2, dst3, halve_first, idst2, idst3, reverse, DstScalar,
 };
-use crate::fft::{accumulate_grad, tensor_to_vec};
+use crate::fft::accumulate_grad;
 use coeus_autograd::{BackwardNode, GradBuffer, Var};
 use coeus_core::{ComputeBackend, MoiraiBackend};
 use coeus_tensor::Tensor;
@@ -68,7 +68,7 @@ where
         grad_out: &Tensor<T, B>,
         _input_grads: &[Option<Arc<GradBuffer<T, B>>>],
     ) -> Result<(), B::Error> {
-        let host = tensor_to_vec(grad_out)?;
+        let host = grad_out.host_cow()?;
         let fixed = dst2_adjoint(&host);
         let dx = Tensor::from_slice_on(grad_out.shape_cloned(), &fixed, &B::default())?;
         if let Some(ref grad) = self.x.grad {
@@ -152,7 +152,7 @@ where
         grad_out: &Tensor<T, B>,
         _input_grads: &[Option<Arc<GradBuffer<T, B>>>],
     ) -> Result<(), B::Error> {
-        let host = tensor_to_vec(grad_out)?;
+        let host = grad_out.host_cow()?;
         let fixed = dst3_adjoint(&host);
         let dx = Tensor::from_slice_on(grad_out.shape_cloned(), &fixed, &B::default())?;
         if let Some(ref grad) = self.x.grad {
@@ -247,7 +247,7 @@ where
         grad_out: &Tensor<T, B>,
         _input_grads: &[Option<Arc<GradBuffer<T, B>>>],
     ) -> Result<(), B::Error> {
-        let host = tensor_to_vec(grad_out)?;
+        let host = grad_out.host_cow()?;
         let fixed = scale_two_over_n(&dst3_adjoint(&host), self.n);
         let dx = Tensor::from_slice_on(grad_out.shape_cloned(), &fixed, &B::default())?;
         if let Some(ref grad) = self.x.grad {
@@ -338,7 +338,7 @@ where
         grad_out: &Tensor<T, B>,
         _input_grads: &[Option<Arc<GradBuffer<T, B>>>],
     ) -> Result<(), B::Error> {
-        let host = tensor_to_vec(grad_out)?;
+        let host = grad_out.host_cow()?;
         let fixed = scale_two_over_n(&dst2_adjoint(&host), self.n);
         let dx = Tensor::from_slice_on(grad_out.shape_cloned(), &fixed, &B::default())?;
         if let Some(ref grad) = self.x.grad {
