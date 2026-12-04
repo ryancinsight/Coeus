@@ -37,6 +37,10 @@
 
 ### Changed
 
+- [patch] Move local scatter payloads from the staging board into each
+  rank's result. Reuse the reduction handoff and remove the aggregate
+  buffer and per-rank payload clones.
+
 - [patch] Use one tensor host-read implementation across collectives and
   spectral transforms. Borrow contiguous CPU inputs, compact strided
   inputs directly, and reuse full contiguous device readbacks.

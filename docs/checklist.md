@@ -1,6 +1,6 @@
 # Coeus release sprint checklist
 
-**Active development sprint v0.17.9 · Closure · Tensor, Dist and FFT [patch]**
+**Active development sprint v0.17.10 · Closure · Dist and FFT packages [patch]**
 
 **Active release target v0.16.0 · Closure · eight Rust CPU packages**
 
@@ -100,7 +100,9 @@ Keep Rust views and tracked Python reshape behavior explicit.
 | `v0.17.7` [patch] | **Host collectives.** Compare thread-local and loopback TCP results with a serial sum on unequal inputs. Exercise collective/root mismatches and peer loss under bounded deadlines using `dist_ops`. |
 | `v0.17.8` [patch] | **Apollo seam.** Compare 1-D prime and composite lengths against direct DFT values, inverse scaling and Parseval gradients. Exercise contiguous and materialized strided inputs, the rank rejection, and observable host staging. |
 | `v0.17.9` [patch] | **Line exit.** Record the reviewed constructor, layout, dtype and index mapping evidence, Dist/FFT migration disposition, and dependent Cargo resolution. Ensure retained legal variants are either verified or tracked as named work before promotion. |
-| `v0.17.10+` [patch] | Close remaining compatible tensor/Dist/FFT gaps one family per patch. Route new API requirements into an approved minor slice. |
+| `v0.17.10` [patch] | **Dist/FFT packages.** Verify the normalized archives and run an independent staged Cargo consumer. Compare the historical API using the archived lock and qualify the local scatter handoff. |
+| `v0.17.11` [patch] | **Release baseline.** Verify the individual Dist/FFT release gate can reproduce the checksum-verified archived baseline. Record fresh registry consumer evidence after authorized publication. |
+| `v0.17.12+` [patch] | Close remaining compatible tensor/Dist/FFT gaps one family per patch. Route new API requirements into an approved minor slice. |
 
 - [x] [patch] Qualify the CPU indexed-selection adjoint for v0.17.4.
   Verify duplicate-index rounding order, strided cotangents and empty
@@ -162,9 +164,18 @@ Keep Rust views and tracked Python reshape behavior explicit.
   source mappings, historical archives and downstream Cargo resolution.
   Verify shared host reads and allocation budgets.
   [Line-exit evidence](../gap_audit.md#tensor-dist-and-fft-line-exit).
-- [ ] [patch] Close the protected v0.17.9 gate. Carry publication and the
-  remaining source-mapped external variants as named v0.17.10+ work
-  before promoting v0.18.
+- [x] [patch] Close the protected v0.17.9 merge at `b5131a13`. The
+  landed source tree matches the tested PR head.
+- [x] [patch] Verify ten v0.16.0 archives in the staged package batch.
+  Run the FFT and collective consumer against the normalized registry
+  graph. Compare APIs against the checksum-verified 0.10.0 archives
+  and verify the local scatter allocation and value contracts.
+  [v0.17.10 evidence](../gap_audit.md#dist-and-fft-package-qualification).
+- [ ] [patch] Close protected v0.17.10 integration. Qualify the individual
+  release workflow using the historical archived lock, and repeat fresh
+  consumer resolution after authorized publication.
+- [ ] [patch] Complete the remaining source-mapped external tensor and
+  indexed variants before promoting v0.18.
 
 ## v0.18.0–v0.18.9+ · Accelerator bridge and native execution
 

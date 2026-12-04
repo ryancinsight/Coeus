@@ -10,7 +10,7 @@ verification, tightening, feature}.
 <a id="milestone-ladder"></a>
 ## Release sprint roadmap
 
-Active release target **v0.16.0**. Active development sprint **v0.17.9**.
+Active release target **v0.16.0**. Active development sprint **v0.17.10**.
 Stable target **v1.0.0**. The
 [release sprint checklist](docs/checklist.md) enumerates every prospective
 version from `.0` through `.9` per minor line. A line opens at `.0`,
@@ -130,9 +130,17 @@ implementation decisions stay in the Atlas register.
   Verify typed span rejection, scalar and empty reads, higher-rank
   striding, and the eliminated TCP and FFT allocation requests.
   [v0.17.9 evidence](gap_audit.md#tensor-dist-and-fft-line-exit).
-- [ ] [patch] Close protected integration for v0.17.9. At v0.17.10,
-  record the Dist/FFT archive migration disposition on the promoted
-  provider graph and verify an authorized published consumer.
+- [x] [patch] Close the protected v0.17.9 merge at `b5131a13`.
+- [x] [patch] Qualify the v0.17.10 Dist/FFT package archives with the CPU
+  cohort. Check the normalized provider graph and run a standalone staged
+  consumer. Verify the local scatter ownership handoff.
+  [Package and scatter evidence](gap_audit.md#dist-and-fft-package-qualification).
+- [ ] [patch] At v0.17.11, qualify the individual Dist/FFT release gate
+  against the checksum-verified archived locks. Fresh resolution of
+  their 0.10.0 baseline fails in Leto.
+- [ ] [patch] After authorized publication of the intervening Coeus
+  dependencies and Dist/FFT, repeat the consumer against crates.io and
+  record receipts and source identities.
 - [ ] [patch] Review the remaining TEN-CORE constructor, layout and dtype
   mappings after ADR 0088 review. Carry the remaining indexed reference
   variants as their own TEN-OPS increment before promotion.

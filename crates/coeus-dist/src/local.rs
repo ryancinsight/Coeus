@@ -117,6 +117,25 @@ impl LocalCommunicator {
         );
     }
 
+    /// Move this rank's result out of the board after publication.
+    ///
+    /// The consumption barrier keeps the next collective's publisher from
+    /// replacing any slot while a rank still needs its result. Backend writes
+    /// use the owned result after the staging lock has been released.
+    fn take_published<T: Scalar>(&self, numel: usize, collective: &'static str) -> Arc<Vec<T>> {
+        let result = {
+            let mut slots = self
+                .shared
+                .buffers
+                .lock()
+                .expect("invariant: local staging lock is not poisoned");
+            take_payload::<T>(&mut slots[self.rank], self.rank, collective)
+        };
+        Self::assert_numel(result.len(), numel, self.rank, collective);
+        self.shared.barrier.wait();
+        result
+    }
+
     /// Snapshot every rank's staged payload into one contiguous buffer, row
     /// `r` at `staged[r * numel..(r + 1) * numel]` (every row has the same
     /// `numel`, asserted below, so a fixed stride replaces per-row storage).
@@ -143,6 +162,22 @@ impl LocalCommunicator {
             *item = None;
         }
     }
+}
+
+fn take_payload<T: Scalar>(
+    slot: &mut StagingSlot,
+    rank: usize,
+    collective: &'static str,
+) -> Arc<Vec<T>> {
+    slot.take()
+        .unwrap_or_else(|| panic!("{collective}: missing staging payload for rank {rank}"))
+        .downcast()
+        .unwrap_or_else(|_| {
+            panic!(
+                "{collective}: staging payload type mismatch on rank {rank}; expected {}",
+                type_name::<Vec<T>>()
+            )
+        })
 }
 
 mod collectives;

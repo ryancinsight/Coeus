@@ -27,7 +27,8 @@ coordinate the operation and root.
 Collective reads share Tensor's logical host view. Contiguous CPU views
 borrow their logical span and strided CPU views compact directly into a
 payload. Reduction staging owns its buffers where ranks share or mutate
-the values.
+the values. Local scatter publishes one owned payload per rank. The
+receiver takes that payload before the next collective reuses the slots.
 
 ## Documentation
 

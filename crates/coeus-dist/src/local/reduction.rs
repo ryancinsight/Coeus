@@ -1,6 +1,6 @@
 //! Rank-ordered staged reductions for the thread-local transport.
 
-use super::{LocalCommunicator, StagingSlot};
+use super::{take_payload, LocalCommunicator};
 use crate::communicator::CollectiveError;
 use crate::host_access::copy_host_slice_to_tensor;
 use crate::ops::{fold_into, ReduceOpTag};
@@ -59,23 +59,8 @@ impl LocalCommunicator {
         }
         self.shared.barrier.wait();
 
-        // Each rank removes its own reference before another collective,
-        // such as scatter, can publish to all slots. Device copies run
-        // outside the staging lock after the round is closed.
         if ALL {
-            {
-                let mut slots = self
-                    .shared
-                    .buffers
-                    .lock()
-                    .expect("invariant: local staging lock is not poisoned");
-                result = Some(take_payload::<T>(
-                    &mut slots[self.rank],
-                    self.rank,
-                    collective,
-                ));
-            }
-            self.shared.barrier.wait();
+            result = Some(self.take_published::<T>(numel, collective));
         }
         if let Some(result) = result {
             copy_host_slice_to_tensor(&result, tensor, backend)
@@ -83,20 +68,4 @@ impl LocalCommunicator {
         }
         Ok(())
     }
-}
-
-fn take_payload<T: Scalar>(
-    slot: &mut StagingSlot,
-    rank: usize,
-    collective: &'static str,
-) -> Arc<Vec<T>> {
-    slot.take()
-        .unwrap_or_else(|| panic!("{collective}: missing staging payload for rank {rank}"))
-        .downcast()
-        .unwrap_or_else(|_| {
-            panic!(
-                "{collective}: staging payload type mismatch on rank {rank}; expected {}",
-                std::any::type_name::<Vec<T>>()
-            )
-        })
 }

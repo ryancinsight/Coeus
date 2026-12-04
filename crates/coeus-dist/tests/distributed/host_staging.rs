@@ -261,3 +261,66 @@ fn tcp_divergent_collectives_and_roots_fail_at_the_io_boundary() {
         });
     }
 }
+
+#[test]
+fn local_scatter_moves_one_payload_to_each_rank() {
+    const RANKS: usize = 3;
+    const WIDTH: usize = 4093;
+    const ROOT: usize = 1;
+    let seeds = [19u32, 47, 83];
+    on_ranks(LocalCommunicator::create_cluster(RANKS), |comm| {
+        let backend = SequentialBackend::new();
+        let rank = comm.rank();
+        let (inputs, mut received) = info_span!("arrange").in_scope(|| {
+            let mut inputs = Vec::new();
+            if rank == ROOT {
+                for (rank, seed) in seeds.into_iter().enumerate() {
+                    let values = (0..WIDTH).map(|i| seed + u32::try_from(i).unwrap());
+                    let input = if rank == 2 {
+                        let backing: Vec<_> = values.flat_map(|x| [991, x]).collect();
+                        Tensor::from_slice_on([WIDTH, 2], &backing, &backend)
+                            .unwrap()
+                            .slice(&[(0, WIDTH), (1, 2)])
+                    } else {
+                        Tensor::from_slice_on([WIDTH], &values.collect::<Vec<_>>(), &backend)
+                            .unwrap()
+                    };
+                    inputs.push(input);
+                }
+            }
+            let received = Tensor::zeros_on([WIDTH], &backend).unwrap();
+            (inputs, received)
+        });
+
+        let counts = info_span!("act").in_scope(|| {
+            let mut scatter = |width| {
+                payload_allocations(width * size_of::<u32>(), || {
+                    comm.scatter(&mut received, &inputs, ROOT, &backend)
+                        .unwrap();
+                })
+            };
+            [scatter(WIDTH), scatter(RANKS * WIDTH)]
+        });
+        info_span!("assert").in_scope(|| {
+            for (i, &value) in received.as_slice().iter().enumerate() {
+                assert_eq!(value, seeds[rank] + u32::try_from(i).unwrap());
+            }
+        });
+
+        // Reuse the same staging slots immediately, without an external barrier.
+        info_span!("act").in_scope(|| {
+            comm.all_reduce::<_, _, Sum>(&mut received, &backend)
+                .unwrap();
+        });
+        info_span!("assert").in_scope(|| {
+            for (i, &value) in received.as_slice().iter().enumerate() {
+                assert_eq!(value, 149 + 3 * u32::try_from(i).unwrap());
+            }
+            let expected = if rank == ROOT { [RANKS, 0] } else { [0, 0] };
+            assert_eq!(
+                counts, expected,
+                "rank {rank} payload and aggregate allocations"
+            );
+        });
+    });
+}
