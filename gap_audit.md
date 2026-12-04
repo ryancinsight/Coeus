@@ -831,6 +831,19 @@ this environment (`maturin build --offline`, local wheel reinstall) — the
 earlier "untestable here" disposition for new bindings is stale. K-001
 (`bessel_k1` publish-gated on Eunomia) is unaffected.
 
+The DCT/DST family follows the same route: 16 tracked bindings in a new
+`ops/dct.rs` leaf (one `dct_binding!` macro over the existing
+`coeus_fft::*_var` entry points — 1-D `dct/dct3/idct/idct3`,
+`dst/dst3/idst/idst3` plus separable 2-D `dct2/dct3_2d/idct2/idct3_2d`,
+`dst2/dst3_2d/idst2/idst3_2d`), registered in `api.rs`, stubbed in
+`pycoeus.pyi`. Parity evidence is `test_dct_dst_roundtrip_and_closed_form`:
+forward-inverse roundtrips for all four 1-D pairs and the 2-D DCT-II/DST-II
+(convention-free), in-test O(N²) closed forms pinning the undoubled-DCT-II
+and halved-zero-DCT-III conventions exactly, and one external pin —
+SciPy's unnormalized `dct(type=2)` is exactly 2× ours. Wheel rebuilt and
+reinstalled locally; the `scratch-dct/` output directory was removed after
+install.
+
 ## Log-gamma backward qualification
 
 [PR #705](https://github.com/ryancinsight/Coeus/pull/705) closes the historical
