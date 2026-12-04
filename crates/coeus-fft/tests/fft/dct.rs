@@ -6,7 +6,7 @@
 //! 1-D DCT-II/DCT-III values: direct references, roundtrips, transpose oracles.
 
 use coeus_autograd::Var;
-use coeus_core::{MoiraiBackend, FloatElement};
+use coeus_core::{FloatElement, MoiraiBackend};
 use coeus_fft::{dct2, dct2_var, dct3, dct3_var, idct2, idct2_var, idct3, idct3_var};
 use coeus_tensor::Tensor;
 

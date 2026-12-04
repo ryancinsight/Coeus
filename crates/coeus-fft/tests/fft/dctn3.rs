@@ -6,7 +6,7 @@
 )]
 
 use coeus_autograd::Var;
-use coeus_core::{MoiraiBackend, FloatElement};
+use coeus_core::{FloatElement, MoiraiBackend};
 use coeus_fft::{
     dct2_3d, dct2_3d_var, dct3_3d, dct3_3d_var, dst2_3d, dst2_3d_var, dst3_3d, dst3_3d_var,
     idct2_3d, idct2_3d_var, idct3_3d, idct3_3d_var, idst2_3d, idst2_3d_var, idst3_3d, idst3_3d_var,

@@ -6,7 +6,7 @@
 //! 1-D DST-II/DST-III values: direct references, roundtrips, transpose oracles.
 
 use coeus_autograd::Var;
-use coeus_core::{MoiraiBackend, FloatElement};
+use coeus_core::{FloatElement, MoiraiBackend};
 use coeus_fft::{dst2, dst2_var, dst3, dst3_var, idst2, idst2_var, idst3, idst3_var};
 use coeus_tensor::Tensor;
 

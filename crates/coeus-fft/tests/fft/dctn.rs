@@ -6,7 +6,7 @@
 //! Separable 2-D DCT/DST values: direct references, roundtrips, separable adjoints.
 
 use coeus_autograd::Var;
-use coeus_core::{MoiraiBackend, FloatElement};
+use coeus_core::{FloatElement, MoiraiBackend};
 use coeus_fft::{
     dct2_2d, dct2_2d_var, dct3_2d, dct3_2d_var, dst2_2d, dst2_2d_var, dst3_2d, dst3_2d_var,
     idct2_2d, idct2_2d_var, idct3_2d, idct3_2d_var, idst2_2d, idst2_2d_var, idst3_2d, idst3_2d_var,

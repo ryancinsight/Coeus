@@ -6,7 +6,7 @@
 //! Half-spectrum FFT values: prefixes, roundtrips, mirrored adjoints, folds.
 
 use coeus_autograd::Var;
-use coeus_core::{Complex, MoiraiBackend, FloatElement};
+use coeus_core::{Complex, FloatElement, MoiraiBackend};
 use coeus_fft::{
     fft_2d, irfft_1d, irfft_1d_var, irfft_2d, irfft_2d_var, irfft_3d, irfft_3d_var, rfft_1d,
     rfft_1d_var, rfft_2d, rfft_2d_var, rfft_3d, rfft_3d_var,
