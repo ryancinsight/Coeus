@@ -158,8 +158,7 @@ passed all six native shards across both physical-units modes. The
 [PR lockfile check](https://github.com/ryancinsight/Coeus/actions/runs/47021621805)
 also passed. The PR merged at
 [`cc9b1be73527c5c4982356feaf73c17258fa785a`](https://github.com/ryancinsight/Coeus/commit/cc9b1be73527c5c4982356feaf73c17258fa785a).
-The merge tree `0c1036ab4b72c68710b5c48547a531bde964591b` matches the
-tested PR tree.
+The merge commit's tree matches the tested PR tree.
 
 The [landed-commit CPU cohort run](https://github.com/ryancinsight/Coeus/actions/runs/47026743770)
 passed on the exact merge SHA. Dispatch used `main`,
@@ -629,8 +628,7 @@ negative bases with fractional exponents (NaN on both sides, and `NaN !=
 NaN` fails the comparator). The maturin pipeline builds and installs in
 this environment (`maturin build --offline`, local wheel reinstall) — the
 earlier "untestable here" disposition for new bindings is stale. K-001
-(`bessel_k1` publish-gated on Eunomia) is unaffected. The `scratch-wheels/`
-output directory at the Atlas root is build scaffolding, not a deliverable.
+(`bessel_k1` publish-gated on Eunomia) is unaffected.
 
 ## Log-gamma backward qualification
 
