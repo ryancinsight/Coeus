@@ -221,3 +221,224 @@ where
     B: ComputeBackend + Default,
 {
     let backend = B::default();
+    let out_tensor = irfft_2d(&y.tensor, nx, ny)?;
+    let requires_grad = coeus_autograd::is_grad_enabled() && y.grad.is_some();
+    let grad = if requires_grad {
+        Some(Arc::new(GradBuffer::new(Tensor::zeros_on(
+            out_tensor.shape_cloned(),
+            &backend,
+        )?)))
+    } else {
+        None
+    };
+    let creator = grad.as_ref().cloned().map(|output_grad| {
+        Arc::new(Irfft2DNode {
+            y: y.clone(),
+            output_grad,
+            nx,
+            ny,
+        }) as Arc<dyn BackwardNode<T, B>>
+    });
+
+    Ok(Var {
+        tensor: out_tensor,
+        grad,
+        creator,
+    })
+}
+
+/// Backward node for `rfft_3d_var`.
+pub struct Rfft3DNode<T: FftHalfNdScalar, B: ComputeBackend + Default = MoiraiBackend> {
+    /// Real input variable.
+    pub x: Var<T, B>,
+    /// Output gradient buffer in the half-spectrum domain.
+    pub output_grad: Arc<GradBuffer<Complex<T>, B>>,
+    /// Full input width (the half shape alone is parity-ambiguous).
+    pub nx: usize,
+    /// Full input width (the half shape alone is parity-ambiguous).
+    pub ny: usize,
+    /// Full input width (the half shape alone is parity-ambiguous).
+    pub nz: usize,
+}
+
+impl<T, B> BackwardNode<Complex<T>, B> for Rfft3DNode<T, B>
+where
+    T: FftHalfNdScalar + crate::fft3d::Fft3DScalar,
+    B: ComputeBackend + Default,
+{
+    #[inline]
+    fn op_name(&self) -> &'static str {
+        "rfft_3d"
+    }
+
+    #[inline]
+    fn output_grad(&self) -> &Arc<GradBuffer<Complex<T>, B>> {
+        &self.output_grad
+    }
+
+    #[inline]
+    fn inputs(&self) -> &[Var<Complex<T>, B>] {
+        &[]
+    }
+
+    fn backward(
+        &self,
+        grad_out: &Tensor<Complex<T>, B>,
+        _input_grads: &[Option<Arc<GradBuffer<Complex<T>, B>>>],
+    ) -> Result<(), B::Error> {
+        let dx = mirrored_adjoint_3d(grad_out, self.nx, self.ny, self.nz)?;
+        if let Some(ref grad) = self.x.grad {
+            accumulate_grad(grad, &dx)?;
+        }
+        if self.x.creator.is_some() {
+            if let Some(current_grad) = self.x.grad() {
+                self.x.backward_with_seed(current_grad)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Differentiable Apollo-backed half-spectrum 3-D forward FFT.
+///
+/// # Errors
+///
+/// Returns the backend error when reading the input or allocating the output fails.
+pub fn rfft_3d_var<T, B>(x: &Var<T, B>) -> Result<Var<Complex<T>, B>, B::Error>
+where
+    T: FftHalfNdScalar + crate::fft3d::Fft3DScalar,
+    B: ComputeBackend + Default,
+{
+    let backend = B::default();
+    let shape = x.tensor.shape();
+    let (nx, ny, nz) = (shape[0], shape[1], shape[2]);
+    let out_tensor = rfft_3d(&x.tensor)?;
+    let requires_grad = coeus_autograd::is_grad_enabled() && x.grad.is_some();
+    let grad = if requires_grad {
+        Some(Arc::new(GradBuffer::new(Tensor::zeros_on(
+            out_tensor.shape_cloned(),
+            &backend,
+        )?)))
+    } else {
+        None
+    };
+    let creator = grad.as_ref().cloned().map(|output_grad| {
+        Arc::new(Rfft3DNode {
+            x: x.clone(),
+            output_grad,
+            nx,
+            ny,
+            nz,
+        }) as Arc<dyn BackwardNode<Complex<T>, B>>
+    });
+
+    Ok(Var {
+        tensor: out_tensor,
+        grad,
+        creator,
+    })
+}
+
+/// Backward node for `irfft_3d_var`.
+pub struct Irfft3DNode<T: FftHalfNdScalar, B: ComputeBackend + Default = MoiraiBackend> {
+    /// Half-spectrum variable.
+    pub y: Var<Complex<T>, B>,
+    /// Output gradient buffer in the real domain.
+    pub output_grad: Arc<GradBuffer<T, B>>,
+    /// Full output dimensions.
+    pub nx: usize,
+    /// Full output dimensions.
+    pub ny: usize,
+    /// Full output dimensions.
+    pub nz: usize,
+}
+
+impl<T, B> BackwardNode<T, B> for Irfft3DNode<T, B>
+where
+    T: FftHalfNdScalar + crate::fft3d::Fft3DScalar,
+    B: ComputeBackend + Default,
+{
+    #[inline]
+    fn op_name(&self) -> &'static str {
+        "irfft_3d"
+    }
+
+    #[inline]
+    fn output_grad(&self) -> &Arc<GradBuffer<T, B>> {
+        &self.output_grad
+    }
+
+    #[inline]
+    fn inputs(&self) -> &[Var<T, B>] {
+        &[]
+    }
+
+    fn backward(
+        &self,
+        grad_out: &Tensor<T, B>,
+        _input_grads: &[Option<Arc<GradBuffer<T, B>>>],
+    ) -> Result<(), B::Error> {
+        let full = fft_3d(grad_out)?;
+        let full_host = tensor_to_vec(&full)?;
+        let scale = T::from_count(self.nx * self.ny * self.nz);
+        let half = fold_half_3d(&full_host, self.nx, self.ny, self.nz, scale);
+        let dy = Tensor::from_slice_on(
+            vec![self.nx, self.ny, self.nz / 2 + 1],
+            &half,
+            &B::default(),
+        )?;
+
+        if let Some(ref grad) = self.y.grad {
+            accumulate_grad(grad, &dy)?;
+        }
+        if self.y.creator.is_some() {
+            if let Some(current_grad) = self.y.grad() {
+                self.y.backward_with_seed(current_grad)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Differentiable Apollo-backed half-spectrum 3-D inverse FFT.
+///
+/// # Errors
+///
+/// Returns the backend error when reading the input or allocating the output fails.
+pub fn irfft_3d_var<T, B>(
+    y: &Var<Complex<T>, B>,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+) -> Result<Var<T, B>, B::Error>
+where
+    T: FftHalfNdScalar + crate::fft3d::Fft3DScalar,
+    B: ComputeBackend + Default,
+{
+    let backend = B::default();
+    let out_tensor = irfft_3d(&y.tensor, nx, ny, nz)?;
+    let requires_grad = coeus_autograd::is_grad_enabled() && y.grad.is_some();
+    let grad = if requires_grad {
+        Some(Arc::new(GradBuffer::new(Tensor::zeros_on(
+            out_tensor.shape_cloned(),
+            &backend,
+        )?)))
+    } else {
+        None
+    };
+    let creator = grad.as_ref().cloned().map(|output_grad| {
+        Arc::new(Irfft3DNode {
+            y: y.clone(),
+            output_grad,
+            nx,
+            ny,
+            nz,
+        }) as Arc<dyn BackwardNode<T, B>>
+    });
+
+    Ok(Var {
+        tensor: out_tensor,
+        grad,
+        creator,
+    })
+}
