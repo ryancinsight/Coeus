@@ -7,7 +7,7 @@
 use super::{tensor, weighted, weighting, GradcheckScalar, Sampler};
 use coeus_autograd::{
     atan2, bessel_j0, bessel_j1, ctc_loss, dropout, embedding, gradcheck, hypot, index_put, lgamma,
-    linear_interpolation, logsumexp_tracked, pow_tensor, rotate_half, sinc, sparse_matmul,
+    linear_interpolation, logsumexp_tracked, pow, pow_tensor, rotate_half, sinc, sparse_matmul,
     sparse_matmul_coo, transpose_2d, Var,
 };
 use coeus_core::MoiraiBackend;
@@ -362,6 +362,31 @@ fn pow_tensor_case<T: GradcheckScalar>() {
 fn pow_tensor_backward_matches_finite_differences() {
     pow_tensor_case::<f64>();
     pow_tensor_case::<f32>();
+}
+
+fn pow_scalar_case<T: GradcheckScalar>() {
+    // Scalar exponents, one per branch: positive integer (k=3), negative
+    // integer (k=-2, the sign-preserving branch whose backward carried a
+    // flipped sign until the physical `recip` test caught it), and a
+    // fractional exponent (the ln/exp composition path). Positive bases
+    // only: negative bases go NaN/lane-dependent on the fractional path.
+    for exp in [3.0, -2.0, 0.5] {
+        let x = Sampler::positive(0.41).tensor::<T>(&[4]);
+        let w = weighting::<T>(&[4]);
+        gradcheck(&[x], |v| {
+            weighted(
+                &pow(&v[0], exp).expect("invariant: test operation succeeds"),
+                &w,
+            )
+        })
+        .expect("pow backward must match central differences");
+    }
+}
+
+#[test]
+fn pow_scalar_backward_matches_finite_differences() {
+    pow_scalar_case::<f64>();
+    pow_scalar_case::<f32>();
 }
 
 fn sinc_case<T: GradcheckScalar>() {
