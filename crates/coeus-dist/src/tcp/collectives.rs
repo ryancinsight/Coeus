@@ -2,10 +2,10 @@ use super::error::TcpMeshError;
 use super::mesh::TcpMesh;
 use crate::communicator::{CollectiveError, Communicator};
 use crate::host_access::{
-    copy_host_slice_to_tensor, get_tensor_host_data, recv_slice_data, recv_tensor_data,
+    copy_host_slice_to_tensor, get_tensor_host_data, host_bytes, recv_slice_data, recv_tensor_data,
     with_tensor_host_bytes,
 };
-use crate::ops::ReduceOpTag;
+use crate::ops::{fold_into, ReduceOpTag};
 use coeus_core::{ComputeBackend, Scalar};
 use coeus_tensor::Tensor;
 
@@ -288,30 +288,24 @@ impl Communicator for TcpCommunicator {
             copy_host_slice_to_tensor(&self_host_data, &mut output[rank], backend)
                 .map_err(CollectiveError::Backend)?;
 
-            with_tensor_host_bytes(tensor, backend, |send_raw_slice| {
-                for (other, out_tensor) in output.iter_mut().enumerate().take(size) {
-                    if other == rank {
-                        continue;
-                    }
-                    if rank < other {
-                        self.mesh
-                            .send(other, send_raw_slice)
-                            .map_err(CollectiveError::Communicator)?;
-                        recv_tensor_data(out_tensor, backend, |slice| {
-                            self.mesh.recv(other, slice)
-                        })?;
-                    } else {
-                        recv_tensor_data(out_tensor, backend, |slice| {
-                            self.mesh.recv(other, slice)
-                        })?;
-                        self.mesh
-                            .send(other, send_raw_slice)
-                            .map_err(CollectiveError::Communicator)?;
-                    }
+            let send_raw_slice = host_bytes(&self_host_data);
+            for (other, out_tensor) in output.iter_mut().enumerate().take(size) {
+                if other == rank {
+                    continue;
                 }
-                Ok(())
-            })
-            .map_err(CollectiveError::Backend)?
+                if rank < other {
+                    self.mesh
+                        .send(other, send_raw_slice)
+                        .map_err(CollectiveError::Communicator)?;
+                    recv_tensor_data(out_tensor, backend, |slice| self.mesh.recv(other, slice))?;
+                } else {
+                    recv_tensor_data(out_tensor, backend, |slice| self.mesh.recv(other, slice))?;
+                    self.mesh
+                        .send(other, send_raw_slice)
+                        .map_err(CollectiveError::Communicator)?;
+                }
+            }
+            Ok(())
         })
     }
 
@@ -343,9 +337,7 @@ impl Communicator for TcpCommunicator {
                 for other in (0..size).filter(|&other| other != root) {
                     recv_slice_data(&mut incoming, |slice| self.mesh.recv(other, slice))
                         .map_err(CollectiveError::Communicator)?;
-                    for (acc, &value) in reduced.iter_mut().zip(&incoming) {
-                        *acc = Op::apply(*acc, value);
-                    }
+                    fold_into::<T, Op>(&mut reduced, &incoming);
                 }
                 copy_host_slice_to_tensor(&reduced, tensor, backend)
                     .map_err(CollectiveError::Backend)?;

@@ -8,6 +8,7 @@ use crate::ops::ReduceOpTag;
 use coeus_core::{ComputeBackend, Scalar};
 use coeus_tensor::Tensor;
 use std::convert::Infallible;
+use std::sync::Arc;
 
 impl Communicator for LocalCommunicator {
     type Error = Infallible;
@@ -33,66 +34,7 @@ impl Communicator for LocalCommunicator {
         tensor: &mut Tensor<T, B>,
         backend: &B,
     ) -> Result<(), CollectiveError<Infallible, B::Error>> {
-        let numel = tensor.numel();
-        if numel == 0 {
-            return Ok(());
-        }
-
-        let host_data = get_tensor_host_data(tensor, backend)
-            .map_err(CollectiveError::Backend)?
-            .into_owned();
-
-        // 1. Publish local staging data
-        {
-            let mut bufs = self.shared.buffers.lock().expect("invariant: no prior holder of the local-cluster staging lock panicked while holding it");
-            bufs[self.rank] = Some(Box::new(host_data));
-        }
-
-        // 2. Barrier sync
-        self.barrier().map_err(CollectiveError::Communicator)?;
-
-        // 3. Perform reduction once on rank 0 and publish it to slot 0.
-        if self.rank == 0 {
-            let staged = {
-                let bufs = self.shared.buffers.lock().expect("invariant: no prior holder of the local-cluster staging lock panicked while holding it");
-                Self::snapshot_payloads::<T>(&bufs, self.size, numel, "all_reduce")
-            };
-            let mut reduced = staged[..numel].to_vec();
-            for r_data in staged.chunks_exact(numel).skip(1) {
-                for i in 0..numel {
-                    reduced[i] = Op::apply(reduced[i], r_data[i]);
-                }
-            }
-
-            let mut bufs = self.shared.buffers.lock().expect("invariant: no prior holder of the local-cluster staging lock panicked while holding it");
-            bufs[0] = Some(Box::new(reduced));
-        }
-
-        // 4. Barrier sync to ensure reduced payload is published.
-        self.barrier().map_err(CollectiveError::Communicator)?;
-
-        // 5. All ranks read reduced payload.
-        let reduced = {
-            let bufs = self.shared.buffers.lock().expect("invariant: no prior holder of the local-cluster staging lock panicked while holding it");
-            let reduced = Self::slot_vec_ref::<T>(&bufs[0], 0, "all_reduce");
-            Self::assert_numel(reduced.len(), numel, 0, "all_reduce");
-            reduced.clone()
-        };
-
-        // 6. Barrier sync before clear.
-        self.barrier().map_err(CollectiveError::Communicator)?;
-
-        // 7. Clear staging board
-        if self.rank == 0 {
-            self.clear_staging();
-        }
-
-        // 8. Barrier sync post clear
-        self.barrier().map_err(CollectiveError::Communicator)?;
-
-        // 9. Transfer to device
-        copy_host_slice_to_tensor(&reduced, tensor, backend).map_err(CollectiveError::Backend)?;
-        Ok(())
+        self.reduce_staged::<T, B, Op, true>(tensor, 0, backend)
     }
 
     fn broadcast<T: Scalar, B: ComputeBackend>(
@@ -115,7 +57,7 @@ impl Communicator for LocalCommunicator {
                 .map_err(CollectiveError::Backend)?
                 .into_owned();
             let mut bufs = self.shared.buffers.lock().expect("invariant: no prior holder of the local-cluster staging lock panicked while holding it");
-            bufs[root] = Some(Box::new(host_data));
+            bufs[root] = Some(Arc::new(host_data));
         }
 
         self.barrier().map_err(CollectiveError::Communicator)?;
@@ -173,7 +115,7 @@ impl Communicator for LocalCommunicator {
 
         {
             let mut bufs = self.shared.buffers.lock().expect("invariant: no prior holder of the local-cluster staging lock panicked while holding it");
-            bufs[self.rank] = Some(Box::new(host_data));
+            bufs[self.rank] = Some(Arc::new(host_data));
         }
 
         self.barrier().map_err(CollectiveError::Communicator)?;
@@ -206,56 +148,7 @@ impl Communicator for LocalCommunicator {
             root < self.size,
             "LocalCommunicator reduce root out of bounds"
         );
-        let numel = tensor.numel();
-        if numel == 0 {
-            return Ok(());
-        }
-
-        let host_data = get_tensor_host_data(tensor, backend)
-            .map_err(CollectiveError::Backend)?
-            .into_owned();
-
-        // 1. Publish local staging data
-        {
-            let mut bufs = self.shared.buffers.lock().expect("invariant: no prior holder of the local-cluster staging lock panicked while holding it");
-            bufs[self.rank] = Some(Box::new(host_data));
-        }
-
-        // 2. Barrier sync
-        self.barrier().map_err(CollectiveError::Communicator)?;
-
-        // 3. Perform reduction on root process
-        let mut reduced = Vec::new();
-        if self.rank == root {
-            let staged = {
-                let bufs = self.shared.buffers.lock().expect("invariant: no prior holder of the local-cluster staging lock panicked while holding it");
-                Self::snapshot_payloads::<T>(&bufs, self.size, numel, "reduce")
-            };
-            reduced = staged[..numel].to_vec();
-            for r_data in staged.chunks_exact(numel).skip(1) {
-                for i in 0..numel {
-                    reduced[i] = Op::apply(reduced[i], r_data[i]);
-                }
-            }
-        }
-
-        // 4. Barrier sync before clear
-        self.barrier().map_err(CollectiveError::Communicator)?;
-
-        // 5. Clear staging board
-        if self.rank == root {
-            self.clear_staging();
-        }
-
-        // 6. Barrier sync post clear
-        self.barrier().map_err(CollectiveError::Communicator)?;
-
-        // 7. Transfer to device on root
-        if self.rank == root {
-            copy_host_slice_to_tensor(&reduced, tensor, backend)
-                .map_err(CollectiveError::Backend)?;
-        }
-        Ok(())
+        self.reduce_staged::<T, B, Op, false>(tensor, root, backend)
     }
 
     fn gather<T: Scalar, B: ComputeBackend>(
@@ -295,7 +188,7 @@ impl Communicator for LocalCommunicator {
 
         {
             let mut bufs = self.shared.buffers.lock().expect("invariant: no prior holder of the local-cluster staging lock panicked while holding it");
-            bufs[self.rank] = Some(Box::new(host_data));
+            bufs[self.rank] = Some(Arc::new(host_data));
         }
 
         self.barrier().map_err(CollectiveError::Communicator)?;
@@ -365,7 +258,7 @@ impl Communicator for LocalCommunicator {
 
             let mut bufs = self.shared.buffers.lock().expect("invariant: no prior holder of the local-cluster staging lock panicked while holding it");
             for (r, row) in staged_flat.chunks_exact(numel).enumerate() {
-                bufs[r] = Some(Box::new(row.to_vec()));
+                bufs[r] = Some(Arc::new(row.to_vec()));
             }
         }
 

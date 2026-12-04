@@ -30,6 +30,10 @@
 
 ### Changed
 
+- [patch] Reuse rank-zero staging for local reductions and share a single
+  scalar-generic fold with TCP. Reuse one host materialization for both
+  the local and remote rows of TCP all-gather.
+
 - [patch] Share batched layout planning between matmul and accumulation.
   Use inline layout metadata at common ranks and reuse Leto's tiled
   transpose during tracked operand packing.

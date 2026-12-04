@@ -11,14 +11,18 @@ distributing tensor work.
   the implementation's `Error` type.
 - `LocalCommunicator` — a thread-based implementation for single-process
   multi-worker runs.
-- A TCP implementation providing collectives and mesh setup over `std` sockets.
+- A TCP implementation providing collectives and mesh setup using Moirai I/O.
 - Reduce-operation tags: `Sum`, `Max`, `Min`, `Product`.
 - `synchronize_gradients` for data-parallel training.
 
 ## Scope
 
-Collectives are hand-rolled over TCP and run on the host. There is no NCCL,
-RCCL, or MPI backend, and no device-to-device transport.
+Both implementations run collectives on the host. Ranks must agree on the
+collective, root, scalar and element count at each step. Thread-local ranks
+participate through the shared barriers. TCP validates element counts and
+reports typed transport failures under configured deadlines. Equivalent
+TCP message sequences can occur for different operations, so callers must
+coordinate the operation and root.
 
 ## Documentation
 

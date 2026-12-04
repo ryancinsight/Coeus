@@ -95,15 +95,16 @@ pub(crate) fn with_tensor_host_bytes<T: Scalar, B: ComputeBackend, F, R>(
 where
     F: FnOnce(&[u8]) -> R,
 {
-    let numel = tensor.numel();
-    if numel == 0 {
-        return Ok(f(&[]));
-    }
-    let bytes_len = numel * std::mem::size_of::<T>();
     let host_data = get_tensor_host_data(tensor, backend)?;
-    let raw_ptr = host_data.as_ptr() as *const u8;
-    let raw_slice = unsafe { std::slice::from_raw_parts(raw_ptr, bytes_len) };
-    Ok(f(raw_slice))
+    Ok(f(host_bytes(&host_data)))
+}
+
+/// View an already staged host payload in its native wire representation.
+#[inline]
+pub(crate) fn host_bytes<T: Scalar>(data: &[T]) -> &[u8] {
+    // SAFETY: Scalar is Pod, so each byte is initialized and may be read.
+    // The byte span and lifetime are those of the borrowed slice.
+    unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), std::mem::size_of_val(data)) }
 }
 
 /// Try to receive data directly into the tensor's mut slice, or fallback to host buffer.
