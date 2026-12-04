@@ -85,11 +85,12 @@ where
         None
     };
     let creator = grad.as_ref().cloned().map(|output_grad| {
-        Arc::new(FftEnergyNode {
+        let node: Arc<dyn BackwardNode<T, B>> = Arc::new(FftEnergyNode {
             output_grad,
             inputs: vec![x.clone()],
             spectrum,
-        }) as Arc<dyn BackwardNode<T, B>>
+        });
+        node
     });
     Ok(Var {
         tensor: out_tensor,

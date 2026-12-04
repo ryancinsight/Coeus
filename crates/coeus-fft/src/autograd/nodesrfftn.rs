@@ -136,12 +136,13 @@ where
         None
     };
     let creator = grad.as_ref().cloned().map(|output_grad| {
-        Arc::new(Rfft2DNode {
+        let node: Arc<dyn BackwardNode<Complex<T>, B>> = Arc::new(Rfft2DNode {
             x: x.clone(),
             output_grad,
             nx,
             ny,
-        }) as Arc<dyn BackwardNode<Complex<T>, B>>
+        });
+        node
     });
 
     Ok(Var {
@@ -232,12 +233,13 @@ where
         None
     };
     let creator = grad.as_ref().cloned().map(|output_grad| {
-        Arc::new(Irfft2DNode {
+        let node: Arc<dyn BackwardNode<T, B>> = Arc::new(Irfft2DNode {
             y: y.clone(),
             output_grad,
             nx,
             ny,
-        }) as Arc<dyn BackwardNode<T, B>>
+        });
+        node
     });
 
     Ok(Var {
@@ -323,13 +325,14 @@ where
         None
     };
     let creator = grad.as_ref().cloned().map(|output_grad| {
-        Arc::new(Rfft3DNode {
+        let node: Arc<dyn BackwardNode<Complex<T>, B>> = Arc::new(Rfft3DNode {
             x: x.clone(),
             output_grad,
             nx,
             ny,
             nz,
-        }) as Arc<dyn BackwardNode<Complex<T>, B>>
+        });
+        node
     });
 
     Ok(Var {
@@ -427,13 +430,14 @@ where
         None
     };
     let creator = grad.as_ref().cloned().map(|output_grad| {
-        Arc::new(Irfft3DNode {
+        let node: Arc<dyn BackwardNode<T, B>> = Arc::new(Irfft3DNode {
             y: y.clone(),
             output_grad,
             nx,
             ny,
             nz,
-        }) as Arc<dyn BackwardNode<T, B>>
+        });
+        node
     });
 
     Ok(Var {

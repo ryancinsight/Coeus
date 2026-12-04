@@ -1,4 +1,4 @@
-﻿//! Reverse-mode autograd nodes for the Apollo-backed 2-D FFT.
+//! Reverse-mode autograd nodes for the Apollo-backed 2-D FFT.
 
 use crate::fft::{accumulate_grad, tensor_to_vec};
 use crate::fft2d::{fft_2d, ifft_2d, Fft2DScalar};
@@ -31,10 +31,11 @@ where
         None
     };
     let creator = grad.as_ref().cloned().map(|output_grad| {
-        Arc::new(Fft2DNode {
+        let node: Arc<dyn BackwardNode<Complex<T>, B>> = Arc::new(Fft2DNode {
             x: x.clone(),
             output_grad,
-        }) as Arc<dyn BackwardNode<Complex<T>, B>>
+        });
+        node
     });
 
     Ok(Var {
@@ -173,10 +174,11 @@ where
         None
     };
     let creator = grad.as_ref().cloned().map(|output_grad| {
-        Arc::new(Ifft2DNode {
+        let node: Arc<dyn BackwardNode<T, B>> = Arc::new(Ifft2DNode {
             y: y.clone(),
             output_grad,
-        }) as Arc<dyn BackwardNode<T, B>>
+        });
+        node
     });
 
     Ok(Var {

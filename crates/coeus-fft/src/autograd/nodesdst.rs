@@ -105,10 +105,11 @@ where
         None
     };
     let creator = grad.as_ref().cloned().map(|output_grad| {
-        Arc::new(Dst2Node {
+        let node: Arc<dyn BackwardNode<T, B>> = Arc::new(Dst2Node {
             x: x.clone(),
             output_grad,
-        }) as Arc<dyn BackwardNode<T, B>>
+        });
+        node
     });
 
     Ok(Var {
@@ -188,10 +189,11 @@ where
         None
     };
     let creator = grad.as_ref().cloned().map(|output_grad| {
-        Arc::new(Dst3Node {
+        let node: Arc<dyn BackwardNode<T, B>> = Arc::new(Dst3Node {
             x: x.clone(),
             output_grad,
-        }) as Arc<dyn BackwardNode<T, B>>
+        });
+        node
     });
 
     Ok(Var {
@@ -283,11 +285,12 @@ where
         None
     };
     let creator = grad.as_ref().cloned().map(|output_grad| {
-        Arc::new(Idst2Node {
+        let node: Arc<dyn BackwardNode<T, B>> = Arc::new(Idst2Node {
             x: x.clone(),
             output_grad,
             n,
-        }) as Arc<dyn BackwardNode<T, B>>
+        });
+        node
     });
 
     Ok(Var {
@@ -373,11 +376,12 @@ where
         None
     };
     let creator = grad.as_ref().cloned().map(|output_grad| {
-        Arc::new(Idst3Node {
+        let node: Arc<dyn BackwardNode<T, B>> = Arc::new(Idst3Node {
             x: x.clone(),
             output_grad,
             n,
-        }) as Arc<dyn BackwardNode<T, B>>
+        });
+        node
     });
 
     Ok(Var {

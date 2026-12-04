@@ -129,10 +129,11 @@ macro_rules! separable_var {
                 None
             };
             let creator = grad.as_ref().cloned().map(|output_grad| {
-                Arc::new($node {
+                let node: Arc<dyn BackwardNode<T, B>> = Arc::new($node {
                     x: x.clone(),
                     output_grad,
-                }) as Arc<dyn BackwardNode<T, B>>
+                });
+                node
             });
 
             Ok(Var {
@@ -297,10 +298,11 @@ macro_rules! separable_inverse_var {
                 None
             };
             let creator = grad.as_ref().cloned().map(|output_grad| {
-                Arc::new($node {
+                let node: Arc<dyn BackwardNode<T, B>> = Arc::new($node {
                     x: x.clone(),
                     output_grad,
-                }) as Arc<dyn BackwardNode<T, B>>
+                });
+                node
             });
 
             Ok(Var {

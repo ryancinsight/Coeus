@@ -31,10 +31,11 @@ where
         None
     };
     let creator = grad.as_ref().cloned().map(|output_grad| {
-        Arc::new(Fft3DNode {
+        let node: Arc<dyn BackwardNode<Complex<T>, B>> = Arc::new(Fft3DNode {
             x: x.clone(),
             output_grad,
-        }) as Arc<dyn BackwardNode<Complex<T>, B>>
+        });
+        node
     });
 
     Ok(Var {
@@ -173,10 +174,11 @@ where
         None
     };
     let creator = grad.as_ref().cloned().map(|output_grad| {
-        Arc::new(Ifft3DNode {
+        let node: Arc<dyn BackwardNode<T, B>> = Arc::new(Ifft3DNode {
             y: y.clone(),
             output_grad,
-        }) as Arc<dyn BackwardNode<T, B>>
+        });
+        node
     });
 
     Ok(Var {
