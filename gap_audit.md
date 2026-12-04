@@ -158,7 +158,7 @@ passed all six native shards across both physical-units modes. The
 [PR lockfile check](https://github.com/ryancinsight/Coeus/actions/runs/47021621805)
 also passed. The PR merged at
 [`cc9b1be73527c5c4982356feaf73c17258fa785a`](https://github.com/ryancinsight/Coeus/commit/cc9b1be73527c5c4982356feaf73c17258fa785a).
-The merge tree `0c1036ab4b72c68710b5c48547a531bde964591b` matches the
+The merge commit's tree (`git rev-parse cc9b1be^{tree}`) matches the
 tested PR tree.
 
 The [landed-commit CPU cohort run](https://github.com/ryancinsight/Coeus/actions/runs/47026743770)
