@@ -6,7 +6,7 @@
 //! Full-complex FFT values: hand DFTs, roundtrips, gradients, Parseval energy.
 
 use coeus_autograd::Var;
-use coeus_core::{Complex, MoiraiBackend};
+use coeus_core::{Complex, FloatElement, MoiraiBackend};
 use coeus_fft::{
     fft_1d, fft_1d_var, fft_2d, fft_2d_var, fft_3d, fft_3d_var, fft_energy, ifft_1d, ifft_2d,
     ifft_3d,
@@ -317,14 +317,14 @@ fn fft_energy_gradient_matches_parseval_oracle() {
     )
     .expect("invariant: test backend operation succeeds");
     let loss = fft_energy(&x).expect("invariant: test FFT backend operation succeeds");
-    let expected_energy = data.iter().map(|v| v * v).sum::<f64>() * data.len() as f64;
+    let expected_energy = data.iter().map(|v| v * v).sum::<f64>() * f64::from_count(data.len());
     assert_close(loss.tensor.as_slice()[0], expected_energy, "fft_energy");
 
     loss.backward()
         .expect("invariant: valid autograd fixture completes backward");
     let grad = x.grad().unwrap();
     for (index, (&actual, &value)) in grad.as_slice().iter().zip(data.iter()).enumerate() {
-        let expected = 2.0 * data.len() as f64 * value;
+        let expected = 2.0 * f64::from_count(data.len()) * value;
         assert_close(actual, expected, &format!("d_energy_dx[{index}]"));
     }
 }
