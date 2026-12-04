@@ -248,40 +248,29 @@ impl Communicator for LocalCommunicator {
         }
 
         if self.rank == root {
-            // Every input tensor was asserted to numel above, so one
-            // contiguous buffer at a fixed stride replaces a per-rank Vec.
-            let mut staged_flat = Vec::with_capacity(self.size * numel);
-            for in_tensor in input.iter().take(self.size) {
-                staged_flat.extend_from_slice(
-                    &in_tensor
+            // Stage the complete publication first. Each tensor contributes
+            // one logical vector, which its recipient takes by ownership.
+            let payloads = input
+                .iter()
+                .map(|tensor| {
+                    tensor
                         .host_cow_on(backend)
-                        .map_err(CollectiveError::Backend)?,
-                );
+                        .map(|host| Arc::new(host.into_owned()))
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(CollectiveError::Backend)?;
+            let mut slots = self
+                .shared
+                .buffers
+                .lock()
+                .expect("invariant: local staging lock is not poisoned");
+            for (slot, payload) in slots.iter_mut().zip(payloads) {
+                *slot = Some(payload);
             }
-
-            let mut bufs = self.shared.buffers.lock().expect("invariant: no prior holder of the local-cluster staging lock panicked while holding it");
-            for (r, row) in staged_flat.chunks_exact(numel).enumerate() {
-                bufs[r] = Some(Arc::new(row.to_vec()));
-            }
         }
 
-        self.barrier().map_err(CollectiveError::Communicator)?;
-
-        let scattered;
-        {
-            let bufs = self.shared.buffers.lock().expect("invariant: no prior holder of the local-cluster staging lock panicked while holding it");
-            let rank_data = Self::slot_vec_ref::<T>(&bufs[self.rank], self.rank, "scatter");
-            Self::assert_numel(rank_data.len(), numel, self.rank, "scatter");
-            scattered = rank_data.clone();
-        }
-
-        self.barrier().map_err(CollectiveError::Communicator)?;
-
-        if self.rank == root {
-            self.clear_staging();
-        }
-
-        self.barrier().map_err(CollectiveError::Communicator)?;
+        self.shared.barrier.wait();
+        let scattered = self.take_published::<T>(numel, "scatter");
 
         copy_host_slice_to_tensor(&scattered, tensor, backend).map_err(CollectiveError::Backend)?;
         Ok(())
