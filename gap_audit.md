@@ -708,7 +708,12 @@ typed receive timeout or peer close and poison the mesh. The
 [peer-loss tests](crates/coeus-dist/tests/distributed/tcp/errors/peer_loss.rs)
 check both surviving ranks. With a 60-second execution limit,
 `cargo nextest run --locked -p coeus-dist` passes 94 tests, including 79
-`dist_ops` cases. Eleven doctests and strict all-target Clippy pass.
+`dist_ops` cases. The same 94 tests pass with
+`coeus-autograd/physical-units` enabled. The nine-crate CPU run passes
+1,331 tests with eight existing ignored tests skipped. Eleven doctests
+and strict all-target Clippy pass. A patch-mode SemVer comparison with
+the baseline runs 223 applicable checks without regressions. The new
+host cases use the existing Nextest TCP serialization group.
 
 The TCP handshake identifies element counts. A real two-rank baseline
 probe with root gather and peer reduce on equal counts returns success

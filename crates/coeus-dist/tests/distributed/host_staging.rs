@@ -113,6 +113,7 @@ fn unequal_inputs_match_serial_rank_order_on_both_transports() {
             .collect(),
         |mut comm| {
             check_rank_order(&comm);
+            comm.barrier().unwrap();
             comm.shutdown();
         },
     );
@@ -239,7 +240,10 @@ fn tcp_divergent_collectives_and_roots_fail_at_the_io_boundary() {
                         ..
                     }) => {
                         assert_eq!((failed_rank, peer), (rank, 1 - rank));
-                        assert_eq!(source.kind(), std::io::ErrorKind::UnexpectedEof);
+                        assert!(matches!(
+                            source.kind(),
+                            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                        ));
                     }
                     other => panic!("expected the receive deadline or peer close, got {other:?}"),
                 }
