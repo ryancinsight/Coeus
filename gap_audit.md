@@ -595,6 +595,18 @@ Mitigation: keep built extensions out of `tests/`; the canonical module is the
 site-packages install.
 Re-open trigger: the artifact reappears (add a pre-test cleanup or a `.gitignore`/CI check if it recurs).
 
+## G-049 residual: `gammaln` backward — resolved via provider `digamma`
+
+`d/dx lgamma(x) = digamma(x)`. The tracked `coeus_autograd::lgamma`
+(main's `gamma.rs`, PR #705) composes `grad_out * digamma(x)` through
+the provider-owned `DigammaOps` capability (Leto CPU kernel; device
+backends opt in by implementing the capability). An earlier host-side
+scalar `digamma` drafted on this branch was dropped in the merge in
+favour of that provider design; `lgamma_forward` stays forward-only for
+callers that explicitly want no gradient tape. The Python `digamma`
+binding remains forward-only (no provider trigamma for a composed
+backward).
+
 ## Log-gamma backward qualification
 
 [PR #705](https://github.com/ryancinsight/Coeus/pull/705) closes the historical
