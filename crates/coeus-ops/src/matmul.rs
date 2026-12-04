@@ -1,5 +1,6 @@
 // -- Matmul module --
 
+mod batch;
 mod kernel;
 
 pub use kernel::{matmul, matmul_accumulate};

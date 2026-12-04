@@ -1,6 +1,6 @@
 # Coeus release sprint checklist
 
-**Active development sprint v0.17.5 · Execution · CPU sparse products [patch]**
+**Active development sprint v0.17.6 · Closure · Dense CPU operations [patch]**
 
 **Active release target v0.16.0 · Closure · eight Rust CPU packages**
 
@@ -132,6 +132,12 @@ Keep Rust views and tracked Python reshape behavior explicit.
   dense formulas. Check transposed operands, duplicate COO/CSR gradients,
   zero-width products, typed shape rejection and wide-output allocation.
   [CPU sparse product evidence](../gap_audit.md#cpu-sparse-products).
+
+- [x] [patch] Qualify v0.17.6 on Sequential and Moirai. Check rectangular
+  and batched matmul on strided views, tracked and accumulating paths,
+  empty products, axis reductions and scans, rank boundaries and
+  allocation budgets.
+  [Dense CPU evidence](../gap_audit.md#dense-cpu-layout-kernels).
 
 ## v0.18.0–v0.18.9+ · Accelerator bridge and native execution
 

@@ -7,8 +7,8 @@
 // This is the exact semantic of `torch.index_select(input, dim, index)`.
 
 use super::checked_index;
-use super::offsets::Offsets;
 use crate::backend_ops::BackendOps;
+use crate::layout::offsets::Offsets;
 use coeus_core::{CpuAddressableStorage, CpuAddressableStorageMut, Scalar};
 use coeus_tensor::Tensor;
 

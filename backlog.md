@@ -10,7 +10,7 @@ verification, tightening, feature}.
 <a id="milestone-ladder"></a>
 ## Release sprint roadmap
 
-Active release target **v0.16.0**. Active development sprint **v0.17.5**.
+Active release target **v0.16.0**. Active development sprint **v0.17.6**.
 Stable target **v1.0.0**. The
 [release sprint checklist](docs/checklist.md) enumerates every prospective
 version from `.0` through `.9` per minor line. A line opens at `.0`,
@@ -112,10 +112,10 @@ implementation decisions stay in the Atlas register.
   runtime references and classify scalar conversion, integer dtypes and
   empty-index precedence before promotion.
   [PyTorch indexed evidence](gap_audit.md#pytorch-indexed-views).
-- [ ] [patch] Carry the v0.17.5 sparse conversion and product evidence
-  into the promoted CPU graph. Close the v0.17.6 dense matrix, reductions,
-  scans and layout cases on Sequential and Moirai.
-  [Sparse product evidence](gap_audit.md#cpu-sparse-products).
+- [ ] [patch] Qualify v0.17.7 host collectives on thread-local and
+  loopback TCP paths, including unequal inputs, root and collective
+  mismatches, and bounded peer loss. Carry forward the
+  [v0.17.6 dense CPU evidence](gap_audit.md#dense-cpu-layout-kernels).
 - [ ] [major] Repeat the nine `M-tensor-stack` exits, qualify every owned Atlas
   mapping and approved critical product path, and verify per-package SemVer,
   artifacts and clean downstream resolution. See the
