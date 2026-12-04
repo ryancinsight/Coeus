@@ -624,11 +624,15 @@ sum and product scans. They cover nonzero offsets, zero contraction,
 zero-length reductions and scans, repeated writes, and rank six versus
 rank seven. The [tracked case](crates/coeus-autograd/tests/dense_strided_matmul.rs)
 checks value gradients for equal batches and a shared RHS on both
-backends. The binary64 sum fixture `[2^53, 1, -2^53]` produces zero.
-At the first addition the exact value lies one unit from each adjacent
-binary64 value and rounds to the even endpoint. The final subtraction
-is exact, so the observed absolute error against the mathematical sum
-is one.
+backends. The binary64 fixture `[2^53, 1, -2^53]` gives an exact
+bitwise check for the ordered prefix scan. The first addition rounds to
+the even endpoint and the final subtraction is exact, yielding zero.
+For the contiguous reduction, Leto delegates to Hermes SIMD. Apple
+Silicon returns zero while Linux CI on the original candidate returns
+one by canceling the large pair first. Across the three possible first
+pairs, the only results are zero and one. The reduction checks that
+discrete set, which bounds absolute error against the mathematical sum
+by one.
 
 Eleven alternating locked release executable pairs on Apple Silicon
 with Rust 1.97.0 measure 24 tracked products per fixture after six

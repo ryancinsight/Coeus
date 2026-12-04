@@ -119,8 +119,8 @@ where
             .expect("midpoint");
         (a, empty, tie)
     });
-    let (sum, mean, scans, empty_sum, empty_scan, rejected, tie) =
-        info_span!("act").in_scope(|| {
+    let (sum, mean, scans, empty_sum, empty_scan, rejected, tie_sum, tie_scan) = info_span!("act")
+        .in_scope(|| {
             (
                 sum_axis(&a, 0, backend).expect("sum"),
                 mean_axis(&a, 0, backend).expect("mean"),
@@ -134,6 +134,7 @@ where
                 cumsum(&empty, 1).expect("empty scan"),
                 sum_axis(&a, 2, backend),
                 sum_axis(&tie, 0, backend).expect("midpoint reduction"),
+                cumsum(&tie, 0).expect("midpoint scan"),
             )
         });
     info_span!("assert").in_scope(|| {
@@ -162,14 +163,26 @@ where
                 rank: 2
             })
         ));
-        // The first rounded sum lands at the even endpoint, one integer
-        // below the exact result; the final subtraction is exact.
-        assert_eq!(tie.as_slice()[0].to_bits(), 0.0f64.to_bits());
+        // The scan adds in axis order: the first rounded sum lands at
+        // the even endpoint and the final subtraction is exact.
+        let midpoint = 2.0f64.powi(53);
+        assert_eq!(
+            tie_scan
+                .as_slice()
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            [midpoint.to_bits(), midpoint.to_bits(), 0.0f64.to_bits()]
+        );
+        // The contiguous reduction may group lanes differently. Summing
+        // either large value with 1 first, or canceling the large pair
+        // first, produces exactly 0 or 1 under ties-to-even.
+        assert!([0.0f64.to_bits(), 1.0f64.to_bits()].contains(&tie_sum.as_slice()[0].to_bits()));
     });
 }
 
 #[test]
-fn axis_reductions_and_scans_match_native_order_on_both_backends() {
+fn axis_reductions_and_scans_match_numeric_contracts_on_both_backends() {
     on_cpu_backends(|seq, moirai| {
         check_reductions(&seq);
         check_reductions(&moirai);
