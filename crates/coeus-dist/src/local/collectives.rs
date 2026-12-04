@@ -3,7 +3,7 @@
 
 use super::LocalCommunicator;
 use crate::communicator::{CollectiveError, Communicator};
-use crate::host_access::{copy_host_slice_to_tensor, get_tensor_host_data};
+use crate::host_access::copy_host_slice_to_tensor;
 use crate::ops::ReduceOpTag;
 use coeus_core::{ComputeBackend, Scalar};
 use coeus_tensor::Tensor;
@@ -53,7 +53,8 @@ impl Communicator for LocalCommunicator {
         }
 
         if self.rank == root {
-            let host_data = get_tensor_host_data(tensor, backend)
+            let host_data = tensor
+                .host_cow_on(backend)
                 .map_err(CollectiveError::Backend)?
                 .into_owned();
             let mut bufs = self.shared.buffers.lock().expect("invariant: no prior holder of the local-cluster staging lock panicked while holding it");
@@ -109,7 +110,8 @@ impl Communicator for LocalCommunicator {
             return Ok(());
         }
 
-        let host_data = get_tensor_host_data(tensor, backend)
+        let host_data = tensor
+            .host_cow_on(backend)
             .map_err(CollectiveError::Backend)?
             .into_owned();
 
@@ -182,7 +184,8 @@ impl Communicator for LocalCommunicator {
             return Ok(());
         }
 
-        let host_data = get_tensor_host_data(tensor, backend)
+        let host_data = tensor
+            .host_cow_on(backend)
             .map_err(CollectiveError::Backend)?
             .into_owned();
 
@@ -249,10 +252,10 @@ impl Communicator for LocalCommunicator {
             // contiguous buffer at a fixed stride replaces a per-rank Vec.
             let mut staged_flat = Vec::with_capacity(self.size * numel);
             for in_tensor in input.iter().take(self.size) {
-                staged_flat.extend(
-                    get_tensor_host_data(in_tensor, backend)
-                        .map_err(CollectiveError::Backend)?
-                        .into_owned(),
+                staged_flat.extend_from_slice(
+                    &in_tensor
+                        .host_cow_on(backend)
+                        .map_err(CollectiveError::Backend)?,
                 );
             }
 

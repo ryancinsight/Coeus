@@ -2,7 +2,7 @@ use super::error::TcpMeshError;
 use super::mesh::TcpMesh;
 use crate::communicator::{CollectiveError, Communicator};
 use crate::host_access::{
-    copy_host_slice_to_tensor, get_tensor_host_data, host_bytes, recv_slice_data, recv_tensor_data,
+    copy_host_slice_to_tensor, host_bytes, recv_slice_data, recv_tensor_data,
     with_tensor_host_bytes,
 };
 use crate::ops::{fold_into, ReduceOpTag};
@@ -283,8 +283,9 @@ impl Communicator for TcpCommunicator {
                 return Ok(());
             }
 
-            let self_host_data =
-                get_tensor_host_data(tensor, backend).map_err(CollectiveError::Backend)?;
+            let self_host_data = tensor
+                .host_cow_on(backend)
+                .map_err(CollectiveError::Backend)?;
             copy_host_slice_to_tensor(&self_host_data, &mut output[rank], backend)
                 .map_err(CollectiveError::Backend)?;
 
@@ -330,7 +331,8 @@ impl Communicator for TcpCommunicator {
             }
 
             if rank == root {
-                let mut reduced = get_tensor_host_data(tensor, backend)
+                let mut reduced = tensor
+                    .host_cow_on(backend)
                     .map_err(CollectiveError::Backend)?
                     .into_owned();
                 let mut incoming = vec![T::ZERO; numel];
@@ -375,8 +377,9 @@ impl Communicator for TcpCommunicator {
             }
 
             if rank == root {
-                let self_host_data =
-                    get_tensor_host_data(tensor, backend).map_err(CollectiveError::Backend)?;
+                let self_host_data = tensor
+                    .host_cow_on(backend)
+                    .map_err(CollectiveError::Backend)?;
                 copy_host_slice_to_tensor(&self_host_data, &mut output[root], backend)
                     .map_err(CollectiveError::Backend)?;
                 for (other, out_tensor) in output.iter_mut().enumerate().take(size) {
@@ -420,7 +423,8 @@ impl Communicator for TcpCommunicator {
             }
 
             if rank == root {
-                let self_host_data = get_tensor_host_data(&input[root], backend)
+                let self_host_data = input[root]
+                    .host_cow_on(backend)
                     .map_err(CollectiveError::Backend)?;
                 copy_host_slice_to_tensor(&self_host_data, tensor, backend)
                     .map_err(CollectiveError::Backend)?;

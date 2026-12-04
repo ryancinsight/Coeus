@@ -1,6 +1,6 @@
 # Coeus release sprint checklist
 
-**Active development sprint v0.17.8 · Closure · Apollo FFT integration [patch]**
+**Active development sprint v0.17.9 · Closure · Tensor, Dist and FFT [patch]**
 
 **Active release target v0.16.0 · Closure · eight Rust CPU packages**
 
@@ -144,8 +144,8 @@ Keep Rust views and tracked Python reshape behavior explicit.
   verify the per-rank staging budgets, and check TCP deadlines and
   poisoned links for divergent operations, roots and peer loss.
   [Host collective evidence](../gap_audit.md#host-collective-staging).
-- [ ] [patch] Verify protected integration for the exact v0.17.7 revision
-  and repeat the distributed slice on the landed tree.
+- [x] [patch] Verify protected integration and native distributed tests
+  on landed `1cc1d73d` in both feature modes.
 - [ ] [arch] Resolve the collective-identity and local participant
   failure contracts under an accepted ADR before the distributed line
   exit. The current wire handshake checks element counts and can accept
@@ -155,8 +155,16 @@ Keep Rust views and tracked Python reshape behavior explicit.
   Moirai. Check prime and composite DFTs, normalized inverse,
   arbitrary complex cotangents, Parseval gradients, rank rejection and
   staging allocations. [Apollo evidence](../gap_audit.md#apollo-fft-host-staging).
-- [ ] [patch] Verify protected integration of the exact v0.17.8 revision
-  and repeat the Apollo qualification on the landed tree.
+- [x] [patch] Verify protected integration and native Apollo tests on
+  landed `a430e605` in both feature modes.
+
+- [x] [patch] Reconcile v0.17.9 local Tensor, Dist and FFT evidence,
+  source mappings, historical archives and downstream Cargo resolution.
+  Verify shared host reads and allocation budgets.
+  [Line-exit evidence](../gap_audit.md#tensor-dist-and-fft-line-exit).
+- [ ] [patch] Close the protected v0.17.9 gate. Carry publication and the
+  remaining source-mapped external variants as named v0.17.10+ work
+  before promoting v0.18.
 
 ## v0.18.0–v0.18.9+ · Accelerator bridge and native execution
 

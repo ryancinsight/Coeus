@@ -1,6 +1,6 @@
 //! Reverse-mode autograd node for FFT energy.
 
-use crate::fft::{accumulate_grad, fft_1d, ifft_1d, tensor_to_vec, FftScalar};
+use crate::fft::{accumulate_grad, fft_1d, ifft_1d, FftScalar};
 use coeus_autograd::BackwardNode;
 use coeus_autograd::GradBuffer;
 use coeus_autograd::Var;
@@ -40,9 +40,9 @@ where
         input_grads: &[Option<Arc<GradBuffer<T, B>>>],
     ) -> Result<(), B::Error> {
         if let Some(Some(ref grad)) = input_grads.first() {
-            let go = tensor_to_vec(grad_out)?[0];
+            let go = grad_out.host_cow()?[0];
             let factor = go * <T as coeus_core::FloatElement>::from_f64(2.0);
-            let spec_host = tensor_to_vec(&self.spectrum)?;
+            let spec_host = self.spectrum.host_cow()?;
             let grad_spec: Vec<Complex<T>> = spec_host
                 .iter()
                 .map(|c| Complex::new(c.re * factor, c.im * factor))
@@ -51,7 +51,7 @@ where
                 Tensor::from_slice_on(self.spectrum.shape_cloned(), &grad_spec, &B::default())?;
             let mut dx = ifft_1d(&grad_spec)?;
             let n = T::from_count(dx.numel());
-            let mut dx_host = tensor_to_vec(&dx)?;
+            let mut dx_host = dx.to_vec()?;
             for value in &mut dx_host {
                 *value *= n;
             }
@@ -74,7 +74,8 @@ where
 {
     let backend = B::default();
     let spectrum = fft_1d(&x.tensor)?;
-    let energy = tensor_to_vec(&spectrum)?
+    let energy = spectrum
+        .host_cow()?
         .iter()
         .fold(T::ZERO, |acc, c| acc + c.re * c.re + c.im * c.im);
     let out_tensor = Tensor::from_slice_on([1], &[energy], &backend)?;

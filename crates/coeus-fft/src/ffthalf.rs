@@ -98,7 +98,7 @@ where
 {
     assert_eq!(signal.ndim(), 1, "rfft_1d requires 1-D input");
     let backend = B::default();
-    let input = crate::fft::tensor_to_vec(signal)?;
+    let input = signal.host_cow_on(&backend)?;
     let spectrum = T::rfft_1d_impl(&input);
     Tensor::from_slice_on(vec![spectrum.len()], &spectrum, &backend)
 }
@@ -122,7 +122,7 @@ where
         "irfft_1d: half spectrum must hold exactly n/2 + 1 bins"
     );
     let backend = B::default();
-    let mut input = crate::fft::tensor_to_vec(spectrum)?;
+    let mut input = spectrum.to_vec_on(&backend)?;
     let signal = T::irfft_1d_impl(&mut input, n);
     Tensor::from_slice_on(vec![n], &signal, &backend)
 }
@@ -161,12 +161,12 @@ where
         _input_grads: &[Option<Arc<GradBuffer<Complex<T>, B>>>],
     ) -> Result<(), B::Error> {
         let n = grad_out.numel() * 2 - 2;
-        let half_host = crate::fft::tensor_to_vec(grad_out)?;
+        let half_host = grad_out.host_cow()?;
         let full = mirror_to_full(&half_host, n);
         let full_tensor = Tensor::from_slice_on(vec![n], &full, &B::default())?;
         let scale = T::from_count(n);
         let mut dx = crate::fft::ifft_1d(&full_tensor)?;
-        let mut host = crate::fft::tensor_to_vec(&dx)?;
+        let mut host = dx.to_vec()?;
         for value in &mut host {
             *value *= scale;
         }
@@ -261,7 +261,7 @@ where
         // Nyquist bins are their own images and fold singly.
         let n = self.n;
         let full = crate::fft::fft_1d(grad_out)?;
-        let full_host = crate::fft::tensor_to_vec(&full)?;
+        let full_host = full.host_cow()?;
         let scale = T::from_count(n);
         let half_len = n / 2 + 1;
         let mut half = Vec::with_capacity(half_len);

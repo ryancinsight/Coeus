@@ -8,7 +8,7 @@
 use crate::dct::DctScalar;
 use crate::dctn::DctDst2DScalar;
 use crate::dst::{double_first, halve_first, DstScalar};
-use crate::fft::{accumulate_grad, tensor_to_vec};
+use crate::fft::accumulate_grad;
 use coeus_autograd::{BackwardNode, GradBuffer, Var};
 use coeus_core::{ComputeBackend, MoiraiBackend};
 use coeus_tensor::Tensor;
@@ -181,7 +181,7 @@ macro_rules! separable_node {
                 _input_grads: &[Option<Arc<GradBuffer<T, B>>>],
             ) -> Result<(), B::Error> {
                 let shape = grad_out.shape();
-                let host = tensor_to_vec(grad_out)?;
+                let host = grad_out.host_cow()?;
                 let fixed = $adjoint(&host, shape[0], shape[1]);
                 let dx = Tensor::from_slice_on(shape, &fixed, &B::default())?;
                 if let Some(ref grad) = self.x.grad {
@@ -257,7 +257,7 @@ macro_rules! separable_inverse_node {
                 _input_grads: &[Option<Arc<GradBuffer<T, B>>>],
             ) -> Result<(), B::Error> {
                 let shape = grad_out.shape();
-                let host = tensor_to_vec(grad_out)?;
+                let host = grad_out.host_cow()?;
                 let fixed = scaled_adjoint(&host, shape[0], shape[1], $adjoint);
                 let dx = Tensor::from_slice_on(shape, &fixed, &B::default())?;
                 if let Some(ref grad) = self.x.grad {

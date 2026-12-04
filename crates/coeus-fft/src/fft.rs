@@ -51,26 +51,14 @@ where
 {
     let backend = B::default();
     let mut current = vec![T::ZERO; delta.numel()];
-    let delta_host = tensor_to_vec(delta)?;
+    let delta_host = delta.host_cow_on(&backend)?;
     let guard = grad.write();
     backend.copy_to_host(guard.storage(), &mut current)?;
-    for (dst, src) in current.iter_mut().zip(delta_host) {
+    for (dst, &src) in current.iter_mut().zip(delta_host.iter()) {
         *dst += src;
     }
     backend.copy_to_device(&current, guard.storage_mut()?)?;
     Ok(())
-}
-
-pub(crate) fn tensor_to_vec<T, B>(tensor: &Tensor<T, B>) -> Result<Vec<T>, B::Error>
-where
-    T: Scalar,
-    B: ComputeBackend + Default,
-{
-    let backend = B::default();
-    let contiguous = tensor.to_contiguous()?;
-    let mut host = vec![T::ZERO; contiguous.numel()];
-    backend.copy_to_host(contiguous.storage(), &mut host)?;
-    Ok(host)
 }
 
 #[inline]
@@ -110,9 +98,8 @@ where
 
 /// Real part of Apollo's normalized 1-D inverse FFT of a full spectrum.
 ///
-/// The provider slice inverse assumes Hermitian symmetry (a real-signal
-/// spectrum) and folds accordingly; pass only spectra of real signals.
-/// General complex spectra need the complex inverse instead.
+/// Apollo's split uses conjugate symmetry where the spectrum permits it.
+/// General complex spectra use the full inverse and return its real part.
 ///
 /// # Errors
 ///

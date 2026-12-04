@@ -272,3 +272,45 @@ fn host_forward_borrows_dense_and_offset_inputs() {
         });
     });
 }
+
+#[test]
+fn dense_two_dimensional_forward_borrows_provider_input() {
+    use coeus_fft::{fft_2d, Fft2DScalar};
+
+    trace(|| {
+        let backend = SequentialBackend::new();
+        const COLUMNS: usize = 127;
+        const LENGTH: usize = 2 * COLUMNS;
+        let (values, signal) = info_span!("arrange").in_scope(|| {
+            let mut values = [0.0f64; LENGTH];
+            values[0] = 1.0;
+            values[COLUMNS] = 2.0;
+            let signal =
+                Tensor::from_slice_on([2, COLUMNS], &values, &backend).expect("dense input");
+            (values, signal)
+        });
+        let reference = || {
+            let bins = f64::fft_2d_impl(&values, 2, COLUMNS);
+            Tensor::from_slice_on([2, COLUMNS], &bins, &backend).expect("provider output")
+        };
+        let _ = reference();
+        let _ = fft_2d(&signal).expect("warm FFT");
+        let ((expected, provider), (actual, wrapper)) = info_span!("act").in_scope(|| {
+            let bytes = LENGTH * size_of::<f64>();
+            (
+                measured(bytes, reference),
+                measured(bytes, || fft_2d(&signal).expect("2-D FFT")),
+            )
+        });
+        info_span!("assert").in_scope(|| {
+            assert_eq!(actual.as_slice(), expected.as_slice());
+            for (bin, row) in actual.as_slice().chunks_exact(COLUMNS).zip([3.0, -1.0]) {
+                for value in bin {
+                    close(value.re, row, 3.0, COLUMNS);
+                    close(value.im, 0.0, 3.0, COLUMNS);
+                }
+            }
+            assert_eq!(wrapper, provider, "dense 2-D input staging");
+        });
+    });
+}
