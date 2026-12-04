@@ -125,9 +125,12 @@ where
             }
         } else if exp_is_int && exp_i < 0 {
             // d/dx x^(-k) = -k · x^(-k-1) = -k / x^(k+1) (sign-preserving).
-            // Denominator sign follows (k+1) parity on x.
+            // Denominator sign follows (k+1) parity on x. `exp_t` is already
+            // the signed coefficient `-k`; negating it again flips the
+            // gradient sign (caught by the physical `recip` test: d(1/t)/dt
+            // at t = 4 must be -1/16, not +1/16).
             let k = (-exp_i) as u32;
-            let neg_coef = -exp_t;
+            let neg_coef = exp_t;
             let exp_total = k + 1;
             let exp_total_odd = (exp_total & 1) == 1;
             for i in 0..n {

@@ -1018,6 +1018,16 @@ SciPy's unnormalized `dct(type=2)` is exactly 2× ours. Wheel rebuilt and
 reinstalled locally; the `scratch-dct/` output directory was removed after
 install.
 
+The 3-D DCT/DST family completes the spectral surface: 8 more tracked
+bindings in the same `ops/dct.rs` leaf (`dct2_3d/dct3_3d/idct2_3d/idct3_3d`,
+`dst2_3d/dst3_3d/idst2_3d/idst3_3d`), registered and stubbed. Parity
+evidence extends the same test: all four 3-D forward-inverse roundtrips
+plus a separability pin — the 3-D DCT-II equals the per-axis composition
+of SciPy unnormalized `dct(type=2)` calls divided by 2³. Wheel rebuilt,
+reinstalled, and verified locally; the `scratch-dct3/` directory was
+removed after install. No new source leaves; `ops/dct.rs` stays a flat
+macro table.
+
 ## Log-gamma backward qualification
 
 [PR #705](https://github.com/ryancinsight/Coeus/pull/705) closes the historical
@@ -1026,6 +1036,24 @@ bindings propagate `upstream * digamma(input)` in the v0.16.0 source. The
 [CPU release sprint](docs/checklist.md#cpu-release)
 tracks archive and consumer evidence. Review backend coverage for any
 additional device claim.
+
+## Scalar-`pow` negative-exponent backward sign (found via physical `recip`)
+
+`PowNode`'s integer branch computed the negative-exponent local gradient
+with `neg_coef = -exp_t`, i.e. `+k` instead of `-k`: `d/dx x^-1` came out
+`+1/x²`. The existing gradcheck covered only two-tensor `pow_tensor`
+(positive bases and exponents), so no finite-difference test exercised a
+negative scalar exponent. The new physical `recip` op (implemented as
+`pow(x, -1.0)` over the tracked inner op) caught it through its closed-form
+test (`d(1/t)/dt = -1/16` at `t = 4`, got `+1/16`). Fixed at the root
+(`neg_coef = exp_t`, already `-k`); the parity-denominator logic for `x < 0`
+is unchanged and now verified sign-correct. Regression coverage is
+`pow_scalar_backward_matches_finite_differences` (`new_ops.rs`: k = 3, -2,
+and fractional 0.5, f64+f32), which fails on the old code by sign flip on
+the k = -2 lane. Physical `square`/`cube` compose from `mul` (no new dep,
+no typenum bound — a generic `powi` would need `typenum::Integer` in
+`coeus-autograd`'s manifest plus a lockfile entry, both off-limits); the
+physical suite pins values and gradients (`physical_units.rs`, 13/13).
 
 ## Seq2Seq all-ones gradient has no convergent finite-difference oracle
 

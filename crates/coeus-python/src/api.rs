@@ -254,6 +254,14 @@ pub fn pycoeus(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ops::dst3_2d, m)?)?;
     m.add_function(wrap_pyfunction!(ops::idst2_2d, m)?)?;
     m.add_function(wrap_pyfunction!(ops::idst3_2d, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::dct2_3d, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::dct3_3d, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::idct2_3d, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::idct3_3d, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::dst2_3d, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::dst3_3d, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::idst2_3d, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::idst3_3d, m)?)?;
     // Shape ops
     m.add_function(wrap_pyfunction!(ops::flip, m)?)?;
     m.add_function(wrap_pyfunction!(ops::where_cond, m)?)?;

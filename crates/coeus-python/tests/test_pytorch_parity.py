@@ -2299,11 +2299,25 @@ def test_fft3_rfft3_match_pytorch() -> None:
 
 
 @pytest.mark.skipif(
-    not all(hasattr(pycoeus, name) for name in ("dct", "idct", "dst", "idst", "dct2", "idct2")),
+    not all(
+        hasattr(pycoeus, name)
+        for name in (
+            "dct",
+            "idct",
+            "dst",
+            "idst",
+            "dct2",
+            "idct2",
+            "dct2_3d",
+            "idct2_3d",
+            "dst2_3d",
+            "idst2_3d",
+        )
+    ),
     reason="pycoeus DCT/DST not available",
 )
 def test_dct_dst_roundtrip_and_closed_form() -> None:
-    """pycoeus DCT/DST: forward-inverse roundtrips, O(N^2) closed forms, one scipy pin."""
+    """pycoeus DCT/DST: forward-inverse roundtrips, O(N^2) closed forms, scipy pins."""
     import math
 
     data = [0.25, -1.0, 0.5, 2.0, -0.75, 1.25]
@@ -2372,6 +2386,27 @@ def test_dct_dst_roundtrip_and_closed_form() -> None:
 
     want = scipy_fft.dct(np.array(data), type=2, norm=None) / 2.0
     _allclose("dct_scipy", list(fwd.data), want.tolist(), atol=1e-10)
+
+    # Separable 3-D DCT/DST round-trips through their tracked inverses.
+    data3 = [float(i) * 0.25 - 1.0 for i in range(24)]
+    x3_pyc = pycoeus.Tensor(data3, [2, 3, 4], requires_grad=False)
+    for fwd_fn, inv_fn in (
+        ("dct2_3d", "idct2_3d"),
+        ("dct3_3d", "idct3_3d"),
+        ("dst2_3d", "idst2_3d"),
+        ("dst3_3d", "idst3_3d"),
+    ):
+        fw3 = getattr(pycoeus, fwd_fn)(x3_pyc)
+        bk3 = getattr(pycoeus, inv_fn)(fw3)
+        _allclose(f"{fwd_fn}_roundtrip", list(bk3.data), data3, atol=1e-10)
+
+    # One external pin: separability means the 3-D DCT-II equals the
+    # composition of 1-D DCT-IIs, verifiable against scipy along each axis.
+    import numpy as _np
+
+    arr = _np.array(data3).reshape(2, 3, 4)
+    ref = scipy_fft.dct(scipy_fft.dct(scipy_fft.dct(arr, type=2, axis=0), type=2, axis=1), type=2, axis=2) / 8.0
+    _allclose("dct2_3d_scipy", list(pycoeus.dct2_3d(x3_pyc).data), ref.ravel().tolist(), atol=1e-9)
 
 
 
