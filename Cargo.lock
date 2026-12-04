@@ -521,6 +521,7 @@ dependencies = [
  "coeus-core",
  "coeus-tensor",
  "criterion",
+ "leto 0.52.1",
  "tracing",
  "tracing-subscriber",
 ]

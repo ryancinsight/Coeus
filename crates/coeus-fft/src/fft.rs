@@ -110,6 +110,10 @@ where
 
 /// Real part of Apollo's normalized 1-D inverse FFT of a full spectrum.
 ///
+/// The provider slice inverse assumes Hermitian symmetry (a real-signal
+/// spectrum) and folds accordingly; pass only spectra of real signals.
+/// General complex spectra need the complex inverse instead.
+///
 /// # Errors
 ///
 /// Returns the backend error when reading the input or allocating the output fails.

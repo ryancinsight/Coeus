@@ -795,6 +795,42 @@ Mitigation: keep built extensions out of `tests/`; the canonical module is the
 site-packages install.
 Re-open trigger: the artifact reappears (add a pre-test cleanup or a `.gitignore`/CI check if it recurs).
 
+## G-049 residual: `gammaln` backward — resolved via provider `digamma`
+
+`d/dx lgamma(x) = digamma(x)`. The tracked `coeus_autograd::lgamma`
+(main's `gamma.rs`, PR #705) composes `grad_out * digamma(x)` through
+the provider-owned `DigammaOps` capability (Leto CPU kernel; device
+backends opt in by implementing the capability). An earlier host-side
+scalar `digamma` drafted on this branch was dropped in the merge in
+favour of that provider design; `lgamma_forward` stays forward-only for
+callers that explicitly want no gradient tape. The Python `digamma`
+binding remains forward-only (no provider trigamma for a composed
+backward).
+
+## Python surface: transcendental + spectral bindings (capability, not gap closure)
+
+The Python surface now reaches the new transcendental and spectral stack:
+`sinc` (unnormalized `sin(x)/x` — the binding docstring first shipped the
+torch normalized claim and was corrected against `unary/sinc.rs`),
+forward-only `digamma` (output carries no gradient),
+`bessel_j0`/`bessel_j1`, `hypot`/`atan2`/`pow_tensor`, the full
+`fft2`/`ifft2`/`fft3`/`ifft3` family and the half-spectrum
+`rfft`/`irfft`/`rfft2`/`irfft2`/`rfft3`/`irfft3` (inverses take explicit
+output shapes — the half spectrum is parity-ambiguous — mirroring
+`torch.fft.irfft(n=..)`; the inherited `irfft` binding was missing the `n`
+arg and now takes it). Parity evidence lives in
+`test_pytorch_parity.py` (`test_transcendental_unary_matches_torch`,
+`test_transcendental_binary_matches_torch`,
+`test_fft2_rfft2_match_pytorch`, `test_fft3_rfft3_match_pytorch`, plus the
+inherited gammaln forward-only test upgraded to fwd+bwd against
+`torch.special`). Two test-authoring notes: the sinc case compares against
+`torch.sinc(pi*x)` per the unnormalized convention, and pow lanes avoid
+negative bases with fractional exponents (NaN on both sides, and `NaN !=
+NaN` fails the comparator). The maturin pipeline builds and installs in
+this environment (`maturin build --offline`, local wheel reinstall) — the
+earlier "untestable here" disposition for new bindings is stale. K-001
+(`bessel_k1` publish-gated on Eunomia) is unaffected.
+
 ## Log-gamma backward qualification
 
 [PR #705](https://github.com/ryancinsight/Coeus/pull/705) closes the historical

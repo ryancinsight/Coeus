@@ -2193,6 +2193,111 @@ def test_erfc_matches_pytorch() -> None:
     _allclose("erfc_bwd", list(x_pyc.grad), t.grad.tolist(), atol=1e-12)
 
 
+@pytest.mark.skipif(
+    not all(hasattr(pycoeus, name) for name in ("sinc", "digamma", "bessel_j0", "bessel_j1", "hypot", "atan2", "pow_tensor")),
+    reason="pycoeus transcendental ops not available",
+)
+def test_transcendental_unary_matches_torch() -> None:
+    """torch vs pycoeus for sinc, digamma, bessel_j0/j1 — forward parity."""
+    data = [0.5, 1.0, 1.5, 2.0, 3.0]
+    # NOTE: pycoeus.sinc is the UNNORMALIZED sin(x)/x (numpy convention
+    # without pi scaling); torch.sinc is normalized sin(pix)/(pix).
+    # Parity holds against torch.sinc(pi * x).
+    x_pyc = pycoeus.Tensor([v * math.pi for v in data], [5], requires_grad=False)
+    out_pyc = pycoeus.sinc(x_pyc)
+    t = torch.tensor(data, dtype=torch.float64)
+    out_t = torch.sinc(t)
+    _allclose("sinc_fwd", list(out_pyc.data), out_t.detach().tolist(), atol=1e-10)
+
+    cases = [
+        ("digamma", lambda t: torch.special.digamma(t)),
+        ("bessel_j0", lambda t: torch.special.bessel_j0(t)),
+        ("bessel_j1", lambda t: torch.special.bessel_j1(t)),
+    ]
+    for name, torch_fn in cases:
+        x_pyc = pycoeus.Tensor(data, [5], requires_grad=False)
+        out_pyc = getattr(pycoeus, name)(x_pyc)
+        t = torch.tensor(data, dtype=torch.float64)
+        out_t = torch_fn(t)
+        _allclose(f"{name}_fwd", list(out_pyc.data), out_t.detach().tolist(), atol=1e-10)
+
+
+@pytest.mark.skipif(
+    not all(hasattr(pycoeus, name) for name in ("hypot", "atan2", "pow_tensor")),
+    reason="pycoeus transcendental binary ops not available",
+)
+def test_transcendental_binary_matches_torch() -> None:
+    """torch vs pycoeus for hypot, atan2, pow — forward parity."""
+    a_data = [3.0, 1.0, 0.5, -1.0]
+    b_data = [4.0, 2.0, 2.0, 0.5]
+    # pow with a negative base and fractional exponent is NaN on both sides
+    # (and NaN != NaN), so pow uses a non-negative base lane instead.
+    pow_a = [3.0, 1.0, 0.5, 2.0]
+    cases = [
+        ("hypot", a_data, b_data, lambda a, b: torch.hypot(a, b)),
+        ("atan2", a_data, b_data, lambda a, b: torch.atan2(a, b)),
+        ("pow_tensor", pow_a, b_data, lambda a, b: torch.pow(a, b)),
+    ]
+    for name, xs, ys, torch_fn in cases:
+        a_pyc = pycoeus.Tensor(xs, [4], requires_grad=False)
+        b_pyc = pycoeus.Tensor(ys, [4], requires_grad=False)
+        out_pyc = getattr(pycoeus, name)(a_pyc, b_pyc)
+        a_t = torch.tensor(xs, dtype=torch.float64)
+        b_t = torch.tensor(ys, dtype=torch.float64)
+        out_t = torch_fn(a_t, b_t)
+        _allclose(f"{name}_fwd", list(out_pyc.data), out_t.detach().tolist(), atol=1e-10)
+
+
+@pytest.mark.skipif(
+    not all(hasattr(pycoeus, name) for name in ("fft2", "ifft2", "rfft2", "irfft2")),
+    reason="pycoeus multidimensional FFT not available",
+)
+def test_fft2_rfft2_match_pytorch() -> None:
+    """torch.fft.fft2/rfft2 vs pycoeus, forward + roundtrip."""
+    data = [float(i) * 0.5 - 1.0 for i in range(12)]
+    shape = [3, 4]
+    x_pyc = pycoeus.Tensor(data, shape, requires_grad=False)
+    spec_pyc = pycoeus.fft2(x_pyc)
+    back_pyc = pycoeus.ifft2(spec_pyc)
+    _allclose("fft2_roundtrip", list(back_pyc.data), data, atol=1e-10)
+
+    t = torch.tensor(data, dtype=torch.float64).reshape(shape)
+    spec_t = torch.fft.fft2(t)
+    _allclose("fft2_real", list(spec_pyc.real), spec_t.real.flatten().tolist(), atol=1e-10)
+    _allclose("fft2_imag", list(spec_pyc.imag), spec_t.imag.flatten().tolist(), atol=1e-10)
+
+    half_pyc = pycoeus.rfft2(x_pyc)
+    assert half_pyc.shape == [3, 3], f"rfft2 shape: {half_pyc.shape}"
+    back_half = pycoeus.irfft2(half_pyc, 3, 4)
+    _allclose("rfft2_roundtrip", list(back_half.data), data, atol=1e-10)
+    half_t = torch.fft.rfft2(t)
+    _allclose("rfft2_real", list(half_pyc.real), half_t.real.flatten().tolist(), atol=1e-10)
+    _allclose("rfft2_imag", list(half_pyc.imag), half_t.imag.flatten().tolist(), atol=1e-10)
+
+
+@pytest.mark.skipif(
+    not all(hasattr(pycoeus, name) for name in ("fft3", "ifft3", "rfft3", "irfft3")),
+    reason="pycoeus 3-D FFT not available",
+)
+def test_fft3_rfft3_match_pytorch() -> None:
+    """torch.fft.fftn/rfftn (3-D) vs pycoeus, forward + roundtrip."""
+    data = [float(i) * 0.25 - 1.0 for i in range(8)]
+    shape = [2, 2, 2]
+    x_pyc = pycoeus.Tensor(data, shape, requires_grad=False)
+    spec_pyc = pycoeus.fft3(x_pyc)
+    back_pyc = pycoeus.ifft3(spec_pyc)
+    _allclose("fft3_roundtrip", list(back_pyc.data), data, atol=1e-10)
+
+    t = torch.tensor(data, dtype=torch.float64).reshape(shape)
+    spec_t = torch.fft.fftn(t)
+    _allclose("fft3_real", list(spec_pyc.real), spec_t.real.flatten().tolist(), atol=1e-10)
+
+    half_pyc = pycoeus.rfft3(x_pyc)
+    assert half_pyc.shape == [2, 2, 2], f"rfft3 shape: {half_pyc.shape}"
+    back_half = pycoeus.irfft3(half_pyc, 2, 2, 2)
+    _allclose("rfft3_roundtrip", list(back_half.data), data, atol=1e-10)
+
+
 @pytest.mark.skipif(not hasattr(pycoeus, "gammaln"), reason="pycoeus.gammaln not available")
 def test_gammaln_forward_matches_torch_special() -> None:
     """torch.special.gammaln(x) vs pycoeus.gammaln(x), f64 forward."""
@@ -2204,12 +2309,24 @@ def test_gammaln_forward_matches_torch_special() -> None:
 
 
 @pytest.mark.skipif(not hasattr(pycoeus, "gammaln"), reason="pycoeus.gammaln not available")
+def test_gammaln_backward_matches_torch_special() -> None:
+    """torch.special.gammaln(x) vs pycoeus.gammaln(x), fwd+bwd via digamma."""
+    data = [0.5, 1.0, 1.5, 2.0, 5.0]
+    x_pyc = pycoeus.Tensor(data, [5], requires_grad=True)
+    out_pyc = pycoeus.gammaln(x_pyc)
+    out_pyc.backward()
+    t = torch.tensor(data, dtype=torch.float64, requires_grad=True)
+    out_t = torch.special.gammaln(t)
+    out_t.sum().backward()
+    _allclose("gammaln_fwd", list(out_pyc.data), out_t.detach().tolist(), atol=1e-12)
+    _allclose("gammaln_bwd", list(x_pyc.grad), t.grad.tolist(), atol=1e-10)
 def test_gammaln_backward_matches_torch_digamma() -> None:
     """The real gamma-log node propagates its non-unit upstream gradient."""
     x_pyc = pycoeus.Tensor([0.5, 1.0, 2.0], [3], requires_grad=True)
     (pycoeus.gammaln(x_pyc) * 2.5).sum().backward()
     expected = 2.5 * torch.digamma(torch.tensor([0.5, 1.0, 2.0], dtype=torch.float64))
     _allclose("gammaln_bwd", list(x_pyc.grad), expected.tolist(), atol=2e-14)
+
 
 
 # ── ConvTranspose3d PyTorch parity (MS-183) ─────────────────────────────────
