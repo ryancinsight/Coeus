@@ -1,51 +1,5 @@
 use coeus_core::{ComputeBackend, Scalar, Storage, StorageMut};
 use coeus_tensor::Tensor;
-use std::borrow::Cow;
-
-/// Retrieve a tensor's data as a host slice (using Cow to avoid heap allocation if the storage is already CPU-addressable and contiguous).
-pub(crate) fn get_tensor_host_data<'a, T: Scalar, B: ComputeBackend>(
-    tensor: &'a Tensor<T, B>,
-    backend: &B,
-) -> Result<Cow<'a, [T]>, B::Error> {
-    let numel = tensor.numel();
-    if numel == 0 {
-        return Ok(Cow::Borrowed(&[]));
-    }
-    // Zero-copy shortcut if storage is CPU addressable, contiguous, and zero offset.
-    if tensor.is_contiguous() && tensor.layout().offset() == 0 {
-        if let Some(slice) = tensor.storage().try_as_slice() {
-            return Ok(Cow::Borrowed(&slice[..numel]));
-        }
-    }
-
-    let mut host_data = vec![T::ZERO; numel];
-    if tensor.is_contiguous() && tensor.layout().offset() == 0 {
-        backend.copy_to_host(tensor.storage(), &mut host_data)?;
-    } else {
-        let storage_len = Storage::len(tensor.storage());
-        let mut full_host_storage = vec![T::ZERO; storage_len];
-        backend.copy_to_host(tensor.storage(), &mut full_host_storage)?;
-
-        let ndim = tensor.ndim();
-        let shape = tensor.shape();
-        let strides = tensor.strides();
-        let mut offset = tensor.layout().offset();
-        let mut index = smallvec::SmallVec::<[usize; 4]>::from_elem(0, ndim);
-        for val in &mut host_data {
-            *val = full_host_storage[offset];
-            for d in (0..ndim).rev() {
-                index[d] += 1;
-                if index[d] < shape[d] {
-                    offset += strides[d];
-                    break;
-                }
-                offset -= (shape[d] - 1) * strides[d];
-                index[d] = 0;
-            }
-        }
-    }
-    Ok(Cow::Owned(host_data))
-}
 
 /// Copy a host slice back into a tensor (leveraging try_as_mut_slice for CPU zero-copy).
 pub(crate) fn copy_host_slice_to_tensor<T: Scalar, B: ComputeBackend>(
@@ -95,7 +49,7 @@ pub(crate) fn with_tensor_host_bytes<T: Scalar, B: ComputeBackend, F, R>(
 where
     F: FnOnce(&[u8]) -> R,
 {
-    let host_data = get_tensor_host_data(tensor, backend)?;
+    let host_data = tensor.host_cow_on(backend)?;
     Ok(f(host_bytes(&host_data)))
 }
 
@@ -120,7 +74,6 @@ where
     if numel == 0 {
         return Ok(());
     }
-    let bytes_len = numel * std::mem::size_of::<T>();
 
     if tensor.is_contiguous() && tensor.layout().offset() == 0 {
         if let Some(slice) = tensor
@@ -129,16 +82,13 @@ where
             .try_as_mut_slice()
             .map_err(crate::CollectiveError::Backend)?
         {
-            let raw_ptr = slice.as_mut_ptr() as *mut u8;
-            let raw_slice = unsafe { std::slice::from_raw_parts_mut(raw_ptr, bytes_len) };
-            return recv_fn(raw_slice).map_err(crate::CollectiveError::Communicator);
+            return recv_slice_data(&mut slice[..numel], recv_fn)
+                .map_err(crate::CollectiveError::Communicator);
         }
     }
 
     let mut host_data = vec![T::ZERO; numel];
-    let raw_ptr = host_data.as_mut_ptr() as *mut u8;
-    let raw_slice = unsafe { std::slice::from_raw_parts_mut(raw_ptr, bytes_len) };
-    recv_fn(raw_slice).map_err(crate::CollectiveError::Communicator)?;
+    recv_slice_data(&mut host_data, recv_fn).map_err(crate::CollectiveError::Communicator)?;
     copy_host_slice_to_tensor(&host_data, tensor, backend)
         .map_err(crate::CollectiveError::Backend)?;
     Ok(())
@@ -154,6 +104,8 @@ where
     }
     let bytes_len = std::mem::size_of_val(data);
     let raw_ptr = data.as_mut_ptr() as *mut u8;
+    // SAFETY: Scalar is Pod and this byte slice exclusively borrows its
+    // initialized elements for the same length and lifetime.
     let raw_slice = unsafe { std::slice::from_raw_parts_mut(raw_ptr, bytes_len) };
     recv_fn(raw_slice)
 }

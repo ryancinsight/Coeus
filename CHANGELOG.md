@@ -6,6 +6,10 @@
 
 ### Fixed
 
+- [patch] Read scalar, empty and higher-rank tensor views through the
+  shared host path. Return a typed storage error when a view's physical
+  span is invalid.
+
 - [patch] Preserve upper-half bins in the real part of the full 1-D
   inverse FFT and in the forward FFT's pullback for general complex seeds.
 
@@ -32,6 +36,10 @@
   Preserve empty batch axes and reject overlapping accumulation views.
 
 ### Changed
+
+- [patch] Use one tensor host-read implementation across collectives and
+  spectral transforms. Borrow contiguous CPU inputs, compact strided
+  inputs directly, and reuse full contiguous device readbacks.
 
 - [patch] Share host staging for the forward and inverse 1-D FFT. Borrow
   contiguous CPU views and compact strided views directly to host storage.

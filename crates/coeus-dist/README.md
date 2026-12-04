@@ -24,6 +24,11 @@ reports typed transport failures under configured deadlines. Equivalent
 TCP message sequences can occur for different operations, so callers must
 coordinate the operation and root.
 
+Collective reads share Tensor's logical host view. Contiguous CPU views
+borrow their logical span and strided CPU views compact directly into a
+payload. Reduction staging owns its buffers where ranks share or mutate
+the values.
+
 ## Documentation
 
 API docs: <https://docs.rs/coeus-dist>

@@ -7,7 +7,7 @@
 //! slices, the same placement as the `rfftn` mirror/fold helpers.
 
 use crate::dct::{dct2, dct3, idct2, idct3, DctScalar};
-use crate::fft::{accumulate_grad, tensor_to_vec};
+use crate::fft::accumulate_grad;
 use coeus_autograd::{BackwardNode, GradBuffer, Var};
 use coeus_core::{ComputeBackend, MoiraiBackend};
 use coeus_tensor::Tensor;
@@ -62,7 +62,7 @@ where
         grad_out: &Tensor<T, B>,
         _input_grads: &[Option<Arc<GradBuffer<T, B>>>],
     ) -> Result<(), B::Error> {
-        let host = tensor_to_vec(grad_out)?;
+        let host = grad_out.host_cow()?;
         let fixed = doubled_zero_lane(&host);
         let fixed_tensor = Tensor::from_slice_on(grad_out.shape_cloned(), &fixed, &B::default())?;
         let dx = dct3(&fixed_tensor)?;
@@ -147,7 +147,7 @@ where
         grad_out: &Tensor<T, B>,
         _input_grads: &[Option<Arc<GradBuffer<T, B>>>],
     ) -> Result<(), B::Error> {
-        let host = tensor_to_vec(grad_out)?;
+        let host = grad_out.host_cow()?;
         let wide = T::dct2_impl(&host);
         let fixed = halved_zero_lane(&wide);
         let dx = Tensor::from_slice_on(grad_out.shape_cloned(), &fixed, &B::default())?;
@@ -237,7 +237,7 @@ where
         grad_out: &Tensor<T, B>,
         _input_grads: &[Option<Arc<GradBuffer<T, B>>>],
     ) -> Result<(), B::Error> {
-        let host = tensor_to_vec(grad_out)?;
+        let host = grad_out.host_cow()?;
         let wide = T::dct2_impl(&host);
         let fixed = halved_zero_lane(&wide);
         let scale = T::from_count(2) / T::from_count(self.n);
@@ -331,12 +331,12 @@ where
         grad_out: &Tensor<T, B>,
         _input_grads: &[Option<Arc<GradBuffer<T, B>>>],
     ) -> Result<(), B::Error> {
-        let host = tensor_to_vec(grad_out)?;
+        let host = grad_out.host_cow()?;
         let fixed = doubled_zero_lane(&host);
         let fixed_tensor = Tensor::from_slice_on(grad_out.shape_cloned(), &fixed, &B::default())?;
         let wide = dct3(&fixed_tensor)?;
         let scale = T::from_count(2) / T::from_count(self.n);
-        let mut host_wide = tensor_to_vec(&wide)?;
+        let mut host_wide = wide.to_vec()?;
         for value in &mut host_wide {
             *value *= scale;
         }

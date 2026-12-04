@@ -4,6 +4,8 @@ use leto::{application::transpose_copy, ArrayView, LetoError, Result};
 
 use super::{shape_n, MAX_DISPATCH_RANK};
 
+mod strided;
+
 fn from_leto_layout<const N: usize>(layout: leto::Layout<N>) -> Result<CoeusLayout> {
     let mut strides = Strides::with_capacity(N);
     for stride in layout.strides() {
@@ -76,7 +78,8 @@ fn pack_transposed_matrices<T: Clone, const N: usize>(
 }
 
 /// Materialize a coeus CPU tensor view into C-contiguous row-major values,
-/// dispatched from dynamic rank to Leto's const-rank view materializer.
+/// using Leto's const-rank view materializer for ranks one through six.
+/// Other ranks use a checked dynamic stride traversal.
 ///
 /// # Examples
 ///
@@ -105,9 +108,7 @@ pub fn contiguous_values<T: Clone>(a_layout: &CoeusLayout, a: &[T]) -> Result<Ve
         4 => contiguous_values_n::<T, 4>(a_layout, a),
         5 => contiguous_values_n::<T, 5>(a_layout, a),
         6 => contiguous_values_n::<T, 6>(a_layout, a),
-        n => Err(LetoError::StorageError {
-            reason: format!("coeus-cpu dispatch supports rank 1..={MAX_DISPATCH_RANK}, got {n}"),
-        }),
+        _ => strided::materialize(a_layout, a),
     }
 }
 

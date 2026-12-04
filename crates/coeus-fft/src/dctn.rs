@@ -61,7 +61,7 @@ where
     let backend = B::default();
     let shape = signal.shape();
     let (nx, ny) = (shape[0], shape[1]);
-    let input = crate::fft::tensor_to_vec(signal)?;
+    let input = signal.host_cow_on(&backend)?;
     let rows = apply_rows(&input, nx, ny, T::dct2_impl);
     let full = apply_columns(&rows, nx, ny, T::dct2_impl);
     Tensor::from_slice_on(vec![nx, ny], &full, &backend)
@@ -81,7 +81,7 @@ where
     let backend = B::default();
     let shape = signal.shape();
     let (nx, ny) = (shape[0], shape[1]);
-    let input = crate::fft::tensor_to_vec(signal)?;
+    let input = signal.host_cow_on(&backend)?;
     let rows = apply_rows(&input, nx, ny, T::dct3_impl);
     let full = apply_columns(&rows, nx, ny, T::dct3_impl);
     Tensor::from_slice_on(vec![nx, ny], &full, &backend)
@@ -101,7 +101,7 @@ where
     let backend = B::default();
     let shape = spectrum.shape();
     let (nx, ny) = (shape[0], shape[1]);
-    let input = crate::fft::tensor_to_vec(spectrum)?;
+    let input = spectrum.host_cow_on(&backend)?;
     let rows = apply_rows(&input, nx, ny, T::dct3_impl);
     let full = apply_columns(&rows, nx, ny, T::dct3_impl);
     let scale = T::from_count(4) / (T::from_count(nx) * T::from_count(ny));
@@ -123,7 +123,7 @@ where
     let backend = B::default();
     let shape = spectrum.shape();
     let (nx, ny) = (shape[0], shape[1]);
-    let input = crate::fft::tensor_to_vec(spectrum)?;
+    let input = spectrum.host_cow_on(&backend)?;
     let rows = apply_rows(&input, nx, ny, T::dct2_impl);
     let full = apply_columns(&rows, nx, ny, T::dct2_impl);
     let scale = T::from_count(4) / (T::from_count(nx) * T::from_count(ny));
@@ -145,7 +145,7 @@ where
     let backend = B::default();
     let shape = signal.shape();
     let (nx, ny) = (shape[0], shape[1]);
-    let input = crate::fft::tensor_to_vec(signal)?;
+    let input = signal.host_cow_on(&backend)?;
     let rows = apply_rows(&input, nx, ny, |lane| crate::dst::dst2_host(lane));
     let full = apply_columns(&rows, nx, ny, |lane| crate::dst::dst2_host(lane));
     Tensor::from_slice_on(vec![nx, ny], &full, &backend)
@@ -165,7 +165,7 @@ where
     let backend = B::default();
     let shape = signal.shape();
     let (nx, ny) = (shape[0], shape[1]);
-    let input = crate::fft::tensor_to_vec(signal)?;
+    let input = signal.host_cow_on(&backend)?;
     let rows = apply_rows(&input, nx, ny, |lane| crate::dst::dst3_host(lane));
     let full = apply_columns(&rows, nx, ny, |lane| crate::dst::dst3_host(lane));
     Tensor::from_slice_on(vec![nx, ny], &full, &backend)
@@ -185,7 +185,7 @@ where
     let backend = B::default();
     let shape = spectrum.shape();
     let (nx, ny) = (shape[0], shape[1]);
-    let input = crate::fft::tensor_to_vec(spectrum)?;
+    let input = spectrum.host_cow_on(&backend)?;
     let rows = apply_rows(&input, nx, ny, |lane| crate::dst::dst3_host(lane));
     let full = apply_columns(&rows, nx, ny, |lane| crate::dst::dst3_host(lane));
     let scale = T::from_count(4) / (T::from_count(nx) * T::from_count(ny));
@@ -207,7 +207,7 @@ where
     let backend = B::default();
     let shape = spectrum.shape();
     let (nx, ny) = (shape[0], shape[1]);
-    let input = crate::fft::tensor_to_vec(spectrum)?;
+    let input = spectrum.host_cow_on(&backend)?;
     let rows = apply_rows(&input, nx, ny, |lane| crate::dst::dst2_host(lane));
     let full = apply_columns(&rows, nx, ny, |lane| crate::dst::dst2_host(lane));
     let scale = T::from_count(4) / (T::from_count(nx) * T::from_count(ny));

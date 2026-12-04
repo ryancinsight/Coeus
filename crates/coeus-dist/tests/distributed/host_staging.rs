@@ -175,10 +175,13 @@ fn tcp_all_gather_materializes_each_strided_input_once() {
                 std::array::from_fn::<_, 2, _>(|_| Tensor::zeros_on([ROWS, 2], &backend).unwrap());
             (input, output)
         });
-        let materializations = info_span!("act").in_scope(|| {
-            payload_allocations(ROWS * 2 * size_of::<u32>(), || {
-                comm.all_gather(&input, &mut output, &backend).unwrap();
-            })
+        let (materializations, backing_copies) = info_span!("act").in_scope(|| {
+            let mut gather = |width| {
+                payload_allocations(ROWS * width * size_of::<u32>(), || {
+                    comm.all_gather(&input, &mut output, &backend).unwrap();
+                })
+            };
+            (gather(2), gather(4))
         });
         info_span!("assert").in_scope(|| {
             for (rank_input, tensor) in [7, 23].into_iter().zip(&output) {
@@ -188,6 +191,7 @@ fn tcp_all_gather_materializes_each_strided_input_once() {
                 }
             }
             assert_eq!(materializations, 1);
+            assert_eq!(backing_copies, 0, "strided CPU input borrows its backing");
         });
         comm.shutdown();
     });

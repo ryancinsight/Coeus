@@ -2,7 +2,7 @@
 
 use super::{LocalCommunicator, StagingSlot};
 use crate::communicator::CollectiveError;
-use crate::host_access::{copy_host_slice_to_tensor, get_tensor_host_data};
+use crate::host_access::copy_host_slice_to_tensor;
 use crate::ops::{fold_into, ReduceOpTag};
 use coeus_core::{ComputeBackend, Scalar};
 use coeus_tensor::Tensor;
@@ -21,7 +21,8 @@ impl LocalCommunicator {
             return Ok(());
         }
         let collective = if ALL { "all_reduce" } else { "reduce" };
-        let input = get_tensor_host_data(tensor, backend)
+        let input = tensor
+            .host_cow_on(backend)
             .map_err(CollectiveError::Backend)?
             .into_owned();
         self.shared

@@ -110,7 +110,7 @@ macro_rules! separable_3d {
             let backend = B::default();
             let shape = signal.shape();
             let (nx, ny, nz) = (shape[0], shape[1], shape[2]);
-            let input = crate::fft::tensor_to_vec(signal)?;
+            let input = signal.host_cow_on(&backend)?;
             let rows = apply_rows(&input, nx, ny, nz, $kernel);
             let cols = apply_columns(&rows, nx, ny, nz, $kernel);
             let full = apply_fibers(&cols, nx, ny, nz, $kernel);
@@ -139,7 +139,7 @@ macro_rules! separable_3d_inverse {
             let backend = B::default();
             let shape = spectrum.shape();
             let (nx, ny, nz) = (shape[0], shape[1], shape[2]);
-            let input = crate::fft::tensor_to_vec(spectrum)?;
+            let input = spectrum.host_cow_on(&backend)?;
             let rows = apply_rows(&input, nx, ny, nz, $kernel);
             let cols = apply_columns(&rows, nx, ny, nz, $kernel);
             let full = apply_fibers(&cols, nx, ny, nz, $kernel);
