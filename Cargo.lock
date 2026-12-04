@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-accelerator"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "coeus-core",
  "coeus-ops",
@@ -434,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-autograd"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aequitas",
  "apollo-fft",
@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-core"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "eunomia",
  "hermes-simd 0.10.0 (git+https://github.com/ryancinsight/hermes.git)",
@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-cpu"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "coeus-core",
  "leto 0.52.0 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-cuda"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "coeus-accelerator",
  "coeus-autograd",
@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-dist"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "coeus-autograd",
  "coeus-core",
@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-fft"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "apollo-fft",
  "coeus-autograd",
@@ -524,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-metal"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "coeus-accelerator",
  "coeus-core",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-nn"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "coeus-autograd",
  "coeus-core",
@@ -553,11 +553,13 @@ dependencies = [
  "leto-ops 0.52.0",
  "smallvec",
  "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
 name = "coeus-ops"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "coeus-core",
  "coeus-cpu",
@@ -570,11 +572,12 @@ dependencies = [
  "smallvec",
  "thiserror 2.0.21",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
 name = "coeus-optim"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "coeus-autograd",
  "coeus-core",
@@ -607,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-rocm"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "coeus-accelerator",
  "coeus-core",
@@ -623,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-sparse"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "coeus-core",
  "coeus-ops",
@@ -634,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-tensor"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "bincode",
  "coeus-autograd",
@@ -655,7 +658,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-wgpu"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "coeus-accelerator",
  "coeus-autograd",

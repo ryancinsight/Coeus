@@ -1,6 +1,7 @@
 // ── masked_fill — replace values under a boolean mask ──
 
 use crate::backend_ops::BackendOps;
+use crate::shape::coordinates::Coordinates;
 use coeus_core::{CpuAddressableStorage, CpuAddressableStorageMut, Scalar};
 use coeus_tensor::Tensor;
 
@@ -32,27 +33,19 @@ where
 
     let shape = input.shape();
     let numel = input.numel();
+    let mut coordinates = Coordinates::new(shape);
     let out_vec: Vec<T> = (0..numel)
         .map(|flat| {
-            // Inline flat-to-ND index conversion (formerly crate::shape::flat_to_nd).
-            let idx: Vec<usize> = {
-                let mut f = flat;
-                let mut coords = vec![0usize; shape.len()];
-                for d in (0..shape.len()).rev() {
-                    coords[d] = f % shape[d];
-                    f /= shape[d];
-                }
-                coords
-            };
-            if mask.get(&idx) != T::ZERO {
+            let idx = coordinates.decode(flat);
+            if mask.get(idx) != T::ZERO {
                 value
             } else {
-                input.get(&idx)
+                input.get(idx)
             }
         })
         .collect();
 
-    Tensor::from_slice_on(shape.to_vec(), &out_vec, backend)
+    Tensor::from_slice_on(shape, &out_vec, backend)
 }
 
 #[cfg(test)]

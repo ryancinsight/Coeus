@@ -6,6 +6,8 @@
 //
 // This is the exact semantic of `torch.index_select(input, dim, index)`.
 
+use super::checked_index;
+use super::offsets::Offsets;
 use crate::backend_ops::BackendOps;
 use coeus_core::{CpuAddressableStorage, CpuAddressableStorageMut, Scalar};
 use coeus_tensor::Tensor;
@@ -41,81 +43,58 @@ where
         index.ndim()
     );
 
-    let in_shape = input.shape();
-    let k = index.shape()[0]; // number of selected slices
+    let extent = input.shape()[dim];
+    let mut out_shape = input.shape_cloned();
+    let count = index.shape()[0];
+    out_shape[dim] = count;
 
-    // Build output shape: replace in_shape[dim] with k.
-    let mut out_shape = in_shape.to_vec();
-    out_shape[dim] = k;
+    let raw = index.storage().as_slice();
+    let index_origin = index.layout().offset();
+    let index_stride = index.strides()[0];
+    let at = |slot| raw[index_origin + slot * index_stride];
+    if count == extent
+        && input.is_contiguous()
+        && input.layout().offset() == 0
+        && (0..count).all(|slot| at(slot).to_f64() as usize == slot)
+    {
+        return Ok(input.clone());
+    }
 
-    // Materialise contiguous views.
-    let in_cont = input.to_contiguous()?;
-    let idx_cont = index.to_contiguous()?;
-    let in_s = in_cont.as_slice();
-    let idx_s = idx_cont.as_slice();
+    let numel: usize = out_shape.iter().product();
+    if numel == 0 {
+        for slot in 0..count {
+            checked_index(at(slot), extent, "index_select");
+        }
+        return Tensor::from_slice(out_shape, &[]);
+    }
 
-    // Zero-copy fast path: selecting the full range in order is identity.
-    if k == in_shape[dim] {
-        let mut is_identity = true;
-        for (i, &v) in idx_s.iter().enumerate() {
-            if (<T as coeus_core::NumericElement>::to_f64(v) as usize) != i {
-                is_identity = false;
-                break;
+    let mut values = Vec::with_capacity(numel);
+    if input.is_contiguous() {
+        let data = input.as_slice();
+        let suffix: usize = out_shape[dim + 1..].iter().product();
+        for block in data.chunks_exact(extent * suffix) {
+            for slot in 0..count {
+                let position = checked_index(at(slot), extent, "index_select");
+                let start = position * suffix;
+                values.extend_from_slice(&block[start..][..suffix]);
             }
         }
-        if is_identity {
-            return input.to_contiguous();
-        }
-    }
-
-    // Compute row-major strides for the input.
-    let mut in_strides = vec![1usize; ndim];
-    for d in (0..ndim - 1).rev() {
-        in_strides[d] = in_strides[d + 1] * in_shape[d + 1];
-    }
-
-    let out_numel: usize = out_shape.iter().product();
-
-    // Compute row-major strides for the output.
-    let mut out_strides = vec![1usize; ndim];
-    for d in (0..ndim - 1).rev() {
-        out_strides[d] = out_strides[d + 1] * out_shape[d + 1];
-    }
-
-    // Coordinate decode is fused into the offset accumulation: every axis but
-    // `dim` contributes as soon as it is decoded, and `dim`'s coordinate is
-    // held back only because it must first be mapped through `index`. No
-    // per-element coordinate buffer exists, and collecting rather than filling
-    // a zeroed vector drops an initialising pass over the output.
-    let out_data: Vec<T> = (0..out_numel)
-        .map(|out_flat| {
-            let mut rem = out_flat;
-            let mut in_flat = 0usize;
-            let mut dim_coord = 0usize;
-            for d in 0..ndim {
-                let coord = rem / out_strides[d];
-                rem %= out_strides[d];
-                if d == dim {
-                    dim_coord = coord;
-                } else {
-                    in_flat += coord * in_strides[d];
-                }
+    } else {
+        let data = input.storage().as_slice();
+        let axis_stride = input.strides()[dim];
+        let offsets = Offsets::new(&out_shape, [input.layout().offset(), 0], |axis| {
+            if axis == dim {
+                [0, 1]
+            } else {
+                [input.strides()[axis], 0]
             }
-
-            // The `dim`-th coordinate indexes into `index`, giving us the
-            // source position in the input along `dim`.
-            let sel = <T as coeus_core::NumericElement>::to_f64(idx_s[dim_coord]) as usize;
-            assert!(
-                sel < in_shape[dim],
-                "index_select: index value {sel} out of bounds for dim {dim} size {}",
-                in_shape[dim]
-            );
-
-            in_s[in_flat + sel * in_strides[dim]]
-        })
-        .collect();
-
-    Tensor::from_slice(out_shape, &out_data)
+        });
+        values.extend(offsets.map(|[base, slot]| {
+            let position = checked_index(at(slot), extent, "index_select");
+            data[base + position * axis_stride]
+        }));
+    }
+    Tensor::from_slice(out_shape, &values)
 }
 
 #[cfg(test)]

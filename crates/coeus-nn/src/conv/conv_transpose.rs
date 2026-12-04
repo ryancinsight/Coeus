@@ -208,6 +208,10 @@ where
         p
     }
 
+    fn load_parameters(&mut self, parameters: &[Var<T, B>]) {
+        super::parameters::load_weight_and_bias(&mut self.weight, &mut self.bias, parameters);
+    }
+
     fn forward(&self, input: &Var<T, B>) -> Result<Var<T, B>, ModuleError<B::Error>> {
         let module: &str = module_name::<DIM>();
         let backend = B::default();

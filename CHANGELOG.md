@@ -2,11 +2,56 @@
 
 ## Unreleased
 
+- [major] The WGPU, CUDA, Metal and ROCm adapters share published Hephaestus Core 0.32.0. Consumers that pass Hephaestus devices or buffers into Coeus must select the matching 0.32 backend and Core crates together.
+
+### Fixed
+
+- [patch] Reload SGD-updated weights and optional bias into Conv and
+  ConvTranspose modules across 1D, 2D and 3D, including layers nested in
+  sequential containers.
+
+- [patch] Handle extreme diagonal offsets in CPU triangular masks using
+  checked index arithmetic.
+
+- [patch] Validate scatter-add bounds for zero-valued updates and validate
+  index-select bounds when the result has an empty non-selected axis.
+  Reject oversized non-axis scatter extents and apply signed-zero updates
+  in row-major order.
+
+- [patch] Accumulate repeated CSR column entries during densification in
+  stored order, matching COO densification and sparse multiplication.
+
+- [patch] Validate the contracting extent in the CSR values gradient before
+  reading the dense operand. Accept validated strided dense operands and
+  output cotangents in sparse matrix products and their gradients.
+
+### Changed
+
+- [patch] Accumulate sparse matrix products and dense gradients directly in
+  their result buffers. Reuse CSR row traversal and scalar-generic updates
+  across independent output tiles.
+
+- [patch] Encode dense matrices directly into exact-sized CSR buffers
+  using logical row traversal, including transposed and broadcast views.
+
+- [patch] Traverse CPU gather, index-select and scatter-add views directly
+  through a shared stride iterator and copy contiguous index-select spans.
+
+- [patch] Reuse row-major coordinate scratch across CPU shape kernels.
+  Copy broadcasts in strided runs, normalize roll shifts once per call and
+  reuse stable-sort pairs across slices.
+
+- [patch] Accumulate indexed-selection gradients as contiguous suffix
+  slices in one backend-owned increment. Preserve duplicate-index addition
+  order while removing per-element coordinate allocations and host staging.
+
+## [0.16.0] - CPU correctness and public scalar contract
+
+- [patch] Track CPU gradients for log-gamma in Rust autograd. Reverse mode multiplies the upstream gradient by the provider-owned real digamma. The Python `gammaln` and `lgamma` aliases use this operation in source; Python wheels are released separately.
+
 - [patch] Correct the binary16 minimum positive normal returned by the Coeus `Float` trait to 2⁻¹⁴.
 
 - [major] `coeus_core::Scalar` no longer extends `bytemuck::Pod`; Eunomia's `Pod` is its only layout marker, and the workspace drops its `bytemuck` dependency. `Scalar` is sealed, so no downstream crate implements it. The next breaking 0.x release carries the break. Generic code that passes `T: Scalar` to a `bytemuck::Pod`-bounded API adds `T: bytemuck::Pod` beside it, since every shipped scalar still implements it. Code that took byte views through the implied bound uses `eunomia::layout` (`bytes_of`, `cast_slice`, `pod_read_unaligned`) with a direct `eunomia` dependency compatible with 0.12.1, because `coeus_core` re-exports neither `eunomia::Pod` nor `eunomia::layout`; `bytemuck::pod_collect_to_vec` has no Eunomia counterpart, so decode with `chunks_exact(size_of::<T>())` mapped through `pod_read_unaligned`. See [ADR 0068](docs/adr/0068-coeus-eunomia-device-layout.md).
-
-- [major] The WGPU, CUDA, Metal and ROCm adapters share published Hephaestus Core 0.32.0. Consumers that pass Hephaestus devices or buffers into Coeus must select the matching 0.32 backend and Core crates together.
 
 ## [0.15.0] - Physical quantity autodiff
 

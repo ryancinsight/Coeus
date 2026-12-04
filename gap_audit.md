@@ -6,13 +6,225 @@ A new external Cargo project resolved the consuming package without a pre-existi
 
 ## Incremental release baseline
 
-Reviewed [coeus-core 0.15.0](crates/coeus-core/Cargo.toml) at [f560da2521b4](https://github.com/ryancinsight/coeus/tree/f560da2521b4bd6be8186db10c7e00b802fcfddf). The exact version appears in the [registry](https://crates.io/crates/coeus-core/0.15.0).
+Reviewed Coeus `main` at
+[`941f58a793ab`](https://github.com/ryancinsight/Coeus/commit/941f58a793ab49c2d8f905ae939aef3c9cfff482)
+on 2026-12-02. Fifteen Rust members inherit 0.16.0. The private
+`coeus-python` manifest is 0.12.0. [PR #707](https://github.com/ryancinsight/Coeus/pull/707)
+selects eight Rust CPU members for the v0.16.0 release.
 
-The next [patch] checkpoint uses [physical units](crates/coeus-autograd/tests/physical_units.rs). [Target version and acceptance criteria](backlog.md#coeus-stable-qualification).
+| Package group | Highest non-yanked crates.io or public PyPI version observed |
+| --- | --- |
+| `coeus-core`, `coeus-cpu`, `coeus-tensor`, `coeus-sparse`, `coeus-ops`, `coeus-autograd`, `coeus-nn`, `coeus-optim` | 0.15.0 |
+| `coeus-wgpu`, `coeus-cuda` | 0.11.0 |
+| `coeus-rocm`, `coeus-metal`, `coeus-dist`, `coeus-fft` | 0.10.0 |
+| `coeus-accelerator` | No same-name crates.io index entry |
+| `coeus-python` | 0.10.0 on [PyPI](https://pypi.org/project/coeus-python/0.10.0/) |
 
-Risks nobody is actively fixing. A risk with a planned fix is a backlog item
-instead (see `backlog.md`); a closed risk's residue lives in its ADR or PR,
-not here.
+The landed [read-only release validation](https://github.com/ryancinsight/Coeus/actions/runs/46893873744)
+passed the eight-crate plan/compile and API jobs. Its upload job was skipped.
+[CI](https://github.com/ryancinsight/Coeus/actions/runs/46893771921) passed both
+physical-units modes and [lockfile validation](https://github.com/ryancinsight/Coeus/actions/runs/46893771623)
+passed. The [backend parity run](https://github.com/ryancinsight/Coeus/actions/runs/46893770062)
+passed the standard provider jobs and skipped the CUDA and ROCm required-device
+jobs. The eight v0.16.0 entries were absent in the index at review time.
+All eight v0.15.0 archive hashes and VCS receipts match the registry and the
+recorded release. Historical consumer evidence lives in
+[ADR 0087](docs/adr/0087-physical-quantity-autodiff.md#release-record).
+
+The individual Rust release workflow's SemVer list omits CUDA. ROCm's
+historical locked API comparison needs a Linux ROCm environment. Validate
+both cases before selecting the accelerator cohort. [Release sprint checklist](docs/checklist.md).
+
+<a id="version-history"></a>
+## Historical version lines
+
+Mainline manifest changes, changelog headings, remote Git tags and registry
+records are distinct observations. The current first-parent Cargo history
+contains every opening from v0.1.0 through v0.16.0. The table preserves
+recorded patch evidence for earlier lines. The explicit ten-sprint cadence
+applies from the active line forward. [Changelog](CHANGELOG.md).
+
+| Historical line | Mainline manifest evidence | Additional evidence |
+| --- | --- | --- |
+| v0.1 | v0.1.0 at `98f88f61` and `9e45bb85` | Initial and later root version markers. |
+| v0.2 | v0.2.0, .1, .2 and .3 | Changelog records .0–.3, .5, .10, .11, .17, .18, .20–.22, .25 and .28–.34. |
+| v0.3 | v0.3.0 at `46b2bd52` | Changelog v0.3.0. |
+| v0.4 | v0.4.0 at `46c66c68` | Changelog v0.4.0. |
+| v0.5 | v0.5.0, .1, .3–.6 and .8–.11 | Changelog also records .2. |
+| v0.6 | v0.6.0 at `397b3e5c` | Root manifest marker. |
+| v0.7 | v0.7.0 at `a801cbe5` | Root manifest marker. |
+| v0.8 | v0.8.0 at `2e4ee3d3` | Root manifest marker. |
+| v0.9 | v0.9.0 at `093f31f5` | 16 remote package tags. |
+| v0.10 | v0.10.0 at `393a464d` | 16 remote package tags; current PyPI distribution baseline. |
+| v0.11 | v0.11.0 at `ab2cd24c` | Eight remote package tags; current WGPU/CUDA registry baseline. |
+| v0.12 | v0.12.0 at `a9d39aff` | Five remote package tags; Python source still uses 0.12.0. |
+| v0.13 | v0.13.0 at `70910302` | Eight remote package tags including the first `coeus-cpu` cohort. |
+| v0.14 | v0.14.0 at `4196389a` | Eight remote package tags; Leto 0.52 cohort migration. |
+| v0.15 | v0.15.0 at `0f69d4a8` | Eight remote package tags and verified CPU archive receipts. |
+
+The early workspace also set `[workspace.package].version = "1.0.0"`
+at `19f92ab2`. The current remote has no repo-level `v1.0.0` or
+`1.0.0` tag. Stable readiness follows the current workspace and accepted
+release scope. History extraction uses
+`git log --first-parent -p -- Cargo.toml`, the changelog headings,
+and `git ls-remote --tags --refs origin`.
+
+<a id="provider-type-identity"></a>
+## Provider type identity and release graphs
+
+At `941f58a7`, the [lockfile](Cargo.lock) has one Eunomia 0.12.1 record
+and one Hephaestus Core 0.32.0 record. It has separate registry and Git
+records for Leto 0.52.0, Hermes SIMD 0.10.0, Mnemosyne Memory 0.10.2,
+Moirai Runtime 0.12.0 and Themis Topology 0.11.5. Leto Ops is 0.52.0 from
+the registry and 0.52.1 from Git. Direct CPU, Tensor and Hephaestus Core
+edges resolve to registry Leto. Apollo FFT's locked Git record resolves to
+Git Leto. Cargo source forms part of package identity, so equal version
+strings do not establish a shared concrete type.
+
+Verification needs two results. Inspect the locked runtime and development
+graphs for the public type-bearing seams, then build fresh registry
+consumers for the normalized archives. Preserve the same Eunomia scalar,
+Leto array or Hephaestus device handle wherever users exchange those
+types. Record expected private transitive splits with evidence. See
+[v0.16.1 and v0.18.0](docs/checklist.md).
+
+## Atlas stable qualification
+
+At [Atlas `e9b0cca6`](https://github.com/ryancinsight/atlas/blob/e9b0cca63b8d2a8de92bb7a4e413c389eb1192dc/docs/parity/repositories.json),
+Coeus is `not_qualified`, with 30 named capability families, no declared
+critical-feature entries and no qualification evidence. The
+[mapping snapshot](https://github.com/ryancinsight/atlas/blob/e9b0cca63b8d2a8de92bb7a4e413c389eb1192dc/docs/parity/mappings.json)
+has 55 Coeus-owned rows in six families. All 55 are `partial`, and all
+55 external results are `unrun`. `TEN-CORE` accounts for 39 rows, including
+27 constructor rows. The rest are `TEN-OPS` (11), `AD-REVERSE` (2),
+`TEN-RESOURCE` (1), `NN-INIT` (1) and `NN-MODULE` (1). The remaining
+24 named families need an explicit mapping and applicability review.
+The existing local milestone evidence retains its ADR 0083 scope.
+
+<a id="module-parameter-write-back"></a>
+## Module parameter write-back
+
+On baseline `941f58a793ab`, Conv and ConvTranspose inherit the
+parameterless no-op `load_parameters`. The named loader checks the
+inventory, delegates to the no-op and returns success. Six new CPU cases
+fail at the stored-weight assertion after successful reload. The
+optimizer holds `3.0` and the module retains `4.0`. The preceding SGD,
+initial forward and invalid-inventory checks pass.
+
+Both generic implementations now call the same
+[weight and bias loader](crates/coeus-nn/src/conv/parameters.rs). It
+validates the positional parameter count and copies the updated
+variables into their owned fields. The named loader continues to
+validate count and paths before dispatch. The
+[regression](crates/coeus-nn/tests/nn_ops/convolution/parameter_reload.rs)
+covers 1D, 2D and 3D, optional bias and direct, static and dynamic module
+paths.
+
+The one-window oracle uses `y = wx + b` with `x = 2`, `w = 4`,
+and a unit output cotangent. SGD at learning rate `1/2` gives
+`dw = 2`, `w' = 3`, and, with bias, `db = 1`, `b' = 3/2`
+from initial `b = 2`. Hence the next output is `15/2` with bias
+or `6` without bias. All values are exactly representable in binary64.
+
+Rust 1.97.0 on Apple Silicon macOS runs the targeted selector with
+`timeout 60s cargo nextest run --offline --locked -p coeus-nn --test nn_ops
+-E 'test(convolution::parameter_reload::)' --no-tests=fail --no-fail-fast`.
+It reports six failures on the unchanged production baseline and six
+passes after the fix. The bounded unfiltered `-p coeus-nn` run reports
+328 passes and zero skips. The six cases verify the stored parameters,
+both exact next-output values and rejection of invalid names/counts
+with unchanged storage and forward output. All-target NN Clippy passes
+with warnings denied. NN doctests report eight passes and two existing
+ignored examples. Workspace formatting, the lockfile guard in both
+feature modes, and Atlas board schema checks pass.
+
+The remaining trainable-module and binding matrix stays in
+[the backlog](backlog.md#coeus-nn-parameter-reload). Release acceptance
+still needs evidence on the exact landed candidate.
+
+<a id="cohort-write-back-verification"></a>
+## CPU cohort qualification after the reload correction
+
+[PR #711](https://github.com/ryancinsight/Coeus/pull/711) carries the
+correction. The exact PR head is `4905288eaca9f722cfbdcd5682c92bb49d2dc740`.
+All 328 local NN tests pass from that checkout. The
+[PR-head cohort run](https://github.com/ryancinsight/Coeus/actions/runs/46934493619)
+passes the eight-package plan and compile job and the release API check
+against the existing v0.15.0 baselines. The publish job is skipped.
+
+After GitHub Actions recovered, all five required checks passed on
+the PR head. [PR CI](https://github.com/ryancinsight/Coeus/actions/runs/47021621290)
+passed all six native shards across both physical-units modes. The
+[PR lockfile check](https://github.com/ryancinsight/Coeus/actions/runs/47021621805)
+also passed. The PR merged at
+[`cc9b1be73527c5c4982356feaf73c17258fa785a`](https://github.com/ryancinsight/Coeus/commit/cc9b1be73527c5c4982356feaf73c17258fa785a).
+The merge tree `0c1036ab4b72c68710b5c48547a531bde964591b` matches the
+tested PR tree.
+
+The [landed-commit CPU cohort run](https://github.com/ryancinsight/Coeus/actions/runs/47026743770)
+passed on the exact merge SHA. Dispatch used `main`,
+`package=coeus-cpu-cohort` and `version=0.16.0`.
+
+| Gate | Result |
+| --- | --- |
+| [Package plan and compile](https://github.com/ryancinsight/Coeus/actions/runs/47026743770/job/143986713502) | Passed for all eight v0.16.0 packages: core, tensor, CPU, autograd, ops, sparse, NN and optim. |
+| [Release API](https://github.com/ryancinsight/Coeus/actions/runs/47026743770/job/143987886307) | Passed across the same eight packages. The log records a checksum-verified registry archive for each v0.15.0 baseline. |
+| [Publish](https://github.com/ryancinsight/Coeus/actions/runs/47026743770/job/143986715342) | Skipped by the read-only route. The crates.io index still has zero v0.16.0 entries for this cohort. |
+| [Landed lockfile](https://github.com/ryancinsight/Coeus/actions/runs/47026729415) | Passed on the same merge SHA. |
+
+At evidence capture, the ordinary landed
+[CI](https://github.com/ryancinsight/Coeus/actions/runs/47026729452)
+and [backend parity](https://github.com/ryancinsight/Coeus/actions/runs/47026729245)
+runs were still queued. Qualification applies to `cc9b1be7`; the
+subsequent Atlas handoff documentation merge preserves the Rust source
+and lockfile. Registry receipts and fresh-consumer checks remain the
+publication exit.
+
+## Execution and format boundaries
+
+- The [autodiff crate exports](crates/coeus-autograd/src/lib.rs) and
+  [caching contract](docs/autodiff_caching.md) expose a reverse tape and
+  exact-live-root topology reuse. A rebuilt graph can reuse metadata.
+  The [fused expressions](crates/coeus-ops/src/fuse/mod.rs) supply an
+  explicit expression DAG. Forward AD, higher-order transforms and
+  general trace/compile/export each require their own source and
+  acceptance evidence.
+- [Dist](crates/coeus-dist/README.md) exports host-driven thread-local
+  and TCP collectives. Its tests exercise loopback, mismatched collectives
+  and peer loss. Sharding and device transports require separate scope
+  and provider evidence.
+- The [FFT wrapper](crates/coeus-fft/src/fft.rs) accepts one-dimensional
+  f32/f64 signals, materializes contiguous input for a host transfer,
+  calls Apollo, then constructs the returned tensor on the backend.
+  Native device-resident FFT claims need a distinct implemented and tested
+  route.
+- The [checkpoint tests](crates/coeus-tensor/tests/tensor_ops/checkpoint/checkpoint_tests.rs)
+  cover deterministic bytes, aligned borrowing, limits, truncation and
+  scalar mismatches on the current serializer. Historical archive
+  compatibility still needs versioned bytes and fresh-reader evidence.
+- The [CI configuration](.github/workflows/ci.yml) uses Rust 1.97 and
+  excludes WGPU and Python from native workspace test shards. Record the
+  Rust 1.95 compatibility run, WGPU backend lane, native Python/linkage
+  lane and installed wheel lane separately. The checkout contains 1,146
+  Rust files under `crates/`; the 645-line
+  [ConvOps trait](crates/coeus-ops/src/backend_ops/traits/conv.rs) is the
+  sole file over 500 lines in that scan. Its public request-structure
+  migration remains a separately reviewed change.
+
+Historical and open risks below retain their own re-open conditions.
+The [backlog](backlog.md) owns planned work.
+
+<a id="reshape-reference-slice"></a>
+## Reshape reference slice
+
+The Rust [tensor view](crates/coeus-tensor/src/views.rs) requires contiguous
+input. The [tracked reshape](crates/coeus-autograd/src/ops/shape/transform/reshape.rs)
+materializes noncontiguous input and is called by the
+[Python binding](crates/coeus-python/src/ops/shape.rs), which accepts unsigned
+shape dimensions. PyTorch supports a copy when it cannot form a view and
+accepts one inferred dimension written as `-1`. These are source observations.
+Runtime and error-domain comparison remains open.
+[PyTorch reshape contract](https://docs.pytorch.org/docs/2.14/generated/torch.reshape.html).
 
 ## Physical derivative qualification
 
@@ -34,14 +246,344 @@ reproduction passes, so no fix is confirmed; driver health inspection found
 no matching Windows driver event.
 Re-open trigger: a captured driver fault or a reproducible failing lifecycle.
 
-## Slop pattern: per-element coordinate buffer in flat-index decode loops
+<a id="index-select-adjoint-allocation"></a>
+## Indexed-selection adjoint allocation
 
-A kernel walking a flat output index and decoding it into coordinates through
-a `vec![0usize; ndim]` allocated *inside* the loop is waste: the buffer never
-outlives the iteration that fills it. Fix: fuse the decode into the
-accumulation instead of allocating per element.
-Check (no lint covers this yet): `rg --multiline 'for \w+ in 0\.\.[^\n]*\{[^}]{0,200}?vec!\[0usize;'`.
-Re-open trigger: the pattern recurs outside the five sites already fixed under the closed COEUS-OPS-INDEX-DECODE-ALLOC-001 — promote to a Clippy lint if so.
+In baseline `362f3bd2`, the CPU backward path allocates a coordinate
+vector per output element, three shape/stride vectors and a full-size
+host increment. It then copies the increment into a backend tensor.
+The revised [adjoint kernel](crates/coeus-autograd/src/ops/shape/select/index_select/adjoint.rs)
+writes into one zeroed backend tensor before acquiring the input gradient
+write guard.
+
+Flatten the logical input to `[P, D, S]`, where `P` and `S` are the
+products of the extents before and after the selected axis and `D` is
+its length. For prefix `p`, index `i` and suffix `s`, the source offset
+is `(p*D+i)*S+s`. The derivative routes each output suffix to the source
+suffix given by its selected index. For any destination, the loop adds
+seed values in selection order into zero, then applies the completed
+sum to the existing gradient. This preserves floating-point grouping
+and the empty-selection increment. Coordinate traversal allocates no
+scratch and performs one index conversion per nonempty suffix.
+
+The [regression](crates/coeus-autograd/tests/index_select_adjoint.rs)
+executes the real SequentialBackend adjoint 24 times per fixture after
+warm-up. Both fixtures use an input of shape `[4, 3, 64]` in binary64.
+The counter records Rust system allocator requests on the calling
+thread. Backend-native allocator accounting and peak memory are outside
+that count.
+
+| Selection length | Baseline calls | Revised calls | Baseline requested bytes | Revised requested bytes |
+| --- | ---: | ---: | ---: | ---: |
+| 4 | 24,720 | 24 | 740,544 | 960 |
+| 64 | 393,360 | 24 | 9,587,904 | 960 |
+
+The extra baseline calls equal `24 * 4 * (64 - 4) * 64 = 368,640`.
+Value checks cover the tracked forward and backward path, a strided
+seed, empty selection and empty suffix, and a cancellation case with an
+existing nonzero gradient.
+
+On Apple Silicon macOS with Rust 1.97.0 and the workspace test profile,
+11 alternating executable pairs timed the same 24 measured calls after
+one adjoint warm-up per shape. The timings include allocator instrumentation
+and characterize this local fixture. The median elapsed time for 64
+selections changes from 13.052 ms to 0.622 ms. The observed ranges are
+8.725–19.759 ms and 0.254–0.733 ms, respectively. For four selections
+the medians are 1.660 ms and 0.079 ms.
+
+The focused `index_select_adjoint` target reports one expected allocation
+failure and three value passes on the unchanged baseline, then four
+passes on the revised source. Bounded locked Nextest runs pass 383
+tests by default and 391 with `physical-units`. Both leave the eight
+existing ignored cache benchmarks unrun. All-target autograd Clippy
+with `physical-units`, 23 doctests, workspace formatting and the lockfile
+guard pass. Use separate Cargo target directories for the baseline and
+candidate. A baseline archive build reused the candidate test executable
+path in a shared target. Four focused tests pass in each feature mode
+after rebuilding the committed source in its own clean target.
+
+The follow-on [CPU shape qualification](#cpu-shape-coordinate-allocations)
+covers broadcast, flip, masked fill, nonzero, roll, sort and triangular masks.
+
+<a id="cpu-shape-coordinate-allocations"></a>
+## CPU shape coordinate allocation and triangular offset qualification
+
+**v0.17.4 [patch].** Baseline `465973e9ba2611b484f7a5e98265230d4bf56285`.
+The unchanged shape kernels fail eight allocation budgets and panic on a
+large positive triangular offset. The revised kernels pass all eleven focused
+tests. Lower and upper masks specialize one generic implementation and
+compare columns to a checked mathematical `row + k`. If that sum lies
+below zero or above `usize::MAX`, every valid column lies on the same side.
+
+The checked kernels share one private row-major coordinate decoder. For each
+nonempty shape, Euclidean division by the final axis extent produces its
+coordinate and a flat index in the preceding axes. Repeating the step
+recovers the original logical index. The buffer fits inline through rank
+four and grows once with rank above four. Indexing still goes through the
+tensor layout, which applies physical strides and view offsets. Roll
+normalizes each shift before traversal. Sort decodes once per slice and
+reuses one values-and-indices vector while keeping the stable comparator.
+Broadcast uses a row-major carry over outer axes and copies each inner
+run directly from the source. An expanded singleton contributes zero to
+the physical offset. Other coordinates advance by the source stride.
+Copying contiguous runs and repeating zero-stride values avoids decoding
+each output position independently.
+
+The [allocation regressions](crates/coeus-ops/tests/alloc_budget/shape.rs)
+exercise the real SequentialBackend with strided binary64 tensors at 48
+and 1,536 logical positions. Counts subtract same-shape result
+construction after warm-up. They include Rust system allocator calls for
+output staging and temporary storage. Nonzero keeps two result rows at
+both sizes. Sort keeps its axis length at three.
+
+| Kernel | Baseline calls at 48 / 1,536 | Revised calls at 48 / 1,536 |
+| --- | ---: | ---: |
+| Broadcast | 98 / 3,074 | 1 / 1 |
+| Flip, roll, lower and upper triangular masks, masked fill (each) | 50 / 1,538 | 1 / 1 |
+| Nonzero | 51 / 1,539 | 2 / 2 |
+| Stable sort | 68 / 2,052 | 3 / 3 |
+
+The exact-value checks include repeated roll axes at both signed limits,
+masked replacement, a sliced broadcast with a nonzero view offset,
+nonzero coordinates in row-major order, and preserved tie order in sort
+values and indices. Boundary fixtures cover an empty extent, a scalar,
+ranks five and six, and both signed limits for triangular masks. These budgets
+cover Rust heap allocation requests on the measuring thread. Peak
+memory, native allocator internals, and the standard-library stable
+sort's workspace for longer axes are outside the measured fixture.
+
+On Apple Silicon macOS with Rust 1.97.0 and locked release builds in separate
+target directories, 11 alternating baseline and candidate process pairs
+measure 120 calls per operation after eight warm-ups. Each call produces and
+drops a result for a 12,288-position binary64 fixture with the same axis and
+stride patterns as the allocation tests. The medians are local observations.
+The first shared-decoder approach to broadcast took 156.98 µs against a
+23.31 µs baseline. The final strided-copy implementation takes 16.66 µs.
+
+| Kernel | Baseline µs per call | Revised µs per call |
+| --- | ---: | ---: |
+| Broadcast | 23.34 | 16.66 |
+| Flip | 200.53 | 177.51 |
+| Roll | 256.05 | 170.58 |
+| Lower triangular mask | 232.22 | 129.94 |
+| Upper triangular mask | 217.48 | 130.19 |
+| Nonzero | 164.75 | 130.02 |
+| Stable sort | 294.18 | 79.17 |
+| Masked fill | 219.80 | 133.87 |
+
+Locked, offline Nextest runs the eight Rust CPU crates on the revised
+source and passes 1,211 tests in 2.030 s under a 60-second run limit.
+Eight existing ignored tests remain skipped. The separate autograd
+Nextest run with `physical-units` passes 391 tests and skips the same
+eight. The compilation uses
+`CARGO_PROFILE_TEST_OPT_LEVEL=0` and `CARGO_PROFILE_TEST_DEBUG=0`
+after stopping the superseded optimized build while iterating on broadcast.
+The unoptimized macOS `ops` test binary exceeds the linker's compact
+unwind table range. The linker reports this warning and the binary runs
+successfully. The standard test profile passes all 16 allocation tests.
+Strict all-target `coeus-ops` Clippy, 24 doctests, workspace formatting,
+board ID lint and locked dependency validation pass. There is no
+GPU, wheel, fresh-consumer or publication qualification in this slice.
+
+Next, complete the indexed-update reference cases in the v0.17.4
+checklist, including duplicate and out-of-bounds behavior. v0.17.5 then
+qualifies sparse layouts, products and gradients.
+
+
+<a id="cpu-indexed-layout"></a>
+## CPU indexed-update traversal and validation
+
+**v0.17.4 [patch].** Baseline `f7378912639d7775a988b758ae93c5aa8a8a77ab`
+fails four of the new regressions. Scatter accepts a too-large coordinate
+when updates are all zero, can alias the next row when a non-selected
+extent exceeds the destination, and drops an IEEE signed-zero update.
+Index-select skips coordinate validation when a non-selected extent is
+empty. All failures reproduce through the public CPU operations.
+
+A const-generic row-major iterator carries the physical offsets of the
+participating layouts in lockstep. A coordinate contributes its stride
+times its value. Rollover subtracts the old contribution before carrying
+to the preceding axis. Gather and scatter suppress the selected axis
+contribution until the index supplies it. Index-select copies complete
+contiguous suffixes when possible. Strided operands read directly from
+their storage. Scatter-add allocates one output and applies updates in
+logical source order. Its zero-update shortcut shares storage only if
+every index is valid and every addition preserves the exact destination
+bits.
+
+The [public-kernel regressions](crates/coeus-ops/tests/indexed_layout.rs)
+verify transposed and offset views, zero-stride indices, and duplicate
+updates. They check both sides of the gather/scatter-add inner-product
+identity against 61. A separate binary64 case distinguishes row-major
+accumulation from reordering at the first midpoint above two to the
+power 53. The [tracked gather test](crates/coeus-autograd/tests/gather_adjoint.rs)
+checks the same values and gradient through the tape with a strided
+backward seed.
+
+On Apple Silicon macOS with Rust 1.97.0 and separate locked release
+builds, nine alternating process pairs measure 64 calls per operation
+after six warm-ups. The input shape is `[64, 64, 32]`; the indexed
+update shape is `[64, 8, 32]`. All three kernels remove whole-input
+materialization on strided views. Scatter also reads its index and update
+views directly and writes to one initialized backend result. These
+properties count eliminated copies. The benchmark measures elapsed time
+and does not measure peak memory.
+
+| Kernel and layout | Baseline µs per call | Revised µs per call |
+| --- | ---: | ---: |
+| Gather contiguous | 42.24 | 13.89 |
+| Index-select contiguous | 33.37 | 4.92 |
+| Scatter-add contiguous | 62.65 | 51.99 |
+| Gather strided | 284.05 | 43.72 |
+| Index-select strided | 252.89 | 42.57 |
+| Scatter-add strided | 334.69 | 308.49 |
+
+The first offset-only gather regressed on contiguous inputs. The final
+kernel traverses those inputs in suffix-sized runs and keeps the shared
+offset iterator for strided views.
+
+Locked, offline Nextest passes 1,219 tests across the eight CPU crates
+and skips eight existing ignored tests. The unoptimized test build
+retains the macOS compact-unwind linker warning for the monolithic ops
+test binary. Strict all-target ops Clippy and the tracked gather test
+Clippy pass. The standard test profile covers the allocation budgets.
+
+The documented external contract was compared against [PyTorch gather](https://docs.pytorch.org/docs/2.15/generated/torch.gather.html),
+[scatter-add](https://docs.pytorch.org/docs/2.15/generated/torch.Tensor.scatter_add_.html),
+and [index-select](https://docs.pytorch.org/docs/2.15/generated/torch.index_select.html).
+Coeus requires equal non-axis extents for gather, equal index/source
+shapes for scatter-add, and represents indices in the value scalar
+type. Typed index tensors and external runtime differentials remain part
+of reference qualification. The existing Coeus scalar-to-index cast is
+retained in this patch.
+
+[PR #713](https://github.com/ryancinsight/Coeus/pull/713) passes all five
+required checks and lands on `3053552ca48eee820a9589a7d734645ad764107f`.
+A clean detached checkout of that revision passes 1,219 locked CPU
+Nextest tests in 2.068 s under the 60-second run limit, with eight
+existing ignored tests skipped. The unoptimized Apple Silicon test
+build retains the compact-unwind linker warning. This run qualifies
+the landed source and leaves registry releases separate.
+
+<a id="pytorch-indexed-views"></a>
+## PyTorch CPU differential for indexed views
+
+**v0.17.4 [patch].** A wheel built from
+`75a2509a75ee3f312f315a46cd4eb18c093cd50b` with Maturin 1.12.6 runs on
+CPython 3.13.13, macOS arm64, with the PyTorch 2.14.1 CPU reference.
+Seven existing selected cases and six new
+[indexed-view cases](crates/coeus-python/tests/pytorch_parity/test_indexed_views.py)
+pass. The new cases compare exact binary64 values and leaf gradients on
+transposed inputs with duplicate indices, plus upper-bound rejection
+through the Python bindings. PyTorch receives signed integer indices.
+Coeus receives binary64 indices through its current scalar-cast contract.
+PyTorch returns an indexing exception on the upper bound, while Coeus
+transports the range assertion as a PyO3 `PanicException`.
+
+The existing Coeus scalar cast maps a negative index to zero. A `-1`
+probe demonstrates the difference for gather, index-select and scatter-add.
+PyTorch rejects all three. Qualification of the other external runtimes
+and any approved change to the index contract remain open.
+
+<a id="cpu-csr-conversion"></a>
+## CPU dense-to-CSR allocation and duplicate densification
+
+**v0.17.5 [patch].** On the indexed-update baseline, converting CSR
+duplicates to dense kept only the last value at each column. The
+[regression](crates/coeus-ops/tests/sparse_csr.rs) sorts an unsorted COO
+fixture into CSR. Stable ordering keeps repeated coordinates in input
+order. Both dense formats now reduce from zero in that order. The case
+`[2^53, 1, -2^53]` at a single column distinguishes the required binary64
+left fold from reordering or last-write-wins. Another row checks exact
+agreement with the sparse matrix–vector product.
+
+Dense-to-CSR validates the incoming layout, counts nonzeros per row, and
+uses prefix sums to allocate the output columns and values exactly once.
+A second pass emits rows in logical order, with increasing column
+coordinates. A zero-size prefix interval needs no second scan. Strided
+views read their original storage. Each output interval has the length
+counted by the same predicate over the same immutable source row, so the
+three output buffers suffice. The tests check sliced transposes, broadcast
+and empty axes, typed out-of-range columns and allocation count. The allocation
+regression reports 18 Rust allocator calls against a three-call result
+control on the unchanged baseline. The revised source matches the
+result-only control at both sizes.
+
+Nine alternating baseline and candidate processes measure 48 conversions
+per fixture after six warm-ups on Apple Silicon macOS, Rust 1.97.0, and
+separate locked release builds. Each input has shape `[256, 512]`; every
+fourth or sixty-fourth physical element contributes one value. The
+allocator records requests through Rust's system allocator. This
+measurement excludes backend-native bytes and peak memory.
+
+| Layout and nonzero fraction | Baseline µs | Revised µs | Baseline Rust bytes | Revised Rust bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Contiguous, 1/4 | 627.97 | 56.11 | 3,145,864 | 120 |
+| Transposed, 1/4 | 716.29 | 111.74 | 5,243,056 | 120 |
+| Contiguous, 1/64 | 435.24 | 46.70 | 196,744 | 120 |
+| Transposed, 1/64 | 552.49 | 79.38 | 2,293,936 | 120 |
+
+Locked Nextest passes 1,224 tests across the eight CPU crates and leaves
+eight existing ignored tests unrun. The unoptimized macOS ops test
+binary retains its compact-unwind linker warning. Strict all-target
+operations Clippy and 24 doctests pass. The follow-on [sparse product and gradient qualification](#cpu-sparse-products)
+closes the CPU product paths.
+
+<a id="cpu-sparse-products"></a>
+## Sparse matrix products and gradients on CPU
+
+**v0.17.5 [patch].** The unchanged baseline `9be8795e` returns a
+values gradient on an incompatible RHS row count. The
+[negative fixture](crates/coeus-ops/tests/sparse_products.rs)
+uses only column zero, so reproducing the missing validation never
+reads outside the supplied buffer. The revised kernel returns a typed
+shape error before any indexed read. The unchanged matrix product also
+rejects offset-transposed dense operands. The revised forward and both
+adjoints use the validated dense strides.
+
+The product and dense adjoint reuse one CSR row walker and one
+scalar-generic multiply-add routine. They start with initialized result
+storage and update one disjoint output span at a time. For the product,
+each element starts at zero and visits its CSR entries in stored order.
+For the dense adjoint, each column tile visits CSR rows and stored
+entries in the original order. Tile ownership prevents cross-task
+writes and the addition order within a lane is independent of tile
+width. The kernel preserves the existing zero-cotangent shortcut
+and uses separate multiplication and addition in the declared scalar.
+
+The new tests cover duplicate coordinates, an empty CSR row, a
+zero-width matrix, and a short final output tile. A wide Moirai case
+checks every output of 4,097 column tiles. The
+[tracked COO and CSR case](crates/coeus-autograd/tests/sparse_product_adjoint.rs)
+compares forward output, gradients in stored-value order, and the dense
+adjoint for a transposed operand and seed.
+
+The [allocation budget](crates/coeus-ops/tests/alloc_budget/sparse.rs)
+uses a three-row CSR with 1,025 contracting columns and a 257-column RHS.
+The baseline makes four Rust allocator requests for the product and
+258 for the dense adjoint. Both revised paths make one request, matching
+their separate result-only controls.
+
+Nine alternating locked release executable pairs on Apple Silicon macOS
+and Rust 1.97.0 measure 80 calls per path after eight warm-ups. The CSR
+has 64 rows with 12 stored entries each. Contracting width is 127 for
+32 output columns and 1,031 for the wider cases.
+
+| CPU operation and output columns | Baseline µs | Revised µs |
+| --- | ---: | ---: |
+| Product, 32 | 58.87 | 4.00 |
+| Product, 384 | 180.00 | 47.06 |
+| Product, 1,024 | 480.56 | 125.87 |
+| Dense adjoint, 32 | 27.40 | 9.77 |
+| Dense adjoint, 384 | 948.34 | 126.13 |
+| Dense adjoint, 1,024 | 4,340.90 | 361.70 |
+
+Locked Nextest passes 1,230 tests in the eight CPU crates and leaves
+eight existing ignored tests unrun. All 18 allocation tests, the four
+focused sparse product tests, and strict operations and tracked-adjoint
+Clippy pass. The unoptimized macOS test build still reports its
+compact-unwind warning. The next development slice is v0.17.6 dense
+operations. External indexing reference coverage stays open.
 
 ## Slop pattern: stale local `*.pyd` shadows the installed extension
 
@@ -53,14 +595,14 @@ Mitigation: keep built extensions out of `tests/`; the canonical module is the
 site-packages install.
 Re-open trigger: the artifact reappears (add a pre-test cleanup or a `.gitignore`/CI check if it recurs).
 
-## G-049 residual: `gammaln` backward blocked on upstream `digamma`
+## Log-gamma backward qualification
 
-`d/dx lgamma(x) = digamma(x)`, and Eunomia (pinned `0.8.0`) does not expose
-`digamma` yet — verified absent from the workspace. Python raises
-`NotImplementedError` for grad-tracked `gammaln` inputs rather than a fake or
-zero gradient, which is correct pending the upstream capability.
-Owning item: none in this repo (upstream Eunomia capability gap).
-Re-open trigger: Eunomia exposes `digamma`, then wire the CPU/Leto backward path.
+[PR #705](https://github.com/ryancinsight/Coeus/pull/705) closes the historical
+CPU digamma dependency gap. Rust autograd and the Python `gammaln`/`lgamma`
+bindings propagate `upstream * digamma(input)` in the v0.16.0 source. The
+[CPU release sprint](docs/checklist.md#cpu-release)
+tracks archive and consumer evidence. Review backend coverage for any
+additional device claim.
 
 ## Seq2Seq all-ones gradient has no convergent finite-difference oracle
 

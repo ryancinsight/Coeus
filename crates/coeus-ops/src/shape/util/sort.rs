@@ -7,6 +7,7 @@
 // The sort is stable (preserves relative order of equal elements).
 
 use crate::backend_ops::BackendOps;
+use crate::shape::coordinates::Coordinates;
 use coeus_core::{CpuAddressableStorage, CpuAddressableStorageMut, Scalar};
 use coeus_tensor::Tensor;
 
@@ -37,7 +38,7 @@ where
         "sort: axis {axis} out of range for {ndim}-D tensor"
     );
 
-    let shape = input.shape().to_vec();
+    let shape = input.shape();
     let axis_len = shape[axis];
 
     // Outer dimensions: product of all dims except `axis`
@@ -48,18 +49,25 @@ where
     let mut out_vals = vec![T::ZERO; numel];
     let mut out_idx = vec![T::ZERO; numel];
 
-    // Iterate over every (outer, inner) slice and sort along `axis`.
+    if numel == 0 {
+        return Ok((
+            Tensor::from_slice_on(shape, &out_vals, backend)?,
+            Tensor::from_slice_on(shape, &out_idx, backend)?,
+        ));
+    }
+
+    let mut coordinates = Coordinates::new(shape);
+    let mut pairs = Vec::with_capacity(axis_len);
     for o in 0..outer {
         for i in 0..inner {
-            // Collect the axis slice.
-            let mut pairs: Vec<(T, usize)> = (0..axis_len)
-                .map(|a| {
-                    // physical flat index for [outer_dims..., a, inner_dims...]
-                    let flat = o * (axis_len * inner) + a * inner + i;
-                    let val = input.get(&crate::shape::flat_to_nd(flat, &shape));
-                    (val, a)
-                })
-                .collect();
+            let base = o * (axis_len * inner) + i;
+            let index = coordinates.decode(base);
+            // The original position at sort axis is zero at base. Only that
+            // coordinate changes for the remaining elements in this slice.
+            pairs.extend((0..axis_len).map(|a| {
+                index[axis] = a;
+                (input.get(index), a)
+            }));
 
             // Stable sort.
             pairs.sort_by(|(va, _), (vb, _)| {
@@ -72,8 +80,8 @@ where
             });
 
             // Write back.
-            for (a, (val, orig_idx)) in pairs.into_iter().enumerate() {
-                let flat = o * (axis_len * inner) + a * inner + i;
+            for (a, (val, orig_idx)) in pairs.drain(..).enumerate() {
+                let flat = base + a * inner;
                 out_vals[flat] = val;
                 out_idx[flat] =
                     T::try_from_count(orig_idx).expect("sort axis positions fit the element type");
@@ -82,7 +90,7 @@ where
     }
 
     Ok((
-        Tensor::from_slice_on(shape.clone(), &out_vals, backend)?,
+        Tensor::from_slice_on(shape, &out_vals, backend)?,
         Tensor::from_slice_on(shape, &out_idx, backend)?,
     ))
 }

@@ -1,6 +1,7 @@
 // ── nonzero — row-major coordinates of non-zero elements ──
 
 use crate::backend_ops::BackendOps;
+use crate::shape::coordinates::Coordinates;
 use coeus_core::{BackendError, CpuAddressableStorage, CpuAddressableStorageMut, Scalar};
 use coeus_tensor::Tensor;
 
@@ -27,11 +28,12 @@ where
     let mut out_vec = Vec::new();
     let mut count = 0usize;
 
+    let mut coordinates = Coordinates::new(shape);
     for flat in 0..input.numel() {
-        let idx = crate::shape::flat_to_nd(flat, shape);
-        if input.get(&idx) != T::ZERO {
+        let idx = coordinates.decode(flat);
+        if input.get(idx) != T::ZERO {
             count += 1;
-            for coord in idx {
+            for &coord in idx.iter() {
                 let value = T::try_from_count(coord).map_err(|error| BackendError::Storage {
                     operation: "nonzero",
                     reason: error.to_string(),
@@ -41,7 +43,7 @@ where
         }
     }
 
-    Tensor::from_slice_on(vec![count, ndim], &out_vec, backend)
+    Tensor::from_slice_on([count, ndim], &out_vec, backend)
 }
 
 #[cfg(test)]
