@@ -276,6 +276,39 @@ fn rank_zero_and_bad_shapes_are_errors() {
 }
 
 #[test]
+fn exp_of_dimensionless_ratio_matches_closed_form() {
+    let _tracing = tracing();
+    let ratio = info_span!("arrange").in_scope(|| field::<d::Dimensionless>(&[0.5]));
+    let (value, derivative) = info_span!("act").in_scope(|| {
+        value_and_gradient(ratio, |_scope, x| physical::exp(&x)).expect("exp gradient")
+    });
+    info_span!("assert").in_scope(|| {
+        let value: q::Dimensionless<Data> = value;
+        let slope: q::Dimensionless<Data> = derivative.into_base();
+        // d/dx e^x = e^x, dimensionless over dimensionless.
+        close(value.as_base().as_slice()[0], 0.5_f64.exp(), 4);
+        close(slope.as_base().as_slice()[0], 0.5_f64.exp(), 4);
+    });
+}
+
+#[test]
+fn sqrt_of_area_yields_length_with_reciprocal_length_gradient() {
+    let _tracing = tracing();
+    let area = info_span!("arrange").in_scope(|| field::<d::Area>(&[4.0]));
+    let (side, derivative) = info_span!("act").in_scope(|| {
+        value_and_gradient(area, |_scope, a| physical::sqrt(&a)).expect("sqrt gradient")
+    });
+    info_span!("assert").in_scope(|| {
+        let side: q::Length<Data> = side;
+        type LengthPerArea = <d::Length as aequitas::dimension::DivideDimension<d::Area>>::Output;
+        let slope: Quantity<Data, LengthPerArea> = derivative.into_base();
+        assert_eq!(side.as_base().as_slice(), &[2.0]);
+        // d(sqrt(A))/dA = 1 / (2 sqrt(A)) = 0.25 at A = 4.
+        assert_eq!(slope.as_base().as_slice(), &[0.25]);
+    });
+}
+
+#[test]
 fn reciprocal_pressure_keeps_volume_in_the_denominator() {
     let _tracing = tracing();
     let volume = info_span!("arrange").in_scope(|| {

@@ -1,5 +1,6 @@
 pub(crate) mod comparison;
 pub(crate) mod constructors;
+pub(crate) mod dct;
 pub(crate) mod elementwise;
 pub(crate) mod fft;
 pub(crate) mod indexing;
@@ -11,6 +12,7 @@ pub(crate) mod statistics;
 
 pub(crate) use comparison::*;
 pub(crate) use constructors::*;
+pub(crate) use dct::*;
 pub(crate) use elementwise::*;
 pub(crate) use fft::*;
 pub(crate) use indexing::*;

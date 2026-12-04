@@ -2298,6 +2298,83 @@ def test_fft3_rfft3_match_pytorch() -> None:
     _allclose("rfft3_roundtrip", list(back_half.data), data, atol=1e-10)
 
 
+@pytest.mark.skipif(
+    not all(hasattr(pycoeus, name) for name in ("dct", "idct", "dst", "idst", "dct2", "idct2")),
+    reason="pycoeus DCT/DST not available",
+)
+def test_dct_dst_roundtrip_and_closed_form() -> None:
+    """pycoeus DCT/DST: forward-inverse roundtrips, O(N^2) closed forms, one scipy pin."""
+    import math
+
+    data = [0.25, -1.0, 0.5, 2.0, -0.75, 1.25]
+    n = len(data)
+    x_pyc = pycoeus.Tensor(data, [n], requires_grad=False)
+
+    def closed_dct2(xs: list) -> list:
+        n = len(xs)
+        return [
+            sum(
+                v * math.cos(math.pi * k * (2 * i + 1) / (2 * n))
+                for i, v in enumerate(xs)
+            )
+            for k in range(n)
+        ]
+
+    def closed_dct3(ys: list) -> list:
+        n = len(ys)
+        return [
+            sum(
+                (0.5 if k == 0 else 1.0)
+                * v
+                * math.cos(math.pi * k * (2 * i + 1) / (2 * n))
+                for k, v in enumerate(ys)
+            )
+            for i in range(n)
+        ]
+
+    # DCT-II forward matches the undoubled closed form; inverse round-trips.
+    fwd = pycoeus.dct(x_pyc)
+    _allclose("dct_fwd", list(fwd.data), closed_dct2(data), atol=1e-10)
+    back = pycoeus.idct(fwd)
+    _allclose("dct_roundtrip", list(back.data), data, atol=1e-10)
+
+    # DCT-III forward matches the halved-zero closed form; inverse round-trips.
+    fwd3 = pycoeus.dct3(x_pyc)
+    _allclose("dct3_fwd", list(fwd3.data), closed_dct3(data), atol=1e-10)
+    back3 = pycoeus.idct3(fwd3)
+    _allclose("dct3_roundtrip", list(back3.data), data, atol=1e-10)
+
+    # DST-II/DST-III round-trip through their tracked inverses.
+    for fwd_fn, inv_fn in (("dst", "idst"), ("dst3", "idst3")):
+        fw = getattr(pycoeus, fwd_fn)(x_pyc)
+        bk = getattr(pycoeus, inv_fn)(fw)
+        _allclose(f"{fwd_fn}_roundtrip", list(bk.data), data, atol=1e-10)
+
+    # Separable 2-D DCT-II/DST-II round-trip.
+    data2 = [float(i) * 0.5 - 1.0 for i in range(12)]
+    x2_pyc = pycoeus.Tensor(data2, [3, 4], requires_grad=False)
+    _allclose(
+        "dct2_roundtrip",
+        list(pycoeus.idct2(pycoeus.dct2(x2_pyc)).data),
+        data2,
+        atol=1e-10,
+    )
+    _allclose(
+        "dst2_roundtrip",
+        list(pycoeus.idst2(pycoeus.dst2(x2_pyc)).data),
+        data2,
+        atol=1e-10,
+    )
+
+    # One external pin: scipy's unnormalized DCT-II is exactly 2x ours.
+    scipy_fft = pytest.importorskip("scipy.fft")
+    import numpy as np
+
+    want = scipy_fft.dct(np.array(data), type=2, norm=None) / 2.0
+    _allclose("dct_scipy", list(fwd.data), want.tolist(), atol=1e-10)
+
+
+
 @pytest.mark.skipif(not hasattr(pycoeus, "gammaln"), reason="pycoeus.gammaln not available")
 def test_gammaln_forward_matches_torch_special() -> None:
     """torch.special.gammaln(x) vs pycoeus.gammaln(x), f64 forward."""
