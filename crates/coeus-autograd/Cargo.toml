@@ -12,11 +12,11 @@ keywords = ["autodiff", "autograd", "gradients", "tensor", "deep-learning"]
 description = "Automatic differentiation primitives for the Coeus tensor stack."
 
 [features]
-physical-units = ["dep:aequitas", "dep:eunomia"]
+physical-units = ["dep:aequitas"]
 
 [dependencies]
 aequitas = { version = "0.5.0", default-features = false, optional = true }
-eunomia = { workspace = true, optional = true }
+eunomia = { workspace = true }
 coeus-core   = { workspace = true }
 coeus-tensor = { workspace = true }
 coeus-ops    = { workspace = true, default-features = false }
