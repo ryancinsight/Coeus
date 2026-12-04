@@ -1,4 +1,4 @@
-//! First-order optimizers for the Coeus training stack.
+//! First-order optimizers and dense second-order solvers for the Coeus stack.
 //!
 //! # Optimizer trait
 //! [`Optimizer<T, B>`](traits::Optimizer) requires `step`, `zero_grad`, `set_lr`,
@@ -15,6 +15,11 @@
 //! - [`RMSProp`] — root mean square propagation.
 //! - [`AdaGrad`] — adaptive gradient accumulator.
 //!
+//! # Dense solvers
+//! - [`least_squares`] — Levenberg-Marquardt for residual/Jacobian problems.
+//! - [`mod@lbfgs`] — limited-memory BFGS for smooth value-and-gradient problems
+//!   ([`SmoothObjective`]), with a Wolfe line search; entry point [`lbfgs()`].
+//!
 //! # Utilities
 //! - [`clip_grad_norm`] — global gradient norm clipping.
 //! - [`scheduler`] — [`LrScheduler`] implementations: [`StepDecay`], [`CosineAnneal`], [`LinearWarmup`], [`WarmupCosine`].
@@ -26,6 +31,7 @@ mod adam;
 mod adamw;
 /// Gradient-clipping utilities.
 pub mod clip;
+pub mod lbfgs;
 pub mod least_squares;
 mod rmsprop;
 /// Learning-rate schedulers and schedule strategies.
@@ -38,6 +44,10 @@ pub use adagrad::AdaGrad;
 pub use adam::Adam;
 pub use adamw::AdamW;
 pub use clip::clip_grad_norm;
+pub use lbfgs::{
+    lbfgs, LbfgsConfig, LbfgsError, LbfgsReport, LbfgsScalar, LbfgsTermination, ObjectiveError,
+    SmoothObjective,
+};
 pub use least_squares::{
     batched_levenberg_marquardt, levenberg_marquardt, BatchedLeastSquaresProblem,
     BatchedSolverError, LeastSquaresProblem, LeastSquaresReport, LeastSquaresScalar,
