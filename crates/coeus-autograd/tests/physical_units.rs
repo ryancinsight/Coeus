@@ -276,6 +276,21 @@ fn rank_zero_and_bad_shapes_are_errors() {
 }
 
 #[test]
+fn neg_preserves_dimension_and_negates_gradient() {
+    let _tracing = tracing();
+    let length = info_span!("arrange").in_scope(|| field::<d::Length>(&[2.0]));
+    let (value, derivative) = info_span!("act").in_scope(|| {
+        value_and_gradient(length, |_scope, x| physical::neg(&x)).expect("neg gradient")
+    });
+    info_span!("assert").in_scope(|| {
+        let value: q::Length<Data> = value;
+        let slope: q::Dimensionless<Data> = derivative.into_base();
+        assert_eq!(value.as_base().as_slice(), &[-2.0]);
+        assert_eq!(slope.as_base().as_slice(), &[-1.0]);
+    });
+}
+
+#[test]
 fn exp_of_dimensionless_ratio_matches_closed_form() {
     let _tracing = tracing();
     let ratio = info_span!("arrange").in_scope(|| field::<d::Dimensionless>(&[0.5]));
@@ -305,6 +320,56 @@ fn sqrt_of_area_yields_length_with_reciprocal_length_gradient() {
         assert_eq!(side.as_base().as_slice(), &[2.0]);
         // d(sqrt(A))/dA = 1 / (2 sqrt(A)) = 0.25 at A = 4.
         assert_eq!(slope.as_base().as_slice(), &[0.25]);
+    });
+}
+
+#[test]
+fn square_of_length_yields_area_with_length_gradient() {
+    let _tracing = tracing();
+    let side = info_span!("arrange").in_scope(|| field::<d::Length>(&[3.0]));
+    let (area, derivative) = info_span!("act").in_scope(|| {
+        value_and_gradient(side, |_scope, x| physical::square(&x)).expect("square gradient")
+    });
+    info_span!("assert").in_scope(|| {
+        let area: q::Area<Data> = area;
+        let slope: q::Length<Data> = derivative.into_base();
+        assert_eq!(area.as_base().as_slice(), &[9.0]);
+        // d(x^2)/dx = 2x = 6 at x = 3.
+        assert_eq!(slope.as_base().as_slice(), &[6.0]);
+    });
+}
+
+#[test]
+fn cube_of_length_yields_volume_with_area_gradient() {
+    let _tracing = tracing();
+    let side = info_span!("arrange").in_scope(|| field::<d::Length>(&[2.0]));
+    let (volume, derivative) = info_span!("act").in_scope(|| {
+        value_and_gradient(side, |_scope, x| physical::cube(&x)).expect("cube gradient")
+    });
+    info_span!("assert").in_scope(|| {
+        let volume: q::Volume<Data> = volume;
+        let slope: q::Area<Data> = derivative.into_base();
+        assert_eq!(volume.as_base().as_slice(), &[8.0]);
+        // d(x^3)/dx = 3x^2 = 12 at x = 2.
+        assert_eq!(slope.as_base().as_slice(), &[12.0]);
+    });
+}
+
+#[test]
+fn recip_of_time_yields_reciprocal_time_with_inverse_square_gradient() {
+    let _tracing = tracing();
+    let time = info_span!("arrange").in_scope(|| field::<d::Time>(&[4.0]));
+    let (rate, derivative) = info_span!("act").in_scope(|| {
+        value_and_gradient(time, |_scope, t| physical::recip(&t)).expect("recip gradient")
+    });
+    info_span!("assert").in_scope(|| {
+        let rate: q::ReciprocalTime<Data> = rate;
+        type RatePerTime =
+            <d::ReciprocalTime as aequitas::dimension::DivideDimension<d::Time>>::Output;
+        let slope: Quantity<Data, RatePerTime> = derivative.into_base();
+        assert_eq!(rate.as_base().as_slice(), &[0.25]);
+        // d(1/t)/dt = -1/t^2 = -1/16 at t = 4.
+        assert_eq!(slope.as_base().as_slice(), &[-0.0625]);
     });
 }
 

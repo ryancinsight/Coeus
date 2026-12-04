@@ -74,7 +74,7 @@ mod operations;
 
 pub use coordinates::Coordinates;
 pub use graph::{value_and_gradient, Gradient, QuantityTensor, Scope, ValueAndGradient, Variable};
-pub use operations::{add, div, exp, log, mul, sqrt, sub, sum};
+pub use operations::{add, cube, div, exp, log, mul, neg, recip, sqrt, square, sub, sum};
 
 /// Failure to compute or express a physical derivative.
 #[derive(Debug, thiserror::Error)]
