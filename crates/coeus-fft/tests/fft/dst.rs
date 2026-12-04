@@ -6,7 +6,7 @@
 //! 1-D DST-II/DST-III values: direct references, roundtrips, transpose oracles.
 
 use coeus_autograd::Var;
-use coeus_core::MoiraiBackend;
+use coeus_core::{MoiraiBackend, FloatElement};
 use coeus_fft::{dst2, dst2_var, dst3, dst3_var, idst2, idst2_var, idst3, idst3_var};
 use coeus_tensor::Tensor;
 
@@ -28,9 +28,11 @@ fn direct_dst2(signal: &[f64]) -> Vec<f64> {
                 .enumerate()
                 .map(|(index, value)| {
                     value
-                        * (std::f64::consts::PI * (k + 1) as f64 * (2 * index + 1) as f64
-                            / (2 * n) as f64)
-                            .sin()
+                        * (std::f64::consts::PI
+                            * f64::from_count(k + 1)
+                            * f64::from_count(2 * index + 1)
+                            / f64::from_count(2 * n))
+                        .sin()
                 })
                 .sum()
         })
@@ -50,9 +52,11 @@ fn direct_dst3(signal: &[f64]) -> Vec<f64> {
                     let weight = if k + 1 == n { 0.5 } else { 1.0 };
                     weight
                         * value
-                        * (std::f64::consts::PI * (k + 1) as f64 * (2 * position + 1) as f64
-                            / (2 * n) as f64)
-                            .sin()
+                        * (std::f64::consts::PI
+                            * f64::from_count(k + 1)
+                            * f64::from_count(2 * position + 1)
+                            / f64::from_count(2 * n))
+                        .sin()
                 })
                 .sum()
         })

@@ -6,7 +6,7 @@
 //! 1-D DCT-II/DCT-III values: direct references, roundtrips, transpose oracles.
 
 use coeus_autograd::Var;
-use coeus_core::MoiraiBackend;
+use coeus_core::{MoiraiBackend, FloatElement};
 use coeus_fft::{dct2, dct2_var, dct3, dct3_var, idct2, idct2_var, idct3, idct3_var};
 use coeus_tensor::Tensor;
 
@@ -28,9 +28,11 @@ fn direct_dct2(signal: &[f64]) -> Vec<f64> {
                 .enumerate()
                 .map(|(index, value)| {
                     value
-                        * (std::f64::consts::PI * k as f64 * (2 * index + 1) as f64
-                            / (2 * n) as f64)
-                            .cos()
+                        * (std::f64::consts::PI
+                            * f64::from_count(k)
+                            * f64::from_count(2 * index + 1)
+                            / f64::from_count(2 * n))
+                        .cos()
                 })
                 .sum()
         })
@@ -50,9 +52,11 @@ fn direct_dct3(signal: &[f64]) -> Vec<f64> {
                     let weight = if k == 0 { 0.5 } else { 1.0 };
                     weight
                         * value
-                        * (std::f64::consts::PI * k as f64 * (2 * position + 1) as f64
-                            / (2 * n) as f64)
-                            .cos()
+                        * (std::f64::consts::PI
+                            * f64::from_count(k)
+                            * f64::from_count(2 * position + 1)
+                            / f64::from_count(2 * n))
+                        .cos()
                 })
                 .sum()
         })

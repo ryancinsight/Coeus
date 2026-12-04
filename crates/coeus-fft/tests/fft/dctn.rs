@@ -6,7 +6,7 @@
 //! Separable 2-D DCT/DST values: direct references, roundtrips, separable adjoints.
 
 use coeus_autograd::Var;
-use coeus_core::MoiraiBackend;
+use coeus_core::{MoiraiBackend, FloatElement};
 use coeus_fft::{
     dct2_2d, dct2_2d_var, dct3_2d, dct3_2d_var, dst2_2d, dst2_2d_var, dst3_2d, dst3_2d_var,
     idct2_2d, idct2_2d_var, idct3_2d, idct3_2d_var, idst2_2d, idst2_2d_var, idst3_2d, idst3_2d_var,
@@ -31,10 +31,12 @@ fn direct_dct2_2d(signal: &[f64], nx: usize, ny: usize) -> Vec<f64> {
                 let p = index / ny;
                 let q = index % ny;
                 sum += value
-                    * (std::f64::consts::PI * i as f64 * (2 * p + 1) as f64 / (2 * nx) as f64)
-                        .cos()
-                    * (std::f64::consts::PI * j as f64 * (2 * q + 1) as f64 / (2 * ny) as f64)
-                        .cos();
+                    * (std::f64::consts::PI * f64::from_count(i) * f64::from_count(2 * p + 1)
+                        / f64::from_count(2 * nx))
+                    .cos()
+                    * (std::f64::consts::PI * f64::from_count(j) * f64::from_count(2 * q + 1)
+                        / f64::from_count(2 * ny))
+                    .cos();
             }
             out[i * ny + j] = sum;
         }
@@ -52,12 +54,12 @@ fn direct_dst2_2d(signal: &[f64], nx: usize, ny: usize) -> Vec<f64> {
                 let p = index / ny;
                 let q = index % ny;
                 sum += value
-                    * (std::f64::consts::PI * (i + 1) as f64 * (2 * p + 1) as f64
-                        / (2 * nx) as f64)
-                        .sin()
-                    * (std::f64::consts::PI * (j + 1) as f64 * (2 * q + 1) as f64
-                        / (2 * ny) as f64)
-                        .sin();
+                    * (std::f64::consts::PI * f64::from_count(i + 1) * f64::from_count(2 * p + 1)
+                        / f64::from_count(2 * nx))
+                    .sin()
+                    * (std::f64::consts::PI * f64::from_count(j + 1) * f64::from_count(2 * q + 1)
+                        / f64::from_count(2 * ny))
+                    .sin();
             }
             out[i * ny + j] = sum;
         }
@@ -204,13 +206,17 @@ fn dst3_2d_var_matches_finite_differences() {
                     let w_q = if q + 1 == ny { 0.5 } else { 1.0 };
                     sum += value
                         * w_p
-                        * (std::f64::consts::PI * (p + 1) as f64 * (2 * i + 1) as f64
-                            / (2 * nx) as f64)
-                            .sin()
+                        * (std::f64::consts::PI
+                            * f64::from_count(p + 1)
+                            * f64::from_count(2 * i + 1)
+                            / f64::from_count(2 * nx))
+                        .sin()
                         * w_q
-                        * (std::f64::consts::PI * (q + 1) as f64 * (2 * j + 1) as f64
-                            / (2 * ny) as f64)
-                            .sin();
+                        * (std::f64::consts::PI
+                            * f64::from_count(q + 1)
+                            * f64::from_count(2 * j + 1)
+                            / f64::from_count(2 * ny))
+                        .sin();
                 }
                 out[i * ny + j] = sum;
             }

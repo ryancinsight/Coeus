@@ -6,7 +6,7 @@
 )]
 
 use coeus_autograd::Var;
-use coeus_core::MoiraiBackend;
+use coeus_core::{MoiraiBackend, FloatElement};
 use coeus_fft::{
     dct2_3d, dct2_3d_var, dct3_3d, dct3_3d_var, dst2_3d, dst2_3d_var, dst3_3d, dst3_3d_var,
     idct2_3d, idct2_3d_var, idct3_3d, idct3_3d_var, idst2_3d, idst2_3d_var, idst3_3d, idst3_3d_var,
@@ -34,12 +34,15 @@ fn direct_dct2_3d(signal: &[f64]) -> Vec<f64> {
                     let q = (index / nz) % ny;
                     let r = index % nz;
                     sum += value
-                        * (std::f64::consts::PI * i as f64 * (2 * p + 1) as f64 / (2 * nx) as f64)
-                            .cos()
-                        * (std::f64::consts::PI * j as f64 * (2 * q + 1) as f64 / (2 * ny) as f64)
-                            .cos()
-                        * (std::f64::consts::PI * k as f64 * (2 * r + 1) as f64 / (2 * nz) as f64)
-                            .cos();
+                        * (std::f64::consts::PI * f64::from_count(i) * f64::from_count(2 * p + 1)
+                            / f64::from_count(2 * nx))
+                        .cos()
+                        * (std::f64::consts::PI * f64::from_count(j) * f64::from_count(2 * q + 1)
+                            / f64::from_count(2 * ny))
+                        .cos()
+                        * (std::f64::consts::PI * f64::from_count(k) * f64::from_count(2 * r + 1)
+                            / f64::from_count(2 * nz))
+                        .cos();
                 }
                 out[(i * ny + j) * nz + k] = sum;
             }
@@ -61,15 +64,21 @@ fn direct_dst2_3d(signal: &[f64]) -> Vec<f64> {
                     let q = (index / nz) % ny;
                     let r = index % nz;
                     sum += value
-                        * (std::f64::consts::PI * (i + 1) as f64 * (2 * p + 1) as f64
-                            / (2 * nx) as f64)
-                            .sin()
-                        * (std::f64::consts::PI * (j + 1) as f64 * (2 * q + 1) as f64
-                            / (2 * ny) as f64)
-                            .sin()
-                        * (std::f64::consts::PI * (k + 1) as f64 * (2 * r + 1) as f64
-                            / (2 * nz) as f64)
-                            .sin();
+                        * (std::f64::consts::PI
+                            * f64::from_count(i + 1)
+                            * f64::from_count(2 * p + 1)
+                            / f64::from_count(2 * nx))
+                        .sin()
+                        * (std::f64::consts::PI
+                            * f64::from_count(j + 1)
+                            * f64::from_count(2 * q + 1)
+                            / f64::from_count(2 * ny))
+                        .sin()
+                        * (std::f64::consts::PI
+                            * f64::from_count(k + 1)
+                            * f64::from_count(2 * r + 1)
+                            / f64::from_count(2 * nz))
+                        .sin();
                 }
                 out[(i * ny + j) * nz + k] = sum;
             }

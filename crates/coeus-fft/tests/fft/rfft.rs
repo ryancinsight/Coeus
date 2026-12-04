@@ -6,7 +6,7 @@
 //! Half-spectrum FFT values: prefixes, roundtrips, mirrored adjoints, folds.
 
 use coeus_autograd::Var;
-use coeus_core::{Complex, MoiraiBackend};
+use coeus_core::{Complex, MoiraiBackend, FloatElement};
 use coeus_fft::{
     fft_2d, irfft_1d, irfft_1d_var, irfft_2d, irfft_2d_var, irfft_3d, irfft_3d_var, rfft_1d,
     rfft_1d_var, rfft_2d, rfft_2d_var, rfft_3d, rfft_3d_var,
@@ -53,7 +53,9 @@ fn rfft_1d_matches_full_spectrum_prefix_and_roundtrips() {
 #[test]
 fn rfft_1d_odd_length_roundtrips() {
     // Odd n = 5: half holds 3 bins; the Nyquist bin has no mirror image.
-    let data: Vec<f64> = (0..5).map(|i| (i as f64 * 0.37).sin() - 0.2).collect();
+    let data: Vec<f64> = (0..5)
+        .map(|i| (f64::from_count(i) * 0.37).sin() - 0.2)
+        .collect();
     let signal = Tensor::<f64, MoiraiBackend>::from_slice([5], &data)
         .expect("invariant: test backend operation succeeds");
     let half = rfft_1d(&signal).expect("invariant: test FFT backend operation succeeds");
@@ -164,7 +166,9 @@ fn rfft_2d_truncates_last_axis_like_full_prefix() {
     // Odd-width [2,3] field: half width is 3/2 + 1 = 2. The half spectrum
     // must equal the full spectrum's [.., 0..2] prefix bin for bin; this is
     // the defining contract of the truncation.
-    let data: Vec<f64> = (0..6).map(|i| (i as f64 * 0.37).sin() - 0.2).collect();
+    let data: Vec<f64> = (0..6)
+        .map(|i| (f64::from_count(i) * 0.37).sin() - 0.2)
+        .collect();
     let signal = Tensor::<f64, MoiraiBackend>::from_slice([2, 3], &data)
         .expect("invariant: test backend operation succeeds");
     let half = rfft_2d(&signal).expect("invariant: test FFT backend operation succeeds");
@@ -183,7 +187,9 @@ fn rfft_2d_truncates_last_axis_like_full_prefix() {
 #[test]
 fn rfft_2d_rectangular_roundtrips() {
     // Non-square [2, 3]: half width is 3/2 + 1 = 2.
-    let data: Vec<f64> = (0..6).map(|i| (i as f64 * 0.37).sin() - 0.2).collect();
+    let data: Vec<f64> = (0..6)
+        .map(|i| (f64::from_count(i) * 0.37).sin() - 0.2)
+        .collect();
     let signal = Tensor::<f64, MoiraiBackend>::from_slice([2, 3], &data)
         .expect("invariant: test backend operation succeeds");
     let half = rfft_2d(&signal).expect("invariant: test FFT backend operation succeeds");
@@ -223,7 +229,9 @@ fn rfft_3d_dc_bin_is_sum_and_roundtrips() {
 #[test]
 fn rfft_3d_rectangular_roundtrips() {
     // Non-cubic [2, 3, 2]: half depth is 2/2 + 1 = 2.
-    let data: Vec<f64> = (0..12).map(|i| (i as f64 * 0.37).sin() - 0.2).collect();
+    let data: Vec<f64> = (0..12)
+        .map(|i| (f64::from_count(i) * 0.37).sin() - 0.2)
+        .collect();
     let signal = Tensor::<f64, MoiraiBackend>::from_slice([2, 3, 2], &data)
         .expect("invariant: test backend operation succeeds");
     let half = rfft_3d(&signal).expect("invariant: test FFT backend operation succeeds");
@@ -238,7 +246,9 @@ fn rfft_3d_rectangular_roundtrips() {
 #[test]
 fn rfft_2d_odd_width_roundtrips() {
     // Odd ny = 3 exercises the asymmetric mirror (no Nyquist column).
-    let data: Vec<f64> = (0..6).map(|i| (i as f64 * 0.37).sin() - 0.2).collect();
+    let data: Vec<f64> = (0..6)
+        .map(|i| (f64::from_count(i) * 0.37).sin() - 0.2)
+        .collect();
     let signal = Tensor::<f64, MoiraiBackend>::from_slice([2, 3], &data)
         .expect("invariant: test backend operation succeeds");
     let half = rfft_2d(&signal).expect("invariant: test FFT backend operation succeeds");
