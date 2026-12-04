@@ -16,7 +16,7 @@
 // then `dx = scatter_add(zeros_like(x), dim, idx, grad_out)`.
 
 use super::checked_index;
-use super::offsets::Offsets;
+use crate::layout::offsets::Offsets;
 use coeus_core::{ComputeBackend, CpuAddressableStorage, CpuAddressableStorageMut, Scalar};
 use coeus_tensor::Tensor;
 

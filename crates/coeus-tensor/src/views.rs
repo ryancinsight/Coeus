@@ -49,7 +49,7 @@ impl<T: Scalar, B: ComputeBackend> Tensor<T, B> {
     pub fn t_nd(&self) -> Self {
         let nd = self.ndim();
         assert!(nd >= 2, "t_nd requires at least a 2-D tensor, got {nd}-D");
-        let mut dims = (0..nd).collect::<Vec<_>>();
+        let mut dims = (0..nd).collect::<smallvec::SmallVec<[usize; 4]>>();
         dims.swap(nd - 2, nd - 1);
         self.permute(&dims)
     }

@@ -18,6 +18,7 @@
 #![deny(missing_docs)]
 /// Backend dispatch trait and CPU implementation.
 pub mod backend_ops;
+mod layout;
 pub(crate) mod ptr;
 pub use backend_ops::{
     cross_fold, AttentionOps, AttentionScalar, Axis, BackendOps, BinaryOp, ConvOps,

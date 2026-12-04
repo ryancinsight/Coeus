@@ -25,7 +25,14 @@
   reading the dense operand. Accept validated strided dense operands and
   output cotangents in sparse matrix products and their gradients.
 
+- [patch] Respect operand and destination strides in batched matmul.
+  Preserve empty batch axes and reject overlapping accumulation views.
+
 ### Changed
+
+- [patch] Share batched layout planning between matmul and accumulation.
+  Use inline layout metadata at common ranks and reuse Leto's tiled
+  transpose during tracked operand packing.
 
 - [patch] Accumulate sparse matrix products and dense gradients directly in
   their result buffers. Reuse CSR row traversal and scalar-generic updates
