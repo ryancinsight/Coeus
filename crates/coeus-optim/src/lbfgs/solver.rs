@@ -213,7 +213,7 @@ struct History<T> {
 
 impl<T> History<T> {
     /// Flat slice of entry `index` in one of the pair arrays.
-    fn entry<'a>(array: &'a [T], index: usize, stride: usize) -> &'a [T] {
+    fn entry(array: &[T], index: usize, stride: usize) -> &[T] {
         &array[index * stride..(index + 1) * stride]
     }
 }
