@@ -6,6 +6,7 @@ use crate::ops::arithmetic::{binary_op, BinaryAutogradOp};
 use crate::var::Var;
 use coeus_core::{Scalar, Shape};
 use coeus_tensor::Tensor;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// ZST tag for Matrix Multiplication autograd.
@@ -16,26 +17,11 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> BinaryAutogradOp<T, B> fo
 
     #[inline(always)]
     fn forward(a: &Tensor<T, B>, b: &Tensor<T, B>, backend: &B) -> Result<Tensor<T, B>, B::Error> {
-        // The batched matmul kernels derive their layouts from shape alone and
-        // do not honor view strides (see `swap_last_two`), so a non-contiguous
-        // input (e.g. a `transpose`/`permute` view fed straight into `matmul`,
-        // as attention's `Q Kᵀ` does) would be read with wrong strides and
-        // produce a wrong product. Materialize such inputs contiguous first.
-        let a_owned;
-        let a = if a.is_contiguous() {
-            a
-        } else {
-            a_owned = a.to_contiguous_on(backend)?;
-            &a_owned
-        };
-        let b_owned;
-        let b = if b.is_contiguous() {
-            b
-        } else {
-            b_owned = b.to_contiguous_on(backend)?;
-            &b_owned
-        };
-        coeus_ops::matmul(a, b, backend)
+        // Keep the contiguous contraction order for tracked views. The
+        // provider's dense and strided kernels can round differently.
+        let a = contiguous_operand(a, backend)?;
+        let b = contiguous_operand(b, backend)?;
+        coeus_ops::matmul(&a, &b, backend)
     }
 
     #[inline(always)]
@@ -48,10 +34,7 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> BinaryAutogradOp<T, B> fo
         input_grads: &[Option<Arc<GradBuffer<T, B>>>],
         backend: &B,
     ) -> Result<(), B::Error> {
-        // Batched B ([…,k,n], bmm): per-batch transposes of the last two axes.
-        // The permuted view is materialized contiguous because the batched
-        // matmul kernels derive strides from shape (they do not honor view
-        // strides, unlike the 2-D fast path).
+        // Equal-batch adjoints retain the contiguous contraction order.
         if b.ndim() > 2 {
             assert_eq!(
                 a.ndim(),
@@ -61,13 +44,13 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> BinaryAutogradOp<T, B> fo
             );
             // ∂/∂A: grad_C @ B^T — [batch,m,n] × [batch,n,k] → [batch,m,k]
             if let Some(Some(ref g)) = input_grads.first() {
-                let b_t = swap_last_two(b, backend)?;
+                let b_t = b.t_nd().to_contiguous_on(backend)?;
                 let gl = g.write();
                 coeus_ops::matmul_accumulate(grad_out, &b_t, gl, backend)?;
             }
             // ∂/∂B: A^T @ grad_C — [batch,k,m] × [batch,m,n] → [batch,k,n]
             if let Some(Some(ref g)) = input_grads.get(1) {
-                let a_t = swap_last_two(a, backend)?;
+                let a_t = a.t_nd().to_contiguous_on(backend)?;
                 let gl = g.write();
                 coeus_ops::matmul_accumulate(&a_t, grad_out, gl, backend)?;
             }
@@ -92,8 +75,8 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> BinaryAutogradOp<T, B> fo
                 let go_shape = grad_out.shape();
                 let n = go_shape[grad_out.ndim() - 1];
                 (
-                    a.reshape([batch * m, k].as_slice()),
-                    grad_out.reshape([batch * m, n].as_slice()),
+                    flatten_batch_rows(a, [batch * m, k], backend)?,
+                    flatten_batch_rows(grad_out, [batch * m, n], backend)?,
                 )
             } else {
                 (a.clone(), grad_out.clone())
@@ -106,19 +89,25 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> BinaryAutogradOp<T, B> fo
     }
 }
 
-/// Materialized transpose of the last two axes of a (batched) tensor.
-///
-/// Contiguous copy rather than a stride view: the batched matmul kernels
-/// derive their layouts from shape alone, so a strided view would be read
-/// with wrong strides.
-fn swap_last_two<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
-    t: &Tensor<T, B>,
+fn contiguous_operand<'a, T: Scalar, B: coeus_core::ComputeBackend + Default>(
+    tensor: &'a Tensor<T, B>,
+    backend: &B,
+) -> Result<Cow<'a, Tensor<T, B>>, B::Error> {
+    if tensor.is_contiguous() {
+        Ok(Cow::Borrowed(tensor))
+    } else {
+        Ok(Cow::Owned(tensor.to_contiguous_on(backend)?))
+    }
+}
+
+// The shared RHS gradient folds all rows into one matrix product. Compact
+// views before combining their batch and row axes so reshape sees one span.
+fn flatten_batch_rows<T: Scalar, B: coeus_core::ComputeBackend + Default>(
+    tensor: &Tensor<T, B>,
+    shape: [usize; 2],
     backend: &B,
 ) -> Result<Tensor<T, B>, B::Error> {
-    let nd = t.ndim();
-    let mut dims: Vec<usize> = (0..nd).collect();
-    dims.swap(nd - 2, nd - 1);
-    t.permute(&dims).to_contiguous_on(backend)
+    Ok(contiguous_operand(tensor, backend)?.reshape(shape))
 }
 
 /// ZST tag for 2-D Transpose autograd.

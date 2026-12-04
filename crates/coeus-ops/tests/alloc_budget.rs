@@ -328,3 +328,6 @@ mod kernels;
 
 #[path = "alloc_budget/sparse.rs"]
 mod sparse;
+
+#[path = "alloc_budget/dense_layout.rs"]
+mod dense_layout;

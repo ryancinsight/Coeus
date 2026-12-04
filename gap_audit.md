@@ -582,8 +582,84 @@ Locked Nextest passes 1,230 tests in the eight CPU crates and leaves
 eight existing ignored tests unrun. All 18 allocation tests, the four
 focused sparse product tests, and strict operations and tracked-adjoint
 Clippy pass. The unoptimized macOS test build still reports its
-compact-unwind warning. The next development slice is v0.17.6 dense
-operations. External indexing reference coverage stays open.
+compact-unwind warning. [PR #714](https://github.com/ryancinsight/Coeus/pull/714)
+lands at `f4e5cbca39143695ca81182b796e24fa1f87f9ef` after all five
+required checks pass. The main-branch CI, lockfile and backend-parity
+runs pass on that merge commit. External indexing coverage stays open.
+
+<a id="dense-cpu-layout-kernels"></a>
+## Dense CPU matrix layouts, reductions and scans
+
+**v0.17.6 [patch].** Baseline `f4e5cbca39143695ca81182b796e24fa1f87f9ef`.
+The baseline reads batched transposes using fabricated contiguous strides
+and requests a nonexistent batch for an empty operand. Both reproduce
+through public matmul. The fixture checks rectangular arithmetic through
+both the returning and accumulating APIs. A permuted batch fixture
+also distinguishes logical order from storage order.
+
+Both paths share one layout plan. A flat batch step is valid when each
+active batch-axis stride is the step multiplied by the product of the
+inner batch extents. The affine path supplies one batched layout to the
+backend. Other layouts share the indexed operations' offset iterator and
+dispatch one rank-two view per logical batch. Each view keeps its original
+matrix strides. Accumulation validates the entire writable layout before
+dispatch, since per-matrix checks alone cannot detect aliasing across
+batches. Matrix arithmetic remains in the existing provider kernels.
+
+The full suite catches different rounding when tracked matmul switches
+from materialized to direct strided arithmetic. The final path keeps the
+established contiguous accumulation order and the unchanged bitwise
+regression. The CPU adapter consumes Leto's owned output vector and
+reuses its tiled transpose copy for packed batches of transposed
+matrices. The shared RHS adjoint compacts a strided input when its batch
+and row axes cannot be folded into one view. Shape and stride metadata
+fit inline through rank four. Rank-three transpose drops from three
+Rust allocations to zero, and materializing a sliced transposed batch
+requires one logical vector.
+
+The [CPU cases](crates/coeus-ops/tests/dense_cpu.rs) verify Sequential
+and Moirai against exact expected values for rectangular and batched
+matrix multiplication, keep-dim sum and mean, and forward and reverse
+sum and product scans. They cover nonzero offsets, zero contraction,
+zero-length reductions and scans, repeated writes, and rank six versus
+rank seven. The [tracked case](crates/coeus-autograd/tests/dense_strided_matmul.rs)
+checks value gradients for equal batches and a shared RHS on both
+backends. The binary64 fixture `[2^53, 1, -2^53]` gives an exact
+bitwise check for the ordered prefix scan. The first addition rounds to
+the even endpoint and the final subtraction is exact, yielding zero.
+For the contiguous reduction, Leto delegates to Hermes SIMD. Apple
+Silicon returns zero while Linux CI on the original candidate returns
+one by canceling the large pair first. Across the three possible first
+pairs, the only results are zero and one. The reduction checks that
+discrete set, which bounds absolute error against the mathematical sum
+by one.
+
+Eleven alternating locked release executable pairs on Apple Silicon
+with Rust 1.97.0 measure 24 tracked products per fixture after six
+warm-ups. The shapes are `[48, 16, 24] × [48, 24, 20]`, with the RHS
+presented as a transpose or its contiguous equivalent. Layout timing
+uses 1,000 view constructions per sample. Bytes are requested through
+Rust's system allocator and exclude backend-native storage and peak
+memory.
+
+| CPU backend and case | Baseline µs | Revised µs | Baseline Rust bytes | Revised Rust bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Sequential transpose | 0.047 | 0.032 | 80 | 0 |
+| Moirai transpose | 0.045 | 0.032 | 80 | 0 |
+| Sequential strided product | 98.547 | 82.523 | 368,936 | 184,576 |
+| Moirai strided product | 97.448 | 82.050 | 368,936 | 184,576 |
+| Sequential contiguous product | 67.913 | 67.575 | 256 | 216 |
+| Moirai contiguous product | 68.483 | 68.446 | 256 | 216 |
+
+The two allocation regressions fail on the baseline with three
+metadata allocations and two materialization allocations. The revised
+controls require zero and one respectively. Locked Nextest passes
+1,237 tests across the eight CPU crates and 394 autograd tests with
+`physical-units`, with eight existing ignored tests skipped in each
+run. The 20 allocation tests and 44 doctests pass. Strict CPU, tensor and
+operations Clippy and targeted autograd Clippy pass. The unoptimized
+Apple Silicon test executable retains its compact-unwind linker warning.
+The next development sprint is v0.17.7 host collectives.
 
 ## Slop pattern: stale local `*.pyd` shadows the installed extension
 
