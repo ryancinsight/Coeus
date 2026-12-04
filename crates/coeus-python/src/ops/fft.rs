@@ -90,3 +90,123 @@ pub fn fft_energy(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     Ok(PyTensor::from_var(inner))
 }
+
+/// Apollo-backed 2-D FFT.
+#[pyfunction]
+#[pyo3(name = "fft2")]
+pub fn fft_2d(input: &PyTensor, py: Python<'_>) -> PyResult<PyComplexTensor> {
+    let inner = py
+        .allow_threads(|| coeus_fft::fft_2d_var(&input.inner))
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    Ok(PyComplexTensor { inner })
+}
+
+/// Apollo-backed 2-D inverse FFT.
+#[pyfunction]
+#[pyo3(name = "ifft2")]
+pub fn ifft_2d(input: &PyComplexTensor, py: Python<'_>) -> PyResult<PyTensor> {
+    let inner = py
+        .allow_threads(|| coeus_fft::ifft_2d_var(&input.inner))
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    Ok(PyTensor::from_var(inner))
+}
+
+/// Apollo-backed 3-D FFT.
+#[pyfunction]
+#[pyo3(name = "fft3")]
+pub fn fft_3d(input: &PyTensor, py: Python<'_>) -> PyResult<PyComplexTensor> {
+    let inner = py
+        .allow_threads(|| coeus_fft::fft_3d_var(&input.inner))
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    Ok(PyComplexTensor { inner })
+}
+
+/// Apollo-backed 3-D inverse FFT.
+#[pyfunction]
+#[pyo3(name = "ifft3")]
+pub fn ifft_3d(input: &PyComplexTensor, py: Python<'_>) -> PyResult<PyTensor> {
+    let inner = py
+        .allow_threads(|| coeus_fft::ifft_3d_var(&input.inner))
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    Ok(PyTensor::from_var(inner))
+}
+
+/// Apollo-backed 1-D half-spectrum forward FFT.
+#[pyfunction]
+#[pyo3(name = "rfft")]
+pub fn rfft_1d(input: &PyTensor, py: Python<'_>) -> PyResult<PyComplexTensor> {
+    let inner = py
+        .allow_threads(|| coeus_fft::rfft_1d_var(&input.inner))
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    Ok(PyComplexTensor { inner })
+}
+
+/// Apollo-backed 1-D half-spectrum inverse FFT.
+///
+/// The half spectrum (`n/2 + 1` bins) is parity-ambiguous, so the full
+/// output length is required explicitly (mirrors `torch.fft.irfft(n=..)`).
+#[pyfunction]
+#[pyo3(name = "irfft")]
+pub fn irfft_1d(input: &PyComplexTensor, n: usize, py: Python<'_>) -> PyResult<PyTensor> {
+    let inner = py
+        .allow_threads(|| coeus_fft::irfft_1d_var(&input.inner, n))
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    Ok(PyTensor::from_var(inner))
+}
+
+/// Apollo-backed 2-D half-spectrum forward FFT.
+#[pyfunction]
+#[pyo3(name = "rfft2")]
+pub fn rfft_2d(input: &PyTensor, py: Python<'_>) -> PyResult<PyComplexTensor> {
+    let inner = py
+        .allow_threads(|| coeus_fft::rfft_2d_var(&input.inner))
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    Ok(PyComplexTensor { inner })
+}
+
+/// Apollo-backed 2-D half-spectrum inverse FFT.
+///
+/// The half spectrum `[nx, ny/2 + 1]` is parity-ambiguous, so the full
+/// output shape is required explicitly (mirrors `torch.fft.irfft2(s, n=..)`).
+#[pyfunction]
+#[pyo3(name = "irfft2")]
+pub fn irfft_2d(
+    input: &PyComplexTensor,
+    nx: usize,
+    ny: usize,
+    py: Python<'_>,
+) -> PyResult<PyTensor> {
+    let inner = py
+        .allow_threads(|| coeus_fft::irfft_2d_var(&input.inner, nx, ny))
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    Ok(PyTensor::from_var(inner))
+}
+
+/// Apollo-backed 3-D half-spectrum forward FFT.
+#[pyfunction]
+#[pyo3(name = "rfft3")]
+pub fn rfft_3d(input: &PyTensor, py: Python<'_>) -> PyResult<PyComplexTensor> {
+    let inner = py
+        .allow_threads(|| coeus_fft::rfft_3d_var(&input.inner))
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    Ok(PyComplexTensor { inner })
+}
+
+/// Apollo-backed 3-D half-spectrum inverse FFT.
+///
+/// The full output shape is required explicitly (mirrors
+/// `torch.fft.irfftn(s, n=..)`).
+#[pyfunction]
+#[pyo3(name = "irfft3")]
+pub fn irfft_3d(
+    input: &PyComplexTensor,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    py: Python<'_>,
+) -> PyResult<PyTensor> {
+    let inner = py
+        .allow_threads(|| coeus_fft::irfft_3d_var(&input.inner, nx, ny, nz))
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    Ok(PyTensor::from_var(inner))
+}

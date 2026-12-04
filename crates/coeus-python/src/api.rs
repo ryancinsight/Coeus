@@ -155,6 +155,13 @@ pub fn pycoeus(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ops::erfc, m)?)?;
     m.add_function(wrap_pyfunction!(ops::gammaln, m)?)?;
     m.add_function(wrap_pyfunction!(ops::lgamma, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::sinc, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::digamma, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::bessel_j0, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::bessel_j1, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::hypot, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::atan2, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::pow_tensor, m)?)?;
     m.add_function(wrap_pyfunction!(ops::log, m)?)?;
     m.add_function(wrap_pyfunction!(ops::log_softmax, m)?)?;
     m.add_function(wrap_pyfunction!(ops::cat, m)?)?;
@@ -221,6 +228,16 @@ pub fn pycoeus(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ops::fft_1d, m)?)?;
     m.add_function(wrap_pyfunction!(ops::ifft_1d, m)?)?;
     m.add_function(wrap_pyfunction!(ops::fft_energy, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::fft_2d, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::ifft_2d, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::fft_3d, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::ifft_3d, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::rfft_1d, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::irfft_1d, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::rfft_2d, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::irfft_2d, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::rfft_3d, m)?)?;
+    m.add_function(wrap_pyfunction!(ops::irfft_3d, m)?)?;
     // Shape ops
     m.add_function(wrap_pyfunction!(ops::flip, m)?)?;
     m.add_function(wrap_pyfunction!(ops::where_cond, m)?)?;

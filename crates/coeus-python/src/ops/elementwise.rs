@@ -66,10 +66,68 @@ unary_elementwise_ops!(
 
 /// Natural logarithm of the absolute gamma function (`torch.special.gammaln`).
 ///
-/// CPU reverse mode multiplies the provider-owned digamma by the upstream gradient.
+/// Differentiable: `d/dx lgamma(x) = digamma(x)`, composed through the
+/// provider `digamma` (Eunomia `FloatElement::digamma`).
 #[pyfunction]
 pub fn gammaln(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
     input.unary_dispatch(py, coeus_autograd::lgamma)
+}
+
+/// Unnormalized sinc (`sin(x)/x`, `sinc(0) = 1`).
+///
+/// Matches `numpy.sinc` without the pi scaling; callers needing torch's
+/// normalized `sinc` compose `sinc(pi * x)` themselves. Differentiable
+/// everywhere including the removable singularity at zero.
+#[pyfunction]
+pub fn sinc(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
+    input.unary_dispatch(py, coeus_autograd::sinc)
+}
+
+/// Digamma function, the logarithmic derivative of the gamma function.
+///
+/// Forward-only: the provider exposes no trigamma function for a composed
+/// backward, so the output carries no gradient (same contract as the
+/// pre-digamma `gammaln` binding it replaces as the value oracle).
+#[pyfunction]
+pub fn digamma(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
+    let tensor = py.allow_threads(|| {
+        coeus_ops::digamma(&input.inner.tensor, &coeus_core::MoiraiBackend::new())
+    });
+    let tensor = tensor.map_err(map_backend_error)?;
+    coeus_autograd::Var::new(tensor, false)
+        .map(PyTensor::from_var)
+        .map_err(map_backend_error)
+
+}
+
+/// Bessel function of the first kind, order zero.
+#[pyfunction]
+pub fn bessel_j0(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
+    input.unary_dispatch(py, coeus_autograd::bessel_j0)
+}
+
+/// Bessel function of the first kind, order one.
+#[pyfunction]
+pub fn bessel_j1(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
+    input.unary_dispatch(py, coeus_autograd::bessel_j1)
+}
+
+/// Euclidean norm of two tensors element-wise (`torch.hypot`).
+#[pyfunction]
+pub fn hypot(a: &PyTensor, b: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
+    a.binary_dispatch(py, b, coeus_autograd::hypot)
+}
+
+/// Two-argument arctangent (`torch.atan2`), element-wise over quadrants.
+#[pyfunction]
+pub fn atan2(a: &PyTensor, b: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
+    a.binary_dispatch(py, b, coeus_autograd::atan2)
+}
+
+/// Element-wise tensor power (`torch.pow` for tensor exponents).
+#[pyfunction]
+pub fn pow_tensor(a: &PyTensor, b: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
+    a.binary_dispatch(py, b, coeus_autograd::pow_tensor)
 }
 
 /// Alias matching `torch.lgamma`.
