@@ -19,7 +19,10 @@ coeus-core     = { workspace = true }
 coeus-tensor   = { workspace = true }
 coeus-autograd = { workspace = true, default-features = false }
 apollo-fft     = { workspace = true }
-leto           = { workspace = true }
+# Leto must carry the same source identity as the Apollo provider's Leto:
+# Apollo (git-sourced) resolves Leto from git, while the Coeus workspace
+# Leto is the crates.io package, and the two `Array` types do not unify.
+leto           = { git = "https://github.com/ryancinsight/leto.git", version = "0.52.0" }
 
 [dev-dependencies]
 criterion = "0.5"

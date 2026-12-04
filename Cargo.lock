@@ -520,7 +520,7 @@ dependencies = [
  "coeus-core",
  "coeus-tensor",
  "criterion",
- "leto 0.52.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "leto 0.52.0 (git+https://github.com/ryancinsight/leto.git)",
 ]
 
 [[package]]
