@@ -63,7 +63,7 @@ impl<T: Scalar + FloatElement> LbfgsScalar for T {}
 /// the retained `(s, y)` curvature pairs, scaled by the Barzilai–Borwein
 /// factor `γ = (sᵀy)/(yᵀy)` from the most recent pair (or `1` before the
 /// first update), then searches along the ray until the Wolfe conditions
-/// hold (see [`super::search`]).
+/// hold (see the `search` module).
 ///
 /// Convergence is decided by the derived criteria in [`LbfgsConfig`]; the
 /// iteration cap is a runaway guard and is reported as a non-converged
