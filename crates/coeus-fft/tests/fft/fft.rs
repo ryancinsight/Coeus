@@ -46,7 +46,9 @@ fn fft_1d_arbitrary_length_roundtrips() {
     // confirming Apollo handles arbitrary N and that the 1/N inverse normalization
     // holds regardless of factorization.
     for n in [3usize, 5, 6, 7, 9, 15] {
-        let data: Vec<f64> = (0..n).map(|i| (i as f64 * 0.37).sin() - 0.2).collect();
+        let data: Vec<f64> = (0..n)
+            .map(|i| (f64::from_count(i) * 0.37).sin() - 0.2)
+            .collect();
         let signal = Tensor::<f64, MoiraiBackend>::from_slice([n], &data)
             .expect("invariant: test backend operation succeeds");
         let recon =
@@ -146,7 +148,9 @@ fn fft_2d_matches_separable_hand_dft_and_roundtrips() {
 #[test]
 fn fft_2d_rectangular_roundtrips() {
     // Non-square [2, 3] exercises separate row/column plan factorization.
-    let data: Vec<f64> = (0..6).map(|i| (i as f64 * 0.37).sin() - 0.2).collect();
+    let data: Vec<f64> = (0..6)
+        .map(|i| (f64::from_count(i) * 0.37).sin() - 0.2)
+        .collect();
     let signal = Tensor::<f64, MoiraiBackend>::from_slice([2, 3], &data)
         .expect("invariant: test backend operation succeeds");
     let reconstructed =
@@ -185,7 +189,9 @@ fn fft_3d_dc_bin_is_sum_and_roundtrips() {
 #[test]
 fn fft_3d_rectangular_roundtrips() {
     // Non-cubic [2, 3, 2] exercises independent per-axis plan factorization.
-    let data: Vec<f64> = (0..12).map(|i| (i as f64 * 0.37).sin() - 0.2).collect();
+    let data: Vec<f64> = (0..12)
+        .map(|i| (f64::from_count(i) * 0.37).sin() - 0.2)
+        .collect();
     let signal = Tensor::<f64, MoiraiBackend>::from_slice([2, 3, 2], &data)
         .expect("invariant: test backend operation succeeds");
     let reconstructed =
@@ -288,7 +294,10 @@ fn fft_1d_f32_agrees_with_f64_reference() {
     // Differential check: the f32 backend must agree with the f64 reference
     // within f32 precision (per numerical_discipline reduction-order bounds).
     let data = [0.25, -1.0, 0.5, 2.0, -0.75, 1.25, -0.5, 0.125];
-    let data32: Vec<f32> = data.iter().map(|&v| v as f32).collect();
+    let data32: Vec<f32> = data
+        .iter()
+        .map(|&v| <f32 as FloatElement>::from_f64(v))
+        .collect();
     let ref64 = fft_1d(
         &Tensor::<f64, MoiraiBackend>::from_slice([8], &data)
             .expect("invariant: test backend operation succeeds"),
@@ -302,7 +311,8 @@ fn fft_1d_f32_agrees_with_f64_reference() {
     let tol = 1e-4_f32;
     for (index, (&r, &g)) in ref64.as_slice().iter().zip(got32.as_slice()).enumerate() {
         assert!(
-            (r.re as f32 - g.re).abs() < tol && (r.im as f32 - g.im).abs() < tol,
+            (<f32 as FloatElement>::from_f64(r.re) - g.re).abs() < tol
+                && (<f32 as FloatElement>::from_f64(r.im) - g.im).abs() < tol,
             "f32 vs f64 bin {index}: f32={g:?}, f64={r:?}"
         );
     }
