@@ -144,15 +144,17 @@ implementation decisions stay in the Atlas register.
 - Filed with them, each named unread or enforced: step `env` set on the checkout step instead of the test step (F1), key case (F2), a later checkout into the same path (F3), `github-server-url` (F5).
 - Rule: no sentence says the test enforces a case it does not read; each docstring, test name, `ci.yml` and PR sentence is checked against a mutant before it is written.
 
-<a id="coeus-device-test-build-cost"></a>
-## COEUS-DEVICE-TEST-BUILD-COST — Attribute device test compilation
+<a id="coeus-cpu-unary-instantiation-fanout"></a>
+## COEUS-CPU-UNARY-INSTANTIATION-FANOUT — Bound per-operation, per-rank kernel instantiation
 
-- Status: todo; priority: verification; [patch].
-- Outcome: bound device-test compilation while preserving the full scalar/backend matrix.
-- Scope: CPU test placement and monomorphization in existing integration harnesses; no assertion, scalar, workload or runtime-budget reduction.
-- Evidence: ownership RED compilation took 13m06s while native execution took 7.965s; `wgpu_ops` rustc was the last compiler in the integrated attempt and also instantiates CPU-only scalar matrices.
-- Acceptance: compiler timing/codegen evidence identifies the dominant work; an evidence-backed structural change preserves the enumerated test matrix and lowers its attributed compile cost, or records why the proposed partition does not help.
-- Needs: the [merged kernel output correction](https://github.com/ryancinsight/Coeus/pull/605). Keep compiler flags and shared target policy fixed for comparison. [PR #709](https://github.com/ryancinsight/Coeus/pull/709) owns the current attempt.
+- Status: todo; priority: tightening; [patch]; basis: 9703c24a.
+- Outcome: the `wgpu_ops` test crate emits fewer monomorphized unary-kernel copies, with the enumerated tests and the CPU unary kernel throughput unchanged.
+- Evidence (`cargo test --no-run -p coeus-wgpu --test wgpu_ops --timings`, in-stack opt-level 0, warm shared target, 24 CPUs shared with about 41 other rustc/cargo processes, base 553308f3): wall 4m44s; critical path `apollo-fft` 109.5 s (provider, reached through `coeus-autograd`) then the `wgpu_ops` rustc unit 92.9 s; 325 units. `cargo llvm-lines -p coeus-wgpu --test wgpu_ops` at 9703c24a: 3,081,577 IR lines in 79,478 copies; the crate's own code is 61,753 (2%); `leto_ops` 980,802 (32%), `core` 901,130 (29%, `array::try_from_fn_erased` over rank-array construction), `hephaestus_wgpu` 720,599 (23%).
+- Mechanism (hypothesis, not yet falsified): `coeus_cpu::dispatch::elementwise::unary_n::<T, N>` matches the runtime `UnaryOp` and builds one closure per arm, so each of its ~54 arms instantiates `leto_ops` `map_into` and `strided_serial`/`strided_parallel` once per rank `N` in 0..=6 (538 copies each). `hephaestus_wgpu::prepare_unary_inner` shows 492 copies, one per operation and rank 1..=8 for `f32` (428) and `i32` (64). The per-arm closure is deliberate (see the comment in `unary_n`), so a change needs a throughput baseline.
+- Scope: `crates/coeus-cpu/src/dispatch/elementwise.rs` and its binary/assign siblings; the `hephaestus_wgpu` share is provider-owned and reported upstream, not edited here.
+- Acceptance: `strided_serial` copies in `cargo llvm-lines -p coeus-wgpu --test wgpu_ops` fall below 538 and the wgpu_ops rustc unit time falls in a stored same-host before/after `--timings` pair; `cargo nextest list -p coeus-wgpu --test wgpu_ops` names are identical before and after; the CPU elementwise Criterion median does not regress beyond its confidence interval.
+- Next step: spike. Run the same `llvm-lines` on `coeus-ops` or `coeus-cpu` tests to confirm the copies are emitted per leaf test binary, then decide between flattening contiguous views to rank 1 and a rank-erased inner function; draft the ADR if the dispatch contract changes.
+- Not measured: `coeus-metal` and `coeus-rocm` (eight integration binaries each) compile to empty crates on Windows and Linux without their hardware gates; a consolidation there is unobservable on this host and `cargo nextest list` shows nothing to compare.
 
 <a id="coeus-autograd-l1-provider-001"></a>
 ## COEUS-AUTOGRAD-L1-PROVIDER-001 — Collect hosted evidence for the provider-owned L1 loss
