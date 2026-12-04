@@ -97,7 +97,6 @@ pub fn digamma(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
     coeus_autograd::Var::new(tensor, false)
         .map(PyTensor::from_var)
         .map_err(map_backend_error)
-
 }
 
 /// Bessel function of the first kind, order zero.

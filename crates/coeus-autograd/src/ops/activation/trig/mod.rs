@@ -8,9 +8,7 @@
 /// Hand-written special-function nodes (sinc, Bessel, lgamma).
 pub mod special;
 
-pub use special::{
-    bessel_j0, bessel_j1, lgamma_forward, sinc, BesselJ0Op, BesselJ1Op, SincOp,
-};
+pub use special::{bessel_j0, bessel_j1, lgamma_forward, sinc, BesselJ0Op, BesselJ1Op, SincOp};
 
 use super::unary_op;
 use super::UnaryAutogradOp;
