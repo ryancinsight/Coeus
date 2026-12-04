@@ -8,11 +8,17 @@ by `apollo-fft`, which is a hard, non-optional dependency of this crate.
 
 ## What is here
 
-- `fft_1d` / `ifft_1d` — tensor-level wrappers over Apollo's
-  `fft_1d_slice_typed`.
+- `fft_1d` — the unnormalized forward DFT of a real signal.
+- `ifft_1d` — the real part of the `1/N`-normalized inverse of a full
+  complex spectrum. Conjugate-symmetric spectra take Apollo's real split
+  when the length permits. Other spectra use the full inverse.
 - `fft_1d_var` / `ifft_1d_var` — the differentiable forms, with the
   `Fft1DNode` and `Ifft1DNode` autograd nodes.
 - `fft_energy`.
+
+The 1-D wrappers borrow contiguous CPU storage, including offset views.
+Strided CPU views materialize once in logical order. Device-backed inputs
+stage through the backend before Apollo executes on the host.
 
 ## Documentation
 

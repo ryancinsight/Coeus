@@ -1,6 +1,6 @@
 # Coeus release sprint checklist
 
-**Active development sprint v0.17.7 · Closure · Host collectives [patch]**
+**Active development sprint v0.17.8 · Closure · Apollo FFT integration [patch]**
 
 **Active release target v0.16.0 · Closure · eight Rust CPU packages**
 
@@ -150,6 +150,13 @@ Keep Rust views and tracked Python reshape behavior explicit.
   failure contracts under an accepted ADR before the distributed line
   exit. The current wire handshake checks element counts and can accept
   different operations with equivalent message sequences.
+
+- [x] [patch] Qualify v0.17.8 Apollo 1-D transforms on Sequential and
+  Moirai. Check prime and composite DFTs, normalized inverse,
+  arbitrary complex cotangents, Parseval gradients, rank rejection and
+  staging allocations. [Apollo evidence](../gap_audit.md#apollo-fft-host-staging).
+- [ ] [patch] Verify protected integration of the exact v0.17.8 revision
+  and repeat the Apollo qualification on the landed tree.
 
 ## v0.18.0–v0.18.9+ · Accelerator bridge and native execution
 
