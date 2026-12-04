@@ -661,6 +661,130 @@ operations Clippy and targeted autograd Clippy pass. The unoptimized
 Apple Silicon test executable retains its compact-unwind linker warning.
 The next development sprint is v0.17.7 host collectives.
 
+### Host collective staging
+
+**v0.17.7 [patch].** Compared with `d2340962224822cea60d185ba2aab04482fcadbe`.
+Local and TCP reductions share one generic elementwise fold over the
+original scalar and operation tag. A rank's contribution advances each
+accumulator by one step in that transport's existing order. Local
+reductions keep ascending rank order even when a different rank receives
+the output. TCP keeps the root as its seed.
+
+The local coordinator folds into the uniquely owned rank-zero staging
+vector. In all-reduce it publishes shared references to that vector.
+Each rank takes its reference before the final barrier, so a subsequent
+scatter can safely replace all slots. Backend copies occur after the
+staging lock is released. For rooted reduction a second barrier
+suffices because only the root owns the completed buffer. TCP all-gather
+uses the same host slice for the local output row and the bytes sent to
+peers.
+
+Two allocation regressions fail on the baseline and pass on the revised
+code. With three ranks and a width of 4,093, local all-reduce and rooted
+reduce each allocate exactly one payload-sized vector per rank. The
+baseline also stages a three-rank snapshot, creates an accumulator and,
+for all-reduce, clones the result once per rank. Loopback TCP all-gather
+with a sliced `[509, 4]` input drops from two logical materializations
+to one per rank. The same change avoids one full-storage transfer buffer.
+The counters track matching Rust allocation sizes on the calling thread.
+
+On Apple Silicon with locked release builds and Rust 1.97.0, 15
+alternating process pairs use eight warm-ups per fixture. Reported time
+is the slowest rank's elapsed time per call, then the median across
+pairs. The first nine-pair run varied substantially under host load.
+The repeated samples show similar latency with less staging.
+
+| Workload | Calls per process | Baseline µs | Revised µs | Median paired ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Three-rank local all-reduce, 16 elements | 256 | 18.131 | 17.880 | 0.982 |
+| Three-rank local all-reduce, 131,072 elements | 96 | 113.057 | 112.827 | 1.001 |
+| Two-rank TCP all-gather, 65,536 strided elements per rank | 64 | 952.352 | 953.552 | 1.001 |
+
+The [host integration cases](crates/coeus-dist/tests/distributed/host_staging.rs)
+check unequal binary64 input against the rank-ordered sum, a following
+scatter with a different scalar and root, an empty round, and unchanged
+nonroot inputs. Divergent roots and broadcast versus barrier return a
+typed receive timeout or peer close and poison the mesh. The
+[peer-loss tests](crates/coeus-dist/tests/distributed/tcp/errors/peer_loss.rs)
+check both surviving ranks. With a 60-second execution limit,
+`cargo nextest run --locked -p coeus-dist` passes 94 tests, including 79
+`dist_ops` cases. The same 94 tests pass with
+`coeus-autograd/physical-units` enabled. The nine-crate CPU run passes
+1,331 tests with eight existing ignored tests skipped. Eleven doctests
+and strict all-target Clippy pass. A patch-mode SemVer comparison with
+the baseline runs 223 applicable checks without regressions. The new
+host cases use the existing Nextest TCP serialization group.
+
+The TCP handshake identifies element counts. A real two-rank baseline
+probe with root gather and peer reduce on equal counts returns success
+on both ranks because their message sequences coincide. The backlog
+tracks versioned collective identity and local participant failure
+semantics for design review. Thread-local collectives require all
+participants to agree on the call and remain active.
+
+A clean crates.io consumer requiring `coeus-dist = "=0.16.0"` cannot
+resolve that version. Cargo lists 0.10.0 and 0.9.0. This is a development
+qualification on the workspace graph. Protected integration and the
+landed distributed check remain open, followed by v0.17.8 Apollo.
+
+### Apollo FFT host staging
+
+**v0.17.8 [patch].** Baseline `4603ac3100ab36aabd6acb26dc3cb646930c51bf`
+includes the v0.17.7 candidate and the provider lock refresh. Both
+1-D directions now share a monomorphized wrapper that uses the tensor's
+host view. Dense and offset-contiguous CPU inputs borrow their logical
+span. A strided CPU input compacts directly to one host vector. The
+output still uses the original backend and shape. Device-backed inputs
+read through the backend. No native GPU transfer was exercised here.
+
+The baseline Apollo real split reconstructs the spectrum from its lower
+bins at even lengths. For a general complex spectrum that changes the
+real inverse, which also consumes the upper bins. The baseline returns
+four zeros for a length-four spectrum with the single upper bin
+`X[3] = 2 + 3i`. The correct real inverse is
+`[1/2, 3/4, -1/2, -3/4]`. The real adjoint of the unnormalized DFT
+is the real part of the inverse sum with no division by the length.
+Thus its pullback for the same cotangent is `[2, 3, -2, -3]`.
+
+The scalar-generic inverse retains Apollo's split when each conjugate
+pair agrees. DC and Nyquist imaginary components contribute only to the
+imaginary time-domain result. A disagreeing pair takes Apollo's cached
+full inverse plan. The two Coeus scalar implementations call the same
+generic routine with native precision. The [integration tests](crates/coeus-fft/tests/apollo_contract.rs)
+verify the exact inverse and pullback in both precisions on Sequential
+and Moirai. Lengths 5, 6 and 8 check direct DFT values, normalization,
+and Parseval energy and gradients. Strided and offset inputs use distinct
+physical padding. Rank-two calls reject at the wrapper.
+
+With a warmed provider, `N = 254` binary64 forward allocation requests
+of exactly one input payload fall from `[1, 2, 2]` to `[0, 0, 1]` for
+dense, offset and strided Sequential inputs. This counts requests on the
+calling thread and compares with the provider plus output construction.
+It excludes native allocation pools and peak memory. The upper-bin and
+allocation regressions both fail on the baseline and pass on the
+candidate.
+
+Thirteen alternating release-process pairs on Apple Silicon measure
+1,024 calls after 32 warm-ups per fixture. The length is 4,096 and the
+inverse consumes the forward transform's conjugate-symmetric spectrum.
+The ratios are medians of paired times.
+
+| CPU case | Baseline µs | Revised µs | Median paired ratio |
+| --- | ---: | ---: | ---: |
+| Sequential dense forward | 13.020 | 13.098 | 1.006 |
+| Sequential strided forward | 17.075 | 17.322 | 1.009 |
+| Sequential inverse | 13.041 | 12.559 | 0.952 |
+| Moirai dense forward | 13.034 | 13.064 | 0.997 |
+| Moirai strided forward | 17.108 | 17.261 | 1.009 |
+| Moirai inverse | 13.212 | 12.552 | 0.982 |
+
+Locked Nextest passes 11 FFT tests and strict all-target Clippy passes.
+Rustdoc runs successfully with zero examples. A clean crates.io
+consumer requiring `coeus-fft = "=0.16.0"` cannot resolve that version.
+Cargo lists 0.10.0 and 0.9.0. The v0.17.9 exit must carry forward the
+first-party provider graph, protected integration and the landed
+qualification evidence.
+
 ## Slop pattern: stale local `*.pyd` shadows the installed extension
 
 pytest prepends the test directory to `sys.path`, so a leftover

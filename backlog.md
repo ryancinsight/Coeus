@@ -10,7 +10,7 @@ verification, tightening, feature}.
 <a id="milestone-ladder"></a>
 ## Release sprint roadmap
 
-Active release target **v0.16.0**. Active development sprint **v0.17.6**.
+Active release target **v0.16.0**. Active development sprint **v0.17.8**.
 Stable target **v1.0.0**. The
 [release sprint checklist](docs/checklist.md) enumerates every prospective
 version from `.0` through `.9` per minor line. A line opens at `.0`,
@@ -112,10 +112,28 @@ implementation decisions stay in the Atlas register.
   runtime references and classify scalar conversion, integer dtypes and
   empty-index precedence before promotion.
   [PyTorch indexed evidence](gap_audit.md#pytorch-indexed-views).
-- [ ] [patch] Qualify v0.17.7 host collectives on thread-local and
-  loopback TCP paths, including unequal inputs, root and collective
-  mismatches, and bounded peer loss. Carry forward the
-  [v0.17.6 dense CPU evidence](gap_audit.md#dense-cpu-layout-kernels).
+- [x] [patch] Optimize and locally qualify v0.17.7 host collectives on
+  thread-local and loopback TCP paths. Verify ordered value results,
+  staging allocations, divergent collective/root deadlines and TCP peer
+  loss. [Host collective evidence](gap_audit.md#host-collective-staging).
+- [ ] [patch] Close the protected merge gates for v0.17.7 and carry the
+  host collective and [dense CPU evidence](gap_audit.md#dense-cpu-layout-kernels)
+  into v0.17.8 Apollo qualification.
+- [x] [patch] Qualify v0.17.8 Apollo 1-D staging and adjoints locally.
+  Borrow contiguous inputs, limit strided staging to one host buffer,
+  and preserve all bins of a general inverse and forward pullback.
+  [Apollo evidence](gap_audit.md#apollo-fft-host-staging).
+- [ ] [patch] Verify protected integration and repeat the Apollo slice on
+  the landed commit. Carry its provider and host-staging evidence into the
+  v0.17.9 tensor, distributed and FFT line exit.
+- [ ] [arch] Review a versioned collective-identity contract before the
+  distributed line exit. TCP gather and reduce share a frame shape and can
+  both succeed when ranks run different operations with the same count.
+  Specify how operation, root and scalar agreements are detected, and
+  review failure propagation for thread-local participants. Obtain an
+  accepted ADR and migration plan before changing the wire contract or
+  the local communicator's error type.
+  [Current transport limits](gap_audit.md#host-collective-staging).
 - [ ] [major] Repeat the nine `M-tensor-stack` exits, qualify every owned Atlas
   mapping and approved critical product path, and verify per-package SemVer,
   artifacts and clean downstream resolution. See the
@@ -144,15 +162,19 @@ implementation decisions stay in the Atlas register.
 - Filed with them, each named unread or enforced: step `env` set on the checkout step instead of the test step (F1), key case (F2), a later checkout into the same path (F3), `github-server-url` (F5).
 - Rule: no sentence says the test enforces a case it does not read; each docstring, test name, `ci.yml` and PR sentence is checked against a mutant before it is written.
 
-<a id="coeus-device-test-build-cost"></a>
-## COEUS-DEVICE-TEST-BUILD-COST — Attribute device test compilation
+<a id="coeus-cpu-unary-instantiation-fanout"></a>
+## COEUS-CPU-UNARY-INSTANTIATION-FANOUT — Bound per-operation, per-rank kernel instantiation
 
-- Status: todo; priority: verification; [patch].
-- Outcome: bound device-test compilation while preserving the full scalar/backend matrix.
-- Scope: CPU test placement and monomorphization in existing integration harnesses; no assertion, scalar, workload or runtime-budget reduction.
-- Evidence: ownership RED compilation took 13m06s while native execution took 7.965s; `wgpu_ops` rustc was the last compiler in the integrated attempt and also instantiates CPU-only scalar matrices.
-- Acceptance: compiler timing/codegen evidence identifies the dominant work; an evidence-backed structural change preserves the enumerated test matrix and lowers its attributed compile cost, or records why the proposed partition does not help.
-- Needs: the [merged kernel output correction](https://github.com/ryancinsight/Coeus/pull/605). Keep compiler flags and shared target policy fixed for comparison. [PR #709](https://github.com/ryancinsight/Coeus/pull/709) owns the current attempt.
+- Status: todo; priority: tightening; [patch]; basis: 9703c24a.
+- Outcome: the `wgpu_ops` test crate emits fewer monomorphized unary-kernel copies, with the enumerated tests and the CPU unary kernel throughput unchanged.
+- Evidence: `cargo llvm-lines -p coeus-wgpu --test wgpu_ops` at 9703c24a (load-invariant): 3,081,577 IR lines in 79,478 copies; the crate's own code is 61,753 (2%); `leto_ops` 980,802 (32%), `core` 901,130 (29%, `array::try_from_fn_erased`), `hephaestus_wgpu` 720,599 (23%). One uncontrolled `--timings` run of `cargo test --no-run -p coeus-wgpu --test wgpu_ops` at 553308f3 (in-stack opt-level 0, 24 CPUs shared with about 41 other rustc/cargo processes) took 4m44s: `apollo-fft` 109.5 s (reached through `coeus-autograd`), then the `wgpu_ops` rustc unit 92.9 s; these timings are context, not a gate. The 13m06s in the deleted item came from a multi-target RED compile with no recorded profile; this single-target build does not reproduce it.
+- Partition: `wgpu_ops` is one harness binary of 152 tests (130 `#[test]` attributes, two inside macros that expand 24 times), and every test file that has a `#[test]` also uses a WGPU backend (file-level search; per-test use not checked), so no CPU-only file exists to move. It builds `f32`, `i32` and `u32` tensors (`fusion.rs`, `device_outputs.rs`). The unary-kernel copies below come from the kernels' instantiation, not from test placement, so splitting tests by backend would not remove them.
+- Mechanism (hypothesis, not yet falsified): `coeus_cpu::dispatch::elementwise::unary_n::<T, N>` has 65 `UnaryOp` arms with one closure each and ranks `N` in 0..=6 (`MAX_DISPATCH_RANK`); `wgpu_ops` contains 538 copies each of `leto_ops` `strided_serial` and `strided_parallel` and 492 of `hephaestus_wgpu::prepare_unary_inner` (`f32` 428, `i32` 64). These counts do not reconcile to arms times ranks and no such derivation is claimed; the `hephaestus_wgpu` rank range is unverified. The per-arm closure is deliberate (comment in `unary_n`), so a change needs a throughput baseline.
+- Scope: `crates/coeus-cpu/src/dispatch/elementwise.rs` and its binary/assign siblings. The `hephaestus_wgpu` share and the `apollo-fft` unit are provider-owned and have no item on the hephaestus or apollo boards yet; they are to be filed there, not edited here.
+- Needs: none; the spike precedes the implementation.
+- Acceptance: the spike first records the baseline count of `strided_serial` instances whose closure is a `unary_n` closure and writes a target derived from its design as arms retained times ranks retained, strictly below that baseline; the item closes when the same `llvm-lines` command counts at or below the target, with every `UnaryOp` arm and the supported rank range 0..=6 (`MAX_DISPATCH_RANK`) retained, so lowering the rank bound does not meet it; `cargo nextest list -p coeus-wgpu --test wgpu_ops` names equal before and after; and the Criterion group the spike names as reaching `coeus_cpu` `unary_n` (no committed bench names it; `coeus-tensor` `activation` runs `SequentialBackend`, whose route is unchecked) shows a median within its confidence interval on isolated cores of one host.
+- Next step: spike. Run `llvm-lines` on `coeus-metal --test elementwise` and `coeus-rocm --test elementwise` (both depend on `coeus-cpu`, and their `elementwise` targets carry no crate-level `cfg`) and on `coeus-ops` tests to see whether the copies are emitted per leaf binary; name the throughput bench; then choose between flattening contiguous views to rank 1 and a rank-erased inner function, with an ADR if the dispatch contract changes. File the provider items on the hephaestus and apollo boards.
+- Metal and ROCm layout: `coeus-metal` and `coeus-rocm` each have seven test targets (`attention`, `cross`, `cross_entropy`, `elementwise` with its `extended` module, `nn_sinusoidal`, `reduction`, `staggered`); only `attention` and `cross_entropy` carry a crate-level `cfg`, so the other five per crate compile and list tests on this host. None of them is measured yet.
 
 <a id="coeus-autograd-l1-provider-001"></a>
 ## COEUS-AUTOGRAD-L1-PROVIDER-001 — Collect hosted evidence for the provider-owned L1 loss

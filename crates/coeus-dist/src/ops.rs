@@ -177,3 +177,14 @@ impl ReduceOpTag for Product {
         a.total_mul(b)
     }
 }
+
+/// Apply one rank's contribution. Callers validate matching element counts
+/// and select their transport's fold order. After the kth call each element
+/// holds the left fold of the seed and the first k contributions in T.
+#[inline]
+pub(crate) fn fold_into<T: Scalar, Op: ReduceOpTag>(accumulator: &mut [T], contribution: &[T]) {
+    debug_assert_eq!(accumulator.len(), contribution.len());
+    for (acc, &value) in accumulator.iter_mut().zip(contribution) {
+        *acc = Op::apply(*acc, value);
+    }
+}

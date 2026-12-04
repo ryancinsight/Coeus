@@ -6,6 +6,9 @@
 
 ### Fixed
 
+- [patch] Preserve upper-half bins in the real part of the full 1-D
+  inverse FFT and in the forward FFT's pullback for general complex seeds.
+
 - [patch] Reload SGD-updated weights and optional bias into Conv and
   ConvTranspose modules across 1D, 2D and 3D, including layers nested in
   sequential containers.
@@ -29,6 +32,13 @@
   Preserve empty batch axes and reject overlapping accumulation views.
 
 ### Changed
+
+- [patch] Share host staging for the forward and inverse 1-D FFT. Borrow
+  contiguous CPU views and compact strided views directly to host storage.
+
+- [patch] Reuse rank-zero staging for local reductions and share a single
+  scalar-generic fold with TCP. Reuse one host materialization for both
+  the local and remote rows of TCP all-gather.
 
 - [patch] Share batched layout planning between matmul and accumulation.
   Use inline layout metadata at common ranks and reuse Leto's tiled

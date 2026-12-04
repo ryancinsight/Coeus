@@ -26,6 +26,8 @@ leto           = { git = "https://github.com/ryancinsight/leto.git", version = "
 
 [dev-dependencies]
 criterion = "0.5"
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 
 [[bench]]
 name = "fft_bench"

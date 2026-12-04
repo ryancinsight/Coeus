@@ -1,17 +1,23 @@
 use coeus_core::Scalar;
-use std::any::type_name;
+use std::any::{type_name, Any};
 use std::sync::{Arc, Barrier, Mutex};
+
+// The scalar type can change between collectives. Erase its type only at the
+// staging boundary, keeping the elementwise work statically dispatched.
+type StagingSlot = Option<Arc<dyn Any + Send + Sync>>;
 
 /// Shared state for thread-based rank cluster simulation.
 pub struct LocalClusterShared {
     barrier: Barrier,
-    buffers: Mutex<Vec<Option<Box<dyn std::any::Any + Send>>>>,
+    buffers: Mutex<Vec<StagingSlot>>,
 }
 
 /// A thread-safe simulated communicator for local multi-process verification.
 ///
 /// Each rank shares a single [`LocalClusterShared`] state and coordinates via barriers,
 /// so a real distributed run can be reproduced inside one process with threads.
+/// Ranks must enter the same collectives in order and agree on roots and
+/// element counts. All ranks must remain active through each collective.
 ///
 /// # Examples
 ///
@@ -88,7 +94,7 @@ impl LocalCommunicator {
 
     #[inline]
     fn slot_vec_ref<'a, T: Scalar>(
-        slot: &'a Option<Box<dyn std::any::Any + Send>>,
+        slot: &'a StagingSlot,
         rank: usize,
         collective: &'static str,
     ) -> &'a Vec<T> {
@@ -116,7 +122,7 @@ impl LocalCommunicator {
     /// `numel`, asserted below, so a fixed stride replaces per-row storage).
     #[inline]
     fn snapshot_payloads<T: Scalar>(
-        bufs: &[Option<Box<dyn std::any::Any + Send>>],
+        bufs: &[StagingSlot],
         size: usize,
         numel: usize,
         collective: &'static str,
@@ -140,3 +146,4 @@ impl LocalCommunicator {
 }
 
 mod collectives;
+mod reduction;
