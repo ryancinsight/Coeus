@@ -117,3 +117,51 @@ dct_binding!(
     "Tracked separable 2-D inverse DST-III.",
     coeus_fft::idst3_2d_var
 );
+dct_binding!(
+    dct2_3d,
+    "dct2_3d",
+    "Tracked separable 3-D DCT-II.",
+    coeus_fft::dct2_3d_var
+);
+dct_binding!(
+    dct3_3d,
+    "dct3_3d",
+    "Tracked separable 3-D DCT-III.",
+    coeus_fft::dct3_3d_var
+);
+dct_binding!(
+    idct2_3d,
+    "idct2_3d",
+    "Tracked separable 3-D inverse DCT-II.",
+    coeus_fft::idct2_3d_var
+);
+dct_binding!(
+    idct3_3d,
+    "idct3_3d",
+    "Tracked separable 3-D inverse DCT-III.",
+    coeus_fft::idct3_3d_var
+);
+dct_binding!(
+    dst2_3d,
+    "dst2_3d",
+    "Tracked separable 3-D DST-II.",
+    coeus_fft::dst2_3d_var
+);
+dct_binding!(
+    dst3_3d,
+    "dst3_3d",
+    "Tracked separable 3-D DST-III.",
+    coeus_fft::dst3_3d_var
+);
+dct_binding!(
+    idst2_3d,
+    "idst2_3d",
+    "Tracked separable 3-D inverse DST-II.",
+    coeus_fft::idst2_3d_var
+);
+dct_binding!(
+    idst3_3d,
+    "idst3_3d",
+    "Tracked separable 3-D inverse DST-III.",
+    coeus_fft::idst3_3d_var
+);
