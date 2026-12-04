@@ -1,7 +1,7 @@
 use core::ops::{Add, Sub};
 
 use aequitas::{
-    dimension::{DivideDimension, MultiplyDimension},
+    dimension::{DivideDimension, MultiplyDimension, SqrtDimension},
     systems::si::dimensions::Dimensionless,
     Quantity,
 };
@@ -106,6 +106,50 @@ where
 {
     require_recording()?;
     crate::log(&value.inner)
+        .map(Variable::new)
+        .map_err(Error::Backend)
+}
+
+/// Exponential of a dimensionless ratio, the inverse of [`log`].
+///
+/// # Errors
+///
+/// Returns an error for disabled recording or backend failure. Operand
+/// magnitudes follow the numerical backend's exponential semantics.
+pub fn exp<'scope, T, B>(
+    value: &Variable<'scope, T, B, Dimensionless>,
+) -> Result<Variable<'scope, T, B, Dimensionless>, Error<B::Error>>
+where
+    T: Float,
+    B: BackendOps<T> + Default,
+{
+    require_recording()?;
+    crate::exp(&value.inner)
+        .map(Variable::new)
+        .map_err(Error::Backend)
+}
+
+/// Square root of a physical quantity, halving its SI exponents.
+///
+/// The output dimension is the type-level square root of the input
+/// dimension, so an area yields a length and a squared length yields the
+/// length itself; dimensions with an odd exponent do not implement the
+/// root and fail at the type boundary.
+///
+/// # Errors
+///
+/// Returns an error for disabled recording or backend failure. Operand
+/// magnitudes follow the numerical backend's square-root semantics.
+pub fn sqrt<'scope, T, B, D, O>(
+    value: &Variable<'scope, T, B, D>,
+) -> Result<Variable<'scope, T, B, O>, Error<B::Error>>
+where
+    T: Float + coeus_core::FloatElement,
+    B: BackendOps<T> + Default,
+    D: SqrtDimension<Output = O>,
+{
+    require_recording()?;
+    crate::sqrt(&value.inner)
         .map(Variable::new)
         .map_err(Error::Backend)
 }
