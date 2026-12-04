@@ -201,3 +201,204 @@ pub(crate) fn fold_half_2d<T: Float + Neg<Output = T> + Copy>(
     ny: usize,
     scale: T,
 ) -> Vec<Complex<T>> {
+    let half_ny = ny / 2 + 1;
+    assert_eq!(
+        full.len(),
+        nx * ny,
+        "fold_half_2d: full adjoint must hold nx * ny bins"
+    );
+    let at = |data: &[Complex<T>], i1: usize, i2: usize| data[i1 * ny + i2];
+    let mut half = Vec::with_capacity(nx * half_ny);
+    for k1 in 0..nx {
+        for k2 in 0..half_ny {
+            let self_mirror = (k1 == 0 || (nx.is_multiple_of(2) && k1 * 2 == nx))
+                && (k2 == 0 || (ny.is_multiple_of(2) && k2 * 2 == ny));
+            let value = at(full, k1, k2);
+            let folded = if self_mirror {
+                value
+            } else {
+                let mirror = at(full, (nx - k1) % nx, (ny - k2) % ny);
+                Complex::new(value.re + mirror.re, value.im - mirror.im)
+            };
+            half.push(Complex::new(folded.re / scale, folded.im / scale));
+        }
+    }
+    half
+}
+
+/// Hermitian completion of a 3-D half spectrum to full length.
+///
+/// `full[k1,k2,k3] = half[k1,k2,k3]` for `k3 <= nz/2`, else
+/// `conj(half[(nx-k1)%nx, (ny-k2)%ny, nz-k3])`.
+pub(crate) fn mirror_complete_3d<T: Float + Neg<Output = T> + Copy>(
+    half: &[Complex<T>],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+) -> Vec<Complex<T>> {
+    let half_nz = nz / 2 + 1;
+    assert_eq!(
+        half.len(),
+        nx * ny * half_nz,
+        "mirror_complete_3d: half spectrum must hold nx * ny * (nz/2 + 1) bins"
+    );
+    let at = |data: &[Complex<T>], i1: usize, i2: usize, i3: usize, s2: usize, s3: usize| {
+        data[(i1 * s2 + i2) * s3 + i3]
+    };
+    let mut full = vec![Complex::new(T::ZERO, T::ZERO); nx * ny * nz];
+    for k1 in 0..nx {
+        for k2 in 0..ny {
+            for k3 in 0..nz {
+                let value = if k3 <= nz / 2 {
+                    at(half, k1, k2, k3, ny, half_nz)
+                } else {
+                    let source = at(half, (nx - k1) % nx, (ny - k2) % ny, nz - k3, ny, half_nz);
+                    Complex::new(source.re, -source.im)
+                };
+                full[(k1 * ny + k2) * nz + k3] = value;
+            }
+        }
+    }
+    full
+}
+
+/// Fold a full 3-D adjoint into half-spectrum lanes.
+///
+/// Same completion-adjoint as [`fold_half_2d`]: self-mirror corners
+/// (`k1` in `{0, nx/2}`, `k2` in `{0, ny/2}`, `k3` in `{0, nz/2}`) fold
+/// singly, every other lane adds its mirror's conjugate.
+pub(crate) fn fold_half_3d<T: Float + Neg<Output = T> + Copy>(
+    full: &[Complex<T>],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    scale: T,
+) -> Vec<Complex<T>> {
+    let half_nz = nz / 2 + 1;
+    assert_eq!(
+        full.len(),
+        nx * ny * nz,
+        "fold_half_3d: full adjoint must hold nx * ny * nz bins"
+    );
+    let at = |data: &[Complex<T>], i1: usize, i2: usize, i3: usize| data[(i1 * ny + i2) * nz + i3];
+    let mut half = Vec::with_capacity(nx * ny * half_nz);
+    for k1 in 0..nx {
+        for k2 in 0..ny {
+            for k3 in 0..half_nz {
+                let self_mirror = (k1 == 0 || (nx.is_multiple_of(2) && k1 * 2 == nx))
+                    && (k2 == 0 || (ny.is_multiple_of(2) && k2 * 2 == ny))
+                    && (k3 == 0 || (nz.is_multiple_of(2) && k3 * 2 == nz));
+                let value = at(full, k1, k2, k3);
+                let folded = if self_mirror {
+                    value
+                } else {
+                    let mirror = at(full, (nx - k1) % nx, (ny - k2) % ny, (nz - k3) % nz);
+                    Complex::new(value.re + mirror.re, value.im - mirror.im)
+                };
+                half.push(Complex::new(folded.re / scale, folded.im / scale));
+            }
+        }
+    }
+    half
+}
+///
+/// The input must be 2-D with shape `[nx, ny]`; the output holds the
+/// `[nx, ny/2 + 1]` independent bins. Unnormalized.
+///
+/// # Errors
+///
+/// Returns the backend error when reading the input or allocating the output fails.
+pub fn rfft_2d<T, B>(signal: &Tensor<T, B>) -> Result<Tensor<Complex<T>, B>, B::Error>
+where
+    T: FftHalfNdScalar,
+    B: ComputeBackend + Default,
+{
+    assert_eq!(signal.ndim(), 2, "rfft_2d requires 2-D input");
+    let backend = B::default();
+    let shape = signal.shape();
+    let (nx, ny) = (shape[0], shape[1]);
+    let input = crate::fft::tensor_to_vec(signal)?;
+    let spectrum = T::rfft_2d_impl(&input, nx, ny);
+    Tensor::from_slice_on(vec![nx, ny / 2 + 1], &spectrum, &backend)
+}
+
+/// Apollo-backed half-spectrum 2-D inverse FFT for Coeus tensors.
+///
+/// The input must be a 2-D half spectrum with shape `[nx, ny/2 + 1]`; the
+/// output is `[nx, ny]` reals. Divides by `nx * ny`.
+///
+/// # Errors
+///
+/// Returns the backend error when reading the input or allocating the output fails.
+pub fn irfft_2d<T, B>(
+    spectrum: &Tensor<Complex<T>, B>,
+    nx: usize,
+    ny: usize,
+) -> Result<Tensor<T, B>, B::Error>
+where
+    T: FftHalfNdScalar,
+    B: ComputeBackend + Default,
+{
+    assert_eq!(spectrum.ndim(), 2, "irfft_2d requires 2-D input");
+    let half_ny = ny / 2 + 1;
+    assert!(
+        spectrum.shape() == [nx, half_ny],
+        "irfft_2d: half spectrum must have shape [nx, ny/2 + 1]"
+    );
+    let backend = B::default();
+    let input = crate::fft::tensor_to_vec(spectrum)?;
+    let signal = T::irfft_2d_impl(&input, nx, ny);
+    Tensor::from_slice_on(vec![nx, ny], &signal, &backend)
+}
+
+/// Apollo-backed half-spectrum 3-D forward FFT for Coeus tensors.
+///
+/// The input must be 3-D with shape `[nx, ny, nz]`; the output holds the
+/// `[nx, ny, nz/2 + 1]` independent bins. Unnormalized.
+///
+/// # Errors
+///
+/// Returns the backend error when reading the input or allocating the output fails.
+pub fn rfft_3d<T, B>(signal: &Tensor<T, B>) -> Result<Tensor<Complex<T>, B>, B::Error>
+where
+    T: FftHalfNdScalar,
+    B: ComputeBackend + Default,
+{
+    assert_eq!(signal.ndim(), 3, "rfft_3d requires 3-D input");
+    let backend = B::default();
+    let shape = signal.shape();
+    let (nx, ny, nz) = (shape[0], shape[1], shape[2]);
+    let input = crate::fft::tensor_to_vec(signal)?;
+    let spectrum = T::rfft_3d_impl(&input, nx, ny, nz);
+    Tensor::from_slice_on(vec![nx, ny, nz / 2 + 1], &spectrum, &backend)
+}
+
+/// Apollo-backed half-spectrum 3-D inverse FFT for Coeus tensors.
+///
+/// The input must be a 3-D half spectrum with shape `[nx, ny, nz/2 + 1]`;
+/// the output is `[nx, ny, nz]` reals. Divides by `nx * ny * nz`.
+///
+/// # Errors
+///
+/// Returns the backend error when reading the input or allocating the output fails.
+pub fn irfft_3d<T, B>(
+    spectrum: &Tensor<Complex<T>, B>,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+) -> Result<Tensor<T, B>, B::Error>
+where
+    T: FftHalfNdScalar,
+    B: ComputeBackend + Default,
+{
+    assert_eq!(spectrum.ndim(), 3, "irfft_3d requires 3-D input");
+    let half_nz = nz / 2 + 1;
+    assert!(
+        spectrum.shape() == [nx, ny, half_nz],
+        "irfft_3d: half spectrum must have shape [nx, ny, nz/2 + 1]"
+    );
+    let backend = B::default();
+    let input = crate::fft::tensor_to_vec(spectrum)?;
+    let signal = T::irfft_3d_impl(&input, nx, ny, nz);
+    Tensor::from_slice_on(vec![nx, ny, nz], &signal, &backend)
+}
