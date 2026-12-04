@@ -521,6 +521,8 @@ dependencies = [
  "coeus-core",
  "coeus-tensor",
  "criterion",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

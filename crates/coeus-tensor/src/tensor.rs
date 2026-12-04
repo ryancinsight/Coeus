@@ -247,8 +247,9 @@ impl<T: Scalar, B: ComputeBackend> Tensor<T, B> {
 
     /// Expose logical row-major host values, borrowing when storage permits.
     ///
-    /// Contiguous CPU-addressable tensors borrow their storage. Offset,
-    /// strided, and device-backed tensors materialize through the backend.
+    /// Contiguous CPU-addressable views borrow their logical span, including
+    /// views with nonzero offsets. Strided views materialize in logical
+    /// order. Device-backed storage is read through the backend.
     pub fn host_cow_on<'a>(&'a self, backend: &B) -> Result<std::borrow::Cow<'a, [T]>, B::Error> {
         if self.is_contiguous() {
             if let Some(host_slice) = self.storage.try_as_slice() {

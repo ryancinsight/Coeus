@@ -6,36 +6,38 @@ use coeus_tensor::Tensor;
 use std::ops::Neg;
 use std::sync::Arc;
 
+mod inverse;
+
 /// Scalar types supported by Apollo-backed Coeus FFT operations.
 pub trait FftScalar: Float + FloatElement + Neg<Output = Self> {
     /// Compute a 1-D forward FFT for a contiguous real signal.
     fn fft_1d_impl(signal: &[Self]) -> Vec<Complex<Self>>;
 
-    /// Compute a 1-D inverse FFT for a contiguous complex spectrum.
+    /// Compute the real part of the normalized 1-D inverse of a full spectrum.
     fn ifft_1d_impl(spectrum: &[Complex<Self>]) -> Vec<Self>;
 }
 
 impl FftScalar for f32 {
     #[inline]
     fn fft_1d_impl(signal: &[Self]) -> Vec<Complex<Self>> {
-        apollo_fft::fft_1d_slice::<f32>(signal)
+        apollo_fft::fft_1d_slice::<Self>(signal)
     }
 
     #[inline]
     fn ifft_1d_impl(spectrum: &[Complex<Self>]) -> Vec<Self> {
-        apollo_fft::ifft_1d_slice::<f32>(spectrum)
+        inverse::inverse::<Self>(spectrum)
     }
 }
 
 impl FftScalar for f64 {
     #[inline]
     fn fft_1d_impl(signal: &[Self]) -> Vec<Complex<Self>> {
-        apollo_fft::fft_1d_slice::<f64>(signal)
+        apollo_fft::fft_1d_slice::<Self>(signal)
     }
 
     #[inline]
     fn ifft_1d_impl(spectrum: &[Complex<Self>]) -> Vec<Self> {
-        apollo_fft::ifft_1d_slice::<f64>(spectrum)
+        inverse::inverse::<Self>(spectrum)
     }
 }
 
@@ -71,36 +73,54 @@ where
     Ok(host)
 }
 
+#[inline]
+fn transform_1d<T, U, B>(
+    tensor: &Tensor<T, B>,
+    name: &'static str,
+    transform: impl FnOnce(&[T]) -> Vec<U>,
+) -> Result<Tensor<U, B>, B::Error>
+where
+    T: Scalar,
+    U: Scalar,
+    B: ComputeBackend + Default,
+{
+    assert_eq!(tensor.ndim(), 1, "{name} requires 1-D input");
+    let backend = B::default();
+    let input = tensor.host_cow_on(&backend)?;
+    let output = transform(&input);
+    Tensor::from_slice_on(tensor.shape_cloned(), &output, &backend)
+}
+
 /// Apollo-backed 1-D forward FFT for Coeus tensors.
 ///
 /// # Errors
 ///
 /// Returns the backend error when reading the input or allocating the output fails.
+///
+/// # Panics
+/// Panics if the input rank differs from one. The built-in scalar routes
+/// also require a nonempty input.
 pub fn fft_1d<T, B>(signal: &Tensor<T, B>) -> Result<Tensor<Complex<T>, B>, B::Error>
 where
     T: FftScalar,
     B: ComputeBackend + Default,
 {
-    assert_eq!(signal.ndim(), 1, "fft_1d requires 1-D input");
-    let backend = B::default();
-    let input = tensor_to_vec(signal)?;
-    let spectrum = T::fft_1d_impl(&input);
-    Tensor::from_slice_on(signal.shape_cloned(), &spectrum, &backend)
+    transform_1d(signal, "fft_1d", T::fft_1d_impl)
 }
 
-/// Apollo-backed 1-D inverse FFT for Coeus tensors.
+/// Real part of Apollo's normalized 1-D inverse FFT of a full spectrum.
 ///
 /// # Errors
 ///
 /// Returns the backend error when reading the input or allocating the output fails.
+///
+/// # Panics
+/// Panics if the input rank differs from one. The built-in scalar routes
+/// also require a nonempty input.
 pub fn ifft_1d<T, B>(spectrum: &Tensor<Complex<T>, B>) -> Result<Tensor<T, B>, B::Error>
 where
     T: FftScalar,
     B: ComputeBackend + Default,
 {
-    assert_eq!(spectrum.ndim(), 1, "ifft_1d requires 1-D input");
-    let backend = B::default();
-    let input = tensor_to_vec(spectrum)?;
-    let signal = T::ifft_1d_impl(&input);
-    Tensor::from_slice_on(spectrum.shape_cloned(), &signal, &backend)
+    transform_1d(spectrum, "ifft_1d", T::ifft_1d_impl)
 }

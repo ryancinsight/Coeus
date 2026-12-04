@@ -727,6 +727,64 @@ resolve that version. Cargo lists 0.10.0 and 0.9.0. This is a development
 qualification on the workspace graph. Protected integration and the
 landed distributed check remain open, followed by v0.17.8 Apollo.
 
+### Apollo FFT host staging
+
+**v0.17.8 [patch].** Baseline `4603ac3100ab36aabd6acb26dc3cb646930c51bf`
+includes the v0.17.7 candidate and the provider lock refresh. Both
+1-D directions now share a monomorphized wrapper that uses the tensor's
+host view. Dense and offset-contiguous CPU inputs borrow their logical
+span. A strided CPU input compacts directly to one host vector. The
+output still uses the original backend and shape. Device-backed inputs
+read through the backend. No native GPU transfer was exercised here.
+
+The baseline Apollo real split reconstructs the spectrum from its lower
+bins at even lengths. For a general complex spectrum that changes the
+real inverse, which also consumes the upper bins. The baseline returns
+four zeros for a length-four spectrum with the single upper bin
+`X[3] = 2 + 3i`. The correct real inverse is
+`[1/2, 3/4, -1/2, -3/4]`. The real adjoint of the unnormalized DFT
+is the real part of the inverse sum with no division by the length.
+Thus its pullback for the same cotangent is `[2, 3, -2, -3]`.
+
+The scalar-generic inverse retains Apollo's split when each conjugate
+pair agrees. DC and Nyquist imaginary components contribute only to the
+imaginary time-domain result. A disagreeing pair takes Apollo's cached
+full inverse plan. The two Coeus scalar implementations call the same
+generic routine with native precision. The [integration tests](crates/coeus-fft/tests/apollo_contract.rs)
+verify the exact inverse and pullback in both precisions on Sequential
+and Moirai. Lengths 5, 6 and 8 check direct DFT values, normalization,
+and Parseval energy and gradients. Strided and offset inputs use distinct
+physical padding. Rank-two calls reject at the wrapper.
+
+With a warmed provider, `N = 254` binary64 forward allocation requests
+of exactly one input payload fall from `[1, 2, 2]` to `[0, 0, 1]` for
+dense, offset and strided Sequential inputs. This counts requests on the
+calling thread and compares with the provider plus output construction.
+It excludes native allocation pools and peak memory. The upper-bin and
+allocation regressions both fail on the baseline and pass on the
+candidate.
+
+Thirteen alternating release-process pairs on Apple Silicon measure
+1,024 calls after 32 warm-ups per fixture. The length is 4,096 and the
+inverse consumes the forward transform's conjugate-symmetric spectrum.
+The ratios are medians of paired times.
+
+| CPU case | Baseline µs | Revised µs | Median paired ratio |
+| --- | ---: | ---: | ---: |
+| Sequential dense forward | 13.020 | 13.098 | 1.006 |
+| Sequential strided forward | 17.075 | 17.322 | 1.009 |
+| Sequential inverse | 13.041 | 12.559 | 0.952 |
+| Moirai dense forward | 13.034 | 13.064 | 0.997 |
+| Moirai strided forward | 17.108 | 17.261 | 1.009 |
+| Moirai inverse | 13.212 | 12.552 | 0.982 |
+
+Locked Nextest passes 11 FFT tests and strict all-target Clippy passes.
+Rustdoc runs successfully with zero examples. A clean crates.io
+consumer requiring `coeus-fft = "=0.16.0"` cannot resolve that version.
+Cargo lists 0.10.0 and 0.9.0. The v0.17.9 exit must carry forward the
+first-party provider graph, protected integration and the landed
+qualification evidence.
+
 ## Slop pattern: stale local `*.pyd` shadows the installed extension
 
 pytest prepends the test directory to `sys.path`, so a leftover
