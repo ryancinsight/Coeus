@@ -8557,3 +8557,25 @@ def test_dunder_abs_bwd_matches_pytorch() -> None:
     x_t = torch.tensor(data, dtype=torch.float64, requires_grad=True)
     torch.abs(x_t).sum().backward()
     _allclose("dunder_abs_bwd", list(x_pyc.grad), x_t.grad.tolist(), atol=1e-12)
+
+
+@pytest.mark.parametrize("optimizer_name", ["SGD", "Adam", "AdamW"])
+def test_step_decay_matches_pytorch(optimizer_name):
+    w = pycoeus.Tensor([1.0], [1], requires_grad=True)
+    ref = torch.tensor([1.0], dtype=torch.float64, requires_grad=True)
+    opt = getattr(pycoeus, optimizer_name)([("w", w)], lr=0.1)
+    ref_opt = getattr(torch.optim, optimizer_name)([ref], lr=0.1)
+    sched = pycoeus.LrScheduler.step_decay(opt, 0.1, 2, 0.5)
+    ref_sched = torch.optim.lr_scheduler.StepLR(ref_opt, step_size=2, gamma=0.5)
+
+    for gradient in (1.0, -2.0, 0.5, -0.25):
+        opt.zero_grad()
+        ref_opt.zero_grad()
+        pycoeus.sum(w * pycoeus.Tensor([gradient], [1])).backward()
+        (ref * gradient).sum().backward()
+        opt.step()
+        ref_opt.step()
+        sched.step()
+        ref_sched.step()
+        assert w.item() == pytest.approx(ref.item(), abs=1e-12, rel=1e-12)
+        assert sched.current_lr() == ref_sched.get_last_lr()[0]
