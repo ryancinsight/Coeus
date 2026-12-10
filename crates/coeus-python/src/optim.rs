@@ -308,140 +308,159 @@ pub struct PyLrScheduler {
     pub step: usize,
 }
 
-#[pymethods]
 impl PyLrScheduler {
-    #[staticmethod]
-    /// Create a scheduler using StepDecay: multiply LR by `gamma` every `step_size` steps.
-    pub fn step_decay(optimizer: PyObject, base_lr: f64, step_size: usize, gamma: f64) -> Self {
-        Self {
-            strategy: PySchedulerStrategy::StepDecay(coeus_optim::StepDecay { step_size, gamma }),
-            optimizer,
-            base_lr,
-            step: 0,
-        }
-    }
-
-    #[staticmethod]
-    /// Create a scheduler using CosineAnneal over `t_max` steps down to `eta_min`.
-    pub fn cosine_anneal(optimizer: PyObject, base_lr: f64, t_max: usize, eta_min: f64) -> Self {
-        Self {
-            strategy: PySchedulerStrategy::CosineAnneal(coeus_optim::CosineAnneal {
-                t_max,
-                eta_min,
-            }),
-            optimizer,
-            base_lr,
-            step: 0,
-        }
-    }
-
-    #[staticmethod]
-    /// Create a scheduler using LinearWarmup over `warmup_steps` steps.
-    pub fn linear_warmup(optimizer: PyObject, base_lr: f64, warmup_steps: usize) -> Self {
-        Self {
-            strategy: PySchedulerStrategy::LinearWarmup(coeus_optim::LinearWarmup { warmup_steps }),
-            optimizer,
-            base_lr,
-            step: 0,
-        }
-    }
-
-    #[staticmethod]
-    /// Create a scheduler using linear warmup followed by cosine decay.
-    pub fn warmup_cosine(
+    fn new(
+        py: Python<'_>,
         optimizer: PyObject,
+        strategy: PySchedulerStrategy,
         base_lr: f64,
-        warmup_steps: usize,
-        t_max: usize,
-        eta_min: f64,
-    ) -> Self {
-        Self {
-            strategy: PySchedulerStrategy::WarmupCosine(coeus_optim::WarmupCosine {
-                warmup_steps,
-                t_max,
-                eta_min,
-            }),
+    ) -> PyResult<Self> {
+        let scheduler = Self {
+            strategy,
             optimizer,
             base_lr,
             step: 0,
+        };
+        scheduler.set_optimizer_lr(py, scheduler.current_lr())?;
+        Ok(scheduler)
+    }
+
+    fn lr_at(&self, step: usize) -> f64 {
+        use coeus_optim::SchedulerStrategy;
+        match &self.strategy {
+            PySchedulerStrategy::StepDecay(s) => s.lr(self.base_lr, step),
+            PySchedulerStrategy::CosineAnneal(s) => s.lr(self.base_lr, step),
+            PySchedulerStrategy::LinearWarmup(s) => s.lr(self.base_lr, step),
+            PySchedulerStrategy::WarmupCosine(s) => s.lr(self.base_lr, step),
         }
     }
 
-    /// Advance one training step, updating the wrapped optimizer's learning rate and stepping.
-    pub fn step(&mut self, py: Python<'_>) -> PyResult<()> {
-        let new_lr = match &self.strategy {
-            PySchedulerStrategy::StepDecay(s) => {
-                use coeus_optim::SchedulerStrategy;
-                s.lr(self.base_lr, self.step)
-            }
-            PySchedulerStrategy::CosineAnneal(s) => {
-                use coeus_optim::SchedulerStrategy;
-                s.lr(self.base_lr, self.step)
-            }
-            PySchedulerStrategy::LinearWarmup(s) => {
-                use coeus_optim::SchedulerStrategy;
-                s.lr(self.base_lr, self.step)
-            }
-            PySchedulerStrategy::WarmupCosine(s) => {
-                use coeus_optim::SchedulerStrategy;
-                s.lr(self.base_lr, self.step)
-            }
-        };
-
-        if let Ok(bound) = self.optimizer.bind(py).downcast::<PySGD>() {
-            let mut sgd = bound.borrow_mut();
-            use coeus_optim::traits::Optimizer;
-            sgd.inner.set_lr(new_lr);
-            sgd.step(py)?;
-        } else if let Ok(bound) = self.optimizer.bind(py).downcast::<PyAdam>() {
-            let mut adam = bound.borrow_mut();
-            use coeus_optim::traits::Optimizer;
-            adam.inner.set_lr(new_lr);
-            adam.step(py)?;
-        } else if let Ok(bound) = self.optimizer.bind(py).downcast::<PyAdamW>() {
-            let mut adamw = bound.borrow_mut();
-            use coeus_optim::traits::Optimizer;
-            adamw.inner.set_lr(new_lr);
-            adamw.step(py)?;
-        } else if let Ok(bound) = self.optimizer.bind(py).downcast::<PyRMSProp>() {
-            let mut rmsprop = bound.borrow_mut();
-            use coeus_optim::traits::Optimizer;
-            rmsprop.inner.set_lr(new_lr);
-            rmsprop.step(py)?;
-        } else if let Ok(bound) = self.optimizer.bind(py).downcast::<PyAdaGrad>() {
-            let mut adagrad = bound.borrow_mut();
-            use coeus_optim::traits::Optimizer;
-            adagrad.inner.set_lr(new_lr);
-            adagrad.step(py)?;
+    fn set_optimizer_lr(&self, py: Python<'_>, lr: f64) -> PyResult<()> {
+        use coeus_optim::Optimizer;
+        let optimizer = self.optimizer.bind(py);
+        if let Ok(opt) = optimizer.downcast::<PySGD>() {
+            opt.try_borrow_mut()?.inner.set_lr(lr);
+        } else if let Ok(opt) = optimizer.downcast::<PyAdam>() {
+            opt.try_borrow_mut()?.inner.set_lr(lr);
+        } else if let Ok(opt) = optimizer.downcast::<PyAdamW>() {
+            opt.try_borrow_mut()?.inner.set_lr(lr);
+        } else if let Ok(opt) = optimizer.downcast::<PyRMSProp>() {
+            opt.try_borrow_mut()?.inner.set_lr(lr);
+        } else if let Ok(opt) = optimizer.downcast::<PyAdaGrad>() {
+            opt.try_borrow_mut()?.inner.set_lr(lr);
         } else {
             return Err(pyo3::exceptions::PyTypeError::new_err(
                 "Unsupported optimizer type",
             ));
         }
+        Ok(())
+    }
+}
 
-        self.step += 1;
+fn positive_period(value: i128, name: &str) -> PyResult<usize> {
+    usize::try_from(value)
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "{name} must be a positive step count that fits in usize"
+            ))
+        })
+}
+
+#[pymethods]
+impl PyLrScheduler {
+    #[staticmethod]
+    /// Multiply the learning rate by `gamma` every `step_size` steps.
+    pub fn step_decay(
+        py: Python<'_>,
+        optimizer: PyObject,
+        base_lr: f64,
+        step_size: i128,
+        gamma: f64,
+    ) -> PyResult<Self> {
+        let step_size = positive_period(step_size, "step_size")?;
+        Self::new(
+            py,
+            optimizer,
+            PySchedulerStrategy::StepDecay(coeus_optim::StepDecay { step_size, gamma }),
+            base_lr,
+        )
+    }
+
+    #[staticmethod]
+    /// Anneal the learning rate to `eta_min` over `t_max` steps.
+    pub fn cosine_anneal(
+        py: Python<'_>,
+        optimizer: PyObject,
+        base_lr: f64,
+        t_max: i128,
+        eta_min: f64,
+    ) -> PyResult<Self> {
+        let t_max = positive_period(t_max, "t_max")?;
+        Self::new(
+            py,
+            optimizer,
+            PySchedulerStrategy::CosineAnneal(coeus_optim::CosineAnneal { t_max, eta_min }),
+            base_lr,
+        )
+    }
+
+    #[staticmethod]
+    /// Ramp the learning rate linearly from zero over `warmup_steps` steps.
+    pub fn linear_warmup(
+        py: Python<'_>,
+        optimizer: PyObject,
+        base_lr: f64,
+        warmup_steps: usize,
+    ) -> PyResult<Self> {
+        Self::new(
+            py,
+            optimizer,
+            PySchedulerStrategy::LinearWarmup(coeus_optim::LinearWarmup { warmup_steps }),
+            base_lr,
+        )
+    }
+
+    #[staticmethod]
+    /// Apply linear warmup followed by cosine annealing.
+    pub fn warmup_cosine(
+        py: Python<'_>,
+        optimizer: PyObject,
+        base_lr: f64,
+        warmup_steps: usize,
+        t_max: i128,
+        eta_min: f64,
+    ) -> PyResult<Self> {
+        let t_max = positive_period(t_max, "t_max")?;
+        Self::new(
+            py,
+            optimizer,
+            PySchedulerStrategy::WarmupCosine(coeus_optim::WarmupCosine {
+                warmup_steps,
+                t_max,
+                eta_min,
+            }),
+            base_lr,
+        )
+    }
+
+    /// After an optimizer update, advance the schedule and set the next learning rate.
+    pub fn step(&mut self, py: Python<'_>) -> PyResult<()> {
+        let next = self.step + 1;
+        self.set_optimizer_lr(py, self.lr_at(next))?;
+        self.step = next;
         Ok(())
     }
 
-    /// Get the learning rate for the current step.
+    /// Apply one optimizer update at the current rate, then advance the schedule.
+    pub fn step_optimizer(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.optimizer.call_method0(py, "step")?;
+        self.step(py)
+    }
+
+    /// Return the scheduled rate for the next optimizer update.
     pub fn current_lr(&self) -> f64 {
-        match &self.strategy {
-            PySchedulerStrategy::StepDecay(s) => {
-                use coeus_optim::SchedulerStrategy;
-                s.lr(self.base_lr, self.step)
-            }
-            PySchedulerStrategy::CosineAnneal(s) => {
-                use coeus_optim::SchedulerStrategy;
-                s.lr(self.base_lr, self.step)
-            }
-            PySchedulerStrategy::LinearWarmup(s) => {
-                use coeus_optim::SchedulerStrategy;
-                s.lr(self.base_lr, self.step)
-            }
-            PySchedulerStrategy::WarmupCosine(s) => {
-                use coeus_optim::SchedulerStrategy;
-                s.lr(self.base_lr, self.step)
-            }
-        }
+        self.lr_at(self.step)
     }
 }

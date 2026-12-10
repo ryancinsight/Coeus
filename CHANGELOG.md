@@ -6,6 +6,12 @@
 
 ### Fixed
 
+- [patch] Python `LrScheduler` installs the initial scheduled rate at construction.
+  Call `optimizer.step()` followed by `scheduler.step()` for one parameter
+  update per iteration. Migrate loops that previously called only
+  `scheduler.step()` to `scheduler.step_optimizer()` for the combined operation.
+  Step decay and cosine schedules require positive decay periods.
+
 - [patch] Read scalar, empty and higher-rank tensor views through the
   shared host path. Return a typed storage error when a view's physical
   span is invalid.
