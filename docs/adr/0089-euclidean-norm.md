@@ -1,6 +1,10 @@
-# 0089. Share a scaled Euclidean reduction and its pullback
+# 0089 — Shared Euclidean reduction and pullback
 
-**Proposed [arch]** · [Coeus #747](https://github.com/ryancinsight/Coeus/issues/747)
+## Status
+
+Proposed
+
+**[arch]** · [Coeus #747](https://github.com/ryancinsight/Coeus/issues/747)
 
 ## Contract and alternatives
 
