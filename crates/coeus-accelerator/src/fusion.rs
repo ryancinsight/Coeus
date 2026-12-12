@@ -7,6 +7,8 @@
 //! Monomorphization instantiates one copy per vendor backend; no vtable,
 //! no macro-generated duplicate, no CPU fallback.
 
+pub(crate) mod euclidean;
+
 use crate::seam::HephaestusSeamBackend;
 use coeus_core::{BackendError, Layout, Scalar};
 use coeus_ops::fuse::ExprNode;
@@ -108,7 +110,7 @@ fn input_views<'inputs, T, B>(
 ) -> Vec<DynamicStridedView<'inputs, <B::Device as hephaestus_core::ComputeDevice>::Buffer<T>>>
 where
     T: Scalar,
-    B: FusionBackend<T>,
+    B: HephaestusSeamBackend,
 {
     inputs
         .iter()

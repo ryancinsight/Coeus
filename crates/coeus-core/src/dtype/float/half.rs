@@ -139,6 +139,11 @@ macro_rules! impl_scalar_float_half {
             }
         }
         impl Float for $t {
+            #[inline]
+            fn norm_slice(values: &[Self]) -> Self {
+                super::norm::reduce::<Self, hermes_simd::Scalar>(values)
+            }
+
             const MAX: Self = $max;
             const MIN_POSITIVE: Self = $min_pos;
             const NAN: Self = Self::NAN;

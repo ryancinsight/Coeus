@@ -195,6 +195,25 @@ macro_rules! impl_scalar_float_native {
             }
         }
         impl Float for $t {
+            #[inline]
+            fn norm_slice(values: &[Self]) -> Self {
+                use hermes_simd::SimdArch;
+                #[cfg(target_arch = "aarch64")]
+                if hermes_simd::Neon::is_runtime_supported() {
+                    return super::norm::reduce::<Self, hermes_simd::Neon>(values);
+                }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if hermes_simd::Avx512::is_runtime_supported() {
+                        return super::norm::reduce::<Self, hermes_simd::Avx512>(values);
+                    }
+                    if hermes_simd::Avx2::is_runtime_supported() {
+                        return super::norm::reduce::<Self, hermes_simd::Avx2>(values);
+                    }
+                }
+                super::norm::reduce::<Self, hermes_simd::Scalar>(values)
+            }
+
             const MAX: Self = <$t>::MAX;
             const MIN_POSITIVE: Self = <$t>::MIN_POSITIVE;
             const NAN: Self = <$t>::NAN;

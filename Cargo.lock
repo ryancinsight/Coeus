@@ -458,7 +458,7 @@ name = "coeus-core"
 version = "0.16.0"
 dependencies = [
  "eunomia",
- "hermes-simd 0.10.0 (git+https://github.com/ryancinsight/hermes.git)",
+ "hermes-simd 0.10.0 (git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0)",
  "mnemosyne-memory 0.10.2 (git+https://github.com/ryancinsight/Mnemosyne.git)",
  "moirai-runtime 0.12.0 (git+https://github.com/ryancinsight/Moirai.git)",
  "smallvec",
@@ -531,6 +531,7 @@ name = "coeus-metal"
 version = "0.16.0"
 dependencies = [
  "coeus-accelerator",
+ "coeus-autograd",
  "coeus-core",
  "coeus-cpu",
  "coeus-nn",
@@ -540,6 +541,7 @@ dependencies = [
  "hephaestus-metal",
  "leto-ops 0.52.0",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1145,6 +1147,20 @@ dependencies = [
 [[package]]
 name = "hermes-simd"
 version = "0.10.0"
+source = "git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0#0a31b2441a6cdfabdc1a8281cc6fabca83907fc0"
+dependencies = [
+ "eunomia",
+ "hermes-simd-core 0.10.0 (git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0)",
+ "hermes-simd-intrinsics 0.10.0 (git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0)",
+ "hermes-simd-macros 0.9.0 (git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0)",
+ "hermes-simd-types 0.10.0 (git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0)",
+ "themis-topology 0.11.6",
+ "tracing-core",
+]
+
+[[package]]
+name = "hermes-simd"
+version = "0.10.0"
 source = "git+https://github.com/ryancinsight/hermes.git#699966668a9c7b7d8304332b574d4410aeff204e"
 dependencies = [
  "eunomia",
@@ -1166,6 +1182,17 @@ dependencies = [
  "mnemosyne-memory 0.10.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "rkyv",
  "themis-topology 0.11.5",
+]
+
+[[package]]
+name = "hermes-simd-core"
+version = "0.10.0"
+source = "git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0#0a31b2441a6cdfabdc1a8281cc6fabca83907fc0"
+dependencies = [
+ "eunomia",
+ "mnemosyne-memory 0.10.2 (git+https://github.com/ryancinsight/Mnemosyne.git)",
+ "rkyv",
+ "themis-topology 0.11.6",
 ]
 
 [[package]]
@@ -1193,6 +1220,16 @@ dependencies = [
 [[package]]
 name = "hermes-simd-intrinsics"
 version = "0.10.0"
+source = "git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0#0a31b2441a6cdfabdc1a8281cc6fabca83907fc0"
+dependencies = [
+ "eunomia",
+ "hermes-simd-core 0.10.0 (git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0)",
+ "hermes-simd-macros 0.9.0 (git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0)",
+]
+
+[[package]]
+name = "hermes-simd-intrinsics"
+version = "0.10.0"
 source = "git+https://github.com/ryancinsight/hermes.git#699966668a9c7b7d8304332b574d4410aeff204e"
 dependencies = [
  "eunomia",
@@ -1205,6 +1242,16 @@ name = "hermes-simd-macros"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "67fb179583fca545a1d2c52dc8dc51e30ec675c9604905dcc5bc1aa0ac7b830d"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "hermes-simd-macros"
+version = "0.9.0"
+source = "git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0#0a31b2441a6cdfabdc1a8281cc6fabca83907fc0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1229,6 +1276,15 @@ checksum = "9b4c2438460f32abacfe98ef1687c8f97906aa81adb98476f9e367c9ce8a5a7f"
 dependencies = [
  "hermes-simd-core 0.10.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "hermes-simd-intrinsics 0.10.0 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
+name = "hermes-simd-types"
+version = "0.10.0"
+source = "git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0#0a31b2441a6cdfabdc1a8281cc6fabca83907fc0"
+dependencies = [
+ "hermes-simd-core 0.10.0 (git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0)",
+ "hermes-simd-intrinsics 0.10.0 (git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0)",
 ]
 
 [[package]]

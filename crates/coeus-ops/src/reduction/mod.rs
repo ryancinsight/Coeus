@@ -5,6 +5,8 @@
 
 pub(crate) mod cumprod;
 pub(crate) mod cumsum;
+mod euclidean;
+pub use euclidean::{EuclideanNorm, EuclideanStep};
 pub(crate) mod linalg;
 pub(crate) mod mean;
 pub(crate) mod norms;

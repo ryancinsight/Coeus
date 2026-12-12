@@ -94,7 +94,7 @@ pub fn sum_axis<T: Scalar, B: ReductionOps<T> + Default>(
 
 /// Maximum along a specific axis, reducing it to size 1.
 #[inline]
-pub fn max_axis<T: Scalar, B: BackendOps<T> + Default>(
+pub fn max_axis<T: Scalar, B: ReductionOps<T> + Default>(
     a: &Tensor<T, B>,
     axis: usize,
     backend: &B,

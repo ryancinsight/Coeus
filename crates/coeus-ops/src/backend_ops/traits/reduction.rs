@@ -29,6 +29,21 @@ use super::super::CpuBackend;
 ///
 /// [`BackendOps`]: super::super::BackendOps
 pub unsafe trait ReductionOps<T: Scalar>: ComputeBackend {
+    /// Evaluate a Euclidean step. Providers may fuse the primitive composition.
+    ///
+    /// # Errors
+    /// Propagates shape, storage and execution errors.
+    fn euclidean_step(
+        &self,
+        map: crate::reduction::EuclideanStep<'_, T, Self>,
+    ) -> Result<coeus_tensor::Tensor<T, Self>, Self::Error>
+    where
+        T: coeus_core::Float,
+        Self: crate::ElementwiseOps<T> + Default,
+    {
+        map.evaluate(self)
+    }
+
     /// Reduction operations along an axis.
     ///
     /// [`ReductionOp::Mean`] is float-only and computes through

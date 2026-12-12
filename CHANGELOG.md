@@ -4,8 +4,17 @@
 
 - [major] The WGPU, CUDA, Metal and ROCm adapters share published Hephaestus Core 0.32.0. Consumers that pass Hephaestus devices or buffers into Coeus must select the matching 0.32 backend and Core crates together.
 
+### Changed
+
+- [arch] The proposed L2 reduction shares a saved pullback across `norm`,
+  `norm_p(..., 2)` and `norm_p_axis(..., 2, ...)`. Existing providers can
+  inherit the new defaults. See [ADR 0089](docs/adr/0089-euclidean-norm.md).
+
 ### Fixed
 
+- [patch] Euclidean backward chooses zero at the origin. Scaling protects
+  small and large finite vectors and their weighted gradients from losses
+  caused by squaring raw inputs or dividing the seed first ([#747](https://github.com/ryancinsight/Coeus/issues/747)).
 - [patch] Python `LrScheduler` installs the initial scheduled rate at construction.
   Call `optimizer.step()` followed by `scheduler.step()` for one parameter
   update per iteration. Migrate loops that previously called only

@@ -7,6 +7,11 @@ closed them (`git log --grep='^Item:'` or the cited PR); this file never
 restates their play-by-play. Priority is one of {correctness, architecture,
 verification, tightening, feature}.
 
+- [arch] [#747](https://github.com/ryancinsight/Coeus/issues/747) · correctness ·
+  Qualify one range-stable L2 reduction and pullback. Review
+  [ADR 0089](docs/adr/0089-euclidean-norm.md) and the Hermes dependency
+  before assigning a release.
+
 <a id="milestone-ladder"></a>
 ## Release sprint roadmap
 
