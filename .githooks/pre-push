@@ -927,8 +927,14 @@ fi
 # after the multi-ref dispatch above, so a batch push's parent holds no ref's
 # lock while its per-ref re-entry takes it.
 if [ "$gate_phase" = "push" ] && [ "${#content_lines[@]}" -eq 1 ]; then
+  # An interpreter that cannot run fails every probe below, and the claim
+  # would then report a live competing push. Name it instead: PYTHON may
+  # point at an interpreter that no longer exists.
   if [ -z "$python_bin" ]; then
     echo "pre-push: BLOCKED -- no python interpreter found; cannot acquire the push lock" >&2
+    exit 1
+  elif ! "$python_bin" -c 'import sys' >/dev/null 2>&1; then
+    echo "pre-push: BLOCKED -- no python interpreter found: $python_bin does not run; cannot acquire the push lock" >&2
     exit 1
   fi
   read -r _push_local_ref _push_sha _push_remote_ref _push_remote_sha <<<"${content_lines[0]}"
