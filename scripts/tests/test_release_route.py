@@ -25,6 +25,7 @@ CPU_PACKAGES = {
 class ReleaseRouteTests(unittest.TestCase):
     def run_route(
         self, event: str, tag: str = "", package: str = "", version: str = "",
+        publish_sha: str = "", ref: str = "refs/heads/main",
     ) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
         raw_cohort, script = re.search(
             r"^          MANUAL_COHORT: '([^']+)'\n"
@@ -38,7 +39,8 @@ class ReleaseRouteTests(unittest.TestCase):
             result = subprocess.run(
                 ["bash", "-c", textwrap.dedent(script)],
                 env=dict(os.environ, EVENT=event, TAG=tag, PACKAGE=package,
-                         VERSION=version, MANUAL_COHORT=raw_cohort, GITHUB_OUTPUT=str(output)),
+                         VERSION=version, PUBLISH_SHA=publish_sha, GITHUB_REF=ref,
+                         GITHUB_SHA="a" * 40, MANUAL_COHORT=raw_cohort, GITHUB_OUTPUT=str(output)),
                 capture_output=True,
                 text=True,
             )
@@ -53,6 +55,30 @@ class ReleaseRouteTests(unittest.TestCase):
         self.assertIn("contents: read", validator)
         self.assertNotIn("id-token:", validator)
         self.assertNotIn("crates-publish", validator)
+
+    def test_publication_needs_matching_main_revision_and_complete_gate(self) -> None:
+        sha = "a" * 40
+        args = ("workflow_dispatch", "", "coeus-cpu-cohort", "0.16.0")
+        for ref, request in [("refs/heads/topic", sha), ("refs/tags/main", sha),
+                             ("refs/heads/main", "b" * 40), ("refs/heads/main", sha[:7])]:
+            result, route = self.run_route(*args, publish_sha=request, ref=ref)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(route, {})
+        result, route = self.run_route(*args, publish_sha=sha)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(route["mode"], "manual-cohort")
+        self.assertEqual(route["authorized"], "true")
+        self.assertEqual(list(json.loads(route["cohort"])), [
+            "coeus-core", "coeus-cpu", "coeus-tensor", "coeus-sparse",
+            "coeus-ops", "coeus-autograd", "coeus-nn", "coeus-optim",
+        ])
+        job = WORKFLOW.split("  publish-cpu-cohort:\n")[1].split("\n\n", 1)[0]
+        self.assertIn("needs: [route, validate-manual-cohort]", job)
+        self.assertIn("needs.route.outputs.authorized == 'true'", job)
+        self.assertIn("environment: crates-io", job)
+        result, route = self.run_route(*args)
+        self.assertNotIn("authorized", route)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_wrong_manual_version_fails_closed(self) -> None:
         for version in ("", "0.15.0", "0.16.0-alpha.1", "0.16.1"):
