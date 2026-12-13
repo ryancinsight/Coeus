@@ -82,6 +82,9 @@
 
 ## [0.16.0] - CPU correctness and public scalar contract
 
+- [patch] Publish the validated CPU cohort through an explicit main-SHA
+  dispatch with per-package archive verification.
+
 - [patch] Track CPU gradients for log-gamma in Rust autograd. Reverse mode multiplies the upstream gradient by the provider-owned real digamma. The Python `gammaln` and `lgamma` aliases use this operation in source; Python wheels are released separately.
 
 - [patch] Correct the binary16 minimum positive normal returned by the Coeus `Float` trait to 2⁻¹⁴.

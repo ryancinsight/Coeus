@@ -6,13 +6,17 @@ on:
   workflow_dispatch:
     inputs:
       package:
-        description: Workspace package, or coeus-cpu-cohort to validate the whole Mac Cargo batch
+        description: Workspace package, or coeus-cpu-cohort to validate the full CPU batch
         required: true
         type: string
       version:
         description: Exact Cargo package version
         required: true
         type: string
+      publish_sha:
+        description: Optional full main SHA to publish the validated CPU batch through Trusted Publishing
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -29,6 +33,7 @@ jobs:
     outputs:
       mode: ${{ steps.select.outputs.mode }}
       cohort: ${{ steps.select.outputs.cohort }}
+      authorized: ${{ steps.select.outputs.authorized }}
     steps:
       - id: select
         shell: bash
@@ -37,6 +42,7 @@ jobs:
           TAG: ${{ github.event.release.tag_name }}
           PACKAGE: ${{ inputs.package }}
           VERSION: ${{ inputs.version }}
+          PUBLISH_SHA: ${{ inputs.publish_sha }}
           MANUAL_COHORT: '{"coeus-core":"0.16.0","coeus-cpu":"0.16.0","coeus-tensor":"0.16.0","coeus-sparse":"0.16.0","coeus-ops":"0.16.0","coeus-autograd":"0.16.0","coeus-nn":"0.16.0","coeus-optim":"0.16.0"}'
         run: |
           set -euo pipefail
@@ -47,6 +53,10 @@ jobs:
               if ! jq -e --arg version "$VERSION" 'length > 0 and all(.[]; . == $version)' <<<"$MANUAL_COHORT" >/dev/null; then
                 echo 'The manual CPU batch requires its exact planned version.' >&2
                 exit 1
+              fi
+              if [[ -n "$PUBLISH_SHA" ]]; then
+                [[ "$GITHUB_REF" == refs/heads/main && "$PUBLISH_SHA" == "$GITHUB_SHA" ]] || exit 1
+                echo 'authorized=true' >> "$GITHUB_OUTPUT"
               fi
               mode=manual-cohort
               printf 'cohort=%s\n' "$MANUAL_COHORT" >> "$GITHUB_OUTPUT"
@@ -68,6 +78,44 @@ jobs:
     with:
       rust-toolchain: 1.97.0
       cohort-json: ${{ needs.route.outputs.cohort }}
+
+  publish-cpu-cohort:
+    needs: [route, validate-manual-cohort]
+    if: needs.route.outputs.authorized == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: crates-io
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      checks: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: "1.97.0"
+      - name: Require green landed checks at the requested main tip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" |
+            jq -e '[.check_runs[] | select(.app.id == 15368)] as $checks |
+              ["Format", "Tests", "Lint and documentation",
+               "ADR index is current / ADR index is current",
+               "Lockfile integrity / Lockfile integrity"] |
+              all(.[]; . as $name | [$checks[] | select(.name == $name)] |
+                length > 0 and all(.[]; .conclusion == "success"))'
+      - id: auth
+        uses: rust-lang/crates-io-auth-action@c6f97d42243bad5fab37ca0427f495c86d5b1a18
+      - name: Publish and verify each prerequisite
+        run: python3 -B scripts/publish_cpu.py
+        env:
+          COHORT: ${{ needs.route.outputs.cohort }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
   # A public-surface break the manifest version does not cover
   # stops the release here. The baseline is the latest published

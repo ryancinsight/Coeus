@@ -93,6 +93,9 @@ implementation decisions stay in the Atlas register.
 - Outcome. Close the roadmap and its [release sprint checklist](docs/checklist.md)
   on exact candidate revisions. Report local Coeus qualification and Atlas
   qualification as distinct evidence claims.
+- [patch] Use [Trusted Publishing](docs/coeus-016-cpu-release.md) for
+  the authorized CPU batch. Verify each indexed prerequisite before upload
+  of any dependent.
 - [ ] [patch] Reconcile the landed v0.16.0 candidate with the eight published
   v0.15.0 baselines and any newly indexed artifacts. Confirm exact-revision
   checks, the public Scalar migration, and dependency consumers before

@@ -77,6 +77,8 @@ CPU, tensor, sparse, ops, autograd, NN and optim. See the
   passed against eight checksum-verified v0.15.0 archives. The publish
   job was skipped.
   [Exact-commit run](https://github.com/ryancinsight/Coeus/actions/runs/47026743770).
+- [x] [patch] Reject stale or non-main publication requests and keep
+  validation read-only by default. [Release procedure](coeus-016-cpu-release.md)
 - [ ] [patch] After authorized publication, reconcile registry receipts and
   fresh-consumer evidence for the released cohort.
 

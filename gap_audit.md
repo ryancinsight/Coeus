@@ -1,5 +1,13 @@
 # Coeus Gap Audit
 
+## CPU 0.16.0 publication
+
+[patch] On `110db8b6` the [manual batch gate](https://github.com/ryancinsight/Coeus/actions/runs/48992670463)
+passed. The workstation compiled the core but crates.io refused the upload
+with HTTP 403 because Trusted Publishing is mandatory. The index remained
+at 0.15.0. A dispatch now binds publication to the exact green main SHA
+after the complete read-only batch gate. A blank SHA remains read-only.
+
 ## Verified downstream provider migration
 
 A new external Cargo project resolved the consuming package without a pre-existing lock or provider overrides. Its registry graph includes `hephaestus-core 0.32.0`, `hephaestus-cuda 0.32.0`, `hephaestus-metal 0.32.0`, `hephaestus-rocm 0.32.0`, `hephaestus-wgpu 0.32.0`. The committed lock passes 182 executed tests covering tensor, storage and accelerator execution contracts (0 tests excluded or skipped in that run). The workspace and all targets compile against one published Core. Native Metal device acquisition was required. On this macOS host the ROCm and CUDA device-dependent cases can return after the availability check. The Linux ROCm release checks cover SDK compilation and adapterless behavior. Native AMD and NVIDIA execution remains a separate V1 gate. [Metal release](https://github.com/ryancinsight/hephaestus/releases/tag/crate-hephaestus-metal-v0.32.0) and [ROCm release](https://github.com/ryancinsight/hephaestus/releases/tag/crate-hephaestus-rocm-v0.32.0).
