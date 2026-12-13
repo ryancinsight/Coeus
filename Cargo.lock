@@ -428,7 +428,7 @@ dependencies = [
  "hephaestus-core",
  "leto 0.52.0",
  "leto-ops 0.52.0",
- "themis-topology 0.11.5",
+ "themis-topology 0.11.6 (registry+https://github.com/rust-lang/crates.io-index)",
  "thiserror 2.0.21",
 ]
 
@@ -458,11 +458,11 @@ name = "coeus-core"
 version = "0.16.0"
 dependencies = [
  "eunomia",
- "hermes-simd 0.10.0 (git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0)",
+ "hermes-simd 0.11.0",
  "mnemosyne-memory 0.10.2 (git+https://github.com/ryancinsight/Mnemosyne.git)",
  "moirai-runtime 0.12.0 (git+https://github.com/ryancinsight/Moirai.git)",
  "smallvec",
- "themis-topology 0.11.5",
+ "themis-topology 0.11.6 (registry+https://github.com/rust-lang/crates.io-index)",
  "thiserror 2.0.21",
 ]
 
@@ -491,7 +491,7 @@ dependencies = [
  "hephaestus-cuda",
  "leto 0.52.0",
  "leto-ops 0.52.0",
- "themis-topology 0.11.5",
+ "themis-topology 0.11.6 (registry+https://github.com/rust-lang/crates.io-index)",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -680,7 +680,7 @@ dependencies = [
  "hephaestus-wgpu",
  "leto 0.52.0",
  "leto-ops 0.52.0",
- "themis-topology 0.11.5",
+ "themis-topology 0.11.6 (registry+https://github.com/rust-lang/crates.io-index)",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -1061,7 +1061,7 @@ dependencies = [
  "aequitas",
  "eunomia",
  "leto 0.52.0",
- "themis-topology 0.11.5",
+ "themis-topology 0.11.6 (registry+https://github.com/rust-lang/crates.io-index)",
  "thiserror 2.0.21",
 ]
 
@@ -1078,7 +1078,7 @@ dependencies = [
  "libloading",
  "moirai-sync 0.12.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "smallvec",
- "themis-topology 0.11.5",
+ "themis-topology 0.11.6 (registry+https://github.com/rust-lang/crates.io-index)",
  "tracing",
 ]
 
@@ -1093,7 +1093,7 @@ dependencies = [
  "hephaestus-wgpu",
  "leto 0.52.0",
  "leto-ops 0.52.0",
- "themis-topology 0.11.5",
+ "themis-topology 0.11.6 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -1108,7 +1108,7 @@ dependencies = [
  "leto 0.52.0",
  "leto-ops 0.52.0",
  "smallvec",
- "themis-topology 0.11.5",
+ "themis-topology 0.11.6 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -1124,7 +1124,7 @@ dependencies = [
  "leto-ops 0.52.0",
  "moirai-sync 0.12.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "smallvec",
- "themis-topology 0.11.5",
+ "themis-topology 0.11.6 (registry+https://github.com/rust-lang/crates.io-index)",
  "wgpu",
  "windows",
 ]
@@ -1140,22 +1140,8 @@ dependencies = [
  "hermes-simd-intrinsics 0.10.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "hermes-simd-macros 0.9.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "hermes-simd-types 0.10.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "themis-topology 0.11.5",
+ "themis-topology 0.11.6 (registry+https://github.com/rust-lang/crates.io-index)",
  "tracing",
-]
-
-[[package]]
-name = "hermes-simd"
-version = "0.10.0"
-source = "git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0#0a31b2441a6cdfabdc1a8281cc6fabca83907fc0"
-dependencies = [
- "eunomia",
- "hermes-simd-core 0.10.0 (git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0)",
- "hermes-simd-intrinsics 0.10.0 (git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0)",
- "hermes-simd-macros 0.9.0 (git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0)",
- "hermes-simd-types 0.10.0 (git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0)",
- "themis-topology 0.11.6",
- "tracing-core",
 ]
 
 [[package]]
@@ -1168,7 +1154,22 @@ dependencies = [
  "hermes-simd-intrinsics 0.10.0 (git+https://github.com/ryancinsight/hermes.git)",
  "hermes-simd-macros 0.9.0 (git+https://github.com/ryancinsight/hermes.git)",
  "hermes-simd-types 0.10.0 (git+https://github.com/ryancinsight/hermes.git)",
- "themis-topology 0.11.6",
+ "themis-topology 0.11.6 (git+https://github.com/ryancinsight/themis.git)",
+ "tracing-core",
+]
+
+[[package]]
+name = "hermes-simd"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65e3ee9eb06e16fdc7e194064316d487562bed9cae2adb219804132f75adbcdf"
+dependencies = [
+ "eunomia",
+ "hermes-simd-core 0.11.0",
+ "hermes-simd-intrinsics 0.11.0",
+ "hermes-simd-macros 0.9.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "hermes-simd-types 0.11.0",
+ "themis-topology 0.11.6 (registry+https://github.com/rust-lang/crates.io-index)",
  "tracing-core",
 ]
 
@@ -1181,18 +1182,7 @@ dependencies = [
  "eunomia",
  "mnemosyne-memory 0.10.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "rkyv",
- "themis-topology 0.11.5",
-]
-
-[[package]]
-name = "hermes-simd-core"
-version = "0.10.0"
-source = "git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0#0a31b2441a6cdfabdc1a8281cc6fabca83907fc0"
-dependencies = [
- "eunomia",
- "mnemosyne-memory 0.10.2 (git+https://github.com/ryancinsight/Mnemosyne.git)",
- "rkyv",
- "themis-topology 0.11.6",
+ "themis-topology 0.11.6 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -1203,7 +1193,19 @@ dependencies = [
  "eunomia",
  "mnemosyne-memory 0.10.2 (git+https://github.com/ryancinsight/Mnemosyne.git)",
  "rkyv",
- "themis-topology 0.11.6",
+ "themis-topology 0.11.6 (git+https://github.com/ryancinsight/themis.git)",
+]
+
+[[package]]
+name = "hermes-simd-core"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3a6d85b5c2bfdf7c5d11db7ff890c8335d722302f89ab7419d726fe7049cb07"
+dependencies = [
+ "eunomia",
+ "mnemosyne-memory 0.10.2 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rkyv",
+ "themis-topology 0.11.6 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -1220,16 +1222,6 @@ dependencies = [
 [[package]]
 name = "hermes-simd-intrinsics"
 version = "0.10.0"
-source = "git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0#0a31b2441a6cdfabdc1a8281cc6fabca83907fc0"
-dependencies = [
- "eunomia",
- "hermes-simd-core 0.10.0 (git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0)",
- "hermes-simd-macros 0.9.0 (git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0)",
-]
-
-[[package]]
-name = "hermes-simd-intrinsics"
-version = "0.10.0"
 source = "git+https://github.com/ryancinsight/hermes.git#699966668a9c7b7d8304332b574d4410aeff204e"
 dependencies = [
  "eunomia",
@@ -1238,20 +1230,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "hermes-simd-macros"
-version = "0.9.0"
+name = "hermes-simd-intrinsics"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67fb179583fca545a1d2c52dc8dc51e30ec675c9604905dcc5bc1aa0ac7b830d"
+checksum = "f95923183e058e7c8d31a4020dc8ec35b3387efef558de37e6e0c8c8e31eeb41"
 dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
+ "eunomia",
+ "hermes-simd-core 0.11.0",
+ "hermes-simd-macros 0.9.0 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
 name = "hermes-simd-macros"
 version = "0.9.0"
-source = "git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0#0a31b2441a6cdfabdc1a8281cc6fabca83907fc0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67fb179583fca545a1d2c52dc8dc51e30ec675c9604905dcc5bc1aa0ac7b830d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1281,19 +1274,20 @@ dependencies = [
 [[package]]
 name = "hermes-simd-types"
 version = "0.10.0"
-source = "git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0#0a31b2441a6cdfabdc1a8281cc6fabca83907fc0"
-dependencies = [
- "hermes-simd-core 0.10.0 (git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0)",
- "hermes-simd-intrinsics 0.10.0 (git+https://github.com/ryancinsight/hermes.git?rev=0a31b2441a6cdfabdc1a8281cc6fabca83907fc0)",
-]
-
-[[package]]
-name = "hermes-simd-types"
-version = "0.10.0"
 source = "git+https://github.com/ryancinsight/hermes.git#699966668a9c7b7d8304332b574d4410aeff204e"
 dependencies = [
  "hermes-simd-core 0.10.0 (git+https://github.com/ryancinsight/hermes.git)",
  "hermes-simd-intrinsics 0.10.0 (git+https://github.com/ryancinsight/hermes.git)",
+]
+
+[[package]]
+name = "hermes-simd-types"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "425374f06ae1b0abd7575cd19b2ae438351230fe917eb590c6c903013b6c085c"
+dependencies = [
+ "hermes-simd-core 0.11.0",
+ "hermes-simd-intrinsics 0.11.0",
 ]
 
 [[package]]
@@ -1409,7 +1403,7 @@ dependencies = [
  "leto 0.52.0",
  "moirai-runtime 0.12.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "serde",
- "themis-topology 0.11.5",
+ "themis-topology 0.11.6 (registry+https://github.com/rust-lang/crates.io-index)",
  "thiserror 2.0.21",
 ]
 
@@ -1423,7 +1417,7 @@ dependencies = [
  "leto 0.52.2",
  "moirai-runtime 0.12.0 (git+https://github.com/ryancinsight/Moirai.git)",
  "serde",
- "themis-topology 0.11.6",
+ "themis-topology 0.11.6 (git+https://github.com/ryancinsight/themis.git)",
  "thiserror 2.0.21",
 ]
 
@@ -1550,7 +1544,7 @@ dependencies = [
  "loom",
  "mnemosyne-backend 0.6.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "mnemosyne-memory-core 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "themis-topology 0.11.5",
+ "themis-topology 0.11.6 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -1562,7 +1556,7 @@ dependencies = [
  "libc",
  "mnemosyne-backend 0.6.0 (git+https://github.com/ryancinsight/Mnemosyne.git)",
  "mnemosyne-memory-core 0.3.0 (git+https://github.com/ryancinsight/Mnemosyne.git)",
- "themis-topology 0.11.6",
+ "themis-topology 0.11.6 (git+https://github.com/ryancinsight/themis.git)",
 ]
 
 [[package]]
@@ -1627,7 +1621,7 @@ dependencies = [
  "mnemosyne-local 0.7.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "mnemosyne-memory-core 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "mnemosyne-prof 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "themis-topology 0.11.5",
+ "themis-topology 0.11.6 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -1642,7 +1636,7 @@ dependencies = [
  "mnemosyne-local 0.7.0 (git+https://github.com/ryancinsight/Mnemosyne.git)",
  "mnemosyne-memory-core 0.3.0 (git+https://github.com/ryancinsight/Mnemosyne.git)",
  "mnemosyne-prof 0.2.1 (git+https://github.com/ryancinsight/Mnemosyne.git)",
- "themis-topology 0.11.6",
+ "themis-topology 0.11.6 (git+https://github.com/ryancinsight/themis.git)",
 ]
 
 [[package]]
@@ -1658,7 +1652,7 @@ dependencies = [
  "mnemosyne-decay 0.3.3 (registry+https://github.com/rust-lang/crates.io-index)",
  "mnemosyne-memory-core 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "mnemosyne-prof 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "themis-topology 0.11.5",
+ "themis-topology 0.11.6 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -1673,7 +1667,7 @@ dependencies = [
  "mnemosyne-decay 0.3.3 (git+https://github.com/ryancinsight/Mnemosyne.git)",
  "mnemosyne-memory-core 0.3.0 (git+https://github.com/ryancinsight/Mnemosyne.git)",
  "mnemosyne-prof 0.2.1 (git+https://github.com/ryancinsight/Mnemosyne.git)",
- "themis-topology 0.11.6",
+ "themis-topology 0.11.6 (git+https://github.com/ryancinsight/themis.git)",
 ]
 
 [[package]]
@@ -1805,7 +1799,7 @@ dependencies = [
  "libc",
  "mnemosyne-memory 0.10.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "moirai-utils 0.12.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "themis-topology 0.11.5",
+ "themis-topology 0.11.6 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -1817,7 +1811,7 @@ dependencies = [
  "libc",
  "mnemosyne-memory 0.10.2 (git+https://github.com/ryancinsight/Mnemosyne.git)",
  "moirai-utils 0.12.0 (git+https://github.com/ryancinsight/Moirai.git)",
- "themis-topology 0.11.6",
+ "themis-topology 0.11.6 (git+https://github.com/ryancinsight/themis.git)",
 ]
 
 [[package]]
@@ -1832,7 +1826,7 @@ dependencies = [
  "moirai-pal 0.12.0",
  "moirai-scheduler 0.12.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "moirai-utils 0.12.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "themis-topology 0.11.5",
+ "themis-topology 0.11.6 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -1846,7 +1840,7 @@ dependencies = [
  "moirai-pal 0.12.1",
  "moirai-scheduler 0.12.0 (git+https://github.com/ryancinsight/Moirai.git)",
  "moirai-utils 0.12.0 (git+https://github.com/ryancinsight/Moirai.git)",
- "themis-topology 0.11.6",
+ "themis-topology 0.11.6 (git+https://github.com/ryancinsight/themis.git)",
 ]
 
 [[package]]
@@ -1862,7 +1856,7 @@ dependencies = [
  "moirai-scheduler 0.12.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "moirai-utils 0.12.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "num_cpus",
- "themis-topology 0.11.5",
+ "themis-topology 0.11.6 (registry+https://github.com/rust-lang/crates.io-index)",
  "thiserror 1.0.69",
 ]
 
@@ -1879,7 +1873,7 @@ dependencies = [
  "moirai-scheduler 0.12.0 (git+https://github.com/ryancinsight/Moirai.git)",
  "moirai-utils 0.12.0 (git+https://github.com/ryancinsight/Moirai.git)",
  "num_cpus",
- "themis-topology 0.11.6",
+ "themis-topology 0.11.6 (git+https://github.com/ryancinsight/themis.git)",
 ]
 
 [[package]]
@@ -1932,7 +1926,7 @@ dependencies = [
  "melinoe 0.10.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "moirai-core 0.12.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "moirai-executor 0.12.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "themis-topology 0.11.5",
+ "themis-topology 0.11.6 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -1943,7 +1937,7 @@ dependencies = [
  "melinoe 0.10.2 (git+https://github.com/ryancinsight/melinoe.git)",
  "moirai-core 0.12.0 (git+https://github.com/ryancinsight/Moirai.git)",
  "moirai-executor 0.12.0 (git+https://github.com/ryancinsight/Moirai.git)",
- "themis-topology 0.11.6",
+ "themis-topology 0.11.6 (git+https://github.com/ryancinsight/themis.git)",
 ]
 
 [[package]]
@@ -3013,9 +3007,9 @@ dependencies = [
 
 [[package]]
 name = "themis-topology"
-version = "0.11.5"
+version = "0.11.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53a355bea9ffa5f1f59a3a2306617833395b7a5a830a015b1722697c0c0451de"
+checksum = "29746e840421bd48031bc4de49f2c17f6cacb9a3da7d3869231bb126262dae87"
 dependencies = [
  "libc",
  "melinoe 0.10.2 (registry+https://github.com/rust-lang/crates.io-index)",
