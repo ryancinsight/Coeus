@@ -17,6 +17,10 @@ use super::{FloatOps, Scalar};
 /// assert!(x.is_finite());
 /// ```
 pub trait Float: Scalar + FloatOps {
+    /// Euclidean reduction over a borrowed CPU slice. Hermes owns the
+    /// widened block accumulator and power-of-two scaling for extreme inputs.
+    fn norm_slice(values: &[Self]) -> Self;
+
     /// Largest finite value.
     const MAX: Self;
     /// Smallest positive normal value.

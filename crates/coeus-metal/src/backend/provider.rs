@@ -84,6 +84,27 @@ unsafe impl ScalarPowerProvider<f32> for MetalProvider {
 
 // SAFETY: Provider kernels overwrite every logical output on success without reading prior contents.
 unsafe impl ReductionProvider<f32> for MetalProvider {
+    fn euclidean_step<B>(
+        map: coeus_ops::reduction::EuclideanStep<'_, f32, B>,
+        backend: &B,
+    ) -> Result<coeus_tensor::Tensor<f32, B>, B::Error>
+    where
+        B: coeus_accelerator::HephaestusSeamBackend<Device = Self::Device>
+            + coeus_ops::ElementwiseOps<f32>
+            + coeus_ops::ReductionOps<f32>
+            + Default,
+    {
+        static KERNELS: std::sync::OnceLock<coeus_accelerator::EuclideanKernels<MetalDevice>> =
+            std::sync::OnceLock::new();
+        coeus_accelerator::fused_euclidean(
+            map,
+            backend,
+            &KERNELS,
+            &hephaestus_metal::MetalFusionOps,
+            &hephaestus_metal::MetalFullReductionOps::default(),
+        )
+    }
+
     type AxisOperations = MetalAxisReductionOps;
     type ScanOperations = MetalScanOps;
 }

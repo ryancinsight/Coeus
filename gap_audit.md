@@ -1,5 +1,14 @@
 # Coeus Gap Audit
 
+## [#747](https://github.com/ryancinsight/Coeus/issues/747) · Euclidean differentiation
+
+At `110db8b60c05`, seven public regressions expose zero-gradient contamination,
+square underflow and overflow, lost directions and seed-dependent range loss.
+The proposed [ADR 0089](docs/adr/0089-euclidean-norm.md) separates the host
+reduction from provider-resident scaling. Pending gates include dependency
+qualification, physical device coverage, registry resolution and approval.
+Independent clipping sums need separate qualification.
+
 ## Verified downstream provider migration
 
 A new external Cargo project resolved the consuming package without a pre-existing lock or provider overrides. Its registry graph includes `hephaestus-core 0.32.0`, `hephaestus-cuda 0.32.0`, `hephaestus-metal 0.32.0`, `hephaestus-rocm 0.32.0`, `hephaestus-wgpu 0.32.0`. The committed lock passes 182 executed tests covering tensor, storage and accelerator execution contracts (0 tests excluded or skipped in that run). The workspace and all targets compile against one published Core. Native Metal device acquisition was required. On this macOS host the ROCm and CUDA device-dependent cases can return after the availability check. The Linux ROCm release checks cover SDK compilation and adapterless behavior. Native AMD and NVIDIA execution remains a separate V1 gate. [Metal release](https://github.com/ryancinsight/hephaestus/releases/tag/crate-hephaestus-metal-v0.32.0) and [ROCm release](https://github.com/ryancinsight/hephaestus/releases/tag/crate-hephaestus-rocm-v0.32.0).

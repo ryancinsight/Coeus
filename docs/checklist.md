@@ -4,6 +4,10 @@
 
 **Active release target v0.16.0 · Closure · eight Rust CPU packages**
 
+Pending decision outside the active package sprint · [arch] [#747](https://github.com/ryancinsight/Coeus/issues/747).
+Review [ADR 0089](adr/0089-euclidean-norm.md), the scaled Hermes revision
+and the target version before scheduling integration.
+
 The [backlog](../backlog.md#milestone-ladder) sets scope and dependencies.
 Each row here is one ordered sprint with an acceptance outcome. Start a
 minor line at `.0`, take `.1` through `.9` in order, and continue with

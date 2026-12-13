@@ -12,6 +12,7 @@ keywords = ["metal", "apple", "gpu", "accelerator", "macos"]
 description = "Metal backend integration for Coeus through Hephaestus."
 
 [dependencies]
+coeus-tensor = { workspace = true }
 coeus-core = { workspace = true }
 coeus-accelerator = { version = "0.16.0", path = "../coeus-accelerator" }
 coeus-ops = { workspace = true, default-features = false }
@@ -20,8 +21,9 @@ hephaestus-metal = { workspace = true }
 leto-ops = { workspace = true }
 
 [dev-dependencies]
+coeus-autograd = { workspace = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 coeus-cpu = { version = "0.16.0", path = "../coeus-cpu" }
-coeus-tensor = { workspace = true }
 coeus-nn = { version = "0.16.0", path = "../coeus-nn", default-features = false }
 tracing = { workspace = true }
 

@@ -52,6 +52,7 @@ pub use elementwise::{
 };
 pub use error::HephaestusBackendError;
 pub use fused_reduction::fused_selector;
+pub use fusion::euclidean::{fused_euclidean, EuclideanKernels};
 pub use fusion::{dispatch_fused, dispatch_fused_reduce, FusionBackend};
 pub use matmul::{matmul, MatmulBackend, MatmulProvider};
 pub use pooling::{pooling_backward, pooling_forward, PoolingBackend, PoolingProvider};

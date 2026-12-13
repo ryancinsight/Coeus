@@ -171,6 +171,24 @@ pub unsafe trait ReductionProvider<T>: HephaestusProvider
 where
     T: Scalar + leto_ops::Scalar,
 {
+    /// Apply a Euclidean step through the native backend.
+    ///
+    /// # Errors
+    /// Propagates shape, storage and execution errors.
+    fn euclidean_step<B>(
+        map: coeus_ops::reduction::EuclideanStep<'_, T, B>,
+        backend: &B,
+    ) -> Result<coeus_tensor::Tensor<T, B>, B::Error>
+    where
+        T: coeus_core::Float,
+        B: crate::HephaestusSeamBackend<Device = Self::Device>
+            + coeus_ops::ElementwiseOps<T>
+            + coeus_ops::ReductionOps<T>
+            + Default,
+    {
+        map.evaluate(backend)
+    }
+
     /// Provider-owned axis-reduction kernel bundle.
     type AxisOperations: AxisReductionOps<Self::Device, T>
         + AxisReductionDispatch<Self::Device, T>
@@ -237,6 +255,17 @@ where
     P: ReductionProvider<T>,
     T: Scalar + leto_ops::Scalar,
 {
+    fn euclidean_step(
+        &self,
+        map: coeus_ops::reduction::EuclideanStep<'_, T, Self>,
+    ) -> Result<coeus_tensor::Tensor<T, Self>, Self::Error>
+    where
+        T: coeus_core::Float,
+        Self: coeus_ops::ElementwiseOps<T> + Default,
+    {
+        P::euclidean_step(map, self)
+    }
+
     fn reduce(
         &self,
         op: ReductionOp,

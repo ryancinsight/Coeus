@@ -25,6 +25,29 @@ where
         + OpIdentity<CumProdOp>
         + IdentityToken<CumProdOp, Wgsl>,
 {
+    fn euclidean_step<B>(
+        map: coeus_ops::reduction::EuclideanStep<'_, T, B>,
+        backend: &B,
+    ) -> Result<coeus_tensor::Tensor<T, B>, B::Error>
+    where
+        T: coeus_core::Float,
+        B: coeus_accelerator::HephaestusSeamBackend<Device = Self::Device>
+            + coeus_ops::ElementwiseOps<T>
+            + coeus_ops::ReductionOps<T>
+            + Default,
+    {
+        static KERNELS: std::sync::OnceLock<
+            coeus_accelerator::EuclideanKernels<hephaestus_wgpu::WgpuDevice>,
+        > = std::sync::OnceLock::new();
+        coeus_accelerator::fused_euclidean(
+            map,
+            backend,
+            &KERNELS,
+            &hephaestus_wgpu::WgpuFusionOps,
+            &hephaestus_wgpu::WgpuFullReductionOps,
+        )
+    }
+
     type AxisOperations = WgpuAxisReductionOps;
     type ScanOperations = WgpuScanOps;
 }
@@ -35,6 +58,17 @@ where
     T: WgpuScalar + leto_ops::Scalar + DialectScalar<Wgsl>,
     WgpuBackend: ReductionProvider<T>,
 {
+    fn euclidean_step(
+        &self,
+        map: coeus_ops::reduction::EuclideanStep<'_, T, Self>,
+    ) -> Result<coeus_tensor::Tensor<T, Self>, Self::Error>
+    where
+        T: coeus_core::Float,
+        Self: coeus_ops::ElementwiseOps<T> + Default,
+    {
+        <Self as ReductionProvider<T>>::euclidean_step(map, self)
+    }
+
     #[inline]
     fn reduce(
         &self,

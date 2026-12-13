@@ -1,20 +1,10 @@
-// ── Vector and matrix norm reductions ──
-//
-// `norm` is the L2 vector norm over all elements: `sqrt(Σ x²)`, matching
-// `torch.linalg.vector_norm(x, ord=2)` (flattened). It is a performance-
-// critical short-circuit over the general `norm_p` — no scalar-power kernel.
-//
-// `norm_p` / `norm_p_axis` support arbitrary finite `p > 0` through provider
-// scalar-power dispatch. CPU execution uses Leto `PowfOp`; accelerators use
-// the selected Hephaestus scalar-power kernel.
-//
-// `frobenius_norm` / `frobenius_norm_batched` compose on `mul + sum + sqrt`
-// to match `torch.linalg.matrix_norm(A, ord='fro')` for 2-D and ≥3-D
-// inputs respectively.
+//! Vector and matrix norms. Exact order two uses the Euclidean reduction.
+//! Other positive orders use provider scalar powers.
 
+use super::EuclideanNorm;
 use crate::backend_ops::{BackendOps, ElementwiseOps, ReductionOps, ScalarPowerOps};
 use crate::binary;
-use coeus_core::Float;
+use coeus_core::{Float, Storage};
 use coeus_tensor::Tensor;
 
 /// Euclidean (L2) norm over all elements: `sqrt(sum(x²))`.
@@ -31,18 +21,18 @@ pub fn norm<T: Float + leto_ops::Scalar, B: BackendOps<T> + Default>(
     if n == 0 {
         return Ok(T::ZERO);
     }
-    let flattened = if a.is_contiguous() && a.layout().offset() == 0 {
-        let crossover = backend.host_staging_crossover();
-        if crossover > 0 && n < crossover {
-            return super::staging::staged_scalar(a, backend, norm);
-        }
-        a.reshape([n])
-    } else {
-        a.to_contiguous_on(backend)?.reshape([n])
-    };
-    let sq = binary::mul(&flattened, &flattened, backend)?;
-    Ok(<T as Float>::sqrt(super::sum(&sq, backend)?))
+    if a.storage().try_as_slice().is_some() {
+        return Ok(T::norm_slice(&a.host_cow_on(backend)?));
+    }
+    if a.is_contiguous() && a.layout().offset() == 0 && n < backend.host_staging_crossover() {
+        return super::staging::staged_scalar(a, backend, norm);
+    }
+    let result = EuclideanNorm::reduce(a, None, backend)?;
+    let mut scalar = [T::ZERO];
+    backend.copy_to_host(result.value().storage(), &mut scalar)?;
+    Ok(scalar[0])
 }
+
 /// `L_p` norm over all elements: `(Σ|xᵢ|^p)^(1/p)` for finite `p > 0`.
 ///
 /// Matches `torch.linalg.vector_norm(x, ord=p)` over a flattened view for
@@ -67,6 +57,9 @@ pub fn norm_p_tensor<
         p > T::ZERO && <T as Float>::is_finite(p),
         "norm_p: ord must be a finite positive number, got {p:?}"
     );
+    if p == T::ONE + T::ONE {
+        return Ok(EuclideanNorm::reduce(a, None, backend)?.value().clone());
+    }
     let magnitudes = crate::abs(a, backend)?;
     let powered = crate::pow_scalar(&magnitudes, p, backend)?;
     let flattened = powered.reshape([n]);
@@ -74,11 +67,7 @@ pub fn norm_p_tensor<
     crate::pow_scalar(&summed, T::ONE / p, backend)
 }
 
-/// `L_p` norm over all elements returned as a provider-resident `[1]` tensor.
-///
-/// The scalar [`norm_p`] API is a compatibility boundary that reads this one
-/// output element. Tracked autograd uses this tensor form to retain the norm
-/// on the selected provider for backward.
+/// Scalar norm over all elements. Reads the result of [`norm_p_tensor`].
 #[inline]
 pub fn norm_p<
     T: Float + leto_ops::Scalar + leto_ops::RealScalar,
@@ -130,6 +119,11 @@ pub fn norm_p_axis<
         "norm_p_axis: ord must be a finite positive number, got {p:?}"
     );
 
+    if p == T::ONE + T::ONE {
+        return Ok(EuclideanNorm::reduce(a, Some(axis), backend)?
+            .value()
+            .clone());
+    }
     let magnitudes = crate::abs(a, backend)?;
     let powered = crate::pow_scalar(&magnitudes, p, backend)?;
     let summed = super::sum_axis(&powered, axis, backend)?;
