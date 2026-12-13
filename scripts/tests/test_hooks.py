@@ -1246,10 +1246,12 @@ class LockHookTests(unittest.TestCase):
                 self.prepare(hook)
                 result = self.hook(hook, PYTHON="", PATH=path)
                 self.assertEqual(result.returncode, 1, result.stderr)
-                # pre-push refuses at its push lock, before the lockfile
-                # check; both hooks name the missing interpreter.
-                self.assertIn(f"{hook}: ", result.stderr)
-                self.assertIn("no python interpreter found", result.stderr)
+                # pre-push refuses at its push lock, before the lockfile check.
+                expected = {
+                    "pre-commit": "pre-commit: no python interpreter found; lockfile not verified",
+                    "pre-push": "pre-push: BLOCKED -- no python interpreter found; cannot acquire the push lock",
+                }[hook]
+                self.assertIn(expected, result.stderr)
         self.assertEqual(self.calls(), [])
 
     def test_explicit_missing_interpreter_rejects_both_hooks(self) -> None:
