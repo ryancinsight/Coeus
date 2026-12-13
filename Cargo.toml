@@ -58,7 +58,7 @@ hephaestus-core = { version = "0.32.0" }
 hephaestus-cuda = { version = "0.32.0", default-features = false }
 hephaestus-rocm = { version = "0.32.0" }
 hephaestus-metal = { version = "0.32.0" }
-themis = { package = "themis-topology", version = "0.11.0" }
+themis = { package = "themis-topology", version = "0.11.6" }
 
 # ── Error ──
 thiserror = "2"

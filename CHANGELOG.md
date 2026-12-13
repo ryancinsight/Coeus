@@ -82,6 +82,9 @@
 
 ## [0.16.0] - CPU correctness and public scalar contract
 
+- [patch] Align the registry Themis minimum and lock with Hermes 0.11 so
+  the 0.16 CPU archives resolve under Cargo’s locked packaging rules.
+
 - [patch] Publish the validated CPU cohort through an explicit main-SHA
   dispatch with per-package archive verification.
 
