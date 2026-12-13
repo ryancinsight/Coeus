@@ -79,6 +79,8 @@ CPU, tensor, sparse, ops, autograd, NN and optim. See the
   [Exact-commit run](https://github.com/ryancinsight/Coeus/actions/runs/47026743770).
 - [x] [patch] Reject stale or non-main publication requests and keep
   validation read-only by default. [Release procedure](coeus-016-cpu-release.md)
+- [x] [patch] Align registry Themis with the 0.11.6 minimum in the published
+  Hermes 0.11 manifest. Keep the separate Git source explicit in the lock.
 - [ ] [patch] After authorized publication, reconcile registry receipts and
   fresh-consumer evidence for the released cohort.
 

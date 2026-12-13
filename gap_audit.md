@@ -2,6 +2,12 @@
 
 ## CPU 0.16.0 publication
 
+[patch] The [rehearsal at a5bcc099](https://github.com/ryancinsight/Coeus/actions/runs/49127849458)
+failed during locked packaging. Published Hermes 0.11 requires Themis
+0.11.6 while the registry dependency remained locked to 0.11.5. The Git
+copy at 0.11.6 could not satisfy a registry edge. Align the direct floor
+and registry lock, then require the full eight-archive gate again.
+
 [patch] On `110db8b6` the [manual batch gate](https://github.com/ryancinsight/Coeus/actions/runs/48992670463)
 passed. The workstation compiled the core but crates.io refused the upload
 with HTTP 403 because Trusted Publishing is mandatory. The index remained
