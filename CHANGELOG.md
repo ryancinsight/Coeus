@@ -4,6 +4,11 @@
 
 - [major] The WGPU, CUDA, Metal and ROCm adapters share published Hephaestus Core 0.32.0. Consumers that pass Hephaestus devices or buffers into Coeus must select the matching 0.32 backend and Core crates together.
 
+- [patch] `scripts/lockfile.py` recognises a lock flattened by the Atlas
+  overlay by a source-less package outside the workspace members, as
+  Hephaestus's checker does, instead of by the absence of first-party git
+  sources, which a registry-only lock now legitimately has.
+
 ### Fixed
 
 - [patch] Python `LrScheduler` installs the initial scheduled rate at construction.
