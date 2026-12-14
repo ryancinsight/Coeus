@@ -32,19 +32,20 @@ keywords = ["tensor", "autodiff", "gpu", "machine-learning", "simd"]
 categories = ["science", "mathematics", "data-structures"]
 
 [workspace.dependencies]
-# Cargo.lock records the exact Git revisions for Moirai, Mnemosyne, Hermes and Apollo.
-moirai = { package = "moirai-runtime", git = "https://github.com/ryancinsight/Moirai.git", version = "0.12.0", features = ["melinoe"] }
-moirai-async = { git = "https://github.com/ryancinsight/Moirai.git", version = "0.12.0" }
+# Every first-party provider resolves from crates.io on the Eunomia 0.13 /
+# Mnemosyne Memory 0.11 cohort, so the lock carries one copy of each.
+moirai = { package = "moirai-runtime", version = "0.12.1", features = ["melinoe"] }
+moirai-async = { version = "0.12.1" }
 # Mnemosyne's current default carries the portable WebAssembly backend.
-mnemosyne = { package = "mnemosyne-memory", git = "https://github.com/ryancinsight/Mnemosyne.git", version = "0.10.2" }
-hermes-simd = { git = "https://github.com/ryancinsight/hermes.git", version = "0.11.0" }
+mnemosyne = { package = "mnemosyne-memory", version = "0.11.0" }
+hermes-simd = { version = "0.12.0" }
 # Keep the Eunomia source aligned with the current Hephaestus provider graph.
-eunomia = { version = "0.12.1", default-features = false }
+eunomia = { version = "0.13.3", default-features = false }
 # Shared non-differentiable array substrate (layout/storage/views/CPU kernels).
 # Keep the Leto source aligned with the current Hephaestus provider graph.
-leto = { version = "0.52.0" }
-leto-ops = { version = "0.52.0" }
-apollo-fft = { git = "https://github.com/ryancinsight/apollo.git", version = "0.32.0", default-features = false }
+leto = { version = "0.53.0" }
+leto-ops = { version = "0.53.0" }
+apollo-fft = { version = "0.33.0", default-features = false }
 
 # ── Numerical ──
 # ndarray is intentionally absent: coeus implements its own tensor/array stack
@@ -53,11 +54,11 @@ apollo-fft = { git = "https://github.com/ryancinsight/apollo.git", version = "0.
 smallvec   = "1.13"
 rkyv       = { version = "0.8.17", features = ["bytecheck", "std"] }
 # All four accelerator adapters share the published hephaestus-core device traits.
-hephaestus-wgpu = { version = "0.32.0" }
-hephaestus-core = { version = "0.32.0" }
-hephaestus-cuda = { version = "0.32.0", default-features = false }
-hephaestus-rocm = { version = "0.32.0" }
-hephaestus-metal = { version = "0.32.0" }
+hephaestus-wgpu = { version = "0.35.0" }
+hephaestus-core = { version = "0.35.0" }
+hephaestus-cuda = { version = "0.35.0", default-features = false }
+hephaestus-rocm = { version = "0.35.0" }
+hephaestus-metal = { version = "0.35.0" }
 themis = { package = "themis-topology", version = "0.11.6" }
 
 # ── Error ──

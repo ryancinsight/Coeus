@@ -54,3 +54,13 @@ bridge uses Apollo 0.31, and the array and device boundaries use Leto
 and verify that published package resolution has a single Aequitas 0.5
 and Eunomia 0.12.1. The backend contracts and numerical tests continue
 to apply.
+
+## Eunomia 0.13 provider revision
+
+Coeus 0.16 moves every first-party provider to crates.io on the Eunomia
+0.13 and Mnemosyne Memory 0.11 cohort: Eunomia 0.13.3, Leto 0.53,
+Hephaestus 0.35, Apollo FFT 0.33, Hermes SIMD 0.12, Moirai 0.12.1 and
+Aequitas 0.11. Verify that the lock resolves a single Eunomia and a single
+Mnemosyne Memory under default and all features. With no first-party git
+source left, the lockfile checker identifies an overlay-flattened lock by
+a source-less package outside the workspace members.
