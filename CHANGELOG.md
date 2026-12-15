@@ -2,7 +2,32 @@
 
 ## Unreleased
 
-- [major] The WGPU, CUDA, Metal and ROCm adapters share published Hephaestus Core 0.32.0. Consumers that pass Hephaestus devices or buffers into Coeus must select the matching 0.32 backend and Core crates together.
+- [major] The WGPU, CUDA, Metal and ROCm adapters share published Hephaestus Core 0.35.0. Consumers that pass Hephaestus devices or buffers into Coeus must select the matching 0.35 backend and Core crates together.
+
+- [major] Move every first-party provider onto the Eunomia 0.13 /
+  Mnemosyne Memory 0.11 cohort, all from crates.io: Eunomia 0.13.3, Leto
+  and Leto Ops 0.53.0, Hephaestus 0.35.0, Apollo FFT 0.33.0 (was a git
+  source), Mnemosyne Memory 0.11.0 (was a git source), Hermes SIMD 0.12.0
+  (was a git source), Moirai Runtime and Moirai Async 0.12.1 (were git
+  sources) and, behind `coeus-autograd/physical-units`, Aequitas 0.11.0.
+  Their scalar, array, device and quantity types appear in the Coeus API,
+  so consumers upgrade them together; earlier versions are distinct Rust
+  types. The lock now carries one Eunomia and one Mnemosyne Memory.
+  Eunomia 0.13's behaviour changes reach Coeus through these types:
+  `I8`/`I16`/`I32` division by zero panics instead of returning `0`,
+  signed `abs(MIN)` saturates to `MAX`, `Complex<Complex<T>>` is no longer
+  a `NumericElement`, and `UnitScalar` conversions round once. Complex
+  float products and quotients are correctly rounded (the 0.12.1 lock used
+  the unrounded textbook formula), so the last bits of complex tensor
+  arithmetic and Apollo transforms can differ from the previous lock; each
+  product component is now the correctly rounded value, so it is at least
+  as accurate as before. No Coeus test pins bits that moved: both
+  physical-units modes pass unchanged.
+
+- [patch] `scripts/lockfile.py` recognises a lock flattened by the Atlas
+  overlay by a source-less package outside the workspace members, as
+  Hephaestus's checker does, instead of by the absence of first-party git
+  sources, which a registry-only lock now legitimately has.
 
 ### Fixed
 
@@ -92,7 +117,7 @@
 
 - [patch] Correct the binary16 minimum positive normal returned by the Coeus `Float` trait to 2⁻¹⁴.
 
-- [major] `coeus_core::Scalar` no longer extends `bytemuck::Pod`; Eunomia's `Pod` is its only layout marker, and the workspace drops its `bytemuck` dependency. `Scalar` is sealed, so no downstream crate implements it. The next breaking 0.x release carries the break. Generic code that passes `T: Scalar` to a `bytemuck::Pod`-bounded API adds `T: bytemuck::Pod` beside it, since every shipped scalar still implements it. Code that took byte views through the implied bound uses `eunomia::layout` (`bytes_of`, `cast_slice`, `pod_read_unaligned`) with a direct `eunomia` dependency compatible with 0.12.1, because `coeus_core` re-exports neither `eunomia::Pod` nor `eunomia::layout`; `bytemuck::pod_collect_to_vec` has no Eunomia counterpart, so decode with `chunks_exact(size_of::<T>())` mapped through `pod_read_unaligned`. See [ADR 0068](docs/adr/0068-coeus-eunomia-device-layout.md).
+- [major] `coeus_core::Scalar` no longer extends `bytemuck::Pod`; Eunomia's `Pod` is its only layout marker, and the workspace drops its `bytemuck` dependency. `Scalar` is sealed, so no downstream crate implements it. The next breaking 0.x release carries the break. Generic code that passes `T: Scalar` to a `bytemuck::Pod`-bounded API adds `T: bytemuck::Pod` beside it, since every shipped scalar still implements it. Code that took byte views through the implied bound uses `eunomia::layout` (`bytes_of`, `cast_slice`, `pod_read_unaligned`) with a direct `eunomia` dependency compatible with 0.13.3, because `coeus_core` re-exports neither `eunomia::Pod` nor `eunomia::layout`; `bytemuck::pod_collect_to_vec` has no Eunomia counterpart, so decode with `chunks_exact(size_of::<T>())` mapped through `pod_read_unaligned`. See [ADR 0068](docs/adr/0068-coeus-eunomia-device-layout.md).
 
 ## [0.15.0] - Physical quantity autodiff
 

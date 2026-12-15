@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Check or regenerate Cargo.lock outside the Atlas dependency overlay.
 
-The stack overlay redirects first-party git dependencies to local checkouts.
-Resolving there can remove the git sources needed by standalone consumers and
-CI. Cargo runs from a neutral directory here; Windows also maps the repository
-to a temporary drive root, which is removed before each invocation returns.
+The stack overlay redirects first-party dependencies to local checkouts. A lock
+written there records them as source-less local packages, which CI cannot
+resolve. In a standalone workspace only the declared workspace members may
+appear without a registry or git source; that invariant holds whether the
+first-party providers come from git or, as on the Eunomia 0.13 cohort, all
+from crates.io. Cargo runs from a neutral directory here; Windows also maps
+the repository to a temporary drive root, which is removed before each
+invocation returns.
 
 Checks first fetch locked dependencies, then resolve default and all-feature
 activation offline under --locked. Fetching permits a cold Cargo cache without
@@ -25,19 +29,16 @@ from __future__ import annotations
 import argparse
 import ctypes
 import os
-import re
 import subprocess
 import sys
 import tempfile
+import tomllib
+from collections.abc import Callable
 from pathlib import Path
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 LOCKFILE = REPOSITORY / "Cargo.lock"
 MANIFEST = REPOSITORY / "Cargo.toml"
-
-# Any first-party dependency resolves through one of these. A lock with none of
-# them has been flattened by the overlay.
-FIRST_PARTY_SOURCE = re.compile(r'^source = "git\+https://github\.com/ryancinsight/', re.M)
 
 # Metadata performs resolution rather than compilation. The deadline bounds a
 # blocked registry/file-cache acquisition as well as network access.
@@ -198,29 +199,69 @@ def stabilize_resolution(manifest: Path) -> int:
     return 1
 
 
+def external_local_packages(
+    lock_text: str, read_manifest: Callable[[str], str]
+) -> list[str]:
+    """Return source-less lock packages that are not workspace members.
+
+    `read_manifest` maps a repository-relative manifest path to its text, so
+    the same rule judges the working tree and the index.
+    """
+    workspace = tomllib.loads(read_manifest("Cargo.toml"))["workspace"]
+    members = set()
+    for member in workspace["members"]:
+        package = tomllib.loads(read_manifest(f"{member}/Cargo.toml"))["package"]
+        version = package["version"]
+        if version == {"workspace": True}:
+            version = workspace["package"]["version"]
+        members.add((package["name"], version))
+
+    return sorted(
+        f"{package['name']} v{package['version']}"
+        for package in tomllib.loads(lock_text).get("package", [])
+        if "source" not in package
+        and (package["name"], package["version"]) not in members
+    )
+
+
+def check_package_sources(lock_text: str, read_manifest: Callable[[str], str]) -> int:
+    """Reject a lock that resolves anything outside the workspace to a local path."""
+    try:
+        external = external_local_packages(lock_text, read_manifest)
+    except (KeyError, tomllib.TOMLDecodeError) as error:
+        print(f"error: Cargo.lock or a manifest could not be read: {error!r}", file=sys.stderr)
+        return 1
+    if not external:
+        return 0
+    print(
+        "error: Cargo.lock resolves packages outside this workspace to local\n"
+        "paths: " + ", ".join(external) + ".\n"
+        "\n"
+        "A cargo command run against a tree under the Atlas stack root rewrote\n"
+        "it with the overlay active. CI has no overlay and will fail every\n"
+        "--locked job.\n"
+        "\n"
+        "Fix: scripts/lockfile.py --regenerate, then stage the result.",
+        file=sys.stderr,
+    )
+    return 1
+
+
 def check() -> int:
     if not LOCKFILE.is_file():
         print(f"error: {LOCKFILE} does not exist", file=sys.stderr)
         return 1
 
-    sources = len(FIRST_PARTY_SOURCE.findall(LOCKFILE.read_text(encoding="utf-8")))
-    if sources == 0:
-        print(
-            "error: Cargo.lock contains no first-party git sources.\n"
-            "\n"
-            "It was regenerated with the Atlas stack overlay active, which\n"
-            "resolves those dependencies to local paths and drops their git\n"
-            "sources. CI has no overlay and will fail every --locked job.\n"
-            "\n"
-            "Fix: scripts/lockfile.py --regenerate",
-            file=sys.stderr,
-        )
+    if check_package_sources(
+        LOCKFILE.read_text(encoding="utf-8"),
+        lambda path: (REPOSITORY / path).read_text(encoding="utf-8"),
+    ):
         return 1
 
     if check_resolution() != 0:
         return 1
 
-    print(f"Cargo.lock resolves under --locked; {sources} first-party git sources.")
+    print("Cargo.lock resolves under --locked; only workspace members are local.")
     return 0
 
 
@@ -229,11 +270,12 @@ def check_staged() -> int:
 
     Deliberately does not run cargo. A pre-commit hook has to be fast enough that
     nobody reaches for `--no-verify`, and the flattened lock has an unmistakable
-    signature -- zero first-party git sources -- that a text scan settles
-    instantly. Staleness, the other failure `--check` detects, needs real
-    resolution and stays a pre-push concern.
+    signature -- a source-less package that is not a workspace member -- that
+    reading the staged lock and manifests settles instantly. Staleness, the
+    other failure `--check` detects, needs real resolution and stays a pre-push
+    concern.
 
-    Checking the *staged blob* rather than the working file is the point: the
+    Checking the *staged blobs* rather than the working files is the point: the
     working copy may already have been repaired while the poisoned version sits
     in the index, and it is the index that becomes the commit.
     """
@@ -247,29 +289,13 @@ def check_staged() -> int:
     if not staged.stdout.strip():
         return 0
 
-    blob = run_command(
-        ["git", "show", ":Cargo.lock"],
-        timeout=LOCAL_COMMAND_TIMEOUT_SECONDS,
-    )
-    if blob.returncode != 0:
-        print(f"error: staged Cargo.lock could not be read:\n{blob.stderr}", file=sys.stderr)
-        return 1
+    def index_file(path: str) -> str:
+        blob = run_command(["git", "show", f":{path}"], timeout=LOCAL_COMMAND_TIMEOUT_SECONDS)
+        if blob.returncode != 0:
+            raise RuntimeError(f"staged {path} could not be read:\n{blob.stderr}")
+        return blob.stdout
 
-    if len(FIRST_PARTY_SOURCE.findall(blob.stdout)) > 0:
-        return 0
-
-    print(
-        "error: the staged Cargo.lock contains no first-party git sources.\n"
-        "\n"
-        "A cargo command run against a tree under the Atlas stack root rewrote\n"
-        "it with the overlay active, which resolves those dependencies to local\n"
-        "paths and drops their git sources. Committing it now is what turns a\n"
-        "working branch into one that can never be pushed.\n"
-        "\n"
-        "Fix: scripts/lockfile.py --regenerate, then stage the result.",
-        file=sys.stderr,
-    )
-    return 1
+    return check_package_sources(index_file("Cargo.lock"), index_file)
 
 
 def regenerate() -> int:

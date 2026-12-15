@@ -357,6 +357,67 @@ class CargoResolutionTests(unittest.TestCase):
                 self.assertIn(expected, result.failures[0][1])
 
 
+class PackageSourceTests(unittest.TestCase):
+    """The flattened-lock signature: a source-less package outside the workspace."""
+
+    MANIFESTS = {
+        "Cargo.toml": (
+            '[workspace]\nmembers = ["crates/a", "crates/b"]\n'
+            '[workspace.package]\nversion = "0.16.0"\n'
+        ),
+        "crates/a/Cargo.toml": '[package]\nname = "a"\nversion.workspace = true\n',
+        "crates/b/Cargo.toml": '[package]\nname = "b"\nversion = "0.12.0"\n',
+    }
+    MEMBERS = (
+        '[[package]]\nname = "a"\nversion = "0.16.0"\n'
+        '[[package]]\nname = "b"\nversion = "0.12.0"\n'
+    )
+    REGISTRY = 'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+
+    def judge(self, lock: str) -> tuple[list[str], int, str]:
+        external = lockfile.external_local_packages(lock, self.MANIFESTS.__getitem__)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            status = lockfile.check_package_sources(lock, self.MANIFESTS.__getitem__)
+        return external, status, stderr.getvalue()
+
+    def test_registry_only_lock_is_accepted(self) -> None:
+        lock = self.MEMBERS + '[[package]]\nname = "provider"\nversion = "0.13.3"\n' + self.REGISTRY
+        self.assertEqual(self.judge(lock), ([], 0, ""))
+
+    def test_git_sourced_provider_is_accepted(self) -> None:
+        lock = self.MEMBERS + (
+            '[[package]]\nname = "provider"\nversion = "0.1.0"\n'
+            'source = "git+https://github.com/ryancinsight/provider.git#abc123"\n'
+        )
+        self.assertEqual(self.judge(lock), ([], 0, ""))
+
+    def test_source_less_provider_is_rejected(self) -> None:
+        lock = self.MEMBERS + '[[package]]\nname = "provider"\nversion = "0.13.3"\n'
+        external, status, stderr = self.judge(lock)
+        self.assertEqual(external, ["provider v0.13.3"])
+        self.assertEqual(status, 1)
+        self.assertIn("provider v0.13.3", stderr)
+
+    def test_member_name_at_another_version_is_rejected(self) -> None:
+        lock = self.MEMBERS + '[[package]]\nname = "a"\nversion = "0.15.0"\n'
+        self.assertEqual(self.judge(lock)[:2], (["a v0.15.0"], 1))
+
+    def test_unreadable_lock_is_an_error(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            status = lockfile.check_package_sources("[[package]\n", self.MANIFESTS.__getitem__)
+        self.assertEqual(status, 1)
+        self.assertIn("could not be read", stderr.getvalue())
+
+    def test_checkout_lock_has_only_member_local_packages(self) -> None:
+        lock = (CHECKOUT / "Cargo.lock").read_text(encoding="utf-8")
+        external = lockfile.external_local_packages(
+            lock, lambda path: (CHECKOUT / path).read_text(encoding="utf-8")
+        )
+        self.assertEqual(external, [])
+
+
 class CommandDeadlineTests(unittest.TestCase):
     def test_blocked_child_is_terminated_at_its_deadline(self) -> None:
         result = lockfile.run_command(
