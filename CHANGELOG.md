@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [patch] Use Eunomia 0.13.5 for complex CPU unary operations. Fourteen functions previously returned zero for every input (#763).
+
 - [major] The WGPU, CUDA, Metal and ROCm adapters share published Hephaestus Core 0.35.0. Consumers that pass Hephaestus devices or buffers into Coeus must select the matching 0.35 backend and Core crates together.
 
 - [major] Move every first-party provider onto the Eunomia 0.13 /

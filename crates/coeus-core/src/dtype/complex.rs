@@ -12,57 +12,32 @@ impl<T: Float + core::ops::Neg<Output = T>> private::Sealed for Complex<T> {}
 impl<T: Float + FloatElement + core::ops::Neg<Output = T>> FloatOps for Complex<T> {
     #[inline(always)]
     fn exp_op(self) -> Self {
-        let r = <T as Float>::exp(self.re);
-        Self {
-            re: r * <T as Float>::cos(self.im),
-            im: r * <T as Float>::sin(self.im),
-        }
+        self.exp()
     }
 
     #[inline(always)]
     fn log_op(self) -> Self {
-        let r = <T as Float>::sqrt(self.re * self.re + self.im * self.im);
-        let theta = <T as FloatElement>::from_f64(
-            <T as eunomia::NumericElement>::to_f64(self.im)
-                .atan2(<T as eunomia::NumericElement>::to_f64(self.re)),
-        );
-        Self {
-            re: <T as Float>::ln(r),
-            im: theta,
-        }
+        self.ln()
     }
 
     #[inline(always)]
     fn exp2_op(self) -> Self {
-        Self::ZERO
+        self.exp2()
     }
 
     #[inline(always)]
     fn tanh_op(self) -> Self {
-        let two = <T as FloatElement>::from_f64(2.0);
-        let x2 = self.re * two;
-        let y2 = self.im * two;
-        let denom = <T as Float>::cosh(x2) + <T as Float>::cos(y2);
-        Self {
-            re: <T as Float>::sinh(x2) / denom,
-            im: <T as Float>::sin(y2) / denom,
-        }
+        self.tanh()
     }
 
     #[inline(always)]
     fn sin_op(self) -> Self {
-        Self {
-            re: <T as Float>::sin(self.re) * <T as Float>::cosh(self.im),
-            im: <T as Float>::cos(self.re) * <T as Float>::sinh(self.im),
-        }
+        self.sin()
     }
 
     #[inline(always)]
     fn cos_op(self) -> Self {
-        Self {
-            re: <T as Float>::cos(self.re) * <T as Float>::cosh(self.im),
-            im: T::ZERO - (<T as Float>::sin(self.re) * <T as Float>::sinh(self.im)),
-        }
+        self.cos()
     }
 
     #[inline(always)]
@@ -82,67 +57,67 @@ impl<T: Float + FloatElement + core::ops::Neg<Output = T>> FloatOps for Complex<
 
     #[inline(always)]
     fn tan_op(self) -> Self {
-        Self::ZERO
+        self.tan()
     }
 
     #[inline(always)]
     fn asin_op(self) -> Self {
-        Self::ZERO
+        self.asin()
     }
 
     #[inline(always)]
     fn acos_op(self) -> Self {
-        Self::ZERO
+        self.acos()
     }
 
     #[inline(always)]
     fn atan_op(self) -> Self {
-        Self::ZERO
+        self.atan()
     }
 
     #[inline(always)]
     fn sinh_op(self) -> Self {
-        Self::ZERO
+        self.sinh()
     }
 
     #[inline(always)]
     fn cosh_op(self) -> Self {
-        Self::ZERO
+        self.cosh()
     }
 
     #[inline(always)]
     fn log2_op(self) -> Self {
-        Self::ZERO
+        self.log2()
     }
 
     #[inline(always)]
     fn log10_op(self) -> Self {
-        Self::ZERO
+        self.log10()
     }
 
     #[inline(always)]
     fn atanh_op(self) -> Self {
-        Self::ZERO
+        self.atanh()
     }
 
     #[inline(always)]
     fn asinh_op(self) -> Self {
-        Self::ZERO
+        self.asinh()
     }
 
     #[inline(always)]
     fn acosh_op(self) -> Self {
-        Self::ZERO
+        self.acosh()
     }
 
     #[inline(always)]
     fn expm1_op(self) -> Self {
-        Self::ZERO
+        self.exp_m1()
     }
 
     #[inline(always)]
     fn log1p_op(self) -> Self {
-        Self::ZERO
+        self.ln_1p()
     }
 
     #[inline(always)]
@@ -165,20 +140,12 @@ impl<T: Float + FloatElement + core::ops::Neg<Output = T>> FloatOps for Complex<
 impl<T: Float + FloatElement + core::ops::Neg<Output = T>> Scalar for Complex<T> {
     #[inline(always)]
     fn sqrt_val(self) -> Self {
-        let r = <T as Float>::sqrt(self.re * self.re + self.im * self.im);
-        let u = <T as Float>::sqrt((r + self.re) / <T as FloatElement>::from_f64(2.0));
-        let v = <T as Float>::sqrt((r - self.re) / <T as FloatElement>::from_f64(2.0));
-        let v = if <T as eunomia::NumericElement>::to_f64(self.im) < 0.0 {
-            T::ZERO - v
-        } else {
-            v
-        };
-        Self { re: u, im: v }
+        self.sqrt()
     }
 
     #[inline(always)]
     fn abs_val(self) -> Self {
-        let mag = <T as Float>::sqrt(self.re * self.re + self.im * self.im);
+        let mag = self.norm();
         Self {
             re: mag,
             im: T::ZERO,
@@ -232,30 +199,21 @@ impl<T: Float + FloatElement + core::ops::Neg<Output = T>> crate::dtype::CpuUnar
             CpuUnaryOp::Lgamma => x.lgamma_op(),
             CpuUnaryOp::Exp => x.exp_op(),
             CpuUnaryOp::Log => x.log_op(),
-            CpuUnaryOp::Neg => Self {
-                re: T::ZERO - x.re,
-                im: T::ZERO - x.im,
-            },
+            CpuUnaryOp::Neg => -x,
             CpuUnaryOp::Abs => x.abs_val(),
             CpuUnaryOp::Sqrt => x.sqrt_val(),
-            CpuUnaryOp::Recip => {
-                // 1 / (a + bi) = (a - bi) / (a² + b²)
-                let mag_sq = x.re * x.re + x.im * x.im;
-                Self {
-                    re: x.re / mag_sq,
-                    im: T::ZERO - x.im / mag_sq,
-                }
-            }
+            CpuUnaryOp::Recip => Self::ONE / x,
             CpuUnaryOp::Sign => {
-                let mag = <T as Float>::sqrt(x.re * x.re + x.im * x.im);
-                if mag == T::ZERO {
-                    Self::ZERO
-                } else {
-                    Self {
-                        re: x.re / mag,
-                        im: x.im / mag,
-                    }
+                // Scale before taking the norm so even (MAX, MAX) has a direction.
+                let a = eunomia::NumericElement::abs(x.re);
+                let b = eunomia::NumericElement::abs(x.im);
+                let scale = if a > b { a } else { b };
+                if a == T::ZERO && b == T::ZERO {
+                    return Self::ZERO;
                 }
+                let x = Self::new(x.re / scale, x.im / scale);
+                let mag = x.norm();
+                Self::new(x.re / mag, x.im / mag)
             }
             _ => panic!("Unary operation not supported for Complex"),
         }

@@ -40,7 +40,7 @@ moirai-async = { version = "0.12.1" }
 mnemosyne = { package = "mnemosyne-memory", version = "0.11.0" }
 hermes-simd = { version = "0.12.0" }
 # Keep the Eunomia source aligned with the current Hephaestus provider graph.
-eunomia = { version = "0.13.3", default-features = false }
+eunomia = { version = "0.13.5", default-features = false }
 # Shared non-differentiable array substrate (layout/storage/views/CPU kernels).
 # Keep the Leto source aligned with the current Hephaestus provider graph.
 leto = { version = "0.53.0" }
@@ -191,3 +191,7 @@ struct_field_names = "allow"  # 2 (2 production)
 unnecessary_trailing_comma = "allow"  # 2 (0 production)
 range_plus_one = "allow"  # 1 (0 production)
 redundant_else = "allow"  # 1 (0 production)
+
+# Temporary until Eunomia 0.13.5 is published.
+[patch.crates-io]
+eunomia = { git = "https://github.com/ryancinsight/eunomia", rev = "dbc9fdcc175093515684bbfcf1b1d6aefc11441a" }
