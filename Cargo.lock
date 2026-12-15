@@ -823,7 +823,8 @@ dependencies = [
 [[package]]
 name = "eunomia"
 version = "0.13.5"
-source = "git+https://github.com/ryancinsight/eunomia?rev=dbc9fdcc175093515684bbfcf1b1d6aefc11441a#dbc9fdcc175093515684bbfcf1b1d6aefc11441a"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72709d9d054992f0348a97588bcf3e0f9ca0e9f6113a1217dc07e9826651551a"
 dependencies = [
  "bytemuck",
  "eunomia-derive",
@@ -834,7 +835,8 @@ dependencies = [
 [[package]]
 name = "eunomia-derive"
 version = "0.13.0"
-source = "git+https://github.com/ryancinsight/eunomia?rev=dbc9fdcc175093515684bbfcf1b1d6aefc11441a#dbc9fdcc175093515684bbfcf1b1d6aefc11441a"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c0baccb8bedf25deccfd8c2a51f6f87ec266f5e055d37d151c23507d9f0f963"
 dependencies = [
  "proc-macro2",
  "quote",
