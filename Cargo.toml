@@ -78,7 +78,7 @@ coeus-ops      = { version = "0.16.0", path = "crates/coeus-ops", default-featur
 coeus-accelerator = { version = "0.16.0", path = "crates/coeus-accelerator" }
 coeus-autograd = { version = "0.16.0", path = "crates/coeus-autograd", default-features = false }
 coeus-nn       = { version = "0.16.0", path = "crates/coeus-nn", default-features = false }
-coeus-optim    = { version = "0.16.0", path = "crates/coeus-optim", default-features = false }
+coeus-optim    = { version = "0.16.1", path = "crates/coeus-optim", default-features = false }
 coeus-sparse   = { version = "0.16.0", path = "crates/coeus-sparse" }
 coeus-dist     = { version = "0.16.0", path = "crates/coeus-dist", default-features = false }
 coeus-fft      = { version = "0.16.0", path = "crates/coeus-fft" }
