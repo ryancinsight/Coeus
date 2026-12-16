@@ -12,6 +12,7 @@
 
 mod batch;
 mod config;
+mod diagnostics;
 mod levenberg_marquardt;
 mod problem;
 
@@ -20,5 +21,6 @@ mod tests;
 
 pub use batch::{batched_levenberg_marquardt, BatchedLeastSquaresProblem, BatchedSolverError};
 pub use config::{LeastSquaresReport, LevenbergMarquardtConfig, Termination};
+pub use diagnostics::{diagnose_design, diagnose_jacobian, DesignDiagnosticError};
 pub use levenberg_marquardt::{levenberg_marquardt, LeastSquaresScalar, SolverError};
 pub use problem::{LeastSquaresProblem, ProblemError};
