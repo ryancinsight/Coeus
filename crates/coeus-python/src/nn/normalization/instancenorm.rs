@@ -7,7 +7,8 @@ use pyo3::prelude::*;
 
 /// Python-exposed Instance Normalization 1D layer.
 ///
-/// Input shape: `[N, C]` or `[N, C, L]`.
+/// Accepts unbatched `[C, L]` or batched `[N, C, L]`, with `L != 1`.
+/// Uses trainable affine parameters and input statistics in both modes.
 #[pyclass(name = "InstanceNorm1d")]
 pub struct PyInstanceNorm1d {
     /// Trainable scale (gamma), shape `[num_features]`.
@@ -22,6 +23,9 @@ pub struct PyInstanceNorm1d {
     /// Numerical stability epsilon added to the denominator.
     #[pyo3(get)]
     pub eps: f64,
+    /// Mode flag. This layer has no running statistics.
+    #[pyo3(get)]
+    pub training: bool,
 }
 
 #[pymethods]
@@ -42,7 +46,20 @@ impl PyInstanceNorm1d {
             bias,
             num_features,
             eps,
+            training: true,
         })
+    }
+
+    /// Select the mode without disabling gradients or changing statistics.
+    #[pyo3(signature = (mode = true))]
+    fn train(mut slf: PyRefMut<'_, Self>, mode: bool) -> PyRefMut<'_, Self> {
+        slf.training = mode;
+        slf
+    }
+
+    /// Select evaluation mode, still using per-instance input statistics.
+    fn eval(slf: PyRefMut<'_, Self>) -> PyRefMut<'_, Self> {
+        Self::train(slf, false)
     }
 
     /// Forward pass through InstanceNorm1d.
@@ -53,6 +70,7 @@ impl PyInstanceNorm1d {
         let input_var = input.inner.clone();
         let num_features = self.num_features;
         let eps = self.eps;
+        let training = self.training;
 
         let inner = py.allow_threads(move || {
             let mut inst = coeus_nn::normalization::instancenorm::InstanceNorm1d::<
@@ -60,6 +78,7 @@ impl PyInstanceNorm1d {
                 coeus_core::MoiraiBackend,
             >::new(num_features, eps)
             .map_err(map_initialization_error)?;
+            inst.train(training);
             inst.weight = w_var;
             inst.bias = b_var;
             inst.forward(&input_var).map_err(map_module_error)
