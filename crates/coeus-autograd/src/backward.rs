@@ -9,7 +9,7 @@ use coeus_tensor::Tensor;
 /// per axis that actually needs reducing; a non-broadcast axis costs nothing.
 ///
 /// The reduction predicate is evaluated against the running tensor rather than
-/// precomputed into a side buffer, so the call allocates nothing of its own.
+/// precomputed into a side buffer. Empty reductions return zeros directly.
 /// This is sound because `sum_axis` keeps the reduced axis at size 1: axis `d`
 /// is only ever read before any reduction has touched index `d` or higher, so
 /// its extent still equals the corresponding extent of the incoming gradient.
@@ -27,6 +27,13 @@ pub fn reduce_broadcast<
     // Nothing to do if shapes already match.
     if grad.shape() == target_shape {
         return grad;
+    }
+
+    // Broadcasting a singleton to a zero-width axis is valid. The adjoint
+    // sums over an empty set, including when the axis is a leading one.
+    if grad.shape().contains(&0) {
+        return Tensor::zeros_on(target_shape, &backend)
+            .expect("invariant: broadcast operand shape was previously allocated");
     }
 
     // Leading extra dims (grad has more dims than target): reduce axes 0..extra_dims.
@@ -67,4 +74,26 @@ pub fn reduce_broadcast<
     }
 
     current
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reduce_broadcast;
+    use coeus_core::SequentialBackend;
+    use coeus_tensor::Tensor;
+
+    #[test]
+    fn empty_broadcast_adjoint() -> Result<(), Box<dyn std::error::Error>> {
+        for (source, target) in [
+            (vec![2, 0], vec![2, 1]),
+            (vec![0, 3], vec![3]),
+            (vec![4, 2, 0], vec![1, 2, 1]),
+        ] {
+            let grad = Tensor::<f32, SequentialBackend>::zeros(source)?;
+            let reduced = reduce_broadcast(grad, &target);
+            assert_eq!(reduced.shape(), target.as_slice());
+            assert!(reduced.as_slice().iter().all(|v| *v == 0.0));
+        }
+        Ok(())
+    }
 }
