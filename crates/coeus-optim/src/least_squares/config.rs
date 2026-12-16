@@ -10,8 +10,8 @@ use coeus_core::{FloatElement, Scalar};
 pub enum Termination {
     /// `‖Jᵀr‖_∞ ≤ gradient_tolerance`: the point is stationary to tolerance.
     ///
-    /// This is the criterion that actually certifies a minimum. The others say
-    /// only that progress stopped.
+    /// This certifies stationarity to tolerance, not uniqueness, global
+    /// optimality, or local identifiability. The others say only that progress stopped.
     GradientTolerance,
 
     /// `‖δ‖ ≤ step_tolerance · (‖p‖ + step_tolerance)`: the step is negligible
@@ -29,7 +29,8 @@ pub enum Termination {
 }
 
 impl Termination {
-    /// Whether a derived convergence criterion was met.
+    /// Whether a derived convergence criterion was met. This does not imply
+    /// parameter identifiability; see [`super::diagnose_jacobian`].
     ///
     /// `false` only for [`Self::IterationLimit`], where the solver ran out of
     /// budget rather than converging.
