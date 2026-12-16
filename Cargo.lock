@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-optim"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "coeus-autograd",
  "coeus-core",
@@ -1214,9 +1214,9 @@ dependencies = [
 
 [[package]]
 name = "leto-ops"
-version = "0.53.0"
+version = "0.53.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46b75ac90a6514e23a75bfcc9ee945da9fc6ba2adc2cd9340de7dc8284baf44e"
+checksum = "e9fc5677389c203ebef8edc2fcf9ddd0f955acd8401552c555f94f95df9e9264"
 dependencies = [
  "eunomia",
  "hermes-simd",
