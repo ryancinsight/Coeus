@@ -23,7 +23,7 @@ const fn module_name<const DIM: usize>() -> &'static str {
     }
 }
 
-/// Expected-rank description for the rank check (`1-D` also accepts `[N, C]`).
+/// Expected-rank description for the rank check (`1-D` also accepts `[C, L]`).
 const fn rank_str<const DIM: usize>() -> &'static str {
     match DIM {
         1 => "2 or 3",
@@ -74,24 +74,19 @@ fn ensure_cache<T: Float + coeus_core::FloatElement, B: coeus_ops::BackendOps<T>
 // ── Shared normalization body ─────────────────────────────────────────────────
 //
 // Input is already reshaped to `[N*C, spatial]` by the caller.
-// `weight`/`bias` are the per-channel affine parameters ([C]).
+// Apply the per-channel affine transform only after restoring the input shape.
 
 fn instance_norm_forward<
     T: coeus_core::FloatElement + Float + coeus_cpu::RealScalar,
     B: coeus_ops::BackendOps<T> + Default,
 >(
     flat: &Var<T, B>,
-    weight: &Var<T, B>,
-    bias: &Var<T, B>,
     cache: &InstanceNormCache<T, B>,
-    n: usize,
-    c: usize,
-    orig_shape: coeus_core::Shape,
 ) -> Result<Var<T, B>, ModuleError<B::Error>> {
     const MODULE: &str = "InstanceNorm";
     let spatial = cache.spatial;
     let backend = B::default();
-    let n_channels = n * c;
+    let n_channels = flat.tensor.shape()[0];
 
     let mean_t = coeus_ops::mean_axis(&flat.tensor, 1, &backend)
         .map_err(|source| validation::backend(MODULE, source))?; // [N*C, 1]
@@ -140,12 +135,24 @@ fn instance_norm_forward<
         cache.d_const.clone(),
     )?;
 
-    let mut bshape = vec![1usize; orig_shape.len()];
-    bshape[1] = c;
-    let normed = coeus_autograd::reshape(&normed_flat, orig_shape)?;
+    Ok(normed_flat)
+}
+
+fn channel_affine<
+    T: coeus_core::FloatElement + Float + coeus_cpu::RealScalar,
+    B: coeus_ops::BackendOps<T> + Default,
+>(
+    normed: &Var<T, B>,
+    weight: &Var<T, B>,
+    bias: &Var<T, B>,
+    channel_axis: usize,
+) -> Result<Var<T, B>, ModuleError<B::Error>> {
+    let shape = normed.tensor.shape();
+    let mut bshape = vec![1usize; shape.len()];
+    bshape[channel_axis] = shape[channel_axis];
     let wv = coeus_autograd::reshape(weight, bshape.as_slice())?;
     let bv = coeus_autograd::reshape(bias, bshape.as_slice())?;
-    let scaled = coeus_autograd::mul(&normed, &wv)?;
+    let scaled = coeus_autograd::mul(normed, &wv)?;
     Ok(coeus_autograd::add(&scaled, &bv)?)
 }
 
@@ -154,7 +161,7 @@ fn instance_norm_forward<
 /// Instance Normalization for `DIM`-spatial-rank inputs.
 ///
 /// `InstanceNorm<T, B, DIM>` normalizes each sample/channel slice over its
-/// spatial dimensions independently. `DIM = 1` accepts `[N, C]` or `[N, C, L]`,
+/// spatial dimensions independently. `DIM = 1` accepts `[C, L]` or `[N, C, L]`,
 /// `DIM = 2` accepts `[N, C, H, W]` and `DIM = 3` accepts `[N, C, D, H, W]`.
 /// Prefer the [`InstanceNorm1d`], [`InstanceNorm2d`] and [`InstanceNorm3d`]
 /// aliases.
@@ -208,7 +215,7 @@ impl<
         vec![self.weight.clone(), self.bias.clone()]
     }
 
-    /// Forward: input `[N, C, ...spatial]` (and `[N, C]` for `DIM = 1`).
+    /// Forward: input `[N, C, ...spatial]` (and `[C, L]` for `DIM = 1`).
     fn forward(&self, input: &Var<T, B>) -> Result<Var<T, B>, ModuleError<B::Error>> {
         let module: &str = module_name::<DIM>();
         let shape = input.tensor.shape_cloned();
@@ -220,8 +227,11 @@ impl<
                 shape.len(),
             ));
         }
-        let n = shape[0];
-        let c = shape[1];
+        // A rank-two 1D input is a single sample. Folding directly to [C, L]
+        // keeps the tracked reshape without inserting a temporary batch axis.
+        let channel_axis = if DIM == 1 && shape.len() == 2 { 0 } else { 1 };
+        let n = if channel_axis == 0 { 1 } else { shape[0] };
+        let c = shape[channel_axis];
         if c != self.num_features {
             return Err(validation::channel_mismatch(module, self.num_features, c));
         }
@@ -236,9 +246,14 @@ impl<
         if !self.eps.is_finite() || self.eps < 0.0 {
             return Err(ModuleError::InvalidEpsilon { module });
         }
-        // Spatial extent is the product of the trailing axes; the empty product
-        // for the `[N, C]` form is the degenerate spatial size 1.
-        let spatial: usize = shape[2..].iter().product();
+        let spatial: usize = shape[channel_axis + 1..].iter().product();
+        if DIM == 1 && spatial == 0 {
+            // Empty sequences have no statistics. Keep both parameters in the graph.
+            return channel_affine(input, &self.weight, &self.bias, channel_axis);
+        }
+        if DIM == 1 && spatial == 1 {
+            return Err(validation::insufficient_elements(module, 2, spatial));
+        }
         let flat = coeus_autograd::reshape(input, [n * c, spatial])?;
 
         let mut cache = self
@@ -250,15 +265,19 @@ impl<
             unreachable!("invariant: ensure_cache initializes the InstanceNorm cache")
         };
 
-        instance_norm_forward(&flat, &self.weight, &self.bias, cache, n, c, shape)
+        let normalized = instance_norm_forward(&flat, cache)?;
+        let restored = coeus_autograd::reshape(&normalized, shape)?;
+        channel_affine(&restored, &self.weight, &self.bias, channel_axis)
     }
 }
 
 // ── Fixed-rank aliases ────────────────────────────────────────────────────────
 
-/// Instance Normalization for 1D inputs `[N, C, L]` or `[N, C]`.
+/// Instance Normalization for 1D inputs `[N, C, L]` or `[C, L]`.
 ///
-/// Normalizes over the `L` (spatial) dimension independently per sample per channel.
+/// Normalizes each channel over `L` using input statistics in both training
+/// and evaluation. Rejects `L = 1` and preserves empty sequences. A matrix is one sample with channels
+/// on axis zero, including when the matrix is square.
 ///
 /// # Examples
 ///

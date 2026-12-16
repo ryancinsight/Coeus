@@ -8579,3 +8579,49 @@ def test_step_decay_matches_pytorch(optimizer_name):
         ref_sched.step()
         assert w.item() == pytest.approx(ref.item(), abs=1e-12, rel=1e-12)
         assert sched.current_lr() == ref_sched.get_last_lr()[0]
+
+
+@pytest.mark.parametrize("training", [True, False])
+@pytest.mark.parametrize("shape", [(2, 4), (2, 2), (1, 2, 4), (3, 2, 4), (2, 0), (3, 2, 0)])
+def test_instancenorm1d_seeded(shape, training):
+    """Compare the module API, including unbatched inputs and eval gradients."""
+    layer = pycoeus.InstanceNorm1d(2)
+    assert layer.training
+    assert layer.eval() is layer
+    assert not layer.training
+    assert layer.train(training) is layer
+    assert layer.training == training
+    layer.weight.data = [1.5, -0.75]
+    layer.bias.data = [0.25, 0.5]
+    reference = torch.nn.InstanceNorm1d(2, affine=True, track_running_stats=False)
+    reference.double().train(training)
+    with torch.no_grad():
+        reference.weight.copy_(torch.tensor(layer.weight.data))
+        reference.bias.copy_(torch.tensor(layer.bias.data))
+    data = [float((i * 7) % 11 - 5) for i in range(math.prod(shape))]
+    seed = [float((i * 3) % 7 - 2) for i in range(len(data))]
+    x = pycoeus.Tensor(data, list(shape), requires_grad=True)
+    tx = torch.tensor(data, dtype=torch.float64).reshape(shape).requires_grad_()
+    y = layer.forward(x)
+    ty = reference(tx)
+    assert y.shape == list(ty.shape)
+    (y * pycoeus.Tensor(seed, list(shape))).sum().backward()
+    ty.backward(torch.tensor(seed, dtype=torch.float64).reshape(shape))
+    for name, actual, expected in (
+        ("output", y.data, ty),
+        ("dx", x.grad, tx.grad),
+        ("dweight", layer.weight.grad, reference.weight.grad),
+        ("dbias", layer.bias.grad, reference.bias.grad),
+    ):
+        _allclose(name, list(actual), expected.flatten().tolist(), atol=1e-10)
+
+
+@pytest.mark.parametrize("training", [True, False])
+@pytest.mark.parametrize("shape", [(2, 1), (3, 2, 1), (3, 2), (3, 3, 2), (2,), (1, 2, 2, 2)])
+def test_instancenorm1d_invalid_shape(shape, training):
+    layer = pycoeus.InstanceNorm1d(2).train(training)
+    reference = torch.nn.InstanceNorm1d(2, affine=True).train(training)
+    with pytest.raises(ValueError):
+        reference(torch.zeros(shape))
+    with pytest.raises(ValueError, match="InstanceNorm1d"):
+        layer.forward(pycoeus.Tensor([0.0] * math.prod(shape), list(shape)))
