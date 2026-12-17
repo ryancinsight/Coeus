@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [minor] Finite-difference and staggered-pair spacing is `GridSpacing3<T>`: three named aequitas lengths stored in metres. `prepare_staggered_pair`, `finite_difference`, and `PreparedStaggeredPair::new` take that type. A positional `[T; 3]` does not. `coeus-ops`, `coeus-accelerator`, and `coeus-wgpu` are 0.17.0. Build a value with `GridSpacing3::from_base_metres` when the numbers are already metres, or `GridSpacing3::from_unit::<U>` for any aequitas length unit. The accelerator takes order and spacing rejection from `StaggeredLeapfrog3D::new`, the same constructor the CPU seam uses. `StaggeredLeapfrog3D::cfl_limit` remains Leto's dimensionless factor `Δt · c / Δx`; at a wave speed of one metre per second the stable step in seconds is that factor times the x spacing. Typing Leto's constructors and that return value is leto#548. (#732)
+
 - [patch] Use Eunomia 0.13.5 for complex CPU unary operations. Fourteen functions previously returned zero for every input (#763).
 
 - [major] The WGPU, CUDA, Metal and ROCm adapters share published Hephaestus Core 0.35.0. Consumers that pass Hephaestus devices or buffers into Coeus must select the matching 0.35 backend and Core crates together.

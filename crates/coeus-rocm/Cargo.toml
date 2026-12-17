@@ -17,7 +17,7 @@ rocm = ["hephaestus-rocm/rocm"]
 
 [dependencies]
 coeus-core = { workspace = true }
-coeus-accelerator = { version = "0.16.0", path = "../coeus-accelerator" }
+coeus-accelerator = { version = "0.17.0", path = "../coeus-accelerator" }
 coeus-ops = { workspace = true, default-features = false }
 hephaestus-core = { workspace = true }
 hephaestus-rocm = { workspace = true }

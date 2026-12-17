@@ -422,7 +422,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-accelerator"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "coeus-core",
  "coeus-ops",
@@ -566,8 +566,9 @@ dependencies = [
 
 [[package]]
 name = "coeus-ops"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
+ "aequitas",
  "coeus-core",
  "coeus-cpu",
  "coeus-sparse",
@@ -667,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-wgpu"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "coeus-accelerator",
  "coeus-autograd",

@@ -6,13 +6,18 @@
 //! binds the trait, not a device.
 
 use coeus_core::{BackendError, ComputeBackend, Layout, SequentialBackend};
-use coeus_ops::{Axis, StaggeredPairOps};
+use coeus_ops::{Axis, GridSpacing3, StaggeredPairOps};
 use coeus_tensor::Tensor;
 use coeus_wgpu::{WgpuBackend, WgpuBackendError};
+use leto_ops::StaggeredLeapfrog3D;
 
 const SHAPE: [usize; 3] = [8, 6, 10];
 const AXES: [Axis; 3] = [Axis::X, Axis::Y, Axis::Z];
 const SPACING: [f32; 3] = [1.5e-3, 2.5e-3, 0.5e-3];
+
+fn spacing(values: [f32; 3]) -> GridSpacing3<f32> {
+    GridSpacing3::from_base_metres(values[0], values[1], values[2])
+}
 
 fn cells() -> usize {
     SHAPE.iter().product()
@@ -63,8 +68,9 @@ fn through_both(axis: Axis, order: usize, divergence: bool) -> (Vec<f32>, Vec<f3
         .to_backend_on(&sequential, &wgpu)
         .expect("invariant: test backend operation succeeds");
 
-    let cpu_pair = StaggeredPairOps::<f32>::prepare_staggered_pair(&sequential, order, SPACING)
-        .expect("sequential staggered preparation");
+    let cpu_pair =
+        StaggeredPairOps::<f32>::prepare_staggered_pair(&sequential, order, spacing(SPACING))
+            .expect("sequential staggered preparation");
     let mut cpu_storage = sequential
         .allocate_zeroed::<f32>(cells())
         .expect("invariant: test backend operation succeeds");
@@ -94,8 +100,9 @@ fn through_both(axis: Axis, order: usize, divergence: bool) -> (Vec<f32>, Vec<f3
         .as_slice()
         .to_vec();
 
-    let device_pair = StaggeredPairOps::<f32>::prepare_staggered_pair(&wgpu, order, SPACING)
-        .expect("wgpu staggered preparation");
+    let device_pair =
+        StaggeredPairOps::<f32>::prepare_staggered_pair(&wgpu, order, spacing(SPACING))
+            .expect("wgpu staggered preparation");
     let mut device_storage = wgpu
         .allocate_zeroed::<f32>(cells())
         .expect("invariant: test backend operation succeeds");
@@ -167,8 +174,12 @@ fn wgpu_staggered_pair_is_a_negative_adjoint_through_the_seam() {
     let wgpu = WgpuBackend::new();
     let p = field();
     let u: Vec<f32> = p.iter().rev().map(|v| v * 0.6 + 0.1).collect();
-    let pair = StaggeredPairOps::<f32>::prepare_staggered_pair(&wgpu, 4, [1.0, 1.0, 1.0])
-        .expect("wgpu staggered preparation");
+    let pair = StaggeredPairOps::<f32>::prepare_staggered_pair(
+        &wgpu,
+        4,
+        GridSpacing3::from_base_metres(1.0, 1.0, 1.0),
+    )
+    .expect("wgpu staggered preparation");
 
     for axis in AXES {
         let p_host = Tensor::<f32, SequentialBackend>::from_slice(SHAPE.to_vec(), &p)
@@ -243,8 +254,12 @@ fn wgpu_staggered_rejects_a_grid_thinner_than_the_stencil() {
     let wgpu = WgpuBackend::new();
     let thin = vec![4_usize, 8, 8];
     let count: usize = thin.iter().product();
-    let pair = StaggeredPairOps::<f32>::prepare_staggered_pair(&wgpu, 6, [1.0, 1.0, 1.0])
-        .expect("wgpu staggered preparation");
+    let pair = StaggeredPairOps::<f32>::prepare_staggered_pair(
+        &wgpu,
+        6,
+        GridSpacing3::from_base_metres(1.0, 1.0, 1.0),
+    )
+    .expect("wgpu staggered preparation");
     let input = wgpu
         .allocate_zeroed::<f32>(count)
         .expect("invariant: test backend operation succeeds");
@@ -269,7 +284,7 @@ fn wgpu_staggered_rejects_a_grid_thinner_than_the_stencil() {
 fn wgpu_staggered_rejects_unrepresentable_operand_layouts() {
     let sequential = SequentialBackend;
     let wgpu = WgpuBackend::new();
-    let pair = StaggeredPairOps::<f32>::prepare_staggered_pair(&wgpu, 4, SPACING)
+    let pair = StaggeredPairOps::<f32>::prepare_staggered_pair(&wgpu, 4, spacing(SPACING))
         .expect("wgpu staggered preparation");
     let host = Tensor::<f32, SequentialBackend>::from_slice(SHAPE.to_vec(), &field())
         .expect("invariant: test backend operation succeeds");
@@ -350,17 +365,14 @@ fn staggered_preparation_rejects_invalid_spacing_without_a_device() {
     let wgpu = WgpuBackend::new();
     for axis in 0..3 {
         for value in [0.0, -0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let mut spacing = SPACING;
-            spacing[axis] = value;
-            match StaggeredPairOps::<f32>::prepare_staggered_pair(&wgpu, 4, spacing) {
+            let mut values = SPACING;
+            values[axis] = value;
+            let provider = StaggeredLeapfrog3D::new(4, values[0], values[1], values[2])
+                .expect_err("the provider rejects the same non-finite or non-positive spacing");
+            match StaggeredPairOps::<f32>::prepare_staggered_pair(&wgpu, 4, spacing(values)) {
                 Err(WgpuBackendError::Validation(BackendError::Storage { operation, reason })) => {
                     assert_eq!(operation, "prepare_staggered_pair");
-                    assert_eq!(
-                        reason,
-                        format!(
-                            "staggered spacing axis {axis} must be finite and positive, got {value}",
-                        ),
-                    );
+                    assert_eq!(reason, provider.to_string());
                 }
                 Err(other) => panic!("expected a spacing rejection, got {other:?}"),
                 Ok(_) => panic!("accepted invalid spacing on axis {axis}: {value}"),

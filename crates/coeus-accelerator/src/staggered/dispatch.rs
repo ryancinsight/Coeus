@@ -1,9 +1,9 @@
 use super::provider::StaggeredBackend;
 use crate::layout::ranked_exact;
 use coeus_core::{Layout, StorageMut};
-use coeus_ops::Axis;
+use coeus_ops::{Axis, GridSpacing3};
 use hephaestus_core::{Staggered3DOps, Staggered3DParams, StaggeredAxis};
-use leto_ops::{staggered_first_derivative_coefficients, TapCoefficients};
+use leto_ops::{StaggeredLeapfrog3D, TapCoefficients};
 
 /// A prepared staggered pair: the compiled device kernels plus the derived taps
 /// and spacings every dispatch needs.
@@ -20,6 +20,7 @@ where
 {
     kernel: <B::Operations as Staggered3DOps<B::Device>>::Staggered3D,
     taps: TapCoefficients<f32>,
+    // Base-unit metres `[dx, dy, dz]` from `GridSpacing3::into_base`.
     spacing: [f32; 3],
 }
 
@@ -29,31 +30,23 @@ where
 {
     /// Derive the taps and compile the device kernels once.
     ///
+    /// Order and spacing are checked by [`StaggeredLeapfrog3D::new`], which is
+    /// the same constructor the CPU seam uses. The device is acquired only
+    /// after that check succeeds. The taps stored here are that operator's
+    /// coefficients, so the accelerator does not keep a second copy of the
+    /// derivation.
+    ///
     /// # Errors
     ///
-    /// Returns the backend's typed error for an order the provider derivation
-    /// does not cover, non-finite or non-positive spacing, and the provider's
-    /// kernel-compilation failure. Invalid spacing is rejected before acquiring
-    /// a device.
-    pub fn new(order: usize, spacing: [f32; 3]) -> Result<Self, B::Error> {
+    /// Returns the backend's typed error for an order or spacing
+    /// [`StaggeredLeapfrog3D::new`] rejects, and for the provider's
+    /// kernel-compilation failure.
+    pub fn new(order: usize, spacing: GridSpacing3<f32>) -> Result<Self, B::Error> {
         const OPERATION: &str = "prepare_staggered_pair";
-        if order == 0 || !order.is_multiple_of(2) {
-            return Err(B::configuration_error(
-                OPERATION,
-                format!("staggered order must be even and non-zero, got {order}"),
-            ));
-        }
-        for (axis, &value) in spacing.iter().enumerate() {
-            if !value.is_finite() || value <= 0.0 {
-                return Err(B::configuration_error(
-                    OPERATION,
-                    format!(
-                        "staggered spacing axis {axis} must be finite and positive, got {value}",
-                    ),
-                ));
-            }
-        }
-        let taps = staggered_first_derivative_coefficients::<f32>(order / 2)
+        // TODO(leto#548): leto-ops still takes raw metres. Convert once, then
+        // let its constructor be the only order and spacing check.
+        let [dx, dy, dz] = spacing.into_base();
+        let operator = StaggeredLeapfrog3D::new(order, dx, dy, dz)
             .map_err(|error| B::configuration_error(OPERATION, error.to_string()))?;
         let device = B::try_device().map_err(|source| B::dispatch_error(OPERATION, source))?;
         let kernel = B::Operations::default()
@@ -61,8 +54,8 @@ where
             .map_err(|source| B::dispatch_error(OPERATION, source))?;
         Ok(Self {
             kernel,
-            taps,
-            spacing,
+            taps: *operator.coefficients(),
+            spacing: [dx, dy, dz],
         })
     }
 }

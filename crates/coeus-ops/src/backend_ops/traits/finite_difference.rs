@@ -26,6 +26,8 @@ use coeus_core::{ComputeBackend, Layout, Scalar};
 
 pub use leto_ops::{Axis, FiniteDifference3DScheme};
 
+use super::GridSpacing3;
+
 /// The staggered gradient/divergence pair at arbitrary even order.
 ///
 /// Split from [`FiniteDifference3DOps`] because the two capabilities do not
@@ -45,18 +47,24 @@ pub trait StaggeredPairOps<T: Scalar>: ComputeBackend {
     /// Derive an order-`order` staggered pair for a grid of the given
     /// per-axis spacings.
     ///
-    /// The pair's gradient and divergence are negative adjoints, `D = -Gᵀ`,
-    /// which is the condition for a conserved discrete energy in a leapfrog.
+    /// `spacing` names each axis and carries its length. The pair's gradient
+    /// and divergence are negative adjoints, `D = -Gᵀ`, which is the condition
+    /// for a conserved discrete energy in a leapfrog.
+    ///
+    /// `StaggeredLeapfrog3D::cfl_limit` is a dimensionless multiple of
+    /// `Δx / c` (the `x` spacing over wave speed). At one metre per second that
+    /// product is the stable step in seconds. Leto returns the raw factor
+    /// ([leto#548](https://github.com/ryancinsight/leto/issues/548)).
     ///
     /// # Errors
     ///
     /// Returns the backend-associated error for an odd or zero order, an order
-    /// beyond the coefficient derivation's verified range, or a non-positive
-    /// spacing.
+    /// beyond the coefficient derivation's verified range, or a spacing whose
+    /// base-metre value is non-finite or non-positive.
     fn prepare_staggered_pair(
         &self,
         order: usize,
-        spacing: [T; 3],
+        spacing: GridSpacing3<T>,
     ) -> Result<Self::StaggeredPair, Self::Error>;
 
     /// Gradient along `axis`: cell-centred `input` to face-centred `output`,
@@ -107,14 +115,15 @@ pub trait FiniteDifference3DOps<T: Scalar>: ComputeBackend {
     ///
     /// # Errors
     ///
-    /// Returns the backend-associated error for a non-positive spacing, a
-    /// non-contiguous or non-rank-3 layout, an axis too short for the scheme,
-    /// or an output shape the scheme does not produce.
+    /// Returns the backend-associated error for a spacing whose base-metre
+    /// value is non-finite or non-positive, a non-contiguous or non-rank-3
+    /// layout, an axis too short for the scheme, or an output shape the scheme
+    /// does not produce.
     fn finite_difference(
         &self,
         scheme: FiniteDifference3DScheme,
         axis: Axis,
-        spacing: [T; 3],
+        spacing: GridSpacing3<T>,
         input: &Self::DeviceBuffer<T>,
         input_layout: &Layout,
         output: &mut Self::DeviceBuffer<T>,
