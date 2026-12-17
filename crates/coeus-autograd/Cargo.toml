@@ -15,7 +15,7 @@ description = "Automatic differentiation primitives for the Coeus tensor stack."
 physical-units = ["dep:aequitas"]
 
 [dependencies]
-aequitas = { version = "0.11.0", default-features = false, optional = true }
+aequitas = { workspace = true, optional = true }
 eunomia = { workspace = true }
 coeus-core   = { workspace = true }
 coeus-tensor = { workspace = true }

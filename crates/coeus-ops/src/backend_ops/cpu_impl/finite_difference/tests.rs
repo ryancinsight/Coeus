@@ -12,7 +12,9 @@
 
 use super::*;
 use crate::backend_ops::traits::{FiniteDifference3DOps, StaggeredPairOps};
-use coeus_core::{ComputeBackend, CpuAddressableStorage, Layout, SequentialBackend};
+use crate::GridSpacing3;
+use aequitas::systems::si::units::{Meter, Millimeter};
+use coeus_core::{BackendError, ComputeBackend, CpuAddressableStorage, Layout, SequentialBackend};
 
 const SHAPE: [usize; 3] = [6, 5, 7];
 
@@ -61,15 +63,14 @@ fn on_device(
 /// The seam computes what the provider computes, bitwise — because it is the
 /// provider's kernel writing into the caller's own storage. Any difference
 /// would mean the adaptation copied, reordered, or reimplemented something.
-#[test]
-fn the_staggered_pair_matches_the_provider_bitwise() {
+fn assert_pair_matches_provider(order: usize, spacing: GridSpacing3<f64>) {
     use leto::{Array3, ArrayView3 as View};
 
     let backend = SequentialBackend;
     let host = field();
-    let spacing = [1.5e-3_f64, 2.5e-3, 0.5e-3];
-    let pair = backend.prepare_staggered_pair(4, spacing).unwrap();
-    let reference = StaggeredLeapfrog3D::<f64>::new(4, spacing[0], spacing[1], spacing[2]).unwrap();
+    let [dx, dy, dz] = spacing.into_base();
+    let pair = backend.prepare_staggered_pair(order, spacing).unwrap();
+    let reference = StaggeredLeapfrog3D::<f64>::new(order, dx, dy, dz).unwrap();
 
     for axis in [Axis::X, Axis::Y, Axis::Z] {
         for divergence in [false, true] {
@@ -114,6 +115,16 @@ fn the_staggered_pair_matches_the_provider_bitwise() {
     }
 }
 
+#[test]
+fn the_staggered_pair_matches_the_provider_bitwise() {
+    assert_pair_matches_provider(4, GridSpacing3::from_base_metres(1.5e-3, 2.5e-3, 0.5e-3));
+}
+
+#[test]
+fn millimetre_spacing_matches_the_provider_bitwise() {
+    assert_pair_matches_provider(4, GridSpacing3::from_unit::<Millimeter>(0.1, 0.2, 0.4));
+}
+
 /// The adjoint identity survives the seam. This is the property a conservative
 /// leapfrog rests on, asserted through the backend because that is what a
 /// consumer calls.
@@ -122,7 +133,9 @@ fn the_pair_stays_a_negative_adjoint_through_the_seam() {
     let backend = SequentialBackend;
     let p = field();
     let u: Vec<f64> = field().iter().rev().map(|v| v * 0.6 + 0.1).collect();
-    let pair = backend.prepare_staggered_pair(6, [1.0, 1.0, 1.0]).unwrap();
+    let pair = backend
+        .prepare_staggered_pair(6, GridSpacing3::from_base_metres(1.0, 1.0, 1.0))
+        .unwrap();
 
     for axis in [Axis::X, Axis::Y, Axis::Z] {
         let p_device = on_device(&backend, &p);
@@ -180,7 +193,7 @@ fn the_fixed_schemes_reach_every_axis() {
                 .finite_difference(
                     scheme,
                     axis,
-                    [1.0, 1.0, 1.0],
+                    GridSpacing3::from_base_metres(1.0, 1.0, 1.0),
                     &input,
                     &layout(),
                     &mut output,
@@ -200,7 +213,9 @@ fn the_fixed_schemes_reach_every_axis() {
 fn a_layout_the_stencils_cannot_serve_is_refused() {
     let backend = SequentialBackend;
     let host = field();
-    let pair = backend.prepare_staggered_pair(2, [1.0, 1.0, 1.0]).unwrap();
+    let pair = backend
+        .prepare_staggered_pair(2, GridSpacing3::from_base_metres(1.0, 1.0, 1.0))
+        .unwrap();
     let input = on_device(&backend, &host);
     let mut output = backend
         .allocate_zeroed::<f64>(host.len())
@@ -218,8 +233,141 @@ fn a_layout_the_stencils_cannot_serve_is_refused() {
 #[test]
 fn preparation_rejects_orders_the_derivation_does_not_cover() {
     let backend = SequentialBackend;
-    assert!(backend.prepare_staggered_pair(3, [1.0, 1.0, 1.0]).is_err());
-    assert!(backend.prepare_staggered_pair(0, [1.0, 1.0, 1.0]).is_err());
-    assert!(backend.prepare_staggered_pair(2, [0.0, 1.0, 1.0]).is_err());
-    assert!(backend.prepare_staggered_pair(8, [1.0, 1.0, 1.0]).is_ok());
+    let metres = GridSpacing3::from_base_metres(1.0, 1.0, 1.0);
+    assert!(backend.prepare_staggered_pair(3, metres).is_err());
+    assert!(backend.prepare_staggered_pair(0, metres).is_err());
+    assert!(backend
+        .prepare_staggered_pair(2, GridSpacing3::from_base_metres(0.0, 1.0, 1.0))
+        .is_err());
+    assert!(backend.prepare_staggered_pair(8, metres).is_ok());
+}
+
+/// The seam reports the provider's own rejection. A second local check would
+/// be free to drift from `StaggeredLeapfrog3D::new`.
+#[test]
+fn preparation_forwards_the_provider_rejection() {
+    let backend = SequentialBackend;
+    let cases = [
+        (3, GridSpacing3::from_base_metres(1.0, 1.0, 1.0)),
+        (0, GridSpacing3::from_base_metres(1.0, 1.0, 1.0)),
+        (2, GridSpacing3::from_base_metres(0.0, 1.0, 1.0)),
+        (2, GridSpacing3::from_base_metres(f64::NAN, 1.0, 1.0)),
+        (2, GridSpacing3::from_unit::<Millimeter>(0.0, 0.1, 0.1)),
+        (2, GridSpacing3::from_unit::<Millimeter>(-0.1, 0.1, 0.1)),
+    ];
+    for (order, spacing) in cases {
+        let [dx, dy, dz] = spacing.into_base();
+        let provider = StaggeredLeapfrog3D::new(order, dx, dy, dz).unwrap_err();
+        match backend.prepare_staggered_pair(order, spacing).unwrap_err() {
+            BackendError::Storage { operation, reason } => {
+                assert_eq!(operation, "prepare_staggered_pair");
+                assert_eq!(reason, provider.to_string());
+            }
+            other => panic!("expected a provider rejection, got {other:?}"),
+        }
+    }
+}
+
+/// 0.1 mm and 0.1 m are different lengths. The x-gradient scales by the
+/// aequitas ratio of those lengths.
+#[test]
+fn a_millimetre_grid_is_a_different_length_from_the_same_number_of_metres() {
+    let millimetres = GridSpacing3::from_unit::<Millimeter>(0.1, 0.1, 0.1);
+    let metres = GridSpacing3::from_unit::<Meter>(0.1, 0.1, 0.1);
+    let ratio = metres.x.into_base() / millimetres.x.into_base();
+    assert!(ratio > 10.0, "metre/millimetre ratio {ratio}");
+
+    let backend = SequentialBackend;
+    let host = field();
+    let gradient = |spacing| {
+        let pair = backend.prepare_staggered_pair(4, spacing).unwrap();
+        let input = on_device(&backend, &host);
+        let mut output = backend
+            .allocate_zeroed::<f64>(host.len())
+            .expect("invariant: test backend storage operation succeeds");
+        backend
+            .staggered_gradient(&pair, Axis::X, &input, &layout(), &mut output, &layout())
+            .unwrap();
+        output.as_slice().to_vec()
+    };
+    let fine = gradient(millimetres);
+    let coarse = gradient(metres);
+    assert!(
+        fine.iter().any(|value| value.abs() > 1.0e-6),
+        "millimetre gradient was identically zero"
+    );
+    for (index, (&fine, &coarse)) in fine.iter().zip(&coarse).enumerate() {
+        let expected = coarse * ratio;
+        let scale = expected.abs().max(fine.abs()).max(1.0);
+        let bound = 16.0 * f64::EPSILON * scale;
+        assert!(
+            (fine - expected).abs() <= bound,
+            "cell {index}: {fine} vs {expected} (ratio {ratio}, bound {bound:e})"
+        );
+    }
+}
+
+/// Naming `x` and `z` is what the x-gradient reads. Swapping those fields
+/// changes the derivative.
+#[test]
+fn swapping_named_axes_changes_the_x_gradient() {
+    let named = GridSpacing3::from_base_metres(2.0e-4, 1.0e-4, 0.5e-4);
+    let swapped = GridSpacing3 {
+        x: named.z,
+        y: named.y,
+        z: named.x,
+    };
+    let backend = SequentialBackend;
+    let host = field();
+    let gradient = |spacing: GridSpacing3<f64>| {
+        let pair = backend.prepare_staggered_pair(2, spacing).unwrap();
+        let input = on_device(&backend, &host);
+        let mut output = backend
+            .allocate_zeroed::<f64>(host.len())
+            .expect("invariant: test backend storage operation succeeds");
+        backend
+            .staggered_gradient(&pair, Axis::X, &input, &layout(), &mut output, &layout())
+            .unwrap();
+        output.as_slice().to_vec()
+    };
+    assert_ne!(gradient(named), gradient(swapped));
+}
+
+#[test]
+fn fixed_scheme_millimetre_spacing_matches_the_provider() {
+    use leto::{Array3, ArrayView3 as View};
+
+    let backend = SequentialBackend;
+    let host = field();
+    let spacing = GridSpacing3::from_unit::<Millimeter>(0.5, 0.25, 1.0);
+    let [dx, dy, dz] = spacing.into_base();
+    let scheme = FiniteDifference3DScheme::CentralSecondOrder;
+    let operator = FiniteDifference3D::new(scheme, dx, dy, dz).unwrap();
+    let input = on_device(&backend, &host);
+    let mut output = backend
+        .allocate_zeroed::<f64>(host.len())
+        .expect("invariant: test backend storage operation succeeds");
+    backend
+        .finite_difference(
+            scheme,
+            Axis::X,
+            spacing,
+            &input,
+            &layout(),
+            &mut output,
+            &layout(),
+        )
+        .unwrap();
+
+    let mut expected = Array3::<f64>::zeros(SHAPE);
+    let view = View::try_new(leto_layout(), host.as_slice()).unwrap();
+    operator
+        .apply_x_into(view, &mut expected.view_mut())
+        .unwrap();
+    for (index, &value) in output.as_slice().iter().enumerate() {
+        let i = index / (SHAPE[1] * SHAPE[2]);
+        let j = (index / SHAPE[2]) % SHAPE[1];
+        let k = index % SHAPE[2];
+        assert_eq!(value, expected[[i, j, k]], "cell ({i}, {j}, {k})");
+    }
 }

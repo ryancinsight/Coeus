@@ -1,7 +1,7 @@
 use super::super::finite_difference::{self, FdScalar};
 use super::super::CpuBackend;
 use crate::backend_ops::traits::{
-    Axis, FiniteDifference3DOps, FiniteDifference3DScheme, StaggeredPairOps,
+    Axis, FiniteDifference3DOps, FiniteDifference3DScheme, GridSpacing3, StaggeredPairOps,
 };
 use coeus_core::{CpuAddressableStorage, CpuAddressableStorageMut, Layout};
 use leto_ops::StaggeredLeapfrog3D;
@@ -19,7 +19,7 @@ where
     fn prepare_staggered_pair(
         &self,
         order: usize,
-        spacing: [T; 3],
+        spacing: GridSpacing3<T>,
     ) -> Result<Self::StaggeredPair, Self::Error> {
         finite_difference::prepare_staggered_pair(order, spacing)
     }
@@ -76,7 +76,7 @@ where
         &self,
         scheme: FiniteDifference3DScheme,
         axis: Axis,
-        spacing: [T; 3],
+        spacing: GridSpacing3<T>,
         input: &Self::DeviceBuffer<T>,
         input_layout: &Layout,
         output: &mut Self::DeviceBuffer<T>,

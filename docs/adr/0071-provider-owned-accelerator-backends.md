@@ -128,3 +128,7 @@ acquisition error confirms that mismatch. The overrides are removed, and test
 guards retain typed acquisition diagnostics. Coeus also advances its direct
 Moirai requirements to 0.6 with Leto's matching dependency transition so the
 provider corrections resolve without a new Git revision quarantine.
+
+## Revision 2026-12-17
+
+`StaggeredPairOps::prepare_staggered_pair` and `FiniteDifference3DOps::finite_difference` take `GridSpacing3<T>`, three named aequitas lengths. Preparation still rejects a non-finite or non-positive spacing before device acquisition. The accelerator no longer keeps its own order and spacing checks: both are `StaggeredLeapfrog3D::new`, and the device kernels receive that operator's coefficients together with the spacing converted to metres once. `coeus-ops`, `coeus-accelerator`, and `coeus-wgpu` move to 0.17.0 with the signature.

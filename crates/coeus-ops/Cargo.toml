@@ -1,6 +1,6 @@
 [package]
 name = "coeus-ops"
-version.workspace = true
+version = "0.17.0"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -21,6 +21,7 @@ leto         = { workspace = true }
 smallvec     = { workspace = true }
 thiserror    = { workspace = true }
 eunomia      = { workspace = true }
+aequitas     = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
