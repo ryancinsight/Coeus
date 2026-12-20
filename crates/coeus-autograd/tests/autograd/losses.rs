@@ -1,6 +1,50 @@
-use coeus_autograd::{huber_loss, Var};
+use coeus_autograd::{huber_loss, no_grad_guard, Var};
 use coeus_core::SequentialBackend;
 use coeus_tensor::Tensor;
+use tracing::info_span;
+
+#[test]
+fn huber_loss_differentiates_a_tracked_target_with_untracked_prediction() {
+    let _trace = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_test_writer()
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::FULL)
+            .finish(),
+    );
+    let (pred, target) = info_span!("arrange").in_scope(|| {
+        let leaf = |values: &[f64], tracked| {
+            let tensor =
+                Tensor::<_, SequentialBackend>::from_slice([3], values).expect("CPU tensor");
+            Var::new(tensor, tracked).expect("Huber leaf")
+        };
+        (leaf(&[0.5, 1.0, 5.0], false), leaf(&[0.0, 4.0, 2.0], true))
+    });
+    let (detached, loss) = info_span!("act").in_scope(|| {
+        let detached = {
+            let _guard = no_grad_guard();
+            huber_loss(&pred, &target, 1.5).expect("inference loss")
+        };
+        let loss = huber_loss(&pred, &target, 1.5).expect("target-only loss");
+        loss.backward().expect("scalar Huber backward");
+        (detached, loss)
+    });
+    info_span!("assert").in_scope(|| {
+        assert_eq!(loss.tensor.as_slice(), &[55.0 / 24.0]);
+        assert_eq!(detached.tensor.as_slice(), loss.tensor.as_slice());
+        assert!(detached.creator.is_none() && detached.grad.is_none());
+        assert!(pred.grad().is_none());
+        let grad = target.grad().expect("tracked target gradient");
+        assert_eq!(grad.shape(), &[3]);
+        // z = [1/2, -3, 3]. The mean gives -clamp(z, -3/2, 3/2) / 3.
+        assert_eq!(
+            grad.as_slice(),
+            &[-1.0 / 6.0, 0.5, -0.5],
+            "target-only Huber gradient (creator present = {})",
+            loss.creator.is_some()
+        );
+        assert!(loss.creator.is_some() && loss.grad.is_some());
+    });
+}
 
 #[test]
 fn huber_loss_preserves_multidimensional_gradient_shape_and_values() {

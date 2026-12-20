@@ -1,5 +1,20 @@
 # Coeus Gap Audit
 
+## Huber target gradient
+
+[patch] [#762](https://github.com/ryancinsight/Coeus/issues/762) reproduces on
+[`c95ebbe`](https://github.com/ryancinsight/Coeus/commit/c95ebbeda94a07dcdeb8125607a6e69f7fcbcefd).
+With only the target tracked, `backward()` succeeded without a creator
+and left its gradient at `[0, 0, 0]`. The 0.16.1 candidate checks both
+inputs before recording the existing node.
+
+The [public regression](crates/coeus-autograd/tests/autograd/losses.rs)
+uses residuals `[0.5, -3, 3]` and δ = 1.5. The mean is 55/24. Differentiating
+with respect to the target gives `-clamp(pred - target, -δ, δ) / 3`,
+or `[-1/6, 1/2, -1/2]`. The same test passes locally with exact binary64
+comparisons. The prediction has no gradient buffer and `no_grad` suppresses
+recording without changing the loss.
+
 ## CPU 0.16.0 publication
 
 [patch] The [rehearsal at a5bcc099](https://github.com/ryancinsight/Coeus/actions/runs/49127849458)

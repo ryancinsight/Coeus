@@ -35,6 +35,10 @@
 
 ### Fixed
 
+- [patch] `coeus-autograd` 0.16.1 records `huber_loss` when either input
+  tracks gradients. A tracked target now receives its mean Huber gradient
+  even when the prediction is frozen ([#762](https://github.com/ryancinsight/Coeus/issues/762)).
+
 - [patch] Python `LrScheduler` installs the initial scheduled rate at construction.
   Call `optimizer.step()` followed by `scheduler.step()` for one parameter
   update per iteration. Migrate loops that previously called only

@@ -101,6 +101,9 @@ implementation decisions stay in the Atlas register.
   v0.15.0 baselines and any newly indexed artifacts. Confirm exact-revision
   checks, the public Scalar migration, and dependency consumers before
   advancing the release target.
+- [ ] [patch] Verify the [target-only Huber regression](gap_audit.md#huber-target-gradient)
+  on the integrated `coeus-autograd` 0.16.1 revision before closing
+  [#762](https://github.com/ryancinsight/Coeus/issues/762).
 - [ ] [arch] Review ADR 0088 and inventory every Coeus-owned Atlas capability
   and mapping. Assign each critical feature and each unresolved semantic
   variant to an owner and product path. Require source-backed classification
