@@ -90,9 +90,10 @@ impl<T: Float + coeus_core::FloatElement, B: coeus_ops::BackendOps<T> + Default>
 ///   - quadratic branch (`|z| < delta`): `0.5 * z * z`
 ///   - linear branch   (`|z| >= delta`): `delta * |z| - 0.5 * delta * delta`
 ///
-/// Backward per element:
-///   - quadratic: `z`
-///   - linear:   `sign(z) * delta`
+/// With recording enabled, either tracked input creates a backward node.
+/// For a unit seed and `n` elements the prediction gradient is
+/// `clamp(z, -delta, delta) / n`. The target gradient is its negative
+/// since `z = pred - target`.
 ///
 /// This matches the classical Huber definition; PyTorch's
 /// `smooth_l1_loss` is the `0.5·z²/β`-form alternative.
@@ -155,7 +156,8 @@ pub fn huber_loss<T: coeus_core::FloatElement + Float, B: coeus_ops::BackendOps<
     let per_elem = coeus_ops::where_cond(&quad_mask, &quadratic, &linear, &backend)?;
     let loss = coeus_ops::mean_axis(&per_elem.reshape([n]), 0, &backend)?;
 
-    let requires_grad = crate::grad_mode::should_track_var(pred);
+    let requires_grad =
+        crate::grad_mode::should_track_var(pred) || crate::grad_mode::should_track_var(target);
     let grad = if requires_grad {
         Some(Arc::new(GradBuffer::new(Tensor::zeros_on([1], &backend)?)))
     } else {

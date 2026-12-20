@@ -63,6 +63,9 @@ CPU, tensor, sparse, ops, autograd, NN and optim. See the
 | `v0.16.9` [patch] | **Line exit.** Close Core-through-optimizer API and CPU acceptance on the promoted graph. Exercise absent/partial/existing index states through the read-only route. For published packages, match all eight receipts with index checksums, archive VCS metadata and external builds. |
 | `v0.16.10+` [patch] | Allocate the next integer patch to each remaining compatible CPU or release-integrity defect. Repeat the affected dependency closure before reopening promotion. |
 
+- [x] [patch] Reproduce [#762](https://github.com/ryancinsight/Coeus/issues/762)
+  and verify the [0.16.1 Huber target gradient](../gap_audit.md#huber-target-gradient)
+  locally with a frozen prediction. Preserve `no_grad` behavior.
 - [x] [patch] Reproduce and fix Conv/ConvTranspose reload on the v0.16.0
   source candidate. Verify stored SGD-updated weights and bias, subsequent
   forward values and malformed inventory rejection across six CPU cases.
