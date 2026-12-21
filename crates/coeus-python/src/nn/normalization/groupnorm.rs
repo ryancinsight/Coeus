@@ -73,7 +73,7 @@ impl PyGroupNorm {
         let num_features = self.num_features;
         let eps = self.eps;
 
-        let inner = py.allow_threads(move || {
+        let inner = py.detach(move || {
             // Dispatch to the monomorphized GroupNorm<f64, MoiraiBackend, G>.
             // Each arm constructs a fresh instance then overwrites the public weight/bias
             // fields with the stored parameters before calling forward().

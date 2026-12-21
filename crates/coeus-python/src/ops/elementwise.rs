@@ -90,9 +90,8 @@ pub fn sinc(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
 /// pre-digamma `gammaln` binding it replaces as the value oracle).
 #[pyfunction]
 pub fn digamma(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
-    let tensor = py.allow_threads(|| {
-        coeus_ops::digamma(&input.inner.tensor, &coeus_core::MoiraiBackend::new())
-    });
+    let tensor =
+        py.detach(|| coeus_ops::digamma(&input.inner.tensor, &coeus_core::MoiraiBackend::new()));
     let tensor = tensor.map_err(map_backend_error)?;
     coeus_autograd::Var::new(tensor, false)
         .map(PyTensor::from_var)
@@ -147,7 +146,7 @@ pub fn clamp(input: &PyTensor, min_val: f64, max_val: f64, py: Python<'_>) -> Py
 
 #[pyfunction]
 pub fn scalar_mul(input: &PyTensor, scalar: f64, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::scalar_mul(&input.inner, scalar));
+    let inner = py.detach(|| coeus_autograd::scalar_mul(&input.inner, scalar));
     inner
         .map(|inner| PyTensor { inner })
         .map_err(map_backend_error)
@@ -155,7 +154,7 @@ pub fn scalar_mul(input: &PyTensor, scalar: f64, py: Python<'_>) -> PyResult<PyT
 
 #[pyfunction]
 pub fn scalar_add(input: &PyTensor, scalar: f64, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::scalar_add(&input.inner, scalar));
+    let inner = py.detach(|| coeus_autograd::scalar_add(&input.inner, scalar));
     inner
         .map(|inner| PyTensor { inner })
         .map_err(map_backend_error)
@@ -163,7 +162,7 @@ pub fn scalar_add(input: &PyTensor, scalar: f64, py: Python<'_>) -> PyResult<PyT
 
 #[pyfunction]
 pub fn scalar_div(input: &PyTensor, scalar: f64, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::scalar_div(&input.inner, scalar));
+    let inner = py.detach(|| coeus_autograd::scalar_div(&input.inner, scalar));
     inner
         .map(|inner| PyTensor { inner })
         .map_err(map_backend_error)
@@ -171,7 +170,7 @@ pub fn scalar_div(input: &PyTensor, scalar: f64, py: Python<'_>) -> PyResult<PyT
 
 #[pyfunction]
 pub fn scalar_sub(input: &PyTensor, scalar: f64, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::scalar_sub(&input.inner, scalar));
+    let inner = py.detach(|| coeus_autograd::scalar_sub(&input.inner, scalar));
     inner
         .map(|inner| PyTensor { inner })
         .map_err(map_backend_error)

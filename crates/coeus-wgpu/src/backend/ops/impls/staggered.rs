@@ -1,7 +1,7 @@
 use crate::backend::WgpuBackend;
 use coeus_accelerator::{PreparedStaggeredPair, StaggeredBackend, StaggeredProvider};
 use coeus_core::Layout;
-use coeus_ops::{Axis, GridSpacing3, StaggeredPairOps};
+use coeus_ops::{Axis, Spacing3, StaggeredPairOps};
 use hephaestus_wgpu::WgpuStaggered3DOps;
 
 impl StaggeredProvider for WgpuBackend {
@@ -20,7 +20,7 @@ impl StaggeredPairOps<f32> for WgpuBackend {
     fn prepare_staggered_pair(
         &self,
         order: usize,
-        spacing: GridSpacing3<f32>,
+        spacing: Spacing3<f32>,
     ) -> Result<Self::StaggeredPair, Self::Error> {
         PreparedStaggeredPair::new(order, spacing)
     }

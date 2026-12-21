@@ -39,7 +39,7 @@ impl PyTensor {
     }
 
     fn __matmul__(&self, other: &PyTensor, py: Python<'_>) -> PyResult<Self> {
-        let inner = py.allow_threads(|| coeus_autograd::matmul(&self.inner, &other.inner));
+        let inner = py.detach(|| coeus_autograd::matmul(&self.inner, &other.inner));
         inner.map(Self::from_var).map_err(map_backend_error)
     }
 
@@ -61,7 +61,7 @@ impl PyTensor {
 
     fn __rsub__(&self, scalar: f64, py: Python<'_>) -> PyResult<Self> {
         // `scalar - self`: negate, then add the scalar.
-        let inner = py.allow_threads(|| {
+        let inner = py.detach(|| {
             let neg = coeus_autograd::neg(&self.inner)?;
             coeus_autograd::scalar_add(&neg, scalar)
         });
@@ -70,7 +70,7 @@ impl PyTensor {
 
     fn __rtruediv__(&self, scalar: f64, py: Python<'_>) -> PyResult<Self> {
         // `scalar / self`: `scalar * reciprocal(self)`.
-        let inner = py.allow_threads(|| {
+        let inner = py.detach(|| {
             let recip = coeus_autograd::recip(&self.inner)?;
             coeus_autograd::scalar_mul(&recip, scalar)
         });
@@ -79,7 +79,7 @@ impl PyTensor {
 
     fn __rpow__(&self, base: f64, _modulo: Option<i64>, py: Python<'_>) -> PyResult<Self> {
         // `base ** self`: exp(self * ln(base)).
-        let inner = py.allow_threads(|| {
+        let inner = py.detach(|| {
             let scaled = coeus_autograd::scalar_mul(&self.inner, base.ln())?;
             coeus_autograd::exp(&scaled)
         });

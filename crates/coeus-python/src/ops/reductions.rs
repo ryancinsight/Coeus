@@ -12,7 +12,7 @@ pub fn sum_axis(
     keepdim: bool,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| {
+    let inner = py.detach(|| {
         let out = coeus_autograd::sum_axis(&input.inner, axis)?;
         if keepdim {
             Ok(out)
@@ -32,7 +32,7 @@ pub fn mean_axis(
     keepdim: bool,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| {
+    let inner = py.detach(|| {
         let out = coeus_autograd::mean_axis(&input.inner, axis)?;
         if keepdim {
             Ok(out)
@@ -45,43 +45,43 @@ pub fn mean_axis(
 
 #[pyfunction]
 pub fn log_softmax(input: &PyTensor, axis: usize, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::log_softmax(&input.inner, axis));
+    let inner = py.detach(|| coeus_autograd::log_softmax(&input.inner, axis));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 #[pyfunction]
 pub fn cumsum(input: &PyTensor, dim: usize, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::cumsum(&input.inner, dim));
+    let inner = py.detach(|| coeus_autograd::cumsum(&input.inner, dim));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 #[pyfunction]
 pub fn max_axis(input: &PyTensor, axis: usize, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::max_axis(&input.inner, axis));
+    let inner = py.detach(|| coeus_autograd::max_axis(&input.inner, axis));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 #[pyfunction]
 pub fn min_axis(input: &PyTensor, axis: usize, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::min_axis(&input.inner, axis));
+    let inner = py.detach(|| coeus_autograd::min_axis(&input.inner, axis));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 #[pyfunction]
 pub fn log_sum_exp(input: &PyTensor, axis: usize, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::log_sum_exp(&input.inner, axis));
+    let inner = py.detach(|| coeus_autograd::log_sum_exp(&input.inner, axis));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 #[pyfunction]
 pub fn sum(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::sum(&input.inner));
+    let inner = py.detach(|| coeus_autograd::sum(&input.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 #[pyfunction]
 pub fn mean(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::mean(&input.inner));
+    let inner = py.detach(|| coeus_autograd::mean(&input.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -95,7 +95,7 @@ pub fn argmax(input: &PyTensor, dim: usize, py: Python<'_>) -> PyResult<PyTensor
     }
     let backend = MoiraiBackend::new();
     let idx_i64 = py
-        .allow_threads(|| coeus_ops::argmax::<f64, MoiraiBackend>(&input.inner.tensor, dim))
+        .detach(|| coeus_ops::argmax::<f64, MoiraiBackend>(&input.inner.tensor, dim))
         .map_err(map_backend_error)?;
     let contiguous = idx_i64
         .to_contiguous_on(&backend)
@@ -118,7 +118,7 @@ pub fn argmin(input: &PyTensor, dim: usize, py: Python<'_>) -> PyResult<PyTensor
     }
     let backend = MoiraiBackend::new();
     let idx_i64 = py
-        .allow_threads(|| coeus_ops::argmin::<f64, MoiraiBackend>(&input.inner.tensor, dim))
+        .detach(|| coeus_ops::argmin::<f64, MoiraiBackend>(&input.inner.tensor, dim))
         .map_err(map_backend_error)?;
     let contiguous = idx_i64
         .to_contiguous_on(&backend)
@@ -136,7 +136,7 @@ pub fn amax(input: &PyTensor, py: Python<'_>) -> PyResult<f64> {
     if input.inner.tensor.numel() == 0 {
         return Err(PyValueError::new_err("amax: empty tensor has no maximum"));
     }
-    py.allow_threads(|| {
+    py.detach(|| {
         let backend = MoiraiBackend::new();
         coeus_ops::amax::<f64, MoiraiBackend>(&input.inner.tensor, &backend)
     })
@@ -148,7 +148,7 @@ pub fn amin(input: &PyTensor, py: Python<'_>) -> PyResult<f64> {
     if input.inner.tensor.numel() == 0 {
         return Err(PyValueError::new_err("amin: empty tensor has no minimum"));
     }
-    py.allow_threads(|| {
+    py.detach(|| {
         let backend = MoiraiBackend::new();
         coeus_ops::amin::<f64, MoiraiBackend>(&input.inner.tensor, &backend)
     })
@@ -169,7 +169,7 @@ pub fn prod(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
             .map(PyTensor::from_var)
             .map_err(map_backend_error);
     }
-    let inner = py.allow_threads(|| coeus_autograd::prod(&input.inner));
+    let inner = py.detach(|| coeus_autograd::prod(&input.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -181,7 +181,7 @@ pub fn cumprod(input: &PyTensor, dim: usize, py: Python<'_>) -> PyResult<PyTenso
             input.inner.tensor.ndim()
         )));
     }
-    let inner = py.allow_threads(|| coeus_autograd::cumprod(&input.inner, dim));
+    let inner = py.detach(|| coeus_autograd::cumprod(&input.inner, dim));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -211,7 +211,7 @@ pub fn normalize(
         )));
     }
     let x = input.inner.clone();
-    let inner = py.allow_threads(move || {
+    let inner = py.detach(move || {
         let norms = coeus_autograd::norm_p_axis(&x, p, dim)?;
         let shifted_norms = coeus_autograd::scalar_sub(&norms, eps)?;
         let positive_norms = coeus_autograd::relu(&shifted_norms)?;
@@ -302,7 +302,7 @@ pub fn nan_to_num(
     let neg_val = neginf.unwrap_or(f64::MIN);
     let x = input.inner.clone();
     let data = py
-        .allow_threads(move || {
+        .detach(move || {
             let cont = x.tensor.to_contiguous()?;
             Ok::<_, coeus_core::BackendError>(
                 cont.as_slice()

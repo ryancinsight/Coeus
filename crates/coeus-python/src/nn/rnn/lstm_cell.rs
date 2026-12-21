@@ -121,7 +121,7 @@ impl PyLSTMCell {
         cell.w_hh.bias = b_hh;
 
         let (h_new, c_new) = py
-            .allow_threads(move || cell.step(&x_v, &h_v, &c_v))
+            .detach(move || cell.step(&x_v, &h_v, &c_v))
             .map_err(map_module_error)?;
         Ok((PyTensor::from_var(h_new), PyTensor::from_var(c_new)))
     }

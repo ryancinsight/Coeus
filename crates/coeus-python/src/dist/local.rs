@@ -27,7 +27,7 @@ impl PyLocalCommunicator {
     /// Synchronize all ranks in the process group (blocking barrier, releasing GIL).
     fn barrier(&self, py: Python<'_>) -> PyResult<()> {
         let comm = self.inner.clone();
-        match py.allow_threads(move || comm.barrier()) {
+        match py.detach(move || comm.barrier()) {
             Ok(()) => Ok(()),
             Err(never) => match never {},
         }
@@ -39,7 +39,7 @@ impl PyLocalCommunicator {
         let comm = self.inner.clone();
         let t_val = t_borrow.inner.tensor.clone();
         let t_val = py
-            .allow_threads(move || {
+            .detach(move || {
                 let backend = coeus_core::MoiraiBackend::new();
                 let mut t_val = t_val;
                 comm.all_reduce::<f64, _, coeus_dist::Sum>(&mut t_val, &backend)?;
@@ -59,7 +59,7 @@ impl PyLocalCommunicator {
         let comm = self.inner.clone();
         let t_val = t_borrow.inner.tensor.clone();
         let t_val = py
-            .allow_threads(move || {
+            .detach(move || {
                 let backend = coeus_core::MoiraiBackend::new();
                 let mut t_val = t_val;
                 comm.broadcast::<f64, _>(&mut t_val, root, &backend)?;
@@ -97,7 +97,7 @@ impl PyLocalCommunicator {
         }
 
         let rust_tensors = py
-            .allow_threads(move || {
+            .detach(move || {
                 let backend = coeus_core::MoiraiBackend::new();
                 let mut rust_tensors = rust_tensors;
                 comm.all_gather::<f64, _>(&input_tensor, &mut rust_tensors, &backend)?;
@@ -121,7 +121,7 @@ impl PyLocalCommunicator {
         let comm = self.inner.clone();
         let t_val = t_borrow.inner.tensor.clone();
         let t_val = py
-            .allow_threads(move || {
+            .detach(move || {
                 let backend = coeus_core::MoiraiBackend::new();
                 let mut t_val = t_val;
                 comm.reduce::<f64, _, coeus_dist::Sum>(&mut t_val, root, &backend)?;
@@ -161,7 +161,7 @@ impl PyLocalCommunicator {
         }
 
         let rust_tensors = py
-            .allow_threads(move || {
+            .detach(move || {
                 let backend = coeus_core::MoiraiBackend::new();
                 let mut rust_tensors = rust_tensors;
                 comm.gather::<f64, _>(&input_tensor, &mut rust_tensors, root, &backend)?;
@@ -208,7 +208,7 @@ impl PyLocalCommunicator {
         }
 
         let (t_val, _rust_tensors) = py
-            .allow_threads(move || {
+            .detach(move || {
                 let backend = coeus_core::MoiraiBackend::new();
                 let mut t_val = t_val;
                 comm.scatter::<f64, _>(&mut t_val, &rust_tensors, root, &backend)?;

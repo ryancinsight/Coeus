@@ -6,13 +6,13 @@ use pyo3::prelude::*;
 
 #[pyfunction]
 pub fn reshape(input: &PyTensor, shape: Vec<usize>, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::reshape(&input.inner, shape));
+    let inner = py.detach(|| coeus_autograd::reshape(&input.inner, shape));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 #[pyfunction]
 pub fn permute(input: &PyTensor, dims: Vec<usize>, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::permute(&input.inner, &dims));
+    let inner = py.detach(|| coeus_autograd::permute(&input.inner, &dims));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -27,7 +27,7 @@ pub fn movedim(input: &PyTensor, source: isize, dest: isize, py: Python<'_>) -> 
             "movedim: source {source} / dest {dest} out of range for rank {ndim}"
         )));
     }
-    let inner = py.allow_threads(|| coeus_autograd::movedim(&input.inner, s as usize, d as usize));
+    let inner = py.detach(|| coeus_autograd::movedim(&input.inner, s as usize, d as usize));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -47,7 +47,7 @@ pub fn swapaxes(
             "swapaxes: axes {axis0}, {axis1} out of range for rank {ndim}"
         )));
     }
-    let inner = py.allow_threads(|| coeus_autograd::swapaxes(&input.inner, a as usize, b as usize));
+    let inner = py.detach(|| coeus_autograd::swapaxes(&input.inner, a as usize, b as usize));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -68,19 +68,19 @@ pub fn diff(input: &PyTensor, n: usize, dim: isize, py: Python<'_>) -> PyResult<
             "diff: order n={n} exceeds dimension {axis} extent {extent}"
         )));
     }
-    let inner = py.allow_threads(|| coeus_autograd::diff(&input.inner, n, axis as usize));
+    let inner = py.detach(|| coeus_autograd::diff(&input.inner, n, axis as usize));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 #[pyfunction]
 pub fn t(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::transpose_2d(&input.inner));
+    let inner = py.detach(|| coeus_autograd::transpose_2d(&input.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 #[pyfunction]
 pub fn flip(input: &PyTensor, axis: usize, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::flip(&input.inner, axis));
+    let inner = py.detach(|| coeus_autograd::flip(&input.inner, axis));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -92,7 +92,7 @@ pub fn unsqueeze(input: &PyTensor, dim: usize, py: Python<'_>) -> PyResult<PyTen
             input.inner.tensor.ndim()
         )));
     }
-    let inner = py.allow_threads(|| coeus_autograd::unsqueeze(&input.inner, dim));
+    let inner = py.detach(|| coeus_autograd::unsqueeze(&input.inner, dim));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -114,7 +114,7 @@ pub fn squeeze(input: &PyTensor, dim: Option<usize>, py: Python<'_>) -> PyResult
             )));
         }
     }
-    let inner = py.allow_threads(|| coeus_autograd::squeeze(&input.inner, dim));
+    let inner = py.detach(|| coeus_autograd::squeeze(&input.inner, dim));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -129,7 +129,7 @@ pub fn flatten(
     let ndim = input.inner.tensor.ndim();
     if ndim == 0 {
         // torch: flattening a 0-D tensor yields shape [1].
-        let inner = py.allow_threads(|| coeus_autograd::reshape(&input.inner, vec![1]));
+        let inner = py.detach(|| coeus_autograd::reshape(&input.inner, vec![1]));
         return inner.map(PyTensor::from_var).map_err(map_backend_error);
     }
     let end = end_dim.unwrap_or(ndim - 1);
@@ -140,7 +140,7 @@ pub fn flatten(
     }
     // Collapse logic lives in coeus_autograd::flatten; the binding only handles
     // torch's 0-D edge case and argument validation.
-    let inner = py.allow_threads(|| coeus_autograd::flatten(&input.inner, start_dim, end));
+    let inner = py.detach(|| coeus_autograd::flatten(&input.inner, start_dim, end));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -157,13 +157,13 @@ pub fn broadcast_to(
             input.inner.tensor.ndim()
         )));
     }
-    let inner = py.allow_threads(|| coeus_autograd::broadcast_to(&input.inner, target_shape));
+    let inner = py.detach(|| coeus_autograd::broadcast_to(&input.inner, target_shape));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 #[pyfunction]
 pub fn tile(input: &PyTensor, reps: Vec<usize>, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::tile(&input.inner, &reps));
+    let inner = py.detach(|| coeus_autograd::tile(&input.inner, &reps));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -193,7 +193,7 @@ pub fn meshgrid(
         .collect();
     let backend = MoiraiBackend::new();
     let grids = py
-        .allow_threads(|| {
+        .detach(|| {
             let refs: Vec<&Tensor<f64, MoiraiBackend>> = rust_tensors.iter().collect();
             coeus_ops::meshgrid(&refs, indexing, &backend)
         })

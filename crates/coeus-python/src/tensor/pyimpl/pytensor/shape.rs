@@ -91,7 +91,7 @@ impl PyTensor {
                 )));
             }
         }
-        let inner = py.allow_threads(|| {
+        let inner = py.detach(|| {
             let zeros = coeus_tensor::Tensor::<f64, coeus_core::MoiraiBackend>::zeros(shape)?;
             let zeros_v = Var::new(zeros, false)?;
             coeus_autograd::add(&self.inner, &zeros_v)
@@ -108,7 +108,7 @@ impl PyTensor {
     }
 
     fn repeat(&self, reps: Vec<usize>, py: Python<'_>) -> PyResult<Self> {
-        let inner = py.allow_threads(|| coeus_autograd::tile(&self.inner, &reps));
+        let inner = py.detach(|| coeus_autograd::tile(&self.inner, &reps));
         inner.map(Self::from_var).map_err(map_backend_error)
     }
 
@@ -121,7 +121,7 @@ impl PyTensor {
                 "tensor.T: expected 2-D tensor, got {ndim}-D"
             )));
         }
-        let inner = py.allow_threads(|| coeus_autograd::permute(&self.inner, &[1, 0]));
+        let inner = py.detach(|| coeus_autograd::permute(&self.inner, &[1, 0]));
         inner.map(Self::from_var).map_err(map_backend_error)
     }
 }

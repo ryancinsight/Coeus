@@ -10,7 +10,7 @@ use pyo3::prelude::*;
 #[pyclass(name = "ModuleList")]
 pub struct PyModuleList {
     /// Ordered list of contained child modules.
-    pub modules: Vec<PyObject>,
+    pub modules: Vec<Py<PyAny>>,
 }
 
 #[pymethods]
@@ -18,19 +18,19 @@ impl PyModuleList {
     #[new]
     #[pyo3(signature = (modules = None))]
     /// Create a ModuleList, optionally pre-populated with `modules`.
-    pub fn new(modules: Option<Vec<PyObject>>) -> Self {
+    pub fn new(modules: Option<Vec<Py<PyAny>>>) -> Self {
         Self {
             modules: modules.unwrap_or_default(),
         }
     }
 
     /// Append a single module to the end of the list.
-    pub fn append(&mut self, module: PyObject) {
+    pub fn append(&mut self, module: Py<PyAny>) {
         self.modules.push(module);
     }
 
     /// Extend the list with an iterable of modules.
-    pub fn extend(&mut self, modules: Vec<PyObject>) {
+    pub fn extend(&mut self, modules: Vec<Py<PyAny>>) {
         self.modules.extend(modules);
     }
 
@@ -38,7 +38,7 @@ impl PyModuleList {
         self.modules.len()
     }
 
-    fn __getitem__(&self, index: isize, py: Python<'_>) -> PyResult<PyObject> {
+    fn __getitem__(&self, index: isize, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let n = self.modules.len() as isize;
         let idx = if index < 0 { n + index } else { index };
         if idx < 0 || idx >= n {
@@ -49,7 +49,7 @@ impl PyModuleList {
         Ok(self.modules[idx as usize].clone_ref(py))
     }
 
-    fn __setitem__(&mut self, index: isize, module: PyObject) -> PyResult<()> {
+    fn __setitem__(&mut self, index: isize, module: Py<PyAny>) -> PyResult<()> {
         let n = self.modules.len() as isize;
         let idx = if index < 0 { n + index } else { index };
         if idx < 0 || idx >= n {

@@ -43,14 +43,16 @@ jobs:
           PACKAGE: ${{ inputs.package }}
           VERSION: ${{ inputs.version }}
           PUBLISH_SHA: ${{ inputs.publish_sha }}
-          MANUAL_COHORT: '{"coeus-core":"0.16.0","coeus-cpu":"0.16.0","coeus-tensor":"0.16.0","coeus-sparse":"0.16.0","coeus-ops":"0.16.0","coeus-autograd":"0.16.0","coeus-nn":"0.16.0","coeus-optim":"0.16.0"}'
+          MANUAL_COHORT: '{"coeus-core":"0.16.1","coeus-cpu":"0.17.0","coeus-tensor":"0.16.1","coeus-sparse":"0.16.1","coeus-ops":"0.17.0","coeus-autograd":"0.17.0","coeus-nn":"0.17.0","coeus-optim":"0.17.0"}'
         run: |
           set -euo pipefail
           mode=none
           if [[ "$EVENT" == workflow_dispatch ]]; then
             mode=individual
             if [[ "$PACKAGE" == coeus-cpu-cohort ]]; then
-              if ! jq -e --arg version "$VERSION" 'length > 0 and all(.[]; . == $version)' <<<"$MANUAL_COHORT" >/dev/null; then
+              # Members carry their own semver level, so the batch is named by
+              # its release line: the highest member version.
+              if ! jq -e --arg version "$VERSION" 'length > 0 and ([.[] | split(".") | map(tonumber)] | max | map(tostring) | join(".")) == $version' <<<"$MANUAL_COHORT" >/dev/null; then
                 echo 'The manual CPU batch requires its exact planned version.' >&2
                 exit 1
               fi

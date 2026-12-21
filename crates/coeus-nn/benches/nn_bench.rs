@@ -8,7 +8,8 @@
 //! Run one group:
 //!   `cargo bench -p coeus-nn --bench nn_bench -- Linear`
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
+use std::hint::black_box;
 
 use coeus_autograd::Var;
 use coeus_core::{MoiraiBackend, SequentialBackend};

@@ -8,7 +8,7 @@ fn comparison_dispatch<F>(a: &PyTensor, b: &PyTensor, py: Python<'_>, op: F) -> 
 where
     F: FnOnce(&Var<f64>, &Var<f64>) -> Result<Var<f64>, BackendError> + Send,
 {
-    let inner = py.allow_threads(|| op(&a.inner, &b.inner));
+    let inner = py.detach(|| op(&a.inner, &b.inner));
     inner
         .map(|inner| PyTensor { inner })
         .map_err(map_backend_error)
@@ -37,7 +37,7 @@ pub fn where_fn(
     on_false: &PyTensor,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner = py
-        .allow_threads(|| coeus_autograd::where_cond(&cond.inner, &on_true.inner, &on_false.inner));
+    let inner =
+        py.detach(|| coeus_autograd::where_cond(&cond.inner, &on_true.inner, &on_false.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }

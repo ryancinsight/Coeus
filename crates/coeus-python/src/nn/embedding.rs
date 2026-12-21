@@ -120,7 +120,7 @@ impl PyEmbedding {
         let emb_dim = self.embedding_dim;
         let padding_idx = self.padding_idx;
 
-        let inner = py.allow_threads(move || {
+        let inner = py.detach(move || {
             let emb = coeus_nn::Embedding {
                 weight: w_var,
                 num_embeddings: num_emb,
@@ -228,7 +228,7 @@ impl PyEmbeddingBag {
         let w_var = self.weight.bind(py).borrow().inner.clone();
         let num_emb = self.num_embeddings;
         let emb_dim = self.embedding_dim;
-        let inner = py.allow_threads(move || {
+        let inner = py.detach(move || {
             let emb = coeus_nn::EmbeddingBag {
                 weight: w_var,
                 num_embeddings: num_emb,

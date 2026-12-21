@@ -15,7 +15,7 @@ use coeus_core::{BackendError, Layout};
 use leto::{ArrayView3, ArrayViewMut3, Layout as LetoLayout};
 use leto_ops::{Axis, FiniteDifference3D, FiniteDifference3DScheme, StaggeredLeapfrog3D};
 
-use crate::GridSpacing3;
+use crate::Spacing3;
 
 use super::error::map_leto_error;
 
@@ -89,22 +89,13 @@ fn views<'a, T: FdScalar>(
     Ok((field, dst))
 }
 
-// Metres in `(dx, dy, dz)` order, matching `Axis::index`.
-// TODO(leto#548): leto-ops constructors still take raw metres. Convert once
-// here; sweeps never see the quantity.
-fn provider_spacing<T>(spacing: GridSpacing3<T>) -> (T, T, T) {
-    let [dx, dy, dz] = spacing.into_base();
-    (dx, dy, dz)
-}
-
 /// Prepare the staggered gradient/divergence pair once, so no sweep pays for
 /// the coefficient derivation.
 pub(super) fn prepare_staggered_pair<T: FdScalar>(
     order: usize,
-    spacing: GridSpacing3<T>,
+    spacing: Spacing3<T>,
 ) -> Result<StaggeredLeapfrog3D<T>, BackendError> {
-    let (dx, dy, dz) = provider_spacing(spacing);
-    StaggeredLeapfrog3D::new(order, dx, dy, dz)
+    StaggeredLeapfrog3D::new(order, spacing)
         .map_err(|error| map_leto_error("prepare_staggered_pair", error))
 }
 
@@ -139,16 +130,15 @@ pub(super) fn staggered_divergence<T: FdScalar>(
 pub(super) fn finite_difference<T: FdScalar>(
     scheme: FiniteDifference3DScheme,
     axis: Axis,
-    spacing: GridSpacing3<T>,
+    spacing: Spacing3<T>,
     input: &[T],
     input_layout: &Layout,
     output: &mut [T],
     output_layout: &Layout,
 ) -> Result<(), BackendError> {
     const OP: &str = "finite_difference";
-    let (dx, dy, dz) = provider_spacing(spacing);
     let operator =
-        FiniteDifference3D::new(scheme, dx, dy, dz).map_err(|error| map_leto_error(OP, error))?;
+        FiniteDifference3D::new(scheme, spacing).map_err(|error| map_leto_error(OP, error))?;
     let (field, mut dst) = views(OP, input, input_layout, output, output_layout)?;
     match axis {
         Axis::X => operator.apply_x_into(field, &mut dst),

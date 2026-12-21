@@ -82,7 +82,7 @@ impl PyLayerNorm {
         let input_var = input.inner.clone();
         let eps_val = self.eps;
 
-        let inner = py.allow_threads(move || {
+        let inner = py.detach(move || {
             let layer =
                 coeus_nn::normalization::layernorm::LayerNorm::from_parts(w_var, b_var, eps_val)
                     .map_err(map_backend_error)?;

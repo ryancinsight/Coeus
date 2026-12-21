@@ -111,7 +111,7 @@ impl PyConv1d {
             ),
         );
 
-        let inner = py.allow_threads(move || rust_conv.forward(&input_var));
+        let inner = py.detach(move || rust_conv.forward(&input_var));
         inner.map(PyTensor::from_var).map_err(map_module_error)
     }
 

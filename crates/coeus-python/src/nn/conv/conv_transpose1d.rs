@@ -90,7 +90,7 @@ impl PyConvTranspose1d {
             self.dilation,
         );
         let inner = py
-            .allow_threads(move || {
+            .detach(move || {
                 let bk = coeus_core::MoiraiBackend::new();
                 let l = x_var.tensor.shape()[2];
                 let l_out = coeus_ops::conv_transpose::conv_transpose1d_output_len(

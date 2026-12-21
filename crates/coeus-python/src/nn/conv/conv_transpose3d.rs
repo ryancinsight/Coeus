@@ -90,7 +90,7 @@ impl PyConvTranspose3d {
             self.dilation,
         );
         let inner = py
-            .allow_threads(move || {
+            .detach(move || {
                 let bk = coeus_core::MoiraiBackend::new();
                 let d_in = x_var.tensor.shape()[2];
                 let h_in = x_var.tensor.shape()[3];

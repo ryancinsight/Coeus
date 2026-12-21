@@ -38,14 +38,14 @@ impl PyTensor {
                 .enumerate()
                 .map(|(d, &s)| if d == 0 { (idx, idx + 1) } else { (0, s) })
                 .collect();
-            let inner = py.allow_threads(|| {
+            let inner = py.detach(|| {
                 let sliced = coeus_autograd::slice(&self.inner, &ranges)?;
                 coeus_autograd::squeeze(&sliced, Some(0))
             });
             return inner.map(Self::from_var).map_err(map_backend_error);
         }
 
-        if let Ok(sl) = index.downcast::<pyo3::types::PySlice>() {
+        if let Ok(sl) = index.cast::<pyo3::types::PySlice>() {
             let n = shape[0];
             let slice_len = isize::try_from(n).map_err(|_| {
                 pyo3::exceptions::PyOverflowError::new_err(format!(
@@ -77,7 +77,7 @@ impl PyTensor {
                 .enumerate()
                 .map(|(d, &s)| if d == 0 { (start, stop) } else { (0, s) })
                 .collect();
-            let inner = py.allow_threads(|| coeus_autograd::slice(&self.inner, &ranges));
+            let inner = py.detach(|| coeus_autograd::slice(&self.inner, &ranges));
             return inner.map(Self::from_var).map_err(map_backend_error);
         }
 
@@ -117,7 +117,7 @@ impl PyTensor {
         let row_numel: usize = shape[1..].iter().product::<usize>().max(1);
         let fill_data: Vec<f64> = if let Ok(v) = value.extract::<f64>() {
             vec![v; row_numel]
-        } else if let Ok(t) = value.extract::<PyTensor>() {
+        } else if let Ok(t) = value.extract::<PyRef<'_, PyTensor>>() {
             let cont = t.inner.tensor.to_contiguous().map_err(map_backend_error)?;
             cont.as_slice().to_vec()
         } else {

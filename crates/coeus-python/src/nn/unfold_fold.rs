@@ -66,7 +66,7 @@ impl PyUnfold2d {
         let m = coeus_nn::Unfold2d::<f64, coeus_core::MoiraiBackend>::with_params(
             kh, kw, sh, sw, ph, pw, dh, dw,
         );
-        let inner = py.allow_threads(move || m.forward(&input_var));
+        let inner = py.detach(move || m.forward(&input_var));
         inner.map(PyTensor::from_var).map_err(map_module_error)
     }
 
@@ -157,7 +157,7 @@ impl PyFold2d {
         let ph = self.padding_h;
         let dh = self.dilation_h;
         let m = coeus_nn::Fold2d::<f64, coeus_core::MoiraiBackend>::new(oh, ow, kh, sh, ph, dh);
-        let inner = py.allow_threads(move || m.forward(&input_var));
+        let inner = py.detach(move || m.forward(&input_var));
         inner.map(PyTensor::from_var).map_err(map_module_error)
     }
 
@@ -219,7 +219,7 @@ impl PyUnfold1d {
         let p = self.padding;
         let d = self.dilation;
         let m = coeus_nn::Unfold1d::<f64, coeus_core::MoiraiBackend>::new(k, s, p, d);
-        let inner = py.allow_threads(move || m.forward(&input_var));
+        let inner = py.detach(move || m.forward(&input_var));
         inner.map(PyTensor::from_var).map_err(map_module_error)
     }
 
@@ -290,7 +290,7 @@ impl PyFold1d {
             self.dilation,
         );
         let m = coeus_nn::Fold1d::<f64, coeus_core::MoiraiBackend>::new(os, k, s, p, d);
-        let inner = py.allow_threads(move || m.forward(&input_var));
+        let inner = py.detach(move || m.forward(&input_var));
         inner.map(PyTensor::from_var).map_err(map_module_error)
     }
 

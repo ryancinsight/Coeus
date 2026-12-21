@@ -97,8 +97,8 @@ mod tests {
             .try_reserve(usize::MAX)
             .expect_err("invariant: a byte vector cannot exceed isize::MAX bytes");
         let message = format!("ctc_forward allocation failed: {source}");
-        pyo3::prepare_freethreaded_python();
-        Python::with_gil(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             let error = map_backend_error(BackendError::Allocation {
                 operation: "ctc_forward",
                 source,
@@ -110,8 +110,8 @@ mod tests {
 
     #[test]
     fn raw_allocator_failure_maps_to_memory_error() {
-        pyo3::prepare_freethreaded_python();
-        Python::with_gil(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             let error = map_backend_error(BackendError::AllocatorExhausted {
                 operation: "cpu allocation",
             });
@@ -126,8 +126,8 @@ mod tests {
 
     #[test]
     fn contract_failure_maps_to_value_error() {
-        pyo3::prepare_freethreaded_python();
-        Python::with_gil(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             let error = map_module_error(ModuleError::InvalidRank {
                 module: "LayerNorm",
                 expected: "2",
@@ -143,8 +143,8 @@ mod tests {
 
     #[test]
     fn cross_entropy_target_failure_maps_to_value_error() {
-        pyo3::prepare_freethreaded_python();
-        Python::with_gil(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             let error = map_backend_error(BackendError::IndexOutOfRange {
                 operation: "cross_entropy_target",
                 position: 1,
@@ -173,8 +173,8 @@ mod tests {
 
     #[test]
     fn interpolation_failure_maps_to_value_error() {
-        pyo3::prepare_freethreaded_python();
-        Python::with_gil(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             let error = map_module_error(ModuleError::Interpolation(
                 coeus_ops::InterpolationError::NonFiniteCoordinate { axis: 0, point: 0 },
             ));
@@ -186,8 +186,8 @@ mod tests {
 
     #[test]
     fn backend_failure_maps_to_runtime_error_with_source() {
-        pyo3::prepare_freethreaded_python();
-        Python::with_gil(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             let error = map_module_error(ModuleError::Backend {
                 module: "LayerNorm",
                 source: BackendError::AxisOutOfRange {
@@ -213,8 +213,8 @@ mod tests {
             address,
             source: std::io::Error::new(std::io::ErrorKind::AddrInUse, "port held"),
         };
-        pyo3::prepare_freethreaded_python();
-        Python::with_gil(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             let error = map_tcp_mesh_error(error);
             assert!(error.is_instance_of::<PyConnectionError>(py));
             assert_eq!(

@@ -15,7 +15,7 @@ pub fn create_tcp_loopback_cluster(
         pyo3::exceptions::PyValueError::new_err("world_size must be greater than zero")
     })?;
     let communicators = py
-        .allow_threads(move || {
+        .detach(move || {
             coeus_dist::TcpMesh::create_loopback_cluster(
                 world_size,
                 coeus_dist::MeshDeadlines::DEFAULT,
@@ -55,7 +55,7 @@ impl PyTcpMesh {
             .collect::<Result<_, _>>()?;
 
         let inner = py
-            .allow_threads(move || {
+            .detach(move || {
                 coeus_dist::TcpMesh::new(rank, size, &addrs, coeus_dist::MeshDeadlines::DEFAULT)
             })
             .map_err(map_tcp_mesh_error)?;
@@ -104,7 +104,7 @@ impl PyTcpCommunicator {
     /// Synchronize all ranks in the process group (blocking barrier, releasing GIL).
     fn barrier(&self, py: Python<'_>) -> PyResult<()> {
         let comm = self.inner.clone();
-        py.allow_threads(move || comm.barrier())
+        py.detach(move || comm.barrier())
             .map_err(map_tcp_mesh_error)
     }
 
@@ -114,7 +114,7 @@ impl PyTcpCommunicator {
         let comm = self.inner.clone();
         let t_val = t_borrow.inner.tensor.clone();
         let t_val = py
-            .allow_threads(move || {
+            .detach(move || {
                 let backend = coeus_core::MoiraiBackend::new();
                 let mut t_val = t_val;
                 comm.all_reduce::<f64, _, coeus_dist::Sum>(&mut t_val, &backend)?;
@@ -134,7 +134,7 @@ impl PyTcpCommunicator {
         let comm = self.inner.clone();
         let t_val = t_borrow.inner.tensor.clone();
         let t_val = py
-            .allow_threads(move || {
+            .detach(move || {
                 let backend = coeus_core::MoiraiBackend::new();
                 let mut t_val = t_val;
                 comm.broadcast::<f64, _>(&mut t_val, root, &backend)?;
@@ -172,7 +172,7 @@ impl PyTcpCommunicator {
         }
 
         let rust_tensors = py
-            .allow_threads(move || {
+            .detach(move || {
                 let backend = coeus_core::MoiraiBackend::new();
                 let mut rust_tensors = rust_tensors;
                 comm.all_gather::<f64, _>(&input_tensor, &mut rust_tensors, &backend)?;
@@ -196,7 +196,7 @@ impl PyTcpCommunicator {
         let comm = self.inner.clone();
         let t_val = t_borrow.inner.tensor.clone();
         let t_val = py
-            .allow_threads(move || {
+            .detach(move || {
                 let backend = coeus_core::MoiraiBackend::new();
                 let mut t_val = t_val;
                 comm.reduce::<f64, _, coeus_dist::Sum>(&mut t_val, root, &backend)?;
@@ -236,7 +236,7 @@ impl PyTcpCommunicator {
         }
 
         let rust_tensors = py
-            .allow_threads(move || {
+            .detach(move || {
                 let backend = coeus_core::MoiraiBackend::new();
                 let mut rust_tensors = rust_tensors;
                 comm.gather::<f64, _>(&input_tensor, &mut rust_tensors, root, &backend)?;
@@ -283,7 +283,7 @@ impl PyTcpCommunicator {
         }
 
         let (t_val, _rust_tensors) = py
-            .allow_threads(move || {
+            .detach(move || {
                 let backend = coeus_core::MoiraiBackend::new();
                 let mut t_val = t_val;
                 comm.scatter::<f64, _>(&mut t_val, &rust_tensors, root, &backend)?;

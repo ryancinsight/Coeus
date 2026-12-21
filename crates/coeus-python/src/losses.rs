@@ -4,7 +4,7 @@ use pyo3::prelude::*;
 /// Mean Squared Error loss.
 #[pyfunction]
 pub fn mse_loss(pred: &PyTensor, target: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_nn::loss::mse_loss(&pred.inner, &target.inner));
+    let inner = py.detach(|| coeus_nn::loss::mse_loss(&pred.inner, &target.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -15,7 +15,7 @@ pub fn cross_entropy_loss(
     targets: Vec<usize>,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_nn::loss::cross_entropy_loss(&logits.inner, &targets));
+    let inner = py.detach(|| coeus_nn::loss::cross_entropy_loss(&logits.inner, &targets));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -28,15 +28,14 @@ pub fn binary_cross_entropy(
     eps: f64,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner =
-        py.allow_threads(|| coeus_nn::loss::binary_cross_entropy(&pred.inner, &target.inner, eps));
+    let inner = py.detach(|| coeus_nn::loss::binary_cross_entropy(&pred.inner, &target.inner, eps));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 /// Negative Log-Likelihood Loss.
 #[pyfunction]
 pub fn nll_loss(log_probs: &PyTensor, targets: Vec<usize>, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_nn::loss::nll_loss(&log_probs.inner, &targets));
+    let inner = py.detach(|| coeus_nn::loss::nll_loss(&log_probs.inner, &targets));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -49,14 +48,14 @@ pub fn huber_loss(
     delta: f64,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_nn::loss::huber_loss(&pred.inner, &target.inner, delta));
+    let inner = py.detach(|| coeus_nn::loss::huber_loss(&pred.inner, &target.inner, delta));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 /// KL divergence loss.
 #[pyfunction]
 pub fn kl_divergence(input: &PyTensor, target: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_nn::loss::kl_divergence(&input.inner, &target.inner));
+    let inner = py.detach(|| coeus_nn::loss::kl_divergence(&input.inner, &target.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -70,7 +69,7 @@ pub fn margin_ranking_loss(
     margin: f64,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| {
+    let inner = py.detach(|| {
         coeus_nn::loss::margin_ranking_loss(&input1.inner, &input2.inner, &target, margin)
     });
     inner.map(PyTensor::from_var).map_err(map_backend_error)
@@ -86,15 +85,15 @@ pub fn cosine_embedding_loss(
     margin: f64,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner = py
-        .allow_threads(|| coeus_nn::loss::cosine_embedding_loss(&x1.inner, &x2.inner, &y, margin));
+    let inner =
+        py.detach(|| coeus_nn::loss::cosine_embedding_loss(&x1.inner, &x2.inner, &y, margin));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 /// L1 (mean absolute error) loss: `mean(|pred - target|)`.
 #[pyfunction]
 pub fn l1_loss(pred: &PyTensor, target: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_nn::loss::l1_loss(&pred.inner, &target.inner));
+    let inner = py.detach(|| coeus_nn::loss::l1_loss(&pred.inner, &target.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -102,21 +101,21 @@ pub fn l1_loss(pred: &PyTensor, target: &PyTensor, py: Python<'_>) -> PyResult<P
 /// `BCEWithLogitsLoss(reduction="mean")`.
 #[pyfunction]
 pub fn bce_with_logits(logits: &PyTensor, target: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_nn::loss::bce_with_logits(&logits.inner, &target.inner));
+    let inner = py.detach(|| coeus_nn::loss::bce_with_logits(&logits.inner, &target.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 /// Poisson NLL loss (log-input): `mean(exp(input) - target * input)`.
 #[pyfunction]
 pub fn poisson_nll(input: &PyTensor, target: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_nn::loss::poisson_nll(&input.inner, &target.inner));
+    let inner = py.detach(|| coeus_nn::loss::poisson_nll(&input.inner, &target.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 /// Soft-margin (logistic) loss: `mean(log(1 + exp(-target * input)))`.
 #[pyfunction]
 pub fn soft_margin(input: &PyTensor, target: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_nn::loss::soft_margin(&input.inner, &target.inner));
+    let inner = py.detach(|| coeus_nn::loss::soft_margin(&input.inner, &target.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -130,8 +129,7 @@ pub fn pairwise_distance(
     eps: f64,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner =
-        py.allow_threads(|| coeus_nn::loss::pairwise_distance(&x1.inner, &x2.inner, p, eps));
+    let inner = py.detach(|| coeus_nn::loss::pairwise_distance(&x1.inner, &x2.inner, p, eps));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -147,7 +145,7 @@ pub fn triplet_margin_loss(
     eps: f64,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| {
+    let inner = py.detach(|| {
         coeus_nn::loss::triplet_margin_loss(
             &anchor.inner,
             &positive.inner,
@@ -170,7 +168,7 @@ pub fn multi_margin(
     margin: f64,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_nn::loss::multi_margin(&x.inner, &targets, p, margin));
+    let inner = py.detach(|| coeus_nn::loss::multi_margin(&x.inner, &targets, p, margin));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -183,8 +181,7 @@ pub fn smooth_l1_loss(
     beta: f64,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner =
-        py.allow_threads(|| coeus_nn::loss::smooth_l1_loss(&pred.inner, &target.inner, beta));
+    let inner = py.detach(|| coeus_nn::loss::smooth_l1_loss(&pred.inner, &target.inner, beta));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -198,8 +195,7 @@ pub fn cosine_similarity(
     eps: f64,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner =
-        py.allow_threads(|| coeus_nn::loss::cosine_similarity(&x1.inner, &x2.inner, dim, eps));
+    let inner = py.detach(|| coeus_nn::loss::cosine_similarity(&x1.inner, &x2.inner, dim, eps));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -212,8 +208,7 @@ pub fn hinge_embedding_loss(
     margin: f64,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner =
-        py.allow_threads(|| coeus_nn::loss::hinge_embedding_loss(&x.inner, &target, margin));
+    let inner = py.detach(|| coeus_nn::loss::hinge_embedding_loss(&x.inner, &target, margin));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -224,7 +219,7 @@ pub fn multi_label_margin_loss(
     target: Vec<isize>,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_nn::loss::multi_label_margin_loss(&x.inner, &target));
+    let inner = py.detach(|| coeus_nn::loss::multi_label_margin_loss(&x.inner, &target));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -235,8 +230,7 @@ pub fn multi_label_soft_margin_loss(
     target: &PyTensor,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner =
-        py.allow_threads(|| coeus_nn::loss::multi_label_soft_margin_loss(&x.inner, &target.inner));
+    let inner = py.detach(|| coeus_nn::loss::multi_label_soft_margin_loss(&x.inner, &target.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -250,7 +244,7 @@ pub fn gaussian_nll_loss(
     full: bool,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| {
+    let inner = py.detach(|| {
         coeus_nn::loss::gaussian_nll_loss(&input.inner, &target.inner, &var.inner, full)
     });
     inner.map(PyTensor::from_var).map_err(map_backend_error)
@@ -277,7 +271,7 @@ pub fn ctc_loss(
     blank: usize,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| {
+    let inner = py.detach(|| {
         coeus_nn::loss::ctc_loss(
             &log_probs.inner,
             &targets,
@@ -292,13 +286,13 @@ pub fn ctc_loss(
 /// Sum of all finite elements, treating NaN as zero (`torch.nansum`).
 #[pyfunction]
 pub fn nansum(x: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_nn::nansum(&x.inner));
+    let inner = py.detach(|| coeus_nn::nansum(&x.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 /// Mean of all finite elements, treating NaN as missing (`torch.nanmean`).
 #[pyfunction]
 pub fn nanmean(x: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_nn::nanmean(&x.inner));
+    let inner = py.detach(|| coeus_nn::nanmean(&x.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }

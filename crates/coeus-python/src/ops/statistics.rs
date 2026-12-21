@@ -47,14 +47,14 @@ pub fn std_dev(
     if let Some(ax) = axis {
         validate_stat_axis("std", input, ax)?;
         validate_stat_denominator("std", input.inner.tensor.shape()[ax], unbiased)?;
-        let inner = py.allow_threads(|| coeus_autograd::std_dev_axis(&input.inner, ax, unbiased));
+        let inner = py.detach(|| coeus_autograd::std_dev_axis(&input.inner, ax, unbiased));
         let inner = inner.map_err(map_backend_error)?;
         return drop_axis_dim(inner, ax, keepdim)
             .map(PyTensor::from_var)
             .map_err(map_backend_error);
     }
     validate_stat_denominator("std", input.inner.tensor.numel(), unbiased)?;
-    let inner = py.allow_threads(|| coeus_autograd::std_dev(&input.inner, unbiased));
+    let inner = py.detach(|| coeus_autograd::std_dev(&input.inner, unbiased));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -70,14 +70,14 @@ pub fn tensor_var(
     if let Some(ax) = axis {
         validate_stat_axis("var", input, ax)?;
         validate_stat_denominator("var", input.inner.tensor.shape()[ax], unbiased)?;
-        let inner = py.allow_threads(|| coeus_autograd::var_axis(&input.inner, ax, unbiased));
+        let inner = py.detach(|| coeus_autograd::var_axis(&input.inner, ax, unbiased));
         let inner = inner.map_err(map_backend_error)?;
         return drop_axis_dim(inner, ax, keepdim)
             .map(PyTensor::from_var)
             .map_err(map_backend_error);
     }
     validate_stat_denominator("var", input.inner.tensor.numel(), unbiased)?;
-    let inner = py.allow_threads(|| coeus_autograd::var(&input.inner, unbiased));
+    let inner = py.detach(|| coeus_autograd::var(&input.inner, unbiased));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -94,7 +94,7 @@ pub fn var_mean(
         validate_stat_axis("var_mean", input, ax)?;
         validate_stat_denominator("var_mean", input.inner.tensor.shape()[ax], unbiased)?;
         let (v, mu) = py
-            .allow_threads(|| coeus_autograd::var_mean_axis(&input.inner, ax, unbiased))
+            .detach(|| coeus_autograd::var_mean_axis(&input.inner, ax, unbiased))
             .map_err(map_backend_error)?;
         return Ok((
             PyTensor {
@@ -107,7 +107,7 @@ pub fn var_mean(
     }
     validate_stat_denominator("var_mean", input.inner.tensor.numel(), unbiased)?;
     let (v, mu) = py
-        .allow_threads(|| coeus_autograd::var_mean(&input.inner, unbiased))
+        .detach(|| coeus_autograd::var_mean(&input.inner, unbiased))
         .map_err(map_backend_error)?;
     Ok((PyTensor::from_var(v), PyTensor::from_var(mu)))
 }
@@ -125,7 +125,7 @@ pub fn std_mean(
         validate_stat_axis("std_mean", input, ax)?;
         validate_stat_denominator("std_mean", input.inner.tensor.shape()[ax], unbiased)?;
         let (sd, mu) = py
-            .allow_threads(|| coeus_autograd::std_mean_axis(&input.inner, ax, unbiased))
+            .detach(|| coeus_autograd::std_mean_axis(&input.inner, ax, unbiased))
             .map_err(map_backend_error)?;
         return Ok((
             PyTensor {
@@ -138,14 +138,14 @@ pub fn std_mean(
     }
     validate_stat_denominator("std_mean", input.inner.tensor.numel(), unbiased)?;
     let (sd, mu) = py
-        .allow_threads(|| coeus_autograd::std_mean(&input.inner, unbiased))
+        .detach(|| coeus_autograd::std_mean(&input.inner, unbiased))
         .map_err(map_backend_error)?;
     Ok((PyTensor::from_var(sd), PyTensor::from_var(mu)))
 }
 
 #[pyfunction]
 pub fn norm(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::norm(&input.inner));
+    let inner = py.detach(|| coeus_autograd::norm(&input.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -172,7 +172,7 @@ pub fn vector_norm(
     if let Some(ax) = axis {
         validate_stat_axis("vector_norm", input, ax)?;
         let inner = py
-            .allow_threads(|| coeus_autograd::norm_p_axis(&input.inner, ord, ax))
+            .detach(|| coeus_autograd::norm_p_axis(&input.inner, ord, ax))
             .map_err(map_backend_error)?;
         let squeezed = if keepdim {
             inner
@@ -186,7 +186,7 @@ pub fn vector_norm(
         };
         return Ok(PyTensor { inner: squeezed });
     }
-    let inner = py.allow_threads(|| coeus_autograd::norm_p(&input.inner, ord));
+    let inner = py.detach(|| coeus_autograd::norm_p(&input.inner, ord));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -200,7 +200,7 @@ pub fn topk(
     py: Python<'_>,
 ) -> PyResult<(PyTensor, PyTensor)> {
     let (vals_var, idx_var) = py
-        .allow_threads(|| coeus_autograd::topk(&input.inner, k, dim, largest))
+        .detach(|| coeus_autograd::topk(&input.inner, k, dim, largest))
         .map_err(map_backend_error)?;
     Ok((PyTensor { inner: vals_var }, PyTensor { inner: idx_var }))
 }
@@ -214,7 +214,7 @@ pub fn sort(
     py: Python<'_>,
 ) -> PyResult<(PyTensor, PyTensor)> {
     let (sorted_var, idx_var) = py
-        .allow_threads(|| coeus_autograd::sort(&input.inner, dim, descending))
+        .detach(|| coeus_autograd::sort(&input.inner, dim, descending))
         .map_err(map_backend_error)?;
     Ok((PyTensor { inner: sorted_var }, PyTensor { inner: idx_var }))
 }

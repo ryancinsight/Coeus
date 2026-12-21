@@ -42,7 +42,7 @@ pub fn layer_norm(
     let b = bias.map(|b| b.inner.clone());
     let x = input.inner.clone();
     let inner =
-        py.allow_threads(move || coeus_nn::layer_norm(&x, norm_shape, w.as_ref(), b.as_ref(), eps));
+        py.detach(move || coeus_nn::layer_norm(&x, norm_shape, w.as_ref(), b.as_ref(), eps));
     inner.map(PyTensor::from_var).map_err(map_module_error)
 }
 
@@ -120,7 +120,7 @@ pub fn batch_norm_1d(
     let x = input.inner.clone();
     let rm = running_mean.inner.tensor.clone();
     let rv = running_var.inner.tensor.clone();
-    let inner = py.allow_threads(move || {
+    let inner = py.detach(move || {
         use coeus_nn::normalization::BatchNorm1d;
         use coeus_nn::Module;
         let backend = coeus_core::MoiraiBackend::new();
@@ -180,7 +180,7 @@ pub fn rms_norm(
     }
     let w = weight.map(|w| w.inner.clone());
     let x = input.inner.clone();
-    let inner = py.allow_threads(move || coeus_nn::rms_norm(&x, w.as_ref(), eps));
+    let inner = py.detach(move || coeus_nn::rms_norm(&x, w.as_ref(), eps));
     inner.map(PyTensor::from_var).map_err(map_module_error)
 }
 
@@ -235,7 +235,7 @@ pub fn group_norm(
     let w = weight.map(|w| w.inner.tensor.clone());
     let b = bias.map(|b| b.inner.tensor.clone());
     let tensor = py
-        .allow_threads(move || coeus_nn::group_norm(&x, num_groups, w.as_ref(), b.as_ref(), eps))
+        .detach(move || coeus_nn::group_norm(&x, num_groups, w.as_ref(), b.as_ref(), eps))
         .map_err(map_module_error)?;
     coeus_autograd::Var::new(tensor, false)
         .map(PyTensor::from_var)

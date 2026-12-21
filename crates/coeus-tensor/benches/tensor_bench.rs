@@ -15,8 +15,9 @@
 
 use coeus_core::{MoiraiBackend, SequentialBackend};
 use coeus_tensor::Tensor;
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
 use leto::Array;
+use std::hint::black_box;
 
 #[path = "tensor_bench/provider/mod.rs"]
 mod provider;

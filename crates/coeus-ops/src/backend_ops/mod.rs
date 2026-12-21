@@ -25,7 +25,7 @@ pub use traits::Axis;
 pub use traits::{
     AttentionOps, AttentionScalar, ConvOps, ConvolutionBackward, ConvolutionForward,
     CrossEntropyOps, CrossOps, CtcBatch, CtcOps, DigammaOps, ElementwiseOps, FiniteDifference3DOps,
-    FiniteDifference3DScheme, GridSpacing3, MatmulOps, OptimizerOps, OptimizerStateRef,
-    OptimizerStepRule, OptimizerStepValidation, PoolOps, RandomInitOps, ReductionOps,
-    RotateHalfOps, ScalarPowerOps, StaggeredPairOps, UnfoldFoldOps,
+    FiniteDifference3DScheme, MatmulOps, OptimizerOps, OptimizerStateRef, OptimizerStepRule,
+    OptimizerStepValidation, PoolOps, RandomInitOps, ReductionOps, RotateHalfOps, ScalarPowerOps,
+    Spacing3, StaggeredPairOps, UnfoldFoldOps,
 };

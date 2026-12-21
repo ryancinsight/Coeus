@@ -24,9 +24,9 @@ hephaestus-rocm = { workspace = true }
 leto-ops = { workspace = true }
 
 [dev-dependencies]
-coeus-cpu = { version = "0.16.0", path = "../coeus-cpu" }
+coeus-cpu = { version = "0.17.0", path = "../coeus-cpu" }
 coeus-tensor = { workspace = true }
-coeus-nn = { version = "0.16.0", path = "../coeus-nn", default-features = false }
+coeus-nn = { version = "0.17.0", path = "../coeus-nn", default-features = false }
 tracing = { workspace = true }
 
 [lints]

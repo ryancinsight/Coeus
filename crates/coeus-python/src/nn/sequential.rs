@@ -25,14 +25,14 @@ use pyo3::types::PyAny;
 #[pyclass(name = "Sequential")]
 pub struct PySequential {
     /// Ordered list of module-like objects.
-    pub modules: Vec<PyObject>,
+    pub modules: Vec<Py<PyAny>>,
 }
 
 #[pymethods]
 impl PySequential {
     /// Construct a Sequential from a list of modules.
     #[new]
-    pub fn new(modules: Vec<PyObject>) -> Self {
+    pub fn new(modules: Vec<Py<PyAny>>) -> Self {
         Self { modules }
     }
 
@@ -44,19 +44,19 @@ impl PySequential {
         if self.modules.is_empty() {
             return Ok(input.clone());
         }
-        // Convert the initial input to a PyObject for uniform chaining.
+        // Convert the initial input to a Py<PyAny> for uniform chaining.
         let init_obj: Py<PyAny> = Py::new(py, input.clone())?.into_any();
         let mut current = init_obj;
         for module in &self.modules {
             let result = module.bind(py).call_method1("forward", (&current,))?;
             current = result.into();
         }
-        let result = current.bind(py).extract::<PyTensor>()?;
-        Ok(result)
+        let result = current.bind(py).extract::<PyRef<'_, PyTensor>>()?;
+        Ok(result.clone())
     }
 
     /// Append a module to the end of the sequence.
-    pub fn append(&mut self, module: PyObject) {
+    pub fn append(&mut self, module: Py<PyAny>) {
         self.modules.push(module);
     }
 
@@ -66,7 +66,7 @@ impl PySequential {
     }
 
     /// Retrieve a module by index.
-    fn __getitem__(&self, index: isize, py: Python<'_>) -> PyResult<PyObject> {
+    fn __getitem__(&self, index: isize, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let n = self.modules.len() as isize;
         let idx = if index < 0 { n + index } else { index };
         if idx < 0 || idx >= n {

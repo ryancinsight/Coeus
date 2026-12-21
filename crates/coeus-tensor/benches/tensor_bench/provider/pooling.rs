@@ -3,7 +3,8 @@
 use coeus_core::{MoiraiBackend, SequentialBackend};
 use coeus_ops::PoolOps;
 use coeus_tensor::Tensor;
-use criterion::{black_box, Criterion};
+use criterion::Criterion;
+use std::hint::black_box;
 
 pub(crate) fn bench_max_pool2d(c: &mut Criterion) {
     const BATCH: usize = 1;

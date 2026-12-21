@@ -60,7 +60,7 @@ impl PySGD {
     /// Perform a single optimization step.
     pub fn step(&mut self, py: Python<'_>) -> PyResult<()> {
         use coeus_optim::traits::Optimizer;
-        let result = py.allow_threads(|| self.inner.step());
+        let result = py.detach(|| self.inner.step());
         sync_parameters(py, &self.params, &self.inner.params);
         result.map_err(map_backend_error)
     }
@@ -113,7 +113,7 @@ impl PyAdam {
     /// Perform a single optimization step.
     pub fn step(&mut self, py: Python<'_>) -> PyResult<()> {
         use coeus_optim::traits::Optimizer;
-        let result = py.allow_threads(|| self.inner.step());
+        let result = py.detach(|| self.inner.step());
         sync_parameters(py, &self.params, &self.inner.params);
         result.map_err(map_backend_error)
     }
@@ -164,7 +164,7 @@ impl PyRMSProp {
     /// Perform a single optimization step.
     pub fn step(&mut self, py: Python<'_>) -> PyResult<()> {
         use coeus_optim::traits::Optimizer;
-        let result = py.allow_threads(|| self.inner.step());
+        let result = py.detach(|| self.inner.step());
         sync_parameters(py, &self.params, &self.inner.params);
         result.map_err(map_backend_error)
     }
@@ -209,7 +209,7 @@ impl PyAdaGrad {
     /// Perform a single optimization step.
     pub fn step(&mut self, py: Python<'_>) -> PyResult<()> {
         use coeus_optim::traits::Optimizer;
-        let result = py.allow_threads(|| self.inner.step());
+        let result = py.detach(|| self.inner.step());
         sync_parameters(py, &self.params, &self.inner.params);
         result.map_err(map_backend_error)
     }
@@ -263,7 +263,7 @@ impl PyAdamW {
     /// Perform a single optimization step.
     pub fn step(&mut self, py: Python<'_>) -> PyResult<()> {
         use coeus_optim::traits::Optimizer;
-        let result = py.allow_threads(|| self.inner.step());
+        let result = py.detach(|| self.inner.step());
         sync_parameters(py, &self.params, &self.inner.params);
         result.map_err(map_backend_error)
     }
@@ -301,7 +301,7 @@ pub struct PyLrScheduler {
     /// Active scheduling strategy.
     pub strategy: PySchedulerStrategy,
     /// The wrapped optimizer whose LR will be updated each step.
-    pub optimizer: PyObject,
+    pub optimizer: Py<PyAny>,
     /// Initial (peak) learning rate.
     pub base_lr: f64,
     /// Current training step count.
@@ -311,7 +311,7 @@ pub struct PyLrScheduler {
 impl PyLrScheduler {
     fn new(
         py: Python<'_>,
-        optimizer: PyObject,
+        optimizer: Py<PyAny>,
         strategy: PySchedulerStrategy,
         base_lr: f64,
     ) -> PyResult<Self> {
@@ -338,15 +338,15 @@ impl PyLrScheduler {
     fn set_optimizer_lr(&self, py: Python<'_>, lr: f64) -> PyResult<()> {
         use coeus_optim::Optimizer;
         let optimizer = self.optimizer.bind(py);
-        if let Ok(opt) = optimizer.downcast::<PySGD>() {
+        if let Ok(opt) = optimizer.cast::<PySGD>() {
             opt.try_borrow_mut()?.inner.set_lr(lr);
-        } else if let Ok(opt) = optimizer.downcast::<PyAdam>() {
+        } else if let Ok(opt) = optimizer.cast::<PyAdam>() {
             opt.try_borrow_mut()?.inner.set_lr(lr);
-        } else if let Ok(opt) = optimizer.downcast::<PyAdamW>() {
+        } else if let Ok(opt) = optimizer.cast::<PyAdamW>() {
             opt.try_borrow_mut()?.inner.set_lr(lr);
-        } else if let Ok(opt) = optimizer.downcast::<PyRMSProp>() {
+        } else if let Ok(opt) = optimizer.cast::<PyRMSProp>() {
             opt.try_borrow_mut()?.inner.set_lr(lr);
-        } else if let Ok(opt) = optimizer.downcast::<PyAdaGrad>() {
+        } else if let Ok(opt) = optimizer.cast::<PyAdaGrad>() {
             opt.try_borrow_mut()?.inner.set_lr(lr);
         } else {
             return Err(pyo3::exceptions::PyTypeError::new_err(
@@ -374,7 +374,7 @@ impl PyLrScheduler {
     /// Multiply the learning rate by `gamma` every `step_size` steps.
     pub fn step_decay(
         py: Python<'_>,
-        optimizer: PyObject,
+        optimizer: Py<PyAny>,
         base_lr: f64,
         step_size: i128,
         gamma: f64,
@@ -392,7 +392,7 @@ impl PyLrScheduler {
     /// Anneal the learning rate to `eta_min` over `t_max` steps.
     pub fn cosine_anneal(
         py: Python<'_>,
-        optimizer: PyObject,
+        optimizer: Py<PyAny>,
         base_lr: f64,
         t_max: i128,
         eta_min: f64,
@@ -410,7 +410,7 @@ impl PyLrScheduler {
     /// Ramp the learning rate linearly from zero over `warmup_steps` steps.
     pub fn linear_warmup(
         py: Python<'_>,
-        optimizer: PyObject,
+        optimizer: Py<PyAny>,
         base_lr: f64,
         warmup_steps: usize,
     ) -> PyResult<Self> {
@@ -426,7 +426,7 @@ impl PyLrScheduler {
     /// Apply linear warmup followed by cosine annealing.
     pub fn warmup_cosine(
         py: Python<'_>,
-        optimizer: PyObject,
+        optimizer: Py<PyAny>,
         base_lr: f64,
         warmup_steps: usize,
         t_max: i128,

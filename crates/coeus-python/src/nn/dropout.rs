@@ -53,7 +53,7 @@ impl PyDropout {
             seed: self.seed,
         };
 
-        let inner = py.allow_threads(move || rust_dropout.forward(&input_var));
+        let inner = py.detach(move || rust_dropout.forward(&input_var));
         inner.map(PyTensor::from_var).map_err(map_module_error)
     }
 

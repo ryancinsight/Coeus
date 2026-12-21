@@ -350,7 +350,7 @@ impl PyTransformerDecoderLayer {
             .as_ref()
             .map(|v| v.bind(py).borrow().inner.clone());
 
-        let inner = py.allow_threads(move || -> PyResult<_> {
+        let inner = py.detach(move || -> PyResult<_> {
             macro_rules! dispatch {
                 ($($h:literal),*) => {
                     match num_heads {

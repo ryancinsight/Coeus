@@ -6,7 +6,7 @@
 //! binds the trait, not a device.
 
 use coeus_core::{BackendError, ComputeBackend, Layout, SequentialBackend};
-use coeus_ops::{Axis, GridSpacing3, StaggeredPairOps};
+use coeus_ops::{Axis, Spacing3, StaggeredPairOps};
 use coeus_tensor::Tensor;
 use coeus_wgpu::{WgpuBackend, WgpuBackendError};
 use leto_ops::StaggeredLeapfrog3D;
@@ -15,8 +15,8 @@ const SHAPE: [usize; 3] = [8, 6, 10];
 const AXES: [Axis; 3] = [Axis::X, Axis::Y, Axis::Z];
 const SPACING: [f32; 3] = [1.5e-3, 2.5e-3, 0.5e-3];
 
-fn spacing(values: [f32; 3]) -> GridSpacing3<f32> {
-    GridSpacing3::from_base_metres(values[0], values[1], values[2])
+fn spacing(values: [f32; 3]) -> Spacing3<f32> {
+    Spacing3::from_metres(values[0], values[1], values[2])
 }
 
 fn cells() -> usize {
@@ -177,7 +177,7 @@ fn wgpu_staggered_pair_is_a_negative_adjoint_through_the_seam() {
     let pair = StaggeredPairOps::<f32>::prepare_staggered_pair(
         &wgpu,
         4,
-        GridSpacing3::from_base_metres(1.0, 1.0, 1.0),
+        Spacing3::from_metres(1.0, 1.0, 1.0),
     )
     .expect("wgpu staggered preparation");
 
@@ -257,7 +257,7 @@ fn wgpu_staggered_rejects_a_grid_thinner_than_the_stencil() {
     let pair = StaggeredPairOps::<f32>::prepare_staggered_pair(
         &wgpu,
         6,
-        GridSpacing3::from_base_metres(1.0, 1.0, 1.0),
+        Spacing3::from_metres(1.0, 1.0, 1.0),
     )
     .expect("wgpu staggered preparation");
     let input = wgpu
@@ -367,7 +367,7 @@ fn staggered_preparation_rejects_invalid_spacing_without_a_device() {
         for value in [0.0, -0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let mut values = SPACING;
             values[axis] = value;
-            let provider = StaggeredLeapfrog3D::new(4, values[0], values[1], values[2])
+            let provider = StaggeredLeapfrog3D::new(4, spacing(values))
                 .expect_err("the provider rejects the same non-finite or non-positive spacing");
             match StaggeredPairOps::<f32>::prepare_staggered_pair(&wgpu, 4, spacing(values)) {
                 Err(WgpuBackendError::Validation(BackendError::Storage { operation, reason })) => {

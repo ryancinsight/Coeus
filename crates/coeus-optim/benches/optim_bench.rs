@@ -7,7 +7,8 @@ use coeus_autograd::{Parameter, Var};
 use coeus_core::MoiraiBackend;
 use coeus_optim::{Adam, AdamW, Optimizer, SGD};
 use coeus_tensor::Tensor;
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
+use std::hint::black_box;
 
 /// Representative parameter tensor sizes: small layer, medium, large embedding.
 const SIZES: [usize; 5] = [4_096, 16_384, 65_536, 262_144, 1_048_576];

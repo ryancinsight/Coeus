@@ -90,9 +90,8 @@ impl PyBilinear {
         let x1_v = x1.inner.clone();
         let x2_v = x2.inner.clone();
 
-        let inner = py.allow_threads(move || {
-            coeus_nn::bilinear::bilinear(&x1_v, &x2_v, &w_var, b_var.as_ref())
-        });
+        let inner =
+            py.detach(move || coeus_nn::bilinear::bilinear(&x1_v, &x2_v, &w_var, b_var.as_ref()));
         inner
             .map(PyTensor::from_var)
             .map_err(crate::error::map_backend_error)

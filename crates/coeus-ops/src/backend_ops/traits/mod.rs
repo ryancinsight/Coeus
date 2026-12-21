@@ -45,7 +45,6 @@ pub mod digamma;
 pub mod elementwise;
 /// Three-dimensional first-derivative stencils.
 pub mod finite_difference;
-mod grid_spacing;
 pub mod matmul;
 pub mod optimizer;
 pub mod pool;
@@ -63,9 +62,8 @@ pub use ctc::{CtcBatch, CtcOps};
 pub use digamma::DigammaOps;
 pub use elementwise::{ElementwiseOps, ScalarPowerOps};
 pub use finite_difference::{
-    Axis, FiniteDifference3DOps, FiniteDifference3DScheme, StaggeredPairOps,
+    Axis, FiniteDifference3DOps, FiniteDifference3DScheme, Spacing3, StaggeredPairOps,
 };
-pub use grid_spacing::GridSpacing3;
 pub use matmul::MatmulOps;
 pub use optimizer::{OptimizerOps, OptimizerStateRef, OptimizerStepRule, OptimizerStepValidation};
 pub use pool::PoolOps;

@@ -70,7 +70,7 @@ impl PyGru {
         cell.w_hh.weight = w_hh;
         cell.w_hh.bias = b_hh;
         let gru = coeus_nn::rnn::Gru::from_cell(cell);
-        Ok(py.allow_threads(move || op(&gru)))
+        Ok(py.detach(move || op(&gru)))
     }
 }
 

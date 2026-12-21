@@ -19,7 +19,7 @@ macro_rules! dct_binding {
         #[pyo3(name = $py_name)]
         pub fn $fn_name(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
             let inner = py
-                .allow_threads(|| $rust_fn(&input.inner))
+                .detach(|| $rust_fn(&input.inner))
                 .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
             Ok(PyTensor::from_var(inner))
         }

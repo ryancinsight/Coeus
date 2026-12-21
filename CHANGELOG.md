@@ -1,8 +1,52 @@
 # Changelog
 
-## Unreleased
+## [0.17.0] - 2026-12-21 - Aequitas 0.12 provider migration
 
-- [minor] Finite-difference and staggered-pair spacing is `GridSpacing3<T>`: three named aequitas lengths stored in metres. `prepare_staggered_pair`, `finite_difference`, and `PreparedStaggeredPair::new` take that type. A positional `[T; 3]` does not. `coeus-ops`, `coeus-accelerator`, and `coeus-wgpu` are 0.17.0. Build a value with `GridSpacing3::from_base_metres` when the numbers are already metres, or `GridSpacing3::from_unit::<U>` for any aequitas length unit. The accelerator takes order and spacing rejection from `StaggeredLeapfrog3D::new`, the same constructor the CPU seam uses. `StaggeredLeapfrog3D::cfl_limit` remains Leto's dimensionless factor `Δt · c / Δx`; at a wave speed of one metre per second the stable step in seconds is that factor times the x spacing. Typing Leto's constructors and that return value is leto#548. (#732)
+- [minor] Move the provider cohort to Aequitas 0.12.0, Leto 0.55.0, Leto
+  Ops 0.56.0, Apollo FFT 0.34.0, Hephaestus Core 0.39.0 with WGPU, CUDA,
+  ROCm and Metal 0.37.0, and Eunomia 0.13.10. Their array, quantity,
+  transform and device types reach the public API, directly or through
+  `coeus-ops` and `coeus-autograd`, of `coeus-cpu`,
+  `coeus-ops`, `coeus-accelerator`, `coeus-autograd`, `coeus-nn`,
+  `coeus-optim`, `coeus-dist`, `coeus-fft`, `coeus-wgpu`, `coeus-cuda`,
+  `coeus-rocm` and `coeus-metal`, which move to 0.17.0 together; a crate
+  that mixes them with Aequitas 0.11 or Leto 0.53 no longer type-checks.
+  `coeus-core`, `coeus-tensor` and `coeus-sparse` expose none of these types
+  and take 0.16.1 patches. Core and sparse only raise dependency floors.
+  Tensor requires `coeus-cpu` 0.17, so a graph that keeps tensor on 0.16 no
+  longer pulls Leto 0.53 and Aequitas 0.11 in beside 0.12. The lock carries
+  one Aequitas, Leto, Leto Ops, Apollo FFT, Hephaestus Core and Eunomia;
+  asclepius, which resolved Aequitas 0.11 beside 0.12 through Coeus 0.16,
+  carries one Aequitas once it moves to these releases. No Coeus numerics
+  change: both physical-units modes pass unchanged, and the finite-difference
+  seams still match Leto bit for bit.
+
+- [patch] `coeus-python` 0.12.1 builds on PyO3 0.30.1 instead of 0.23.5:
+  `Python::detach` and `Python::attach` replace `allow_threads` and
+  `with_gil`, `Py<PyAny>` replaces `PyObject`, and `cast` replaces
+  `downcast`. Assigning a tensor row and reading a `Sequential` result
+  borrow the Python tensor instead of extracting a clone. PyO3 0.30 no
+  longer supports Python 3.8; the wheels already started at 3.9.
+
+- [patch] Raise the remaining requirements to their newest releases:
+  criterion 0.8.2 (benches take `std::hint::black_box`, and every bench
+  crate inherits the workspace requirement instead of its own 0.5 line),
+  smallvec 1.16.7, rkyv 0.8.18, thiserror 2.0.21, tracing 0.1.45,
+  tracing-subscriber 0.3.24 and proptest 1.12.0. `coeus-tensor` drops its
+  unused `bincode = "=2.0.0-rc.3"` dev-dependency.
+
+- [patch] The manual CPU batch in `rust-release.yml` lists the new member
+  versions. Members keep their own semver level, so the dispatch names the
+  batch by its release line, the highest member version (`0.17.0`).
+
+- Not moved: Mnemosyne Memory stays on 0.11. Memory 0.12.0 is published,
+  but Leto 0.55, Moirai Runtime 0.12.1 and Apollo FFT 0.34 all require
+  0.11. Moirai Async stays on 0.12.1: 0.13.0 is published but requires
+  Aequitas 0.11 and Moirai Core 0.13, while Moirai Runtime 0.12.1, the
+  newest, stays on Core 0.12, so taking it would add a second Aequitas and
+  a second Moirai Core. smallvec 2.0.0-rc.2 is a pre-release.
+
+- [minor] Finite-difference and staggered-pair spacing is Leto Ops' `Spacing3<T>`, re-exported as `coeus_ops::Spacing3`: three named aequitas lengths in axis order. `prepare_staggered_pair`, `finite_difference`, and `PreparedStaggeredPair::new` take that type. A positional `[T; 3]` does not. `coeus-ops`, `coeus-accelerator`, and `coeus-wgpu` are 0.17.0. Build a value with `Spacing3::from_metres` when the numbers are already metres, or `Spacing3::new` from `Length::from_unit::<U>` values for any aequitas length unit. The accelerator takes order and spacing rejection from `StaggeredLeapfrog3D::new`, the same constructor the CPU seam uses. `StaggeredLeapfrog3D::cfl_limit` remains Leto's dimensionless factor `Δt · c / Δx`; at a wave speed of one metre per second the stable step in seconds is that factor times the x spacing. (#732)
 
 - [patch] Use Eunomia 0.13.5 for complex CPU unary operations. Fourteen functions previously returned zero for every input (#763).
 
@@ -35,7 +79,7 @@
 
 ### Fixed
 
-- [patch] `coeus-autograd` 0.16.1 records `huber_loss` when either input
+- [patch] `coeus-autograd` 0.17.0 records `huber_loss` when either input
   tracks gradients. A tracked target now receives its mean Huber gradient
   even when the prediction is frozen ([#762](https://github.com/ryancinsight/Coeus/issues/762)).
 

@@ -53,7 +53,7 @@ impl PyTensor {
 
     fn __iadd__(&mut self, other: &PyTensor, py: Python<'_>) -> PyResult<()> {
         self.reject_tracked_mutation("__iadd__")?;
-        let new_t = py.allow_threads(|| {
+        let new_t = py.detach(|| {
             let backend = coeus_core::MoiraiBackend::new();
             let a = self.inner.tensor.clone();
             let b = other.inner.tensor.clone();
@@ -65,7 +65,7 @@ impl PyTensor {
 
     fn __isub__(&mut self, other: &PyTensor, py: Python<'_>) -> PyResult<()> {
         self.reject_tracked_mutation("__isub__")?;
-        let new_t = py.allow_threads(|| {
+        let new_t = py.detach(|| {
             let backend = coeus_core::MoiraiBackend::new();
             coeus_ops::sub(&self.inner.tensor, &other.inner.tensor, &backend)
         });
@@ -75,7 +75,7 @@ impl PyTensor {
 
     fn __imul__(&mut self, other: &PyTensor, py: Python<'_>) -> PyResult<()> {
         self.reject_tracked_mutation("__imul__")?;
-        let new_t = py.allow_threads(|| {
+        let new_t = py.detach(|| {
             let backend = coeus_core::MoiraiBackend::new();
             coeus_ops::mul(&self.inner.tensor, &other.inner.tensor, &backend)
         });

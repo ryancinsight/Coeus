@@ -72,7 +72,7 @@ impl PyInstanceNorm1d {
         let eps = self.eps;
         let training = self.training;
 
-        let inner = py.allow_threads(move || {
+        let inner = py.detach(move || {
             let mut inst = coeus_nn::normalization::instancenorm::InstanceNorm1d::<
                 f64,
                 coeus_core::MoiraiBackend,
@@ -164,7 +164,7 @@ impl PyInstanceNorm3d {
         let num_features = self.num_features;
         let eps = self.eps;
 
-        let inner = py.allow_threads(move || {
+        let inner = py.detach(move || {
             let mut inst = coeus_nn::normalization::instancenorm::InstanceNorm3d::<
                 f64,
                 coeus_core::MoiraiBackend,
@@ -255,7 +255,7 @@ impl PyInstanceNorm2d {
         let num_features = self.num_features;
         let eps = self.eps;
 
-        let inner = py.allow_threads(move || {
+        let inner = py.detach(move || {
             let mut inst = coeus_nn::normalization::instancenorm::InstanceNorm2d::<
                 f64,
                 coeus_core::MoiraiBackend,

@@ -2,7 +2,8 @@
 
 use coeus_core::{BackendError, MoiraiBackend, SequentialBackend};
 use coeus_tensor::Tensor;
-use criterion::{black_box, Criterion};
+use criterion::Criterion;
+use std::hint::black_box;
 
 type SequentialUnary = fn(
     &Tensor<f32, SequentialBackend>,

@@ -24,9 +24,7 @@
 
 use coeus_core::{ComputeBackend, Layout, Scalar};
 
-pub use leto_ops::{Axis, FiniteDifference3DScheme};
-
-use super::GridSpacing3;
+pub use leto_ops::{Axis, FiniteDifference3DScheme, Spacing3};
 
 /// The staggered gradient/divergence pair at arbitrary even order.
 ///
@@ -47,14 +45,45 @@ pub trait StaggeredPairOps<T: Scalar>: ComputeBackend {
     /// Derive an order-`order` staggered pair for a grid of the given
     /// per-axis spacings.
     ///
-    /// `spacing` names each axis and carries its length. The pair's gradient
-    /// and divergence are negative adjoints, `D = -Gᵀ`, which is the condition
-    /// for a conserved discrete energy in a leapfrog.
+    /// `spacing` is Leto's [`Spacing3`]: one named aequitas length per axis, so
+    /// neither a positional array nor another dimension is a spacing. The
+    /// pair's gradient and divergence are negative adjoints, `D = -Gᵀ`, which
+    /// is the condition for a conserved discrete energy in a leapfrog.
     ///
     /// `StaggeredLeapfrog3D::cfl_limit` is a dimensionless multiple of
     /// `Δx / c` (the `x` spacing over wave speed). At one metre per second that
-    /// product is the stable step in seconds. Leto returns the raw factor
-    /// ([leto#548](https://github.com/ryancinsight/leto/issues/548)).
+    /// product is the stable step in seconds. Leto Ops returns that raw
+    /// factor; multiply it by the spacing with aequitas at the call site.
+    ///
+    /// An array is not a spacing:
+    ///
+    /// ```compile_fail,E0308
+    /// use coeus_ops::{Spacing3, StaggeredPairOps};
+    /// fn prepare<B: StaggeredPairOps<f64>>(backend: &B) {
+    ///     let _ = backend.prepare_staggered_pair(2, [2.0e-4_f64, 1.0e-4, 1.0e-4]);
+    /// }
+    /// ```
+    ///
+    /// A duration is a different dimension:
+    ///
+    /// ```compile_fail,E0308
+    /// use aequitas::systems::si::quantities::Time;
+    /// use coeus_ops::Spacing3;
+    /// let step = Time::from_base(1.0e-6_f64);
+    /// let _ = Spacing3::new(step, step, step);
+    /// ```
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use aequitas::systems::si::quantities::Length;
+    /// use aequitas::systems::si::units::Millimeter;
+    /// use coeus_ops::Spacing3;
+    ///
+    /// let step = |mm| Length::<f64>::from_unit::<Millimeter>(mm);
+    /// let spacing = Spacing3::new(step(0.1), step(0.2), step(0.4));
+    /// assert_eq!(spacing.metres()[0], spacing.x.into_base());
+    /// ```
     ///
     /// # Errors
     ///
@@ -64,7 +93,7 @@ pub trait StaggeredPairOps<T: Scalar>: ComputeBackend {
     fn prepare_staggered_pair(
         &self,
         order: usize,
-        spacing: GridSpacing3<T>,
+        spacing: Spacing3<T>,
     ) -> Result<Self::StaggeredPair, Self::Error>;
 
     /// Gradient along `axis`: cell-centred `input` to face-centred `output`,
@@ -123,7 +152,7 @@ pub trait FiniteDifference3DOps<T: Scalar>: ComputeBackend {
         &self,
         scheme: FiniteDifference3DScheme,
         axis: Axis,
-        spacing: GridSpacing3<T>,
+        spacing: Spacing3<T>,
         input: &Self::DeviceBuffer<T>,
         input_layout: &Layout,
         output: &mut Self::DeviceBuffer<T>,

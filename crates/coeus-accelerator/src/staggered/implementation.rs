@@ -2,7 +2,7 @@ use super::dispatch::{self, PreparedStaggeredPair};
 use super::provider::StaggeredProvider;
 use crate::HephaestusBackend;
 use coeus_core::Layout;
-use coeus_ops::{Axis, GridSpacing3, StaggeredPairOps};
+use coeus_ops::{Axis, Spacing3, StaggeredPairOps};
 
 /// The provider states the pair in `f32`, so the accelerator backend binds the
 /// Coeus seam at that scalar rather than generically — the device contract
@@ -16,7 +16,7 @@ where
     fn prepare_staggered_pair(
         &self,
         order: usize,
-        spacing: GridSpacing3<f32>,
+        spacing: Spacing3<f32>,
     ) -> Result<Self::StaggeredPair, Self::Error> {
         PreparedStaggeredPair::new(order, spacing)
     }

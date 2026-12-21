@@ -45,7 +45,7 @@ impl PyMaxPool1d {
             self.padding,
             self.dilation,
         );
-        let inner = py.allow_threads(move || pool.forward(&input_var));
+        let inner = py.detach(move || pool.forward(&input_var));
         inner.map(PyTensor::from_var).map_err(map_module_error)
     }
 
@@ -103,7 +103,7 @@ impl PyMaxPool2d {
             self.dilation,
         );
 
-        let inner = py.allow_threads(move || pool.forward(&input_var));
+        let inner = py.detach(move || pool.forward(&input_var));
         inner.map(PyTensor::from_var).map_err(map_module_error)
     }
 
@@ -169,7 +169,7 @@ impl PyMaxPool3d {
             self.dilation,
         );
 
-        let inner = py.allow_threads(move || pool.forward(&input_var));
+        let inner = py.detach(move || pool.forward(&input_var));
         inner.map(PyTensor::from_var).map_err(map_module_error)
     }
 

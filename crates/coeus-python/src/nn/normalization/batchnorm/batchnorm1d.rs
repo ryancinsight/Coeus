@@ -114,7 +114,7 @@ impl PyBatchNorm1d {
         let rv_t = self.running_var.bind(py).borrow().inner.tensor.clone();
         let input_var = input.inner.clone();
 
-        let (out_var, next_rm, next_rv) = py.allow_threads(move || {
+        let (out_var, next_rm, next_rv) = py.detach(move || {
             let bn = coeus_nn::normalization::BatchNorm1d::from_parts(
                 self.num_features,
                 w_var,
@@ -144,7 +144,7 @@ impl PyBatchNorm1d {
         let rm_t = self.running_mean.bind(py).borrow().inner.tensor.clone();
         let rv_t = self.running_var.bind(py).borrow().inner.tensor.clone();
         let input_var = input.inner.clone();
-        let out_var = py.allow_threads(move || {
+        let out_var = py.detach(move || {
             let mut bn = coeus_nn::normalization::BatchNorm1d::from_parts(
                 self.num_features,
                 w_var,
