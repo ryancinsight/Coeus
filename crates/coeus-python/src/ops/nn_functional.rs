@@ -21,7 +21,7 @@ pub fn linear(
     let w = weight.inner.clone();
     let b = bias.map(|b| b.inner.clone());
     let x = input.inner.clone();
-    let inner = py.allow_threads(move || {
+    let inner = py.detach(move || {
         use coeus_nn::linear::Linear;
         let lin = Linear { weight: w, bias: b };
         use coeus_nn::Module;
@@ -74,7 +74,7 @@ pub fn bilinear(
     let x2 = input2.inner.clone();
     let w = weight.inner.clone();
     let b = bias.map(|b| b.inner.clone());
-    let inner = py.allow_threads(move || coeus_nn::bilinear::bilinear(&x1, &x2, &w, b.as_ref()));
+    let inner = py.detach(move || coeus_nn::bilinear::bilinear(&x1, &x2, &w, b.as_ref()));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -85,7 +85,7 @@ pub fn dropout(input: &PyTensor, p: f64, training: bool, py: Python<'_>) -> PyRe
         return Ok(input.clone());
     }
     let x = input.inner.clone();
-    let inner = py.allow_threads(move || {
+    let inner = py.detach(move || {
         use coeus_nn::Dropout;
         use coeus_nn::Module;
         let mut drop = Dropout::new(p);
@@ -197,7 +197,7 @@ pub fn interpolate(
                     out_spatial.len()
                 )));
             }
-            py.allow_threads(|| {
+            py.detach(|| {
                 coeus_autograd::resize_1d_with_scale(&input.inner, out_spatial[0], scales[0], imode)
             })
         }
@@ -208,7 +208,7 @@ pub fn interpolate(
                     out_spatial.len()
                 )));
             }
-            py.allow_threads(|| {
+            py.detach(|| {
                 coeus_autograd::resize_2d_with_scale(
                     &input.inner,
                     out_spatial[0],
@@ -237,7 +237,7 @@ pub fn pad(
     value: f64,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::pad(&input.inner, &pads, value));
+    let inner = py.detach(|| coeus_autograd::pad(&input.inner, &pads, value));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -250,7 +250,7 @@ pub fn diag(v: &PyTensor, k: i64, py: Python<'_>) -> PyResult<PyTensor> {
             v.inner.tensor.ndim()
         )));
     }
-    let inner = py.allow_threads(|| coeus_autograd::diag(&v.inner, k as isize));
+    let inner = py.detach(|| coeus_autograd::diag(&v.inner, k as isize));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -263,13 +263,13 @@ pub fn diagonal(m: &PyTensor, k: i64, py: Python<'_>) -> PyResult<PyTensor> {
             m.inner.tensor.ndim()
         )));
     }
-    let inner = py.allow_threads(|| coeus_autograd::diagonal(&m.inner, k as isize));
+    let inner = py.detach(|| coeus_autograd::diagonal(&m.inner, k as isize));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 #[pyfunction]
 pub fn matmul(a: &PyTensor, b: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::matmul(&a.inner, &b.inner));
+    let inner = py.detach(|| coeus_autograd::matmul(&a.inner, &b.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -290,7 +290,7 @@ pub fn bmm(a: &PyTensor, b: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
             a_shape, b_shape
         )));
     }
-    let inner = py.allow_threads(|| coeus_autograd::matmul(&a.inner, &b.inner));
+    let inner = py.detach(|| coeus_autograd::matmul(&a.inner, &b.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -307,7 +307,7 @@ pub fn outer(a: &PyTensor, b: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
     }
     let rows = a_shape[0];
     let cols = b_shape[0];
-    let inner = py.allow_threads(|| {
+    let inner = py.detach(|| {
         let a_col = coeus_autograd::reshape(&a.inner, vec![rows, 1])?;
         let b_row = coeus_autograd::reshape(&b.inner, vec![1, cols])?;
         coeus_autograd::matmul(&a_col, &b_row)
@@ -317,14 +317,14 @@ pub fn outer(a: &PyTensor, b: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
 
 #[pyfunction]
 pub fn softmax(input: &PyTensor, dim: usize, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::softmax(&input.inner, dim as isize));
+    let inner = py.detach(|| coeus_autograd::softmax(&input.inner, dim as isize));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 /// Softmin over `dim` (`torch.nn.functional.softmin`), i.e. `softmax(-input)`.
 #[pyfunction]
 pub fn softmin(input: &PyTensor, dim: usize, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::softmin(&input.inner, dim as isize));
+    let inner = py.detach(|| coeus_autograd::softmin(&input.inner, dim as isize));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -344,7 +344,7 @@ pub fn einsum(
         .iter()
         .map(|t| t.bind(py).borrow().inner.clone())
         .collect();
-    let inner = py.allow_threads(move || {
+    let inner = py.detach(move || {
         let refs: Vec<&coeus_autograd::Var<f64>> = rust_vars.iter().collect();
         if refs.len() == 3 {
             coeus_autograd::einsum3(subscript, refs[0], refs[1], refs[2])
@@ -359,43 +359,43 @@ pub fn einsum(
 
 #[pyfunction]
 pub fn f_softmax(input: &PyTensor, dim: usize, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::softmax(&input.inner, dim as isize));
+    let inner = py.detach(|| coeus_autograd::softmax(&input.inner, dim as isize));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 #[pyfunction]
 pub fn f_log_softmax(input: &PyTensor, dim: usize, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::log_softmax(&input.inner, dim));
+    let inner = py.detach(|| coeus_autograd::log_softmax(&input.inner, dim));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 #[pyfunction]
 pub fn f_relu(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::relu(&input.inner));
+    let inner = py.detach(|| coeus_autograd::relu(&input.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 #[pyfunction]
 pub fn f_sigmoid(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::sigmoid(&input.inner));
+    let inner = py.detach(|| coeus_autograd::sigmoid(&input.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 #[pyfunction]
 pub fn f_tanh(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::tanh(&input.inner));
+    let inner = py.detach(|| coeus_autograd::tanh(&input.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 #[pyfunction]
 pub fn f_gelu(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::gelu(&input.inner));
+    let inner = py.detach(|| coeus_autograd::gelu(&input.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 #[pyfunction]
 pub fn f_silu(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::silu(&input.inner));
+    let inner = py.detach(|| coeus_autograd::silu(&input.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -408,7 +408,7 @@ pub fn f_mse_loss(input: &PyTensor, target: &PyTensor, py: Python<'_>) -> PyResu
             target.inner.tensor.shape()
         )));
     }
-    let inner = py.allow_threads(|| coeus_nn::mse_loss(&input.inner, &target.inner));
+    let inner = py.detach(|| coeus_nn::mse_loss(&input.inner, &target.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -425,8 +425,7 @@ pub fn f_binary_cross_entropy(
             target.inner.tensor.shape()
         )));
     }
-    let inner =
-        py.allow_threads(|| coeus_nn::binary_cross_entropy(&input.inner, &target.inner, 1e-7));
+    let inner = py.detach(|| coeus_nn::binary_cross_entropy(&input.inner, &target.inner, 1e-7));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -436,7 +435,7 @@ pub fn f_cross_entropy(
     targets: Vec<usize>,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_nn::cross_entropy_loss(&input.inner, &targets));
+    let inner = py.detach(|| coeus_nn::cross_entropy_loss(&input.inner, &targets));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -473,7 +472,7 @@ pub fn scaled_dot_product_attention(
     let d_k = q.tensor.shape().last().copied().unwrap_or(1);
     let scale = scale.unwrap_or_else(|| 1.0 / (d_k as f64).sqrt());
 
-    let inner = py.allow_threads(move || {
+    let inner = py.detach(move || {
         let (out, _attn) =
             if is_causal {
                 coeus_autograd::sdp_attention::<

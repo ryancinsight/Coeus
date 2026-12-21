@@ -15,10 +15,14 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = (ROOT / ".github" / "workflows" / "rust-release.yml").read_text()
-CPU_PACKAGES = {
-    "coeus-core", "coeus-cpu", "coeus-tensor", "coeus-sparse",
-    "coeus-ops", "coeus-autograd", "coeus-nn", "coeus-optim",
+CPU_COHORT = {
+    "coeus-core": "0.16.1", "coeus-cpu": "0.17.0", "coeus-tensor": "0.16.1",
+    "coeus-sparse": "0.16.1", "coeus-ops": "0.17.0", "coeus-autograd": "0.17.0",
+    "coeus-nn": "0.17.0", "coeus-optim": "0.17.0",
 }
+CPU_PACKAGES = set(CPU_COHORT)
+# The dispatch names the batch by its release line, the highest member version.
+CPU_LINE = "0.17.0"
 
 
 @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "needs Bash and jq")
@@ -47,10 +51,10 @@ class ReleaseRouteTests(unittest.TestCase):
             return result, dict(row.split("=", 1) for row in output.read_text().splitlines())
 
     def test_exact_manual_cohort_is_read_only_and_complete(self) -> None:
-        result, route = self.run_route("workflow_dispatch", package="coeus-cpu-cohort", version="0.16.0")
+        result, route = self.run_route("workflow_dispatch", package="coeus-cpu-cohort", version=CPU_LINE)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(route["mode"], "manual-cohort")
-        self.assertEqual(json.loads(route["cohort"]), dict.fromkeys(CPU_PACKAGES, "0.16.0"))
+        self.assertEqual(json.loads(route["cohort"]), CPU_COHORT)
         validator = WORKFLOW.split("  validate-manual-cohort:\n")[1].split("\n\n", 1)[0]
         self.assertIn("contents: read", validator)
         self.assertNotIn("id-token:", validator)
@@ -58,7 +62,7 @@ class ReleaseRouteTests(unittest.TestCase):
 
     def test_publication_needs_matching_main_revision_and_complete_gate(self) -> None:
         sha = "a" * 40
-        args = ("workflow_dispatch", "", "coeus-cpu-cohort", "0.16.0")
+        args = ("workflow_dispatch", "", "coeus-cpu-cohort", CPU_LINE)
         for ref, request in [("refs/heads/topic", sha), ("refs/tags/main", sha),
                              ("refs/heads/main", "b" * 40), ("refs/heads/main", sha[:7])]:
             result, route = self.run_route(*args, publish_sha=request, ref=ref)
@@ -81,14 +85,15 @@ class ReleaseRouteTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_wrong_manual_version_fails_closed(self) -> None:
-        for version in ("", "0.15.0", "0.16.0-alpha.1", "0.16.1"):
+        # 0.16.1 is a member's version but not the batch's line.
+        for version in ("", "0.16.0", "0.17.0-alpha.1", "0.16.1", "0.17.1"):
             with self.subTest(version=version):
                 result, route = self.run_route("workflow_dispatch", package="coeus-cpu-cohort", version=version)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(route, {})
 
     def test_neither_release_tags_nor_background_events_publish_manual_cohort(self) -> None:
-        tags = [f"crate-{package}-v0.16.0" for package in sorted(CPU_PACKAGES)]
+        tags = [f"crate-{package}-v{version}" for package, version in sorted(CPU_COHORT.items())]
         results = [("release", tag) for tag in tags] + [("push", ""), ("schedule", ""), ("pull_request", "")]
         for event, tag in results:
             with self.subTest(event=event, tag=tag):
@@ -102,7 +107,8 @@ class ReleaseRouteTests(unittest.TestCase):
     def test_existing_individual_paths_keep_their_scope(self) -> None:
         routes = [
             ("release", "crate-coeus-fft-v0.16.0", "", "", "individual"),
-            ("release", "crate-coeus-core-v0.16.1", "", "", "individual"),
+            ("release", "crate-coeus-core-v0.16.2", "", "", "individual"),
+            ("release", "crate-coeus-ops-v0.16.0", "", "", "individual"),
             ("release", "coeus-fft-v0.16.0", "", "", "none"),
             ("workflow_dispatch", "", "coeus-core", "0.16.0", "individual"),
         ]

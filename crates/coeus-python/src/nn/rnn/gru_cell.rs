@@ -108,7 +108,7 @@ impl PyGRUCell {
         cell.w_hh.weight = w_hh;
         cell.w_hh.bias = b_hh;
 
-        let h_new = py.allow_threads(move || cell.step(&x_v, &h_v));
+        let h_new = py.detach(move || cell.step(&x_v, &h_v));
         h_new.map(PyTensor::from_var).map_err(map_module_error)
     }
 

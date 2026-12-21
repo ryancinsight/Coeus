@@ -25,7 +25,7 @@ pub fn synchronize_gradients(
         .collect();
 
     let comm_inner = comm.inner.clone();
-    py.allow_threads(move || coeus_dist::synchronize_gradients(&mut rust_params, &comm_inner))
+    py.detach(move || coeus_dist::synchronize_gradients(&mut rust_params, &comm_inner))
         .map_err(|error| match error {
             coeus_dist::GradientSyncError::Backend(source) => map_backend_error(source),
             other => PyRuntimeError::new_err(other.to_string()),

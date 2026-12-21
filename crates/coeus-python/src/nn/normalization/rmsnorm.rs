@@ -63,7 +63,7 @@ impl PyRMSNorm {
         let input_var = input.inner.clone();
         let eps_val = self.eps;
 
-        let inner = py.allow_threads(move || {
+        let inner = py.detach(move || {
             let rms = coeus_nn::normalization::rmsnorm::RMSNorm::from_parts(w_var, eps_val)
                 .map_err(map_backend_error)?;
             rms.forward(&input_var).map_err(map_module_error)

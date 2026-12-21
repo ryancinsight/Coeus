@@ -1,6 +1,6 @@
 [package]
 name = "coeus-optim"
-version = "0.16.1"
+version = "0.17.0"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -21,7 +21,7 @@ leto-ops       = { workspace = true }
 thiserror      = { workspace = true }
 
 [dev-dependencies]
-criterion = "0.5"
+criterion = { workspace = true }
 
 [[bench]]
 name = "optim_bench"

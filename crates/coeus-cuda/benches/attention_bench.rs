@@ -14,7 +14,8 @@ use coeus_core::SequentialBackend;
 use coeus_cuda::CudaBackend;
 use coeus_ops::{scaled_dot_product_attention, scaled_dot_product_attention_backward};
 use coeus_tensor::Tensor;
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
+use std::hint::black_box;
 
 fn cuda_available() -> bool {
     hephaestus_cuda::CudaDevice::try_default().is_ok()

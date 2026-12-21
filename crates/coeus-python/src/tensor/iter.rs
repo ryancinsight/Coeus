@@ -37,7 +37,7 @@ impl PyTensorIterator {
             .enumerate()
             .map(|(d, &s)| if d == 0 { (idx, idx + 1) } else { (0, s) })
             .collect();
-        let inner = py.allow_threads(|| {
+        let inner = py.detach(|| {
             let sliced = coeus_autograd::slice(&self.tensor.inner, &ranges)?;
             coeus_autograd::squeeze(&sliced, Some(0))
         });

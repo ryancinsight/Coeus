@@ -1,5 +1,5 @@
 use coeus_core::Float;
-use coeus_ops::{Axis, GridSpacing3, StaggeredPairOps};
+use coeus_ops::{Axis, Spacing3, StaggeredPairOps};
 
 pub(crate) fn staggered_preserves_clones<T: Float, B: StaggeredPairOps<T>>(backend: &B, one: T) {
     use super::optimizer::{assert_values, upload};
@@ -8,7 +8,7 @@ pub(crate) fn staggered_preserves_clones<T: Float, B: StaggeredPairOps<T>>(backe
     let three = two + one;
     let four = two + two;
     let pair = backend
-        .prepare_staggered_pair(2, GridSpacing3::from_base_metres(one, one, one))
+        .prepare_staggered_pair(2, Spacing3::from_metres(one, one, one))
         .expect("valid unit-grid stencil");
     for (axis, shape) in [
         (Axis::X, [3, 1, 1]),

@@ -18,7 +18,7 @@ impl PyGlobalAvgPool1d {
     pub fn forward(&self, input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
         use coeus_nn::Module;
         let input_var = input.inner.clone();
-        let result = py.allow_threads(|| {
+        let result = py.detach(|| {
             coeus_nn::GlobalAvgPool1d::<f64, coeus_core::MoiraiBackend>::new().forward(&input_var)
         });
         result
@@ -52,7 +52,7 @@ impl PyGlobalAvgPool2d {
     pub fn forward(&self, input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
         use coeus_nn::Module;
         let input_var = input.inner.clone();
-        let result = py.allow_threads(|| {
+        let result = py.detach(|| {
             coeus_nn::GlobalAvgPool2d::<f64, coeus_core::MoiraiBackend>::new().forward(&input_var)
         });
         result
@@ -86,7 +86,7 @@ impl PyGlobalAvgPool3d {
     pub fn forward(&self, input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
         use coeus_nn::Module;
         let input_var = input.inner.clone();
-        let result = py.allow_threads(|| {
+        let result = py.detach(|| {
             coeus_nn::GlobalAvgPool3d::<f64, coeus_core::MoiraiBackend>::new().forward(&input_var)
         });
         result
@@ -120,7 +120,7 @@ impl PyGlobalMaxPool2d {
     pub fn forward(&self, input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
         use coeus_nn::Module;
         let input_var = input.inner.clone();
-        let result = py.allow_threads(|| {
+        let result = py.detach(|| {
             coeus_nn::GlobalMaxPool2d::<f64, coeus_core::MoiraiBackend>::new().forward(&input_var)
         });
         result
@@ -154,7 +154,7 @@ impl PyGlobalMaxPool3d {
     pub fn forward(&self, input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
         use coeus_nn::Module;
         let input_var = input.inner.clone();
-        let result = py.allow_threads(|| {
+        let result = py.detach(|| {
             coeus_nn::GlobalMaxPool3d::<f64, coeus_core::MoiraiBackend>::new().forward(&input_var)
         });
         result

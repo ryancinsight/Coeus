@@ -23,10 +23,10 @@ pub(crate) mod ptr;
 pub use backend_ops::{
     cross_fold, AttentionOps, AttentionScalar, Axis, BackendOps, BinaryOp, ConvOps,
     ConvolutionBackward, ConvolutionForward, CpuBackend, CrossEntropyOps, CrossOps, CtcBatch,
-    CtcOps, DigammaOps, ElementwiseOps, FiniteDifference3DOps, FiniteDifference3DScheme,
-    GridSpacing3, MatmulOps, OptimizerOps, OptimizerStateRef, OptimizerStepRule,
-    OptimizerStepValidation, PoolOps, RandomInitOps, ReductionOp, ReductionOps, RotateHalfOps,
-    ScalarPowerOps, StaggeredPairOps, UnaryOp, UnfoldFoldOps,
+    CtcOps, DigammaOps, ElementwiseOps, FiniteDifference3DOps, FiniteDifference3DScheme, MatmulOps,
+    OptimizerOps, OptimizerStateRef, OptimizerStepRule, OptimizerStepValidation, PoolOps,
+    RandomInitOps, ReductionOp, ReductionOps, RotateHalfOps, ScalarPowerOps, Spacing3,
+    StaggeredPairOps, UnaryOp, UnfoldFoldOps,
 };
 /// Element-wise binary operations (add, sub, mul, div).
 pub mod binary;

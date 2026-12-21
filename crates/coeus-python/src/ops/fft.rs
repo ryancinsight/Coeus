@@ -66,7 +66,7 @@ impl PyComplexTensor {
 #[pyo3(name = "fft")]
 pub fn fft_1d(input: &PyTensor, py: Python<'_>) -> PyResult<PyComplexTensor> {
     let inner = py
-        .allow_threads(|| coeus_fft::fft_1d_var(&input.inner))
+        .detach(|| coeus_fft::fft_1d_var(&input.inner))
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     Ok(PyComplexTensor { inner })
 }
@@ -76,7 +76,7 @@ pub fn fft_1d(input: &PyTensor, py: Python<'_>) -> PyResult<PyComplexTensor> {
 #[pyo3(name = "ifft")]
 pub fn ifft_1d(input: &PyComplexTensor, py: Python<'_>) -> PyResult<PyTensor> {
     let inner = py
-        .allow_threads(|| coeus_fft::ifft_1d_var(&input.inner))
+        .detach(|| coeus_fft::ifft_1d_var(&input.inner))
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     Ok(PyTensor::from_var(inner))
 }
@@ -86,7 +86,7 @@ pub fn ifft_1d(input: &PyComplexTensor, py: Python<'_>) -> PyResult<PyTensor> {
 #[pyo3(name = "fft_energy")]
 pub fn fft_energy(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
     let inner = py
-        .allow_threads(|| coeus_fft::fft_energy(&input.inner))
+        .detach(|| coeus_fft::fft_energy(&input.inner))
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     Ok(PyTensor::from_var(inner))
 }
@@ -96,7 +96,7 @@ pub fn fft_energy(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
 #[pyo3(name = "fft2")]
 pub fn fft_2d(input: &PyTensor, py: Python<'_>) -> PyResult<PyComplexTensor> {
     let inner = py
-        .allow_threads(|| coeus_fft::fft_2d_var(&input.inner))
+        .detach(|| coeus_fft::fft_2d_var(&input.inner))
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     Ok(PyComplexTensor { inner })
 }
@@ -106,7 +106,7 @@ pub fn fft_2d(input: &PyTensor, py: Python<'_>) -> PyResult<PyComplexTensor> {
 #[pyo3(name = "ifft2")]
 pub fn ifft_2d(input: &PyComplexTensor, py: Python<'_>) -> PyResult<PyTensor> {
     let inner = py
-        .allow_threads(|| coeus_fft::ifft_2d_var(&input.inner))
+        .detach(|| coeus_fft::ifft_2d_var(&input.inner))
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     Ok(PyTensor::from_var(inner))
 }
@@ -116,7 +116,7 @@ pub fn ifft_2d(input: &PyComplexTensor, py: Python<'_>) -> PyResult<PyTensor> {
 #[pyo3(name = "fft3")]
 pub fn fft_3d(input: &PyTensor, py: Python<'_>) -> PyResult<PyComplexTensor> {
     let inner = py
-        .allow_threads(|| coeus_fft::fft_3d_var(&input.inner))
+        .detach(|| coeus_fft::fft_3d_var(&input.inner))
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     Ok(PyComplexTensor { inner })
 }
@@ -126,7 +126,7 @@ pub fn fft_3d(input: &PyTensor, py: Python<'_>) -> PyResult<PyComplexTensor> {
 #[pyo3(name = "ifft3")]
 pub fn ifft_3d(input: &PyComplexTensor, py: Python<'_>) -> PyResult<PyTensor> {
     let inner = py
-        .allow_threads(|| coeus_fft::ifft_3d_var(&input.inner))
+        .detach(|| coeus_fft::ifft_3d_var(&input.inner))
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     Ok(PyTensor::from_var(inner))
 }
@@ -136,7 +136,7 @@ pub fn ifft_3d(input: &PyComplexTensor, py: Python<'_>) -> PyResult<PyTensor> {
 #[pyo3(name = "rfft")]
 pub fn rfft_1d(input: &PyTensor, py: Python<'_>) -> PyResult<PyComplexTensor> {
     let inner = py
-        .allow_threads(|| coeus_fft::rfft_1d_var(&input.inner))
+        .detach(|| coeus_fft::rfft_1d_var(&input.inner))
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     Ok(PyComplexTensor { inner })
 }
@@ -149,7 +149,7 @@ pub fn rfft_1d(input: &PyTensor, py: Python<'_>) -> PyResult<PyComplexTensor> {
 #[pyo3(name = "irfft")]
 pub fn irfft_1d(input: &PyComplexTensor, n: usize, py: Python<'_>) -> PyResult<PyTensor> {
     let inner = py
-        .allow_threads(|| coeus_fft::irfft_1d_var(&input.inner, n))
+        .detach(|| coeus_fft::irfft_1d_var(&input.inner, n))
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     Ok(PyTensor::from_var(inner))
 }
@@ -159,7 +159,7 @@ pub fn irfft_1d(input: &PyComplexTensor, n: usize, py: Python<'_>) -> PyResult<P
 #[pyo3(name = "rfft2")]
 pub fn rfft_2d(input: &PyTensor, py: Python<'_>) -> PyResult<PyComplexTensor> {
     let inner = py
-        .allow_threads(|| coeus_fft::rfft_2d_var(&input.inner))
+        .detach(|| coeus_fft::rfft_2d_var(&input.inner))
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     Ok(PyComplexTensor { inner })
 }
@@ -177,7 +177,7 @@ pub fn irfft_2d(
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
     let inner = py
-        .allow_threads(|| coeus_fft::irfft_2d_var(&input.inner, nx, ny))
+        .detach(|| coeus_fft::irfft_2d_var(&input.inner, nx, ny))
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     Ok(PyTensor::from_var(inner))
 }
@@ -187,7 +187,7 @@ pub fn irfft_2d(
 #[pyo3(name = "rfft3")]
 pub fn rfft_3d(input: &PyTensor, py: Python<'_>) -> PyResult<PyComplexTensor> {
     let inner = py
-        .allow_threads(|| coeus_fft::rfft_3d_var(&input.inner))
+        .detach(|| coeus_fft::rfft_3d_var(&input.inner))
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     Ok(PyComplexTensor { inner })
 }
@@ -206,7 +206,7 @@ pub fn irfft_3d(
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
     let inner = py
-        .allow_threads(|| coeus_fft::irfft_3d_var(&input.inner, nx, ny, nz))
+        .detach(|| coeus_fft::irfft_3d_var(&input.inner, nx, ny, nz))
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     Ok(PyTensor::from_var(inner))
 }

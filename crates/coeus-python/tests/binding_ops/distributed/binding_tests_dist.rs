@@ -8,15 +8,15 @@ fn run_pycoeus_script(script: &str) {
     let _guard = common::python_test_lock()
         .lock()
         .expect("python test lock poisoned");
-    pyo3::prepare_freethreaded_python();
-    Python::with_gil(|py| {
+    Python::initialize();
+    Python::attach(|py| {
         let script = CString::new(script).unwrap();
         let pycoeus_module = pyo3::types::PyModule::new(py, "pycoeus").unwrap();
         pycoeus::pycoeus(&pycoeus_module).unwrap();
 
         let sys = py.import("sys").unwrap();
         let modules_any = sys.getattr("modules").unwrap();
-        let modules = modules_any.downcast::<PyDict>().unwrap();
+        let modules = modules_any.cast::<PyDict>().unwrap();
         modules.set_item("pycoeus", &pycoeus_module).unwrap();
         let globals = PyDict::new(py);
         globals.set_item("pycoeus", &pycoeus_module).unwrap();

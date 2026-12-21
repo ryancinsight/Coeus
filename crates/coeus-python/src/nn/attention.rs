@@ -85,7 +85,7 @@ impl PyScaledDotProductAttention {
         let scale = self.scale;
         let is_causal = self.is_causal;
 
-        let inner = py.allow_threads(move || {
+        let inner = py.detach(move || {
             if is_causal {
                 let attention = coeus_nn::ScaledDotProductAttention::<
                     f64,
@@ -224,7 +224,7 @@ impl PyMultiHeadAttention {
         let mask_var = key_padding_mask.map(|m| m.inner.clone());
         let num_heads = self.num_heads;
 
-        let inner = py.allow_threads(move || {
+        let inner = py.detach(move || {
             macro_rules! dispatch_mha_fwd {
                 ($($h:literal),*) => {
                     match num_heads {
@@ -290,7 +290,7 @@ impl PyMultiHeadAttention {
         let mask_var = key_padding_mask.map(|m| m.inner.clone());
         let num_heads = self.num_heads;
 
-        let inner = py.allow_threads(move || {
+        let inner = py.detach(move || {
             macro_rules! dispatch_mha_cross {
                 ($($h:literal),*) => {
                     match num_heads {
@@ -464,7 +464,7 @@ impl PyRotaryEmbedding {
         let input_var = input.inner.clone();
         let rope = self.inner.clone();
 
-        let inner = py.allow_threads(move || rope.forward(&input_var));
+        let inner = py.detach(move || rope.forward(&input_var));
         inner.map(PyTensor::from_var).map_err(map_module_error)
     }
 

@@ -38,7 +38,8 @@
 
 use std::time::{Duration, Instant};
 
-use criterion::{black_box, Criterion};
+use criterion::Criterion;
+use std::hint::black_box;
 
 use coeus_core::SequentialBackend;
 use coeus_tensor::Tensor;

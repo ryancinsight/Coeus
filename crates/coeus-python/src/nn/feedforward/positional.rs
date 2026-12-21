@@ -41,7 +41,7 @@ impl PySinusoidalEncoding {
     pub fn forward(&self, input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
         let x = input.inner.clone();
         let (max_len, d_model) = (self.max_len, self.d_model);
-        let inner = py.allow_threads(move || {
+        let inner = py.detach(move || {
             use coeus_nn::positional::sinusoidal::SinusoidalEncoding;
             use coeus_nn::Module;
             let pe = SinusoidalEncoding::<f64, coeus_core::MoiraiBackend>::new(max_len, d_model)

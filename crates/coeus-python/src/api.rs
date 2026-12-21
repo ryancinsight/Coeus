@@ -10,7 +10,7 @@ use crate::{activations, dist, init, losses, nn, ops, optim, tensor};
 /// Shutdown the global Moirai executor.
 #[pyfunction]
 pub fn shutdown(py: Python<'_>) {
-    py.allow_threads(|| {
+    py.detach(|| {
         moirai::global().shutdown();
     });
 }

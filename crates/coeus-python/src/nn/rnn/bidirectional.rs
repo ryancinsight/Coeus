@@ -43,7 +43,7 @@ impl PyBidirectional {
     ) -> PyResult<crate::tensor::PyTensor> {
         let input_var = input.inner.clone();
         let bi = coeus_nn::rnn::Bidirectional::new(self.inner_fwd.clone(), self.inner_bwd.clone());
-        let out = py.allow_threads(move || bi.forward(&input_var));
+        let out = py.detach(move || bi.forward(&input_var));
         out.map(crate::tensor::PyTensor::from_var)
             .map_err(map_module_error)
     }

@@ -47,7 +47,7 @@ impl PyLinear {
             .map(|b| b.bind(py).borrow().inner.clone());
         let input_var = input.inner.clone();
 
-        let inner = py.allow_threads(move || {
+        let inner = py.detach(move || {
             let linear = coeus_nn::linear::Linear {
                 weight: w_var,
                 bias: b_var,

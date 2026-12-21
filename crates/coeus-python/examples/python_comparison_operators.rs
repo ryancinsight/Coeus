@@ -7,8 +7,8 @@ use pyo3::types::PyDict;
 use std::ffi::CString;
 
 fn main() {
-    pyo3::prepare_freethreaded_python();
-    Python::with_gil(|py| {
+    Python::initialize();
+    Python::attach(|py| {
         let pycoeus_module = pyo3::types::PyModule::new(py, "pycoeus")
             .expect("invariant: pycoeus module allocation");
         pycoeus::pycoeus(&pycoeus_module).expect("invariant: pycoeus module initialization");
@@ -17,7 +17,7 @@ fn main() {
             .getattr("modules")
             .expect("invariant: sys.modules attribute");
         let modules = modules_any
-            .downcast::<PyDict>()
+            .cast::<PyDict>()
             .expect("invariant: sys.modules is a dict");
         modules
             .set_item("pycoeus", &pycoeus_module)

@@ -38,7 +38,7 @@ pub fn dot(input: &PyTensor, tensor: &PyTensor, py: Python<'_>) -> PyResult<PyTe
     }
     // Tracked composition sum(a ⊙ b) so gradients flow (d/da = b, d/db = a),
     // matching torch.dot's autograd contract; returns a [1] tensor.
-    let inner = py.allow_threads(|| {
+    let inner = py.detach(|| {
         let prod = coeus_autograd::mul(&input.inner, &tensor.inner)?;
         coeus_autograd::sum(&prod)
     });
@@ -81,7 +81,7 @@ pub fn cross(input: &PyTensor, other: &PyTensor, dim: usize, py: Python<'_>) -> 
         )));
     }
     let out: Tensor<f64, MoiraiBackend> = py
-        .allow_threads(|| coeus_ops::cross::<f64, MoiraiBackend>(a, b, dim))
+        .detach(|| coeus_ops::cross::<f64, MoiraiBackend>(a, b, dim))
         .map_err(map_backend_error)?;
     // Wrap the auto-diff-friendly non-tracked result so subsequent ops
     // (e.g. `cross_output.sum()`) can compose through the autograd graph
@@ -131,14 +131,12 @@ pub fn matrix_norm(input: &PyTensor, ord: &str, py: Python<'_>) -> PyResult<Py<P
 
     if ndim == 2 {
         let v: f64 = py
-            .allow_threads(|| {
-                coeus_ops::frobenius_norm::<f64, MoiraiBackend>(a, &MoiraiBackend::new())
-            })
+            .detach(|| coeus_ops::frobenius_norm::<f64, MoiraiBackend>(a, &MoiraiBackend::new()))
             .map_err(map_backend_error)?;
         Ok(v.into_pyobject(py)?.into_any().unbind())
     } else {
         let out: Tensor<f64, MoiraiBackend> = py
-            .allow_threads(|| {
+            .detach(|| {
                 coeus_ops::frobenius_norm_batched::<f64, MoiraiBackend>(a, &MoiraiBackend::new())
             })
             .map_err(map_backend_error)?;

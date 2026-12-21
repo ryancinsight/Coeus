@@ -113,7 +113,7 @@ impl PySwiGlu {
             .map(|b| b.bind(py).borrow().inner.clone());
         let x = input.inner.clone();
 
-        let out = py.allow_threads(move || {
+        let out = py.detach(move || {
             let swiglu = coeus_nn::SwiGlu {
                 linear_inner: coeus_nn::linear::Linear {
                     weight: w_inner,

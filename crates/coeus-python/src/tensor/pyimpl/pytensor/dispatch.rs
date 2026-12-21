@@ -2,7 +2,7 @@
 //! sections call.
 //!
 //! Each helper copies its operands out of the `PyTensor` wrapper before
-//! `Python::allow_threads`, so only `Send` data crosses the GIL boundary and
+//! `Python::detach`, so only `Send` data crosses the GIL boundary and
 //! the released closure is a small tag match rather than a captured kernel.
 
 use crate::error::map_backend_error;
@@ -14,7 +14,7 @@ use super::PyTensor;
 /// Closed-set dispatch tag for Python binary operators.
 ///
 /// The dispatcher in [`PyTensor::binop_dispatch`] walks this enum rather
-/// than carrying a kernel closure across `py.allow_threads` so the
+/// than carrying a kernel closure across `py.detach` so the
 /// generated inner closure is `Ungil + Send` (the GIL-release point
 /// does not permit arbitrary captured closures).
 #[derive(Copy, Clone, Debug)]
@@ -46,8 +46,8 @@ impl PyTensor {
     /// PyTorch / JAX / MLX: `t - 1.0`, `t / 2.0`, etc.
     ///
     /// Pre-clones the `inner: Var<f64>` and the scalar value before
-    /// `py.allow_threads(...)` to carry only `Send` data across the
-    /// GIL boundary; the closure inside `allow_threads` is a small
+    /// `py.detach(...)` to carry only `Send` data across the
+    /// GIL boundary; the closure inside `detach` is a small
     /// `match` on the `op` tag rather than a captured generic kernel.
     #[inline]
     pub(super) fn binop_dispatch<'py>(
@@ -58,9 +58,9 @@ impl PyTensor {
         op: BinOp,
     ) -> PyResult<Self> {
         let self_inner = self.inner.clone();
-        if let Ok(t) = other.downcast::<PyTensor>() {
+        if let Ok(t) = other.cast::<PyTensor>() {
             let other_inner = t.borrow().inner.clone();
-            let inner = py.allow_threads(|| match op {
+            let inner = py.detach(|| match op {
                 BinOp::Add => coeus_autograd::add(&self_inner, &other_inner),
                 BinOp::Sub => coeus_autograd::sub(&self_inner, &other_inner),
                 BinOp::Mul => coeus_autograd::mul(&self_inner, &other_inner),
@@ -68,7 +68,7 @@ impl PyTensor {
             });
             inner.map(Self::from_var).map_err(map_backend_error)
         } else if let Ok(scalar) = other.extract::<f64>() {
-            let inner = py.allow_threads(|| match op {
+            let inner = py.detach(|| match op {
                 BinOp::Add => coeus_autograd::scalar_add(&self_inner, scalar),
                 BinOp::Sub => coeus_autograd::scalar_sub(&self_inner, scalar),
                 BinOp::Mul => coeus_autograd::scalar_mul(&self_inner, scalar),
@@ -88,7 +88,7 @@ impl PyTensor {
     where
         F: FnOnce(&Var<f64>) -> Result<Var<f64>, coeus_core::BackendError> + Send,
     {
-        let inner = py.allow_threads(|| op(&self.inner));
+        let inner = py.detach(|| op(&self.inner));
         inner.map(Self::from_var).map_err(map_backend_error)
     }
 
@@ -105,7 +105,7 @@ impl PyTensor {
         // Pre-clone both operands so only `Send` data crosses the GIL boundary.
         let x = self.inner.clone();
         let y = other.inner.clone();
-        let inner = py.allow_threads(move || op(&x, &y));
+        let inner = py.detach(move || op(&x, &y));
         inner.map(Self::from_var).map_err(map_backend_error)
     }
 
@@ -118,9 +118,9 @@ impl PyTensor {
         op: CompareOp,
     ) -> PyResult<Self> {
         let self_inner = self.inner.clone();
-        if let Ok(tensor) = other.downcast::<PyTensor>() {
+        if let Ok(tensor) = other.cast::<PyTensor>() {
             let other_inner = tensor.borrow().inner.clone();
-            let inner = py.allow_threads(|| match op {
+            let inner = py.detach(|| match op {
                 CompareOp::Eq => coeus_autograd::eq(&self_inner, &other_inner),
                 CompareOp::Lt => coeus_autograd::lt(&self_inner, &other_inner),
                 CompareOp::Gt => coeus_autograd::gt(&self_inner, &other_inner),
@@ -139,7 +139,7 @@ impl PyTensor {
             .map_err(map_backend_error)?;
             let other_inner =
                 coeus_autograd::Var::new(scalar_tensor, false).map_err(map_backend_error)?;
-            let inner = py.allow_threads(|| match op {
+            let inner = py.detach(|| match op {
                 CompareOp::Eq => coeus_autograd::eq(&self_inner, &other_inner),
                 CompareOp::Lt => coeus_autograd::lt(&self_inner, &other_inner),
                 CompareOp::Gt => coeus_autograd::gt(&self_inner, &other_inner),

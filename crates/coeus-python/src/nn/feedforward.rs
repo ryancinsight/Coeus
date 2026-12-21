@@ -131,7 +131,7 @@ impl PyFeedForward {
             .map(|b| b.bind(py).borrow().inner.clone());
         let dropout_p = self.dropout_p;
         let x = input.inner.clone();
-        let inner = py.allow_threads(move || {
+        let inner = py.detach(move || {
             coeus_nn::feed_forward(&x, &w1, b1.as_ref(), &w2, b2.as_ref(), dropout_p)
         });
         inner.map(PyTensor::from_var).map_err(map_module_error)

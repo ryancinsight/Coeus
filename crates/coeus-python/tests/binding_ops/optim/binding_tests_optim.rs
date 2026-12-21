@@ -3,14 +3,14 @@ use pyo3::types::PyDict;
 
 #[test]
 fn test_pycoeus_optim() {
-    pyo3::prepare_freethreaded_python();
-    Python::with_gil(|py| {
+    Python::initialize();
+    Python::attach(|py| {
         let pycoeus_module = pyo3::types::PyModule::new(py, "pycoeus").unwrap();
         pycoeus::pycoeus(&pycoeus_module).unwrap();
 
         let sys = py.import("sys").unwrap();
         let modules_any = sys.getattr("modules").unwrap();
-        let modules = modules_any.downcast::<PyDict>().unwrap();
+        let modules = modules_any.cast::<PyDict>().unwrap();
         modules.set_item("pycoeus", &pycoeus_module).unwrap();
 
         let test_script = c"

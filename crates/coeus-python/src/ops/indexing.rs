@@ -10,7 +10,7 @@ pub fn gather(
     index: &PyTensor,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner = py.allow_threads(|| coeus_autograd::gather(&input.inner, dim, &index.inner));
+    let inner = py.detach(|| coeus_autograd::gather(&input.inner, dim, &index.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -27,7 +27,7 @@ pub fn scatter_add(
     let s = src.inner.clone();
     // Tracked so gradients flow to both the destination and the scattered
     // source (torch scatter_add autograd contract).
-    let inner = py.allow_threads(move || coeus_autograd::scatter_add(&x, dim, &idx, &s));
+    let inner = py.detach(move || coeus_autograd::scatter_add(&x, dim, &idx, &s));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -39,9 +39,7 @@ pub fn repeat_interleave(
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
     let backend = MoiraiBackend::new();
-    let t = py.allow_threads(|| {
-        coeus_ops::repeat_interleave(&input.inner.tensor, repeats, dim, &backend)
-    });
+    let t = py.detach(|| coeus_ops::repeat_interleave(&input.inner.tensor, repeats, dim, &backend));
     let t = t.map_err(map_backend_error)?;
     coeus_autograd::Var::new(t, false)
         .map(PyTensor::from_var)
@@ -67,15 +65,14 @@ pub fn index_select(
             input.inner.tensor.ndim()
         )));
     }
-    let inner = py.allow_threads(|| coeus_autograd::index_select(&input.inner, dim, &index.inner));
+    let inner = py.detach(|| coeus_autograd::index_select(&input.inner, dim, &index.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
 #[pyfunction]
 pub fn nonzero(input: &PyTensor, py: Python<'_>) -> PyResult<PyTensor> {
     let backend = MoiraiBackend::new();
-    let t = py
-        .allow_threads(|| coeus_ops::nonzero::<f64, MoiraiBackend>(&input.inner.tensor, &backend));
+    let t = py.detach(|| coeus_ops::nonzero::<f64, MoiraiBackend>(&input.inner.tensor, &backend));
     let t = t.map_err(map_backend_error)?;
     coeus_autograd::Var::new(t, false)
         .map(PyTensor::from_var)
@@ -96,7 +93,7 @@ pub fn masked_fill(
             mask.inner.tensor.shape()
         )));
     }
-    let inner = py.allow_threads(|| coeus_autograd::masked_fill(&input.inner, &mask.inner, value));
+    let inner = py.detach(|| coeus_autograd::masked_fill(&input.inner, &mask.inner, value));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -107,8 +104,8 @@ pub fn where_cond(
     on_false: &PyTensor,
     py: Python<'_>,
 ) -> PyResult<PyTensor> {
-    let inner = py
-        .allow_threads(|| coeus_autograd::where_cond(&cond.inner, &on_true.inner, &on_false.inner));
+    let inner =
+        py.detach(|| coeus_autograd::where_cond(&cond.inner, &on_true.inner, &on_false.inner));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -121,7 +118,7 @@ pub fn tril(input: &PyTensor, k: i64, py: Python<'_>) -> PyResult<PyTensor> {
             "tril: requires at least 2-D input, got {ndim}-D"
         )));
     }
-    let inner = py.allow_threads(|| coeus_autograd::tril(&input.inner, k as isize));
+    let inner = py.detach(|| coeus_autograd::tril(&input.inner, k as isize));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -134,7 +131,7 @@ pub fn triu(input: &PyTensor, k: i64, py: Python<'_>) -> PyResult<PyTensor> {
             "triu: requires at least 2-D input, got {ndim}-D"
         )));
     }
-    let inner = py.allow_threads(|| coeus_autograd::triu(&input.inner, k as isize));
+    let inner = py.detach(|| coeus_autograd::triu(&input.inner, k as isize));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -161,7 +158,7 @@ pub fn roll(
         }
     }
     let shifts_isize: Vec<isize> = shifts.iter().map(|&s| s as isize).collect();
-    let inner = py.allow_threads(move || coeus_autograd::roll(&input.inner, &shifts_isize, &dims));
+    let inner = py.detach(move || coeus_autograd::roll(&input.inner, &shifts_isize, &dims));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }
 
@@ -172,7 +169,7 @@ pub fn split(
     dim: usize,
     py: Python<'_>,
 ) -> PyResult<Vec<PyTensor>> {
-    let inner_chunks = py.allow_threads(|| coeus_autograd::split(&input.inner, chunk_size, dim));
+    let inner_chunks = py.detach(|| coeus_autograd::split(&input.inner, chunk_size, dim));
     inner_chunks
         .map(|chunks| chunks.into_iter().map(PyTensor::from_var).collect())
         .map_err(map_backend_error)
@@ -202,7 +199,7 @@ pub fn chunk(
         return Ok(Vec::new());
     }
     let chunk_size = dim_size.div_ceil(chunks);
-    let inner_chunks = py.allow_threads(|| coeus_autograd::split(&input.inner, chunk_size, dim));
+    let inner_chunks = py.detach(|| coeus_autograd::split(&input.inner, chunk_size, dim));
     inner_chunks
         .map(|chunks| chunks.into_iter().map(PyTensor::from_var).collect())
         .map_err(map_backend_error)
@@ -235,7 +232,7 @@ pub fn one_hot(input: &PyTensor, num_classes: usize, py: Python<'_>) -> PyResult
         }
     }
     let backend = MoiraiBackend::new();
-    let tensor = py.allow_threads(|| {
+    let tensor = py.detach(|| {
         coeus_ops::one_hot::<f64, MoiraiBackend>(&input.inner.tensor, num_classes, &backend)
     });
     let tensor = tensor.map_err(map_backend_error)?;
@@ -254,7 +251,7 @@ pub fn masked_select(input: &PyTensor, mask: &PyTensor, py: Python<'_>) -> PyRes
         )));
     }
     let backend = MoiraiBackend::new();
-    let tensor = py.allow_threads(|| {
+    let tensor = py.detach(|| {
         coeus_ops::masked_select::<f64, MoiraiBackend>(
             &input.inner.tensor,
             &mask.inner.tensor,
@@ -273,7 +270,7 @@ pub fn cat(inputs: Vec<pyo3::Py<PyTensor>>, dim: usize, py: Python<'_>) -> PyRes
         .iter()
         .map(|t| t.bind(py).borrow().inner.clone())
         .collect();
-    let inner = py.allow_threads(move || {
+    let inner = py.detach(move || {
         let ref_inputs: Vec<&coeus_autograd::Var<f64>> = rust_inputs.iter().collect();
         coeus_autograd::cat(&ref_inputs, dim)
     });
@@ -286,7 +283,7 @@ pub fn stack(inputs: Vec<pyo3::Py<PyTensor>>, dim: usize, py: Python<'_>) -> PyR
         .iter()
         .map(|t| t.bind(py).borrow().inner.clone())
         .collect();
-    let inner = py.allow_threads(move || {
+    let inner = py.detach(move || {
         let ref_inputs: Vec<&coeus_autograd::Var<f64>> = rust_inputs.iter().collect();
         coeus_autograd::stack(&ref_inputs, dim)
     });
@@ -316,6 +313,6 @@ pub fn index_put(
     let vals = values.inner.clone();
     // Tracked so gradients flow to both the destination and the inserted
     // values (torch index_put autograd contract).
-    let inner = py.allow_threads(move || coeus_autograd::index_put(&x, &idx, &vals, accumulate));
+    let inner = py.detach(move || coeus_autograd::index_put(&x, &idx, &vals, accumulate));
     inner.map(PyTensor::from_var).map_err(map_backend_error)
 }

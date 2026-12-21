@@ -5,7 +5,8 @@ use coeus_core::{MoiraiBackend, SequentialBackend};
 use coeus_nn::{softmax, LayerNorm, Module};
 use coeus_ops::scaled_dot_product_attention;
 use coeus_tensor::Tensor;
-use criterion::{black_box, Criterion};
+use criterion::Criterion;
+use std::hint::black_box;
 
 pub(crate) fn bench_softmax(c: &mut Criterion) {
     const ROWS: usize = 256;

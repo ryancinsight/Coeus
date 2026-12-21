@@ -25,9 +25,9 @@ apollo-fft     = { workspace = true }
 leto           = { workspace = true }
 
 [dev-dependencies]
-criterion = "0.5"
+criterion = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt"] }
 
 [[bench]]
 name = "fft_bench"

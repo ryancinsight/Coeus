@@ -25,7 +25,7 @@ impl PyAdaptiveAvgPool1d {
         let input_var = input.inner.clone();
         let output_size = self.output_size;
         let pool = coeus_nn::AdaptiveAvgPool1d::<f64, coeus_core::MoiraiBackend>::new(output_size);
-        let inner = py.allow_threads(move || pool.forward(&input_var));
+        let inner = py.detach(move || pool.forward(&input_var));
         inner.map(PyTensor::from_var).map_err(map_module_error)
     }
 
@@ -74,7 +74,7 @@ impl PyAdaptiveAvgPool2d {
         let out_h = self.out_h;
         let out_w = self.out_w;
         let pool = coeus_nn::AdaptiveAvgPool2d::<f64, coeus_core::MoiraiBackend>::new(out_h, out_w);
-        let inner = py.allow_threads(move || pool.forward(&input_var));
+        let inner = py.detach(move || pool.forward(&input_var));
         inner.map(PyTensor::from_var).map_err(map_module_error)
     }
 
@@ -113,7 +113,7 @@ impl PyAdaptiveMaxPool1d {
         let input_var = input.inner.clone();
         let output_size = self.output_size;
         let pool = coeus_nn::AdaptiveMaxPool1d::<f64, coeus_core::MoiraiBackend>::new(output_size);
-        let inner = py.allow_threads(move || pool.forward(&input_var));
+        let inner = py.detach(move || pool.forward(&input_var));
         inner.map(PyTensor::from_var).map_err(map_module_error)
     }
 
@@ -162,7 +162,7 @@ impl PyAdaptiveMaxPool2d {
         let out_h = self.out_h;
         let out_w = self.out_w;
         let pool = coeus_nn::AdaptiveMaxPool2d::<f64, coeus_core::MoiraiBackend>::new(out_h, out_w);
-        let inner = py.allow_threads(move || pool.forward(&input_var));
+        let inner = py.detach(move || pool.forward(&input_var));
         inner.map(PyTensor::from_var).map_err(map_module_error)
     }
 

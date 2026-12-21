@@ -132,3 +132,7 @@ provider corrections resolve without a new Git revision quarantine.
 ## Revision 2026-12-17
 
 `StaggeredPairOps::prepare_staggered_pair` and `FiniteDifference3DOps::finite_difference` take `GridSpacing3<T>`, three named aequitas lengths. Preparation still rejects a non-finite or non-positive spacing before device acquisition. The accelerator no longer keeps its own order and spacing checks: both are `StaggeredLeapfrog3D::new`, and the device kernels receive that operator's coefficients together with the spacing converted to metres once. `coeus-ops`, `coeus-accelerator`, and `coeus-wgpu` move to 0.17.0 with the signature.
+
+## Revision 2026-12-21
+
+Leto Ops 0.56 types its own differential-operator spacing (leto#548), so the Coeus-local `GridSpacing3<T>` is gone before it was published. Both seams take Leto's `Spacing3<T>`, re-exported from `coeus-ops`, and hand it to `StaggeredLeapfrog3D::new` and `FiniteDifference3D::new` unchanged. The accelerator passes the same three lengths to Hephaestus Core 0.39's `Staggered3DParams::new`, which reduces each to metres once. The metre values the kernels apply are bit-identical to the previous conversion.

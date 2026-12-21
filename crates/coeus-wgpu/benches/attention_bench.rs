@@ -15,7 +15,8 @@ use coeus_core::SequentialBackend;
 use coeus_ops::{scaled_dot_product_attention, scaled_dot_product_attention_backward};
 use coeus_tensor::Tensor;
 use coeus_wgpu::WgpuBackend;
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
+use std::hint::black_box;
 
 /// (batch*heads, seq_q, seq_k, d_k, d_v) — heads folded into batch, matching
 /// the attention contract. Two representative transformer-ish shapes.

@@ -63,7 +63,7 @@ impl PyTensor {
     }
 
     fn backward(&self, py: Python<'_>) -> PyResult<()> {
-        py.allow_threads(|| self.inner.backward())
+        py.detach(|| self.inner.backward())
             .map_err(map_backend_error)
     }
 

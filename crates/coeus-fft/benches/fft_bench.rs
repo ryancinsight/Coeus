@@ -6,7 +6,8 @@ use coeus_autograd::Var;
 use coeus_core::{Complex, MoiraiBackend};
 use coeus_fft::{fft_1d, fft_1d_var};
 use coeus_tensor::Tensor;
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
+use std::hint::black_box;
 
 /// Deterministic non-trivial real signal of length `n`.
 fn signal_data(n: usize) -> Vec<f64> {

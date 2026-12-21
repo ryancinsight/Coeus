@@ -57,7 +57,7 @@ impl PyLocalResponseNorm {
         let x = input.inner.clone();
         let lrn =
             coeus_nn::LocalResponseNorm::with_params(self.size, self.alpha, self.beta, self.k);
-        let out = py.allow_threads(move || lrn.forward(&x));
+        let out = py.detach(move || lrn.forward(&x));
         out.map(PyTensor::from_var).map_err(map_module_error)
     }
 

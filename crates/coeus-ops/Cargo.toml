@@ -15,7 +15,7 @@ description = "Numerical tensor operators for Coeus."
 coeus-core   = { workspace = true }
 coeus-tensor = { workspace = true }
 coeus-sparse = { workspace = true }
-coeus-cpu   = { version = "0.16.0", path = "../coeus-cpu" }
+coeus-cpu   = { version = "0.17.0", path = "../coeus-cpu" }
 leto-ops     = { workspace = true }
 leto         = { workspace = true }
 smallvec     = { workspace = true }
@@ -26,7 +26,7 @@ aequitas     = { workspace = true }
 [dev-dependencies]
 criterion = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt"] }
 
 [[bench]]
 name = "index_ops_bench"

@@ -1,7 +1,8 @@
 use super::provider::StaggeredBackend;
 use crate::layout::ranked_exact;
+use aequitas::systems::si::quantities::Length;
 use coeus_core::{Layout, StorageMut};
-use coeus_ops::{Axis, GridSpacing3};
+use coeus_ops::{Axis, Spacing3};
 use hephaestus_core::{Staggered3DOps, Staggered3DParams, StaggeredAxis};
 use leto_ops::{StaggeredLeapfrog3D, TapCoefficients};
 
@@ -20,8 +21,8 @@ where
 {
     kernel: <B::Operations as Staggered3DOps<B::Device>>::Staggered3D,
     taps: TapCoefficients<f32>,
-    // Base-unit metres `[dx, dy, dz]` from `GridSpacing3::into_base`.
-    spacing: [f32; 3],
+    // `[x, y, z]` lengths, in the order `Staggered3DParams::new` takes.
+    spacing: [Length<f32>; 3],
 }
 
 impl<B> PreparedStaggeredPair<B>
@@ -41,12 +42,9 @@ where
     /// Returns the backend's typed error for an order or spacing
     /// [`StaggeredLeapfrog3D::new`] rejects, and for the provider's
     /// kernel-compilation failure.
-    pub fn new(order: usize, spacing: GridSpacing3<f32>) -> Result<Self, B::Error> {
+    pub fn new(order: usize, spacing: Spacing3<f32>) -> Result<Self, B::Error> {
         const OPERATION: &str = "prepare_staggered_pair";
-        // TODO(leto#548): leto-ops still takes raw metres. Convert once, then
-        // let its constructor be the only order and spacing check.
-        let [dx, dy, dz] = spacing.into_base();
-        let operator = StaggeredLeapfrog3D::new(order, dx, dy, dz)
+        let operator = StaggeredLeapfrog3D::new(order, spacing)
             .map_err(|error| B::configuration_error(OPERATION, error.to_string()))?;
         let device = B::try_device().map_err(|source| B::dispatch_error(OPERATION, source))?;
         let kernel = B::Operations::default()
@@ -55,7 +53,7 @@ where
         Ok(Self {
             kernel,
             taps: *operator.coefficients(),
-            spacing: [dx, dy, dz],
+            spacing: [spacing.x, spacing.y, spacing.z],
         })
     }
 }
