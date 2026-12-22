@@ -156,6 +156,7 @@ fn test_cuda_rank_three_reduction_parity_and_noncontiguous_rejection() {
     let gpu = to_cpu(
         &coeus_ops::sum_axis(&gpu_input, 1, &c).expect("valid CUDA rank-three sum axis"),
         &c,
+        &s,
     );
     assert_eq!(gpu.shape(), &[2, 1, 2]);
     assert_parity_tol(
