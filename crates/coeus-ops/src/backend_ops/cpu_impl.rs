@@ -6,9 +6,11 @@
 
 use coeus_core::{Backend, BackendError};
 
+mod cat;
 mod convolution;
 mod cross;
 mod elementwise;
+mod embedding;
 pub(crate) mod error;
 mod finite_difference;
 mod impls;

@@ -202,8 +202,9 @@ pub fn clamp_tensor<T: Float, B: crate::backend_ops::BackendOps<T> + Default>(
     max_val: T,
     backend: &B,
 ) -> Result<Tensor<T, B>, B::Error> {
-    let lo = Tensor::full_on(input.shape(), min_val, backend)?;
-    let hi = Tensor::full_on(input.shape(), max_val, backend)?;
+    let scalar_shape: &[usize] = if input.ndim() == 0 { &[] } else { &[1] };
+    let lo = Tensor::full_on(scalar_shape, min_val, backend)?;
+    let hi = Tensor::full_on(scalar_shape, max_val, backend)?;
     let above_lo = maximum(input, &lo, backend)?;
     minimum(&above_lo, &hi, backend)
 }

@@ -9,9 +9,9 @@ mod select;
 mod transform;
 mod util;
 
-pub use concat_split_stack::cat;
 pub use concat_split_stack::split;
 pub use concat_split_stack::stack;
+pub use concat_split_stack::{cat, cat_on_device};
 pub use einsum::{einsum, einsum3};
 pub use mask::masked_fill;
 pub use select::gather;

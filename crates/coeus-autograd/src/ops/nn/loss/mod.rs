@@ -10,6 +10,8 @@ pub mod cosine_similarity;
 pub mod cross_entropy;
 /// CTC (Connectionist Temporal Classification) loss.
 pub mod ctc;
+/// Masked cross-entropy and knowledge-distillation divergence losses.
+pub mod distill;
 /// Huber loss.
 pub mod huber;
 /// KL divergence loss.
@@ -39,6 +41,10 @@ pub use cosine::{cosine_embedding_loss, CosineEmbeddingLossNode};
 pub use cosine_similarity::{cosine_similarity, CosineSimilarityNode};
 pub use cross_entropy::{cross_entropy_loss, CrossEntropyLossNode};
 pub use ctc::{ctc_loss, CtcLossNode};
+pub use distill::{
+    distillation_kl_loss_dense, distillation_kl_loss_sparse_topk, masked_cross_entropy_loss,
+    DivergenceKind,
+};
 pub use huber::{huber_loss, HuberLossNode};
 pub use kl_div::{kl_divergence, KlDivLossNode};
 pub use l1::{l1_loss, L1LossNode};

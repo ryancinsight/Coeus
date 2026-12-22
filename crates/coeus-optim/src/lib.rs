@@ -42,7 +42,7 @@ pub mod traits;
 
 pub use adagrad::AdaGrad;
 pub use adam::Adam;
-pub use adamw::AdamW;
+pub use adamw::{AdamW, AdamWParamGroup};
 pub use clip::clip_grad_norm;
 pub use lbfgs::{
     lbfgs, LbfgsConfig, LbfgsError, LbfgsReport, LbfgsScalar, LbfgsTermination, ObjectiveError,

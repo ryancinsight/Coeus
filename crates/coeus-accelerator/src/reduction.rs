@@ -247,27 +247,15 @@ where
         c_layout: &Layout,
     ) -> Result<(), Self::Error> {
         let op = ClosedReduction::from_op("reduce", op)?;
-        let input_layout = ranked::<2>("reduce", a_layout).map_err(layout_error::<P>)?;
-        let output_layout = ranked::<2>("reduce", c_layout).map_err(layout_error::<P>)?;
-        let provider_axis =
-            ranked_axis::<2>("reduce", a_layout, axis).map_err(layout_error::<P>)?;
-        let device = P::try_device()
-            .map_err(|source| P::Error::from(HephaestusBackendError::device("reduce", source)))?;
-        c.make_unique()?;
-        P::reduce(
-            device,
-            op,
-            RankedOperand {
-                buffer: a.buffer(),
-                layout: &input_layout,
-            },
-            provider_axis,
-            RankedOperand {
-                buffer: c.buffer(),
-                layout: &output_layout,
-            },
+        self.dispatch_axis_reduction(
+            "reduce",
+            a,
+            a_layout,
+            axis,
+            c,
+            c_layout,
+            |d, inp, ax, out| P::reduce(d, op, inp, ax, out),
         )
-        .map_err(|source| P::Error::from(HephaestusBackendError::device("reduce", source)))
     }
 
     fn reduce_mean(
@@ -281,27 +269,7 @@ where
     where
         T: FloatElement,
     {
-        let input_layout = ranked::<2>("reduce_mean", a_layout).map_err(layout_error::<P>)?;
-        let output_layout = ranked::<2>("reduce_mean", c_layout).map_err(layout_error::<P>)?;
-        let provider_axis =
-            ranked_axis::<2>("reduce_mean", a_layout, axis).map_err(layout_error::<P>)?;
-        let device = P::try_device().map_err(|source| {
-            P::Error::from(HephaestusBackendError::device("reduce_mean", source))
-        })?;
-        c.make_unique()?;
-        P::mean(
-            device,
-            RankedOperand {
-                buffer: a.buffer(),
-                layout: &input_layout,
-            },
-            provider_axis,
-            RankedOperand {
-                buffer: c.buffer(),
-                layout: &output_layout,
-            },
-        )
-        .map_err(|source| P::Error::from(HephaestusBackendError::device("reduce_mean", source)))
+        self.dispatch_axis_reduction("reduce_mean", a, a_layout, axis, c, c_layout, P::mean)
     }
 
     fn reduce_prod(
@@ -403,6 +371,278 @@ impl<P> HephaestusBackend<P>
 where
     P: HephaestusProvider,
 {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared axis-reduction dispatcher preserves the ReductionOps contract"
+    )]
+    fn dispatch_axis_reduction<T, F>(
+        &self,
+        operation: &'static str,
+        a: &HephaestusStorage<P, T>,
+        a_layout: &Layout,
+        axis: usize,
+        c: &mut HephaestusStorage<P, T>,
+        c_layout: &Layout,
+        mut run_rank2: F,
+    ) -> Result<(), P::Error>
+    where
+        P: ReductionProvider<T>,
+        T: Scalar + leto_ops::Scalar,
+        F: FnMut(
+            &P::Device,
+            RankedOperand<'_, <P::Device as ComputeDevice>::Buffer<T>, 2>,
+            usize,
+            RankedOperand<'_, <P::Device as ComputeDevice>::Buffer<T>, 2>,
+        ) -> hephaestus_core::Result<()>,
+    {
+        use coeus_core::BackendError;
+
+        if a_layout.ndim() <= 2 && c_layout.ndim() <= 2 {
+            let input_layout = ranked::<2>(operation, a_layout).map_err(layout_error::<P>)?;
+            let output_layout = ranked::<2>(operation, c_layout).map_err(layout_error::<P>)?;
+            let provider_axis =
+                ranked_axis::<2>(operation, a_layout, axis).map_err(layout_error::<P>)?;
+            let device = P::try_device().map_err(|source| {
+                P::Error::from(HephaestusBackendError::device(operation, source))
+            })?;
+            c.make_unique()?;
+            return run_rank2(
+                device,
+                RankedOperand {
+                    buffer: a.buffer(),
+                    layout: &input_layout,
+                },
+                provider_axis,
+                RankedOperand {
+                    buffer: c.buffer(),
+                    layout: &output_layout,
+                },
+            )
+            .map_err(|source| P::Error::from(HephaestusBackendError::device(operation, source)));
+        }
+
+        if a_layout.shape().len() != a_layout.strides().len() {
+            return Err(layout_error::<P>(BackendError::LayoutRankMismatch {
+                operation,
+                lhs: a_layout.shape().len(),
+                rhs: a_layout.strides().len(),
+            }));
+        }
+        if c_layout.shape().len() != c_layout.strides().len() {
+            return Err(layout_error::<P>(BackendError::LayoutRankMismatch {
+                operation,
+                lhs: c_layout.shape().len(),
+                rhs: c_layout.strides().len(),
+            }));
+        }
+        let rank = a_layout.ndim();
+        if axis >= rank {
+            return Err(layout_error::<P>(BackendError::AxisOutOfRange {
+                operation,
+                axis,
+                rank,
+            }));
+        }
+        if c_layout.ndim() != rank {
+            return Err(layout_error::<P>(BackendError::LayoutRankMismatch {
+                operation,
+                lhs: rank,
+                rhs: c_layout.ndim(),
+            }));
+        }
+        let mut expected = a_layout.shape().to_vec();
+        expected[axis] = 1;
+        if c_layout.shape() != expected.as_slice() {
+            return Err(layout_error::<P>(BackendError::ShapeMismatch {
+                operation,
+                lhs: expected,
+                rhs: c_layout.shape().to_vec(),
+            }));
+        }
+        if !a_layout.is_contiguous() || !c_layout.is_contiguous() {
+            return Err(layout_error::<P>(BackendError::Storage {
+                operation,
+                reason: "rank > 2 axis reduction requires contiguous input and output layouts"
+                    .to_owned(),
+            }));
+        }
+
+        let checked_prod = |dims: &[usize]| -> Result<usize, P::Error> {
+            dims.iter().try_fold(1usize, |acc, &d| {
+                acc.checked_mul(d).ok_or_else(|| {
+                    layout_error::<P>(BackendError::Overflow {
+                        operation,
+                        reason: "folded reduction extent exceeds usize",
+                    })
+                })
+            })
+        };
+        let outer = checked_prod(&a_layout.shape()[..axis])?;
+        let r = a_layout.shape()[axis];
+        let inner = checked_prod(&a_layout.shape()[axis + 1..])?;
+
+        if outer == 0 || inner == 0 {
+            c.make_unique()?;
+            return Ok(());
+        }
+
+        let mk_layout = |shape: [usize; 2],
+                         strides: [usize; 2],
+                         offset: usize|
+         -> Result<LetoLayout<2>, P::Error> {
+            let s0 = isize::try_from(strides[0]).map_err(|_| {
+                layout_error::<P>(BackendError::Overflow {
+                    operation,
+                    reason: "layout stride exceeds isize range",
+                })
+            })?;
+            let s1 = isize::try_from(strides[1]).map_err(|_| {
+                layout_error::<P>(BackendError::Overflow {
+                    operation,
+                    reason: "layout stride exceeds isize range",
+                })
+            })?;
+            LetoLayout::try_new(shape, [s0, s1], offset).map_err(|_| {
+                layout_error::<P>(BackendError::Overflow {
+                    operation,
+                    reason: "folded reduction layout violates leto invariant",
+                })
+            })
+        };
+
+        // Pre-validate all folded slice strides and max offsets before mutating `c`.
+        let a_slice_stride = r.checked_mul(inner).ok_or_else(|| {
+            layout_error::<P>(BackendError::Overflow {
+                operation,
+                reason: "folded reduction slice stride exceeds usize",
+            })
+        })?;
+        let _ = isize::try_from(inner).map_err(|_| {
+            layout_error::<P>(BackendError::Overflow {
+                operation,
+                reason: "layout stride exceeds isize range",
+            })
+        })?;
+        let _ = isize::try_from(r).map_err(|_| {
+            layout_error::<P>(BackendError::Overflow {
+                operation,
+                reason: "layout stride exceeds isize range",
+            })
+        })?;
+        let last_o = outer - 1;
+        let _ = a_layout
+            .offset()
+            .checked_add(last_o.checked_mul(a_slice_stride).ok_or_else(|| {
+                layout_error::<P>(BackendError::Overflow {
+                    operation,
+                    reason: "folded reduction input offset exceeds usize",
+                })
+            })?)
+            .ok_or_else(|| {
+                layout_error::<P>(BackendError::Overflow {
+                    operation,
+                    reason: "folded reduction input offset exceeds usize",
+                })
+            })?;
+        let _ = c_layout
+            .offset()
+            .checked_add(last_o.checked_mul(inner).ok_or_else(|| {
+                layout_error::<P>(BackendError::Overflow {
+                    operation,
+                    reason: "folded reduction output offset exceeds usize",
+                })
+            })?)
+            .ok_or_else(|| {
+                layout_error::<P>(BackendError::Overflow {
+                    operation,
+                    reason: "folded reduction output offset exceeds usize",
+                })
+            })?;
+
+        let device = P::try_device()
+            .map_err(|source| P::Error::from(HephaestusBackendError::device(operation, source)))?;
+        c.make_unique()?;
+
+        if inner == 1 {
+            let in_layout = mk_layout([outer, r], [r, 1], a_layout.offset())?;
+            let out_layout = mk_layout([outer, 1], [1, 1], c_layout.offset())?;
+            return run_rank2(
+                device,
+                RankedOperand {
+                    buffer: a.buffer(),
+                    layout: &in_layout,
+                },
+                1,
+                RankedOperand {
+                    buffer: c.buffer(),
+                    layout: &out_layout,
+                },
+            )
+            .map_err(|source| P::Error::from(HephaestusBackendError::device(operation, source)));
+        }
+
+        if outer == 1 {
+            let in_layout = mk_layout([r, inner], [inner, 1], a_layout.offset())?;
+            let out_layout = mk_layout([1, inner], [inner, 1], c_layout.offset())?;
+            return run_rank2(
+                device,
+                RankedOperand {
+                    buffer: a.buffer(),
+                    layout: &in_layout,
+                },
+                0,
+                RankedOperand {
+                    buffer: c.buffer(),
+                    layout: &out_layout,
+                },
+            )
+            .map_err(|source| P::Error::from(HephaestusBackendError::device(operation, source)));
+        }
+
+        for o in 0..outer {
+            let in_delta = o.checked_mul(a_slice_stride).ok_or_else(|| {
+                layout_error::<P>(BackendError::Overflow {
+                    operation,
+                    reason: "folded reduction input offset exceeds usize",
+                })
+            })?;
+            let in_off = a_layout.offset().checked_add(in_delta).ok_or_else(|| {
+                layout_error::<P>(BackendError::Overflow {
+                    operation,
+                    reason: "folded reduction input offset exceeds usize",
+                })
+            })?;
+            let out_delta = o.checked_mul(inner).ok_or_else(|| {
+                layout_error::<P>(BackendError::Overflow {
+                    operation,
+                    reason: "folded reduction output offset exceeds usize",
+                })
+            })?;
+            let out_off = c_layout.offset().checked_add(out_delta).ok_or_else(|| {
+                layout_error::<P>(BackendError::Overflow {
+                    operation,
+                    reason: "folded reduction output offset exceeds usize",
+                })
+            })?;
+            let in_layout = mk_layout([r, inner], [inner, 1], in_off)?;
+            let out_layout = mk_layout([1, inner], [inner, 1], out_off)?;
+            run_rank2(
+                device,
+                RankedOperand {
+                    buffer: a.buffer(),
+                    layout: &in_layout,
+                },
+                0,
+                RankedOperand {
+                    buffer: c.buffer(),
+                    layout: &out_layout,
+                },
+            )
+            .map_err(|source| P::Error::from(HephaestusBackendError::device(operation, source)))?;
+        }
+        Ok(())
+    }
+
     fn scan<T>(&self, request: ScanRequest<'_, P, T>) -> Result<(), P::Error>
     where
         P: ReductionProvider<T>,

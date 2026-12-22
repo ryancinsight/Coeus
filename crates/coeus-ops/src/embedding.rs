@@ -246,6 +246,121 @@ fn embedding_backward_impl<T: Scalar, I: Scalar, B: ComputeBackend + Default>(
     Ok(grad_weight)
 }
 
+/// Materialize a compact, zero-offset contiguous tensor whose backing storage
+/// length matches `numel()` exactly (required by Hephaestus embedding shape
+/// validation, including prefix-sliced tensors with offset 0 and oversized
+/// backing storage).
+fn compact_contiguous<U: Scalar, B: ComputeBackend + Default>(
+    tensor: &Tensor<U, B>,
+    backend: &B,
+) -> Result<Tensor<U, B>, B::Error> {
+    if tensor.is_contiguous()
+        && tensor.layout().offset() == 0
+        && tensor.storage().len() == tensor.numel()
+    {
+        return Ok(tensor.clone());
+    }
+    let values = tensor.to_vec_on(backend)?;
+    Tensor::from_slice_on(tensor.shape_cloned(), &values, backend)
+}
+
+/// Device-resident embedding lookup using [`crate::EmbeddingOps`] without
+/// copying the `[V, D]` embedding table across the host/device boundary.
+///
+/// # Errors
+///
+/// Returns a typed backend error if `weight` is not rank-2, any index is out of
+/// range, or backend dispatch fails.
+pub fn embedding_on_device<T, B>(
+    weight: &Tensor<T, B>,
+    indices: &Tensor<u32, B>,
+    backend: &B,
+) -> Result<Tensor<T, B>, B::Error>
+where
+    T: Scalar,
+    B: ComputeBackend + crate::EmbeddingOps<T> + Default,
+    B::Error: From<coeus_core::BackendError>,
+{
+    let w_shape = weight.shape();
+    if w_shape.len() != 2 {
+        return Err(coeus_core::BackendError::UnsupportedRank {
+            operation: "embedding_on_device",
+            rank: w_shape.len(),
+            max_rank: 2,
+        }
+        .into());
+    }
+    let num_embeddings = w_shape[0];
+    let embedding_dim = w_shape[1];
+    let w_contig = compact_contiguous(weight, backend)?;
+    let idx_contig = compact_contiguous(indices, backend)?;
+    let num_indices = idx_contig.numel();
+    let out_buf = backend.embedding_gather_storage(
+        w_contig.storage(),
+        num_embeddings,
+        embedding_dim,
+        idx_contig.storage(),
+        num_indices,
+    )?;
+    let mut out_shape = indices.shape().to_vec();
+    out_shape.push(embedding_dim);
+    let out_layout = coeus_core::Layout::new(coeus_core::Shape::from(out_shape));
+    Ok(Tensor::from_raw_parts(out_buf, out_layout))
+}
+
+/// Device-resident embedding scatter-add backward using [`crate::EmbeddingOps`].
+///
+/// # Errors
+///
+/// Returns a typed backend error if shapes disagree, `padding_idx` or any token
+/// index is out of range, or backend dispatch fails.
+pub fn embedding_backward_on_device<T, B>(
+    grad_out: &Tensor<T, B>,
+    indices: &Tensor<u32, B>,
+    num_embeddings: usize,
+    padding_idx: Option<usize>,
+    backend: &B,
+) -> Result<Tensor<T, B>, B::Error>
+where
+    T: Scalar,
+    B: ComputeBackend + crate::EmbeddingOps<T> + Default,
+    B::Error: From<coeus_core::BackendError>,
+{
+    let grad_shape = grad_out.shape();
+    if grad_shape.is_empty() {
+        return Err(coeus_core::BackendError::UnsupportedRank {
+            operation: "embedding_backward_on_device",
+            rank: 0,
+            max_rank: 8,
+        }
+        .into());
+    }
+    let embedding_dim = grad_shape[grad_shape.len() - 1];
+    let idx_shape = indices.shape();
+    if &grad_shape[..grad_shape.len() - 1] != idx_shape {
+        return Err(coeus_core::BackendError::ShapeMismatch {
+            operation: "embedding_backward_on_device",
+            lhs: grad_shape[..grad_shape.len() - 1].to_vec(),
+            rhs: idx_shape.to_vec(),
+        }
+        .into());
+    }
+    let go_contig = compact_contiguous(grad_out, backend)?;
+    let idx_contig = compact_contiguous(indices, backend)?;
+    let num_indices = idx_contig.numel();
+    let gw_buf = backend.embedding_scatter_add_storage(
+        num_embeddings,
+        embedding_dim,
+        idx_contig.storage(),
+        num_indices,
+        go_contig.storage(),
+        padding_idx,
+    )?;
+    let gw_layout =
+        coeus_core::Layout::new(coeus_core::Shape::from(vec![num_embeddings, embedding_dim]));
+    Ok(Tensor::from_raw_parts(gw_buf, gw_layout))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

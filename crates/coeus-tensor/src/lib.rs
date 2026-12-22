@@ -21,7 +21,13 @@ pub mod views;
 
 /// StateDict checkpointing for model parameter serialization.
 pub mod checkpoint;
+/// Native HuggingFace safetensors reader and writer.
+pub mod safetensors;
 
 pub use checkpoint::{ArchivedTensor, StateArchive, StateDict, StateLimits};
+pub use safetensors::{
+    inspect_safetensors, load_safetensors, load_safetensors_sharded, save_safetensors,
+    SafetensorsEntry, SafetensorsError, SafetensorsHeader,
+};
 pub use tensor::{Tensor, TensorTransferError};
 pub use views::Transpose;

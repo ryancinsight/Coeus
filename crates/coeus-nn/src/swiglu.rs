@@ -69,4 +69,10 @@ impl<T: Float + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T> + Default> Mo
         let outer = self.linear_outer.forward(input)?;
         Ok(coeus_autograd::mul(&gated, &outer)?)
     }
+
+    fn load_parameters(&mut self, params: &[Var<T, B>]) {
+        let inner_count = self.linear_inner.parameters().len();
+        self.linear_inner.load_parameters(&params[..inner_count]);
+        self.linear_outer.load_parameters(&params[inner_count..]);
+    }
 }

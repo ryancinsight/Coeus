@@ -61,6 +61,5 @@ pub trait Optimizer<
     /// detached for mutation.
     fn clip_grad_norm(&mut self, max_norm: T) -> Result<T, B::Error>
     where
-        B::DeviceBuffer<T>:
-            coeus_core::CpuAddressableStorage<T> + coeus_core::CpuAddressableStorageMut<T>;
+        T: coeus_core::Float;
 }

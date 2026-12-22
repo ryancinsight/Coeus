@@ -21,12 +21,12 @@ pub mod backend_ops;
 mod layout;
 pub(crate) mod ptr;
 pub use backend_ops::{
-    cross_fold, AttentionOps, AttentionScalar, Axis, BackendOps, BinaryOp, ConvOps,
+    cross_fold, AttentionOps, AttentionScalar, Axis, BackendOps, BinaryOp, CatOps, ConvOps,
     ConvolutionBackward, ConvolutionForward, CpuBackend, CrossEntropyOps, CrossOps, CtcBatch,
-    CtcOps, DigammaOps, ElementwiseOps, FiniteDifference3DOps, FiniteDifference3DScheme, MatmulOps,
-    OptimizerOps, OptimizerStateRef, OptimizerStepRule, OptimizerStepValidation, PoolOps,
-    RandomInitOps, ReductionOp, ReductionOps, RotateHalfOps, ScalarPowerOps, Spacing3,
-    StaggeredPairOps, UnaryOp, UnfoldFoldOps,
+    CtcOps, DigammaOps, ElementwiseOps, EmbeddingOps, FiniteDifference3DOps,
+    FiniteDifference3DScheme, MatmulOps, OptimizerOps, OptimizerStateRef, OptimizerStepRule,
+    OptimizerStepValidation, PoolOps, RandomInitOps, ReductionOp, ReductionOps, RotateHalfOps,
+    ScalarPowerOps, Spacing3, StaggeredPairOps, UnaryOp, UnfoldFoldOps,
 };
 /// Element-wise binary operations (add, sub, mul, div).
 pub mod binary;
@@ -66,7 +66,10 @@ pub use binary::{
     elementwise_binary_to, eq, ge, gt, hypot, le, logsumexp, logsumexp_axis, lt, maximum, minimum,
     mul, mul_assign, ne, pow_tensor, sub, sub_assign,
 };
-pub use embedding::{embedding, embedding_backward, embedding_backward_with_padding_idx};
+pub use embedding::{
+    embedding, embedding_backward, embedding_backward_on_device,
+    embedding_backward_with_padding_idx, embedding_on_device,
+};
 pub use interpolation::{
     linear_interpolation, linear_interpolation_backward, BoundaryPolicy, Dimension,
     InterpolationError, InterpolationFailure, InterpolationGradients, Replicate,
@@ -85,9 +88,9 @@ pub use resize::{
 };
 pub use rotate_half::rotate_half;
 pub use shape::{
-    broadcast_to, cat, chunk, diag, diagonal, einsum, einsum3, flip, gather, index_put,
-    index_select, masked_fill, masked_select, meshgrid, nonzero, one_hot, pad, repeat_interleave,
-    roll, scatter_add, sort, split, stack, tile, tril, triu, where_cond,
+    broadcast_to, cat, cat_on_device, chunk, diag, diagonal, einsum, einsum3, flip, gather,
+    index_put, index_select, masked_fill, masked_select, meshgrid, nonzero, one_hot, pad,
+    repeat_interleave, roll, scatter_add, sort, split, stack, tile, tril, triu, where_cond,
 };
 pub use sparse::{
     coo_to_csr, coo_to_dense, csr_to_dense, dense_to_coo, dense_to_csr, spmm, spmm_backward_dense,

@@ -20,6 +20,8 @@ pub mod autodiff_cache;
 /// Backward-pass graph traversal and caching integration.
 pub mod backward;
 pub mod backward_cache;
+/// Activation / gradient checkpointing (rematerialization).
+pub mod checkpoint;
 pub(crate) mod grad_buffer;
 /// Thread-local autograd recording mode (no-grad scopes).
 pub mod grad_mode;
@@ -42,9 +44,11 @@ pub use autodiff_cache::{
     PLAN_PURGE_MIN_TABLE_SIZE,
 };
 pub use backward_cache::topological_sort_with_cache;
+pub use checkpoint::{checkpoint, checkpoint_with_params, CheckpointNode};
 pub use grad_buffer::GradBuffer;
 pub use grad_mode::{
-    is_grad_enabled, is_no_grad_enabled, no_grad_guard, pop_no_grad, push_no_grad, NoGradGuard,
+    enable_grad_guard, is_grad_enabled, is_no_grad_enabled, no_grad_guard, pop_no_grad,
+    push_no_grad, EnableGradGuard, NoGradGuard,
 };
 pub use gradcheck::{gradcheck, gradcheck_with, GradcheckConfig, GradcheckError};
 pub use node::BackwardNode;

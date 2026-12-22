@@ -39,6 +39,8 @@ pub mod init;
 pub mod interpolate;
 /// Fully-connected linear layer.
 pub mod linear;
+/// Low-Rank Adaptation (LoRA) wrapper for linear layers.
+pub mod lora;
 /// Loss functions (cross-entropy, MSE, etc.).
 pub mod loss;
 /// Core `Module` trait for neural network layers.
@@ -72,8 +74,8 @@ pub use activation::{
     Tanhshrink, Threshold, ThresholdNode, ELU, GLU,
 };
 pub use attention::{
-    multi_head_attention_cross, AttentionMask, CausalMask, MhaProjectionParams, MultiHeadAttention,
-    NullMask, ScaledDotProductAttention,
+    multi_head_attention_cross, AttentionMask, CausalMask, GroupedQueryAttention, KvCache,
+    MhaProjectionParams, MultiHeadAttention, NullMask, ScaledDotProductAttention,
 };
 pub use bilinear::{bilinear, Bilinear};
 pub use conv::{
@@ -86,12 +88,14 @@ pub use embeddingbag::{EmbeddingBag, EmbeddingBagMode};
 pub use init::{kaiming_uniform, xavier_uniform};
 pub use interpolate::{interpolate_1d, interpolate_2d, ResizeMode};
 pub use linear::Linear;
+pub use lora::{LoraConfig, LoraLinear};
 pub use loss::{
     bce_with_logits, binary_cross_entropy, cosine_embedding_loss, cosine_similarity,
-    cross_entropy_loss, ctc_loss, gaussian_nll_loss, hinge_embedding_loss, huber_loss,
-    kl_divergence, l1_loss, margin_ranking_loss, mse_loss, multi_label_soft_margin_loss,
+    cross_entropy_loss, ctc_loss, distillation_kl_loss_dense, distillation_kl_loss_sparse_topk,
+    gaussian_nll_loss, hinge_embedding_loss, huber_loss, kl_divergence, l1_loss,
+    margin_ranking_loss, masked_cross_entropy_loss, mse_loss, multi_label_soft_margin_loss,
     multi_margin, nanmean, nansum, nll_loss, pairwise_distance, poisson_nll, smooth_l1_loss,
-    soft_margin, triplet_margin_loss, triplet_margin_with_distance_loss,
+    soft_margin, triplet_margin_loss, triplet_margin_with_distance_loss, DivergenceKind,
 };
 pub use module::{Module, ModuleError, ModuleResult, ParameterLoadError};
 pub use normalization::{
@@ -103,7 +107,7 @@ pub use pool::{
     AvgPool2d, AvgPool3d, GlobalAvgPool1d, GlobalAvgPool2d, GlobalAvgPool3d, GlobalMaxPool2d,
     GlobalMaxPool3d, MaxPool1d, MaxPool2d, MaxPool3d,
 };
-pub use positional::{RotaryEmbedding, SinusoidalEncoding};
+pub use positional::{RopeScaling, RotaryEmbedding, SinusoidalEncoding};
 pub use regularization::{AlphaDropout, FeatureAlphaDropout, GaussianNoise, LocalResponseNorm};
 pub use rnn::{Bidirectional, GRUCell, Gru, LSTMCell, Lstm, RNNCell, Rnn, RnnNonlinearity};
 pub use sequential::{ModuleExt, Sequential, StaticSeq};

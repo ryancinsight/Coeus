@@ -63,6 +63,33 @@ impl Drop for NoGradGuard {
     }
 }
 
+/// RAII guard that temporarily enables autograd recording on the current thread
+/// and restores the previous no-grad depth on drop.
+///
+/// Used internally by activation checkpointing so `backward()` can recompute
+/// its local subgraph even when invoked inside a [`no_grad_guard`] scope.
+#[must_use]
+pub struct EnableGradGuard {
+    prev_depth: usize,
+}
+
+impl Drop for EnableGradGuard {
+    fn drop(&mut self) {
+        NO_GRAD_DEPTH.with(|depth| depth.set(self.prev_depth));
+    }
+}
+
+/// Temporarily clear the no-grad depth on the current thread until the returned
+/// [`EnableGradGuard`] is dropped.
+pub fn enable_grad_guard() -> EnableGradGuard {
+    let prev_depth = NO_GRAD_DEPTH.with(|depth| {
+        let prev = depth.get();
+        depth.set(0);
+        prev
+    });
+    EnableGradGuard { prev_depth }
+}
+
 /// Enter a no-grad scope on the current thread.
 pub fn push_no_grad() {
     NO_GRAD_DEPTH.with(|depth| depth.set(depth.get() + 1));

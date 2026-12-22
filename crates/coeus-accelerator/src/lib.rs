@@ -8,12 +8,14 @@
 
 mod attention;
 mod backend;
+mod cat;
 mod convolution;
 mod cross_entropy;
 mod cross_product;
 #[cfg(test)]
 mod dispatch_tests;
 mod elementwise;
+mod embedding;
 mod error;
 mod fused_reduction;
 mod fusion;
@@ -32,6 +34,7 @@ mod window;
 
 pub use attention::{AttentionBackend, AttentionProvider};
 pub use backend::{HephaestusBackend, HephaestusProvider};
+pub use cat::{cat, CatProvider};
 pub use convolution::{
     regular_backward as convolution_backward, regular_forward as convolution_forward,
     transposed_backward as convolution_transposed_backward,
@@ -50,6 +53,7 @@ pub use elementwise::{
     BinaryElementwiseDispatch, ElementwiseProvider, ParameterizedElementwiseProvider,
     ScalarPowerDispatch, ScalarPowerProvider, UnaryElementwiseDispatch,
 };
+pub use embedding::{embedding_gather, embedding_scatter_add, EmbeddingProvider};
 pub use error::HephaestusBackendError;
 pub use fused_reduction::fused_selector;
 pub use fusion::{dispatch_fused, dispatch_fused_reduce, FusionBackend};

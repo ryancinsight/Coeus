@@ -104,4 +104,13 @@ impl<
     fn forward(&self, input: &Var<T, B>) -> Result<Var<T, B>, ModuleError<B::Error>> {
         self.forward_with_mask(input, None)
     }
+
+    fn load_parameters(&mut self, params: &[Var<T, B>]) {
+        let mut cursor = 0;
+        for layer in &mut self.layers {
+            let count = layer.parameters().len();
+            layer.load_parameters(&params[cursor..cursor + count]);
+            cursor += count;
+        }
+    }
 }

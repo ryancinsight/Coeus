@@ -40,6 +40,11 @@ pub fn reduce_broadcast<
     let extra_dims = grad_ndim.saturating_sub(target_ndim);
 
     let mut current = grad;
+    if current.ndim() > 2 && !current.is_contiguous() {
+        current = current
+            .to_contiguous_on(&backend)
+            .expect("invariant: contiguous broadcast gradient allocation succeeds");
+    }
 
     // Sum out leading extra dims.  Each sum_axis collapses axis 0 and we must
     // then drop the kept-dim axis before proceeding, so we keep doing axis 0
