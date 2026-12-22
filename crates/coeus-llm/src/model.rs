@@ -1,0 +1,1348 @@
+//! Decoder-only causal language model (`Llama`, `Qwen2.5`, `Qwen3`) with
+//! Grouped-Query Attention, optional QK-Norm, RoPE, SwiGLU MLP, KV cache,
+//! activation checkpointing, HuggingFace `safetensors` loading, and LoRA adapters.
+
+use crate::config::CausalLmConfig;
+use coeus_autograd::{Parameter, Var};
+use coeus_core::{Float, FloatElement, MoiraiBackend};
+use coeus_nn::{
+    silu, Embedding, GroupedQueryAttention, KvCache, Linear, LoraConfig, LoraLinear, Module,
+    ModuleError, RMSNorm, RotaryEmbedding,
+};
+use coeus_tensor::{
+    load_safetensors, load_safetensors_sharded, save_safetensors, StateDict, StateLimits, Tensor,
+};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// A linear projection that may be frozen and wrapped with a trainable [`LoraLinear`] adapter.
+#[derive(Clone)]
+pub enum MaybeLoraLinear<
+    T: Float + FloatElement,
+    B: coeus_ops::BackendOps<T> + Default = MoiraiBackend,
+> {
+    /// Standard full-rank linear layer.
+    Base(Box<Linear<T, B>>),
+    /// Frozen base weight with trainable LoRA matrices `A` and `B`.
+    Lora(Box<LoraLinear<T, B>>),
+}
+
+impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T> + Default>
+    MaybeLoraLinear<T, B>
+{
+    /// Forward pass through the base or LoRA-wrapped linear layer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on shape mismatch or backend failure.
+    pub fn forward(&self, input: &Var<T, B>) -> Result<Var<T, B>, ModuleError<B::Error>> {
+        match self {
+            Self::Base(l) => l.forward(input),
+            Self::Lora(l) => l.forward(input),
+        }
+    }
+
+    /// Collect trainable parameters (`W[, b]` for base, `[lora_a, lora_b]` for LoRA).
+    #[must_use]
+    pub fn parameters(&self) -> Vec<Var<T, B>> {
+        match self {
+            Self::Base(l) => l.parameters(),
+            Self::Lora(l) => l.parameters(),
+        }
+    }
+
+    /// Collect named trainable parameters.
+    #[must_use]
+    pub fn named_parameters(&self, prefix: &str) -> Vec<Parameter<T, B>> {
+        let raw = match self {
+            Self::Base(l) => l.named_parameters(),
+            Self::Lora(l) => l.named_parameters(),
+        };
+        raw.into_iter().map(|p| p.with_prefix(prefix)).collect()
+    }
+
+    /// Write updated trainable parameters back into this projection.
+    pub fn load_parameters(&mut self, params: &[Var<T, B>]) {
+        match self {
+            Self::Base(l) => l.load_parameters(params),
+            Self::Lora(l) => l.load_parameters(params),
+        }
+    }
+
+    /// Inject a LoRA adapter if not already wrapped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`coeus_nn::init::InitializationError`] if rank is zero or init fails.
+    pub fn inject_lora(
+        &mut self,
+        cfg: &LoraConfig,
+        seed: u64,
+    ) -> Result<(), coeus_nn::init::InitializationError<B::Error>>
+    where
+        B: coeus_ops::RandomInitOps<T>,
+    {
+        if let Self::Base(base) = self {
+            let wrapped =
+                LoraLinear::from_linear((**base).clone(), cfg.rank, cfg.alpha, cfg.dropout, seed)?;
+            *self = Self::Lora(Box::new(wrapped));
+        }
+        Ok(())
+    }
+
+    /// Enable or disable the LoRA adapter branch (no-op for plain `Base`).
+    pub fn set_adapter_enabled(&mut self, enabled: bool) {
+        if let Self::Lora(l) = self {
+            l.set_enabled(enabled);
+        }
+    }
+
+    /// Fold LoRA delta into the base weight and unwrap back to `Base`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error if matrix multiply or add fails.
+    pub fn merge_adapter(&mut self) -> Result<(), B::Error> {
+        let replacement = if let Self::Lora(l) = self {
+            l.merge_into_base()?;
+            Some(l.base.clone())
+        } else {
+            None
+        };
+        if let Some(base) = replacement {
+            *self = Self::Base(Box::new(base));
+        }
+        Ok(())
+    }
+}
+
+/// Modern decoder-only SwiGLU MLP: `down_proj(silu(gate_proj(x)) * up_proj(x))`.
+#[derive(Clone)]
+pub struct SwiGluMlp<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default = MoiraiBackend>
+{
+    /// Gate projection (`D -> I`).
+    pub gate_proj: MaybeLoraLinear<T, B>,
+    /// Up projection (`D -> I`).
+    pub up_proj: MaybeLoraLinear<T, B>,
+    /// Down projection (`I -> D`).
+    pub down_proj: MaybeLoraLinear<T, B>,
+}
+
+impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T> + Default>
+    SwiGluMlp<T, B>
+{
+    /// Construct a randomly initialized SwiGLU MLP.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`coeus_nn::init::InitializationError`] if backend initialization fails.
+    pub fn new(
+        hidden_size: usize,
+        intermediate_size: usize,
+        seed: u64,
+    ) -> Result<Self, coeus_nn::init::InitializationError<B::Error>>
+    where
+        B: coeus_ops::RandomInitOps<T>,
+    {
+        Ok(Self {
+            gate_proj: MaybeLoraLinear::Base(Box::new(Linear::with_seed(
+                hidden_size,
+                intermediate_size,
+                false,
+                seed,
+            )?)),
+            up_proj: MaybeLoraLinear::Base(Box::new(Linear::with_seed(
+                hidden_size,
+                intermediate_size,
+                false,
+                seed.wrapping_add(1),
+            )?)),
+            down_proj: MaybeLoraLinear::Base(Box::new(Linear::with_seed(
+                intermediate_size,
+                hidden_size,
+                false,
+                seed.wrapping_add(2),
+            )?)),
+        })
+    }
+
+    /// Forward pass: `down_proj(silu(gate_proj(x)) * up_proj(x))`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on shape mismatch or backend failure.
+    pub fn forward(&self, x: &Var<T, B>) -> Result<Var<T, B>, ModuleError<B::Error>> {
+        let gate = silu(&self.gate_proj.forward(x)?)?;
+        let up = self.up_proj.forward(x)?;
+        let fused = coeus_autograd::mul(&gate, &up)?;
+        self.down_proj.forward(&fused)
+    }
+
+    /// Collect trainable parameters.
+    #[must_use]
+    pub fn parameters(&self) -> Vec<Var<T, B>> {
+        let mut p = self.gate_proj.parameters();
+        p.extend(self.up_proj.parameters());
+        p.extend(self.down_proj.parameters());
+        p
+    }
+
+    /// Collect named trainable parameters.
+    #[must_use]
+    pub fn named_parameters(&self, prefix: &str) -> Vec<Parameter<T, B>> {
+        let mut p = self
+            .gate_proj
+            .named_parameters(&format!("{prefix}.gate_proj"));
+        p.extend(self.up_proj.named_parameters(&format!("{prefix}.up_proj")));
+        p.extend(
+            self.down_proj
+                .named_parameters(&format!("{prefix}.down_proj")),
+        );
+        p
+    }
+
+    /// Write updated trainable parameters back into this MLP.
+    pub fn load_parameters(&mut self, params: &[Var<T, B>]) {
+        let mut cursor = 0;
+        let g = self.gate_proj.parameters().len();
+        self.gate_proj.load_parameters(&params[cursor..cursor + g]);
+        cursor += g;
+        let u = self.up_proj.parameters().len();
+        self.up_proj.load_parameters(&params[cursor..cursor + u]);
+        cursor += u;
+        self.down_proj.load_parameters(&params[cursor..]);
+    }
+}
+
+/// Pre-RMSNorm decoder block combining GQA self-attention and SwiGLU MLP.
+#[derive(Clone)]
+pub struct DecoderBlock<
+    T: Float + FloatElement,
+    B: coeus_ops::BackendOps<T> + Default = MoiraiBackend,
+> {
+    /// Pre-attention RMSNorm.
+    pub input_layernorm: RMSNorm<T, B>,
+    /// Grouped-query self-attention sublayer.
+    pub self_attn: GroupedQueryAttention<T, B>,
+    /// Optional LoRA wrapper overrides for attention projections (`q, k, v, o`).
+    pub attn_q_lora: Option<LoraLinear<T, B>>,
+    /// Optional LoRA override for `k_proj`.
+    pub attn_k_lora: Option<LoraLinear<T, B>>,
+    /// Optional LoRA override for `v_proj`.
+    pub attn_v_lora: Option<LoraLinear<T, B>>,
+    /// Optional LoRA override for `o_proj`.
+    pub attn_o_lora: Option<LoraLinear<T, B>>,
+    /// Pre-MLP RMSNorm.
+    pub post_attention_layernorm: RMSNorm<T, B>,
+    /// SwiGLU feed-forward sublayer.
+    pub mlp: SwiGluMlp<T, B>,
+}
+
+impl<
+        T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar,
+        B: coeus_ops::BackendOps<T>
+            + coeus_ops::AttentionOps<T>
+            + coeus_ops::RotateHalfOps<T>
+            + coeus_ops::CatOps<T>
+            + Default,
+    > DecoderBlock<T, B>
+{
+    /// Construct a new decoder block from `config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`coeus_nn::init::InitializationError`] if backend init fails.
+    pub fn new(
+        config: &CausalLmConfig,
+        layer_idx: usize,
+        seed: u64,
+    ) -> Result<Self, coeus_nn::init::InitializationError<B::Error>>
+    where
+        B: coeus_ops::RandomInitOps<T>,
+    {
+        let layer_seed = seed.wrapping_add((layer_idx as u64).wrapping_mul(101));
+        Ok(Self {
+            input_layernorm: RMSNorm::new(config.hidden_size, config.rms_norm_eps)?,
+            self_attn: GroupedQueryAttention::new(
+                config.hidden_size,
+                config.num_attention_heads,
+                config.num_key_value_heads,
+                config.head_dim,
+                config.attention_bias,
+                config.qk_norm,
+                config.rms_norm_eps,
+                layer_seed,
+            )?,
+            attn_q_lora: None,
+            attn_k_lora: None,
+            attn_v_lora: None,
+            attn_o_lora: None,
+            post_attention_layernorm: RMSNorm::new(config.hidden_size, config.rms_norm_eps)?,
+            mlp: SwiGluMlp::new(
+                config.hidden_size,
+                config.intermediate_size,
+                layer_seed.wrapping_add(17),
+            )?,
+        })
+    }
+
+    /// Whether this decoder block currently holds any active LoRA adapters.
+    #[must_use]
+    pub fn has_lora(&self) -> bool {
+        self.attn_q_lora.is_some()
+            || self.attn_k_lora.is_some()
+            || self.attn_v_lora.is_some()
+            || self.attn_o_lora.is_some()
+            || matches!(self.mlp.gate_proj, MaybeLoraLinear::Lora(_))
+            || matches!(self.mlp.up_proj, MaybeLoraLinear::Lora(_))
+            || matches!(self.mlp.down_proj, MaybeLoraLinear::Lora(_))
+    }
+
+    /// Run self-attention + residual and MLP + residual.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on shape mismatch or backend failure.
+    pub fn forward(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        kv_cache: Option<&mut KvCache<T, B>>,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>> {
+        let normed = self.input_layernorm.forward(x)?;
+        let attn_out = if self.attn_q_lora.is_some()
+            || self.attn_k_lora.is_some()
+            || self.attn_v_lora.is_some()
+            || self.attn_o_lora.is_some()
+        {
+            self.forward_attn_with_lora(&normed, rope, position_offset, kv_cache)?
+        } else {
+            self.self_attn
+                .forward_with_rope_and_cache(&normed, rope, position_offset, kv_cache)?
+        };
+        let h = coeus_autograd::add(x, &attn_out)?;
+        let normed2 = self.post_attention_layernorm.forward(&h)?;
+        let mlp_out = self.mlp.forward(&normed2)?;
+        Ok(coeus_autograd::add(&h, &mlp_out)?)
+    }
+
+    fn forward_attn_with_lora(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        kv_cache: Option<&mut KvCache<T, B>>,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>> {
+        let shape = x.tensor.shape();
+        let batch = shape[0];
+        let seq_q = shape[1];
+        let attn = &self.self_attn;
+        let n_rep = attn.n_heads / attn.n_kv_heads;
+
+        let q = match self.attn_q_lora {
+            Some(ref l) => l.forward(x)?,
+            None => attn.q_proj.forward(x)?,
+        };
+        let k = match self.attn_k_lora {
+            Some(ref l) => l.forward(x)?,
+            None => attn.k_proj.forward(x)?,
+        };
+        let v = match self.attn_v_lora {
+            Some(ref l) => l.forward(x)?,
+            None => attn.v_proj.forward(x)?,
+        };
+
+        let mut q = coeus_autograd::reshape(&q, [batch, seq_q, attn.n_heads, attn.d_head])?;
+        let mut k = coeus_autograd::reshape(&k, [batch, seq_q, attn.n_kv_heads, attn.d_head])?;
+        let v = coeus_autograd::reshape(&v, [batch, seq_q, attn.n_kv_heads, attn.d_head])?;
+        if let Some(ref qn) = attn.q_norm {
+            q = qn.forward(&q)?;
+        }
+        if let Some(ref kn) = attn.k_norm {
+            k = kn.forward(&k)?;
+        }
+
+        let q = rope.forward_with_offset(&q, position_offset)?;
+        let k = rope.forward_with_offset(&k, position_offset)?;
+
+        let q_h = coeus_autograd::permute(&q, &[0, 2, 1, 3])?;
+        let k_h = coeus_autograd::permute(&k, &[0, 2, 1, 3])?;
+        let v_h = coeus_autograd::permute(&v, &[0, 2, 1, 3])?;
+
+        let (k_full, v_full, seq_k) = if let Some(cache) = kv_cache {
+            let (kc, vc) = cache.append(&k_h.tensor, &v_h.tensor)?;
+            let sk = kc.shape()[2];
+            (Var::new(kc, false)?, Var::new(vc, false)?, sk)
+        } else {
+            let sk = k_h.tensor.shape()[2];
+            (k_h, v_h, sk)
+        };
+
+        let (k_rep, v_rep) = if n_rep == 1 {
+            (k_full, v_full)
+        } else {
+            let backend = B::default();
+            let zeros = Var::new(
+                Tensor::zeros_on(
+                    [batch, attn.n_kv_heads, n_rep, seq_k, attn.d_head],
+                    &backend,
+                )?,
+                false,
+            )?;
+            let ke =
+                coeus_autograd::reshape(&k_full, [batch, attn.n_kv_heads, 1, seq_k, attn.d_head])?;
+            let ve =
+                coeus_autograd::reshape(&v_full, [batch, attn.n_kv_heads, 1, seq_k, attn.d_head])?;
+            let kr = coeus_autograd::reshape(
+                &coeus_autograd::add(&ke, &zeros)?,
+                [batch, attn.n_heads, seq_k, attn.d_head],
+            )?;
+            let vr = coeus_autograd::reshape(
+                &coeus_autograd::add(&ve, &zeros)?,
+                [batch, attn.n_heads, seq_k, attn.d_head],
+            )?;
+            (kr, vr)
+        };
+
+        let q_flat = coeus_autograd::reshape(&q_h, [batch * attn.n_heads, seq_q, attn.d_head])?;
+        let k_flat = coeus_autograd::reshape(&k_rep, [batch * attn.n_heads, seq_k, attn.d_head])?;
+        let v_flat = coeus_autograd::reshape(&v_rep, [batch * attn.n_heads, seq_k, attn.d_head])?;
+        let scale = T::ONE / <T as FloatElement>::from_f64((attn.d_head as f64).sqrt());
+
+        if position_offset.checked_add(seq_q) != Some(seq_k) {
+            return Err(ModuleError::ShapeMismatch {
+                module: "DecoderBlock",
+                parameter: "position_offset + seq_q vs seq_k",
+                expected: vec![seq_k],
+                actual: vec![position_offset.saturating_add(seq_q)],
+            });
+        }
+
+        let (attn_out, _) = if seq_q == 1 && seq_k >= 1 {
+            coeus_autograd::sdp_attention::<T, B, coeus_autograd::NullMask>(
+                &q_flat, &k_flat, &v_flat, None, scale,
+            )?
+        } else if position_offset == 0 && seq_q == seq_k {
+            coeus_autograd::sdp_attention::<T, B, coeus_autograd::CausalMask>(
+                &q_flat, &k_flat, &v_flat, None, scale,
+            )?
+        } else {
+            let k_t = coeus_autograd::permute(&k_flat, &[0, 2, 1])?;
+            let scores = coeus_autograd::matmul(&q_flat, &k_t)?;
+            let backend = B::default();
+            let scale_t = Var::new(Tensor::full_on([1], scale, &backend)?, false)?;
+            let mut scores = coeus_autograd::mul(&scores, &scale_t)?;
+            let mut mask_vals = vec![T::ZERO; seq_q * seq_k];
+            let neg_inf = <T as FloatElement>::from_f64(f64::NEG_INFINITY);
+            for qi in 0..seq_q {
+                let max_key = position_offset + qi;
+                for ki in 0..seq_k {
+                    if ki > max_key {
+                        mask_vals[qi * seq_k + ki] = neg_inf;
+                    }
+                }
+            }
+            let mask_var = Var::new(
+                Tensor::from_slice_on([1, seq_q, seq_k], &mask_vals, &backend)?,
+                false,
+            )?;
+            scores = coeus_autograd::add(&scores, &mask_var)?;
+            let probs = coeus_autograd::softmax(&scores, 2)?;
+            let out = coeus_autograd::matmul(&probs, &v_flat)?;
+            (out, probs.tensor)
+        };
+        let merged_split =
+            coeus_autograd::reshape(&attn_out, [batch, attn.n_heads, seq_q, attn.d_head])?;
+        let merged_perm = coeus_autograd::permute(&merged_split, &[0, 2, 1, 3])?;
+        let merged =
+            coeus_autograd::reshape(&merged_perm, [batch, seq_q, attn.n_heads * attn.d_head])?;
+
+        match self.attn_o_lora {
+            Some(ref l) => l.forward(&merged),
+            None => attn.o_proj.forward(&merged),
+        }
+    }
+
+    /// Freeze base weights and inject LoRA adapters on configured target projections.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`coeus_nn::init::InitializationError`] if LoRA rank is zero or init fails.
+    pub fn inject_lora(
+        &mut self,
+        cfg: &LoraConfig,
+        layer_idx: usize,
+        seed: u64,
+    ) -> Result<(), coeus_nn::init::InitializationError<B::Error>>
+    where
+        B: coeus_ops::RandomInitOps<T>,
+    {
+        let base_seed = seed.wrapping_add((layer_idx as u64).wrapping_mul(31));
+        // Freeze norms when LoRA is injected.
+        self.input_layernorm.weight = Var::new(self.input_layernorm.weight.tensor.clone(), false)?;
+        self.post_attention_layernorm.weight =
+            Var::new(self.post_attention_layernorm.weight.tensor.clone(), false)?;
+        if let Some(ref mut qn) = self.self_attn.q_norm {
+            qn.weight = Var::new(qn.weight.tensor.clone(), false)?;
+        }
+        if let Some(ref mut kn) = self.self_attn.k_norm {
+            kn.weight = Var::new(kn.weight.tensor.clone(), false)?;
+        }
+        self.self_attn.q_proj.weight =
+            Var::new(self.self_attn.q_proj.weight.tensor.clone(), false)?;
+        self.self_attn.k_proj.weight =
+            Var::new(self.self_attn.k_proj.weight.tensor.clone(), false)?;
+        self.self_attn.v_proj.weight =
+            Var::new(self.self_attn.v_proj.weight.tensor.clone(), false)?;
+        self.self_attn.o_proj.weight =
+            Var::new(self.self_attn.o_proj.weight.tensor.clone(), false)?;
+        if let Some(ref b) = self.self_attn.q_proj.bias {
+            self.self_attn.q_proj.bias = Some(Var::new(b.tensor.clone(), false)?);
+        }
+        if let Some(ref b) = self.self_attn.k_proj.bias {
+            self.self_attn.k_proj.bias = Some(Var::new(b.tensor.clone(), false)?);
+        }
+        if let Some(ref b) = self.self_attn.v_proj.bias {
+            self.self_attn.v_proj.bias = Some(Var::new(b.tensor.clone(), false)?);
+        }
+        // Freeze MLP base weights too so unwrapped projections never allocate grads.
+        for proj in [
+            &mut self.mlp.gate_proj,
+            &mut self.mlp.up_proj,
+            &mut self.mlp.down_proj,
+        ] {
+            if let MaybeLoraLinear::Base(ref mut lin) = proj {
+                lin.weight = Var::new(lin.weight.tensor.clone(), false)?;
+                if let Some(ref b) = lin.bias {
+                    lin.bias = Some(Var::new(b.tensor.clone(), false)?);
+                }
+            }
+        }
+        if cfg.matches_target("q_proj") {
+            self.attn_q_lora = Some(LoraLinear::from_linear(
+                self.self_attn.q_proj.clone(),
+                cfg.rank,
+                cfg.alpha,
+                cfg.dropout,
+                base_seed,
+            )?);
+        }
+        if cfg.matches_target("k_proj") {
+            self.attn_k_lora = Some(LoraLinear::from_linear(
+                self.self_attn.k_proj.clone(),
+                cfg.rank,
+                cfg.alpha,
+                cfg.dropout,
+                base_seed.wrapping_add(1),
+            )?);
+        }
+        if cfg.matches_target("v_proj") {
+            self.attn_v_lora = Some(LoraLinear::from_linear(
+                self.self_attn.v_proj.clone(),
+                cfg.rank,
+                cfg.alpha,
+                cfg.dropout,
+                base_seed.wrapping_add(2),
+            )?);
+        }
+        if cfg.matches_target("o_proj") {
+            self.attn_o_lora = Some(LoraLinear::from_linear(
+                self.self_attn.o_proj.clone(),
+                cfg.rank,
+                cfg.alpha,
+                cfg.dropout,
+                base_seed.wrapping_add(3),
+            )?);
+        }
+        if cfg.matches_target("gate_proj") {
+            self.mlp
+                .gate_proj
+                .inject_lora(cfg, base_seed.wrapping_add(4))?;
+        }
+        if cfg.matches_target("up_proj") {
+            self.mlp
+                .up_proj
+                .inject_lora(cfg, base_seed.wrapping_add(5))?;
+        }
+        if cfg.matches_target("down_proj") {
+            self.mlp
+                .down_proj
+                .inject_lora(cfg, base_seed.wrapping_add(6))?;
+        }
+        Ok(())
+    }
+
+    /// Enable or disable all LoRA adapters in this block.
+    pub fn set_adapters_enabled(&mut self, enabled: bool) {
+        if let Some(ref mut l) = self.attn_q_lora {
+            l.set_enabled(enabled);
+        }
+        if let Some(ref mut l) = self.attn_k_lora {
+            l.set_enabled(enabled);
+        }
+        if let Some(ref mut l) = self.attn_v_lora {
+            l.set_enabled(enabled);
+        }
+        if let Some(ref mut l) = self.attn_o_lora {
+            l.set_enabled(enabled);
+        }
+        self.mlp.gate_proj.set_adapter_enabled(enabled);
+        self.mlp.up_proj.set_adapter_enabled(enabled);
+        self.mlp.down_proj.set_adapter_enabled(enabled);
+    }
+
+    /// Merge all LoRA adapters in this block into their base weights.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error if matmul or add fails.
+    pub fn merge_adapters(&mut self) -> Result<(), B::Error> {
+        if let Some(mut l) = self.attn_q_lora.take() {
+            l.merge_into_base()?;
+            self.self_attn.q_proj = l.base;
+        }
+        if let Some(mut l) = self.attn_k_lora.take() {
+            l.merge_into_base()?;
+            self.self_attn.k_proj = l.base;
+        }
+        if let Some(mut l) = self.attn_v_lora.take() {
+            l.merge_into_base()?;
+            self.self_attn.v_proj = l.base;
+        }
+        if let Some(mut l) = self.attn_o_lora.take() {
+            l.merge_into_base()?;
+            self.self_attn.o_proj = l.base;
+        }
+        self.mlp.gate_proj.merge_adapter()?;
+        self.mlp.up_proj.merge_adapter()?;
+        self.mlp.down_proj.merge_adapter()?;
+        Ok(())
+    }
+
+    /// Collect trainable named parameters (only LoRA A/B if LoRA is active, else all params).
+    #[must_use]
+    pub fn trainable_named_parameters(&self, layer_idx: usize) -> Vec<Parameter<T, B>> {
+        let prefix = format!("model.layers.{layer_idx}");
+        if self.has_lora() {
+            let mut out = Vec::new();
+            for (name, opt) in [
+                ("self_attn.q_proj", &self.attn_q_lora),
+                ("self_attn.k_proj", &self.attn_k_lora),
+                ("self_attn.v_proj", &self.attn_v_lora),
+                ("self_attn.o_proj", &self.attn_o_lora),
+            ] {
+                if let Some(l) = opt {
+                    for p in l.named_parameters() {
+                        out.push(p.with_prefix(&format!("{prefix}.{name}")));
+                    }
+                }
+            }
+            for (name, proj) in [
+                ("mlp.gate_proj", &self.mlp.gate_proj),
+                ("mlp.up_proj", &self.mlp.up_proj),
+                ("mlp.down_proj", &self.mlp.down_proj),
+            ] {
+                if matches!(proj, MaybeLoraLinear::Lora(_)) {
+                    out.extend(proj.named_parameters(&format!("{prefix}.{name}")));
+                }
+            }
+            out
+        } else {
+            let mut out: Vec<Parameter<T, B>> = self
+                .input_layernorm
+                .named_parameters()
+                .into_iter()
+                .map(|p| p.with_prefix(&format!("{prefix}.input_layernorm")))
+                .collect();
+            out.extend(
+                self.self_attn
+                    .named_parameters()
+                    .into_iter()
+                    .map(|p| p.with_prefix(&format!("{prefix}.self_attn"))),
+            );
+            out.extend(
+                self.post_attention_layernorm
+                    .named_parameters()
+                    .into_iter()
+                    .map(|p| p.with_prefix(&format!("{prefix}.post_attention_layernorm"))),
+            );
+            out.extend(self.mlp.named_parameters(&format!("{prefix}.mlp")));
+            out
+        }
+    }
+
+    /// Write updated trainable parameters back into this block (matching `trainable_named_parameters`).
+    pub fn load_trainable_parameters(&mut self, params: &[Var<T, B>]) {
+        if self.has_lora() {
+            let mut cursor = 0;
+            for l in [
+                &mut self.attn_q_lora,
+                &mut self.attn_k_lora,
+                &mut self.attn_v_lora,
+                &mut self.attn_o_lora,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                l.load_parameters(&params[cursor..cursor + 2]);
+                cursor += 2;
+            }
+            for proj in [
+                &mut self.mlp.gate_proj,
+                &mut self.mlp.up_proj,
+                &mut self.mlp.down_proj,
+            ] {
+                if matches!(proj, MaybeLoraLinear::Lora(_)) {
+                    proj.load_parameters(&params[cursor..cursor + 2]);
+                    cursor += 2;
+                }
+            }
+        } else {
+            let mut cursor = 0;
+            let n1 = self.input_layernorm.parameters().len();
+            self.input_layernorm
+                .load_parameters(&params[cursor..cursor + n1]);
+            cursor += n1;
+            let sa = self.self_attn.parameters().len();
+            self.self_attn.load_parameters(&params[cursor..cursor + sa]);
+            cursor += sa;
+            let n2 = self.post_attention_layernorm.parameters().len();
+            self.post_attention_layernorm
+                .load_parameters(&params[cursor..cursor + n2]);
+            cursor += n2;
+            let m = self.mlp.parameters().len();
+            self.mlp.load_parameters(&params[cursor..cursor + m]);
+        }
+    }
+}
+
+/// Complete decoder-only causal language model (`Llama`, `Qwen2.5`, `Qwen3`).
+#[derive(Clone)]
+pub struct CausalLm<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default = MoiraiBackend>
+{
+    /// Model architecture configuration.
+    pub config: CausalLmConfig,
+    /// Token embedding table (`[vocab_size, hidden_size]`).
+    pub embed_tokens: Embedding<T, B>,
+    /// Stack of decoder blocks.
+    pub layers: Vec<DecoderBlock<T, B>>,
+    /// Final RMSNorm layer.
+    pub norm: RMSNorm<T, B>,
+    /// Optional untied LM head (`None` when `tie_word_embeddings == true`).
+    pub lm_head: Option<Linear<T, B>>,
+    /// Shared RoPE frequency tables.
+    pub rope: RotaryEmbedding<T, B>,
+    /// Whether LoRA adapters have been injected (freezes base embeddings/norm/head).
+    pub lora_active: bool,
+    /// Active LoRA configuration when `lora_active == true`.
+    pub lora_config: Option<LoraConfig>,
+}
+
+impl<
+        T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar + 'static,
+        B: coeus_ops::BackendOps<T>
+            + coeus_ops::AttentionOps<T>
+            + coeus_ops::RotateHalfOps<T>
+            + coeus_ops::RandomInitOps<T>
+            + coeus_ops::CatOps<T>
+            + Default
+            + 'static,
+    > CausalLm<T, B>
+{
+    /// Construct a randomly initialized [`CausalLm`] from `config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if config validation or backend initialization fails.
+    pub fn new(config: CausalLmConfig, seed: u64) -> Result<Self, String> {
+        config.validate().map_err(|e| e.to_string())?;
+        let embed_tokens = Embedding::new_normal(config.vocab_size, config.hidden_size, 0.02, seed)
+            .map_err(|e| e.to_string())?;
+        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        for idx in 0..config.num_hidden_layers {
+            layers.push(
+                DecoderBlock::new(&config, idx, seed.wrapping_add(1000))
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        let norm = RMSNorm::<T, B>::new(config.hidden_size, config.rms_norm_eps)
+            .map_err(|e| e.to_string())?;
+        let lm_head = if config.tie_word_embeddings {
+            None
+        } else {
+            Some(
+                Linear::with_seed(
+                    config.hidden_size,
+                    config.vocab_size,
+                    false,
+                    seed.wrapping_add(9999),
+                )
+                .map_err(|e| e.to_string())?,
+            )
+        };
+        let rope = RotaryEmbedding::with_scaling(
+            config.max_position_embeddings,
+            config.head_dim,
+            config.rope_theta,
+            config.rope_scaling,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Self {
+            config,
+            embed_tokens,
+            layers,
+            norm,
+            lm_head,
+            rope,
+            lora_active: false,
+            lora_config: None,
+        })
+    }
+
+    /// Load a pretrained HuggingFace model directory (containing `config.json` and
+    /// `model.safetensors` or `model.safetensors.index.json`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string if config/weights cannot be read or a
+    /// required tensor key is missing.
+    pub fn from_safetensors_dir(dir: &Path) -> Result<Self, String> {
+        let cfg =
+            CausalLmConfig::from_hf_json(&dir.join("config.json")).map_err(|e| e.to_string())?;
+        let state = load_safetensors_sharded::<T, B>(dir, StateLimits::large_model())
+            .map_err(|e| e.to_string())?;
+        let mut model = Self::new(cfg, 42)?;
+        model.load_hf_state_dict(&state)?;
+        Ok(model)
+    }
+
+    /// Load HuggingFace-named weights from a [`StateDict`] into this model.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if any required tensor key is absent or malformed.
+    pub fn load_hf_state_dict(&mut self, state: &StateDict<T, B>) -> Result<(), String> {
+        if self.lora_active {
+            return Err(
+                "cannot call load_hf_state_dict while LoRA adapters are active; load base weights first"
+                    .to_owned(),
+            );
+        }
+        let req_shaped = |key: &str, expected: &[usize]| -> Result<Var<T, B>, String> {
+            let t = state
+                .get(key)
+                .ok_or_else(|| format!("missing required weight tensor '{key}'"))?;
+            if t.shape() != expected {
+                return Err(format!(
+                    "weight '{key}' shape {:?} does not match expected {expected:?}",
+                    t.shape()
+                ));
+            }
+            Var::new(t.clone(), true).map_err(|e| e.to_string())
+        };
+
+        let emb_shape = self.embed_tokens.weight.tensor.shape().to_vec();
+        self.embed_tokens.weight = req_shaped("model.embed_tokens.weight", &emb_shape)?;
+        let norm_shape = self.norm.weight.tensor.shape().to_vec();
+        self.norm.weight = req_shaped("model.norm.weight", &norm_shape)?;
+        if let Some(ref mut head) = self.lm_head {
+            let head_shape = head.weight.tensor.shape().to_vec();
+            head.weight = req_shaped("lm_head.weight", &head_shape)?;
+        }
+
+        for (i, layer) in self.layers.iter_mut().enumerate() {
+            let p = format!("model.layers.{i}");
+            let s = layer.input_layernorm.weight.tensor.shape().to_vec();
+            layer.input_layernorm.weight = req_shaped(&format!("{p}.input_layernorm.weight"), &s)?;
+            let s = layer
+                .post_attention_layernorm
+                .weight
+                .tensor
+                .shape()
+                .to_vec();
+            layer.post_attention_layernorm.weight =
+                req_shaped(&format!("{p}.post_attention_layernorm.weight"), &s)?;
+            let s = layer.self_attn.q_proj.weight.tensor.shape().to_vec();
+            layer.self_attn.q_proj.weight =
+                req_shaped(&format!("{p}.self_attn.q_proj.weight"), &s)?;
+            let s = layer.self_attn.k_proj.weight.tensor.shape().to_vec();
+            layer.self_attn.k_proj.weight =
+                req_shaped(&format!("{p}.self_attn.k_proj.weight"), &s)?;
+            let s = layer.self_attn.v_proj.weight.tensor.shape().to_vec();
+            layer.self_attn.v_proj.weight =
+                req_shaped(&format!("{p}.self_attn.v_proj.weight"), &s)?;
+            let s = layer.self_attn.o_proj.weight.tensor.shape().to_vec();
+            layer.self_attn.o_proj.weight =
+                req_shaped(&format!("{p}.self_attn.o_proj.weight"), &s)?;
+
+            if let Some(ref b) = layer.self_attn.q_proj.bias {
+                let s = b.tensor.shape().to_vec();
+                layer.self_attn.q_proj.bias =
+                    Some(req_shaped(&format!("{p}.self_attn.q_proj.bias"), &s)?);
+            }
+            if let Some(ref b) = layer.self_attn.k_proj.bias {
+                let s = b.tensor.shape().to_vec();
+                layer.self_attn.k_proj.bias =
+                    Some(req_shaped(&format!("{p}.self_attn.k_proj.bias"), &s)?);
+            }
+            if let Some(ref b) = layer.self_attn.v_proj.bias {
+                let s = b.tensor.shape().to_vec();
+                layer.self_attn.v_proj.bias =
+                    Some(req_shaped(&format!("{p}.self_attn.v_proj.bias"), &s)?);
+            }
+            if let Some(ref mut qn) = layer.self_attn.q_norm {
+                let s = qn.weight.tensor.shape().to_vec();
+                qn.weight = req_shaped(&format!("{p}.self_attn.q_norm.weight"), &s)?;
+            }
+            if let Some(ref mut kn) = layer.self_attn.k_norm {
+                let s = kn.weight.tensor.shape().to_vec();
+                kn.weight = req_shaped(&format!("{p}.self_attn.k_norm.weight"), &s)?;
+            }
+
+            if let MaybeLoraLinear::Base(ref mut gate) = layer.mlp.gate_proj {
+                let s = gate.weight.tensor.shape().to_vec();
+                gate.weight = req_shaped(&format!("{p}.mlp.gate_proj.weight"), &s)?;
+            }
+            if let MaybeLoraLinear::Base(ref mut up) = layer.mlp.up_proj {
+                let s = up.weight.tensor.shape().to_vec();
+                up.weight = req_shaped(&format!("{p}.mlp.up_proj.weight"), &s)?;
+            }
+            if let MaybeLoraLinear::Base(ref mut down) = layer.mlp.down_proj {
+                let s = down.weight.tensor.shape().to_vec();
+                down.weight = req_shaped(&format!("{p}.mlp.down_proj.weight"), &s)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Freeze all base parameters and inject LoRA adapters across all decoder layers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if adapter initialization fails.
+    pub fn inject_lora(&mut self, cfg: &LoraConfig, seed: u64) -> Result<(), String> {
+        const SUPPORTED: [&str; 7] = [
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+        ];
+        if !SUPPORTED.iter().any(|name| cfg.matches_target(name)) {
+            return Err(format!(
+                "LoRA target_modules {:?} matched zero projections",
+                cfg.target_modules
+            ));
+        }
+        let mut any_lora = false;
+        for (i, layer) in self.layers.iter_mut().enumerate() {
+            layer.inject_lora(cfg, i, seed).map_err(|e| e.to_string())?;
+            if layer.has_lora() {
+                any_lora = true;
+            }
+        }
+        if !any_lora {
+            return Err(format!(
+                "LoRA target_modules {:?} matched zero projections",
+                cfg.target_modules
+            ));
+        }
+        self.embed_tokens.weight =
+            Var::new(self.embed_tokens.weight.tensor.clone(), false).map_err(|e| e.to_string())?;
+        self.norm.weight =
+            Var::new(self.norm.weight.tensor.clone(), false).map_err(|e| e.to_string())?;
+        if let Some(ref mut head) = self.lm_head {
+            head.weight = Var::new(head.weight.tensor.clone(), false).map_err(|e| e.to_string())?;
+        }
+        self.lora_active = true;
+        self.lora_config = Some(cfg.clone());
+        Ok(())
+    }
+
+    /// Enable or disable all LoRA adapters (use `false` inside `no_grad_guard()`
+    /// to evaluate the frozen base reference distribution for Anchor-KL).
+    pub fn set_adapters_enabled(&mut self, enabled: bool) {
+        for layer in &mut self.layers {
+            layer.set_adapters_enabled(enabled);
+        }
+    }
+
+    /// Merge all LoRA adapters into their base weights for zero-overhead inference.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error if weight merging fails.
+    pub fn merge_adapters(&mut self) -> Result<(), B::Error> {
+        for layer in &mut self.layers {
+            layer.merge_adapters()?;
+        }
+        self.lora_active = false;
+        self.lora_config = None;
+        Ok(())
+    }
+
+    /// Create a fresh vector of empty per-layer KV caches.
+    #[must_use]
+    pub fn new_kv_caches(&self) -> Vec<KvCache<T, B>> {
+        (0..self.layers.len()).map(|_| KvCache::new()).collect()
+    }
+
+    fn forward_from_embeddings(
+        &self,
+        mut h: Var<T, B>,
+        position_offset: usize,
+        mut kv_caches: Option<&mut [KvCache<T, B>]>,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>> {
+        let use_ckpt = self.config.gradient_checkpointing
+            && kv_caches.is_none()
+            && coeus_autograd::is_grad_enabled();
+
+        for (i, layer) in self.layers.iter().enumerate() {
+            if use_ckpt {
+                let layer_clone = layer.clone();
+                let rope_clone = self.rope.clone();
+                let track = self.lora_active;
+                h = coeus_autograd::checkpoint_with_params(&[h], track, move |inputs| {
+                    layer_clone
+                        .forward(&inputs[0], &rope_clone, position_offset, None)
+                        .map_err(|e| match e {
+                            ModuleError::Backend { source, .. } => source,
+                            other => coeus_core::BackendError::Storage {
+                                operation: "decoder_block_checkpoint",
+                                reason: other.to_string(),
+                            }
+                            .into(),
+                        })
+                })?;
+            } else {
+                let cache = kv_caches.as_deref_mut().map(|cs| &mut cs[i]);
+                h = layer.forward(&h, &self.rope, position_offset, cache)?;
+            }
+        }
+        self.norm.forward(&h)
+    }
+
+    /// Forward pass returning final normalized hidden states `[batch, seq, hidden_size]`.
+    ///
+    /// Useful for chunked LM-head loss computation so full `[B*S, V]` logits are
+    /// never materialized all at once during training/distillation.
+    ///
+    /// Note: this `i32` path validates token indices on the host and returns
+    /// [`ModuleError::ShapeMismatch`] for out-of-range IDs; prefer
+    /// [`Self::forward_hidden_u32`] on accelerator backends to avoid host readback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on shape/vocabulary/backend failure.
+    pub fn forward_hidden(
+        &self,
+        input_ids: &Tensor<i32, B>,
+        position_offset: usize,
+        kv_caches: Option<&mut [KvCache<T, B>]>,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>> {
+        let h = self.embed_tokens.forward_indices(input_ids)?;
+        self.forward_from_embeddings(h, position_offset, kv_caches)
+    }
+
+    /// Device-resident forward pass for `u32` token IDs returning final
+    /// normalized hidden states `[batch, seq, hidden_size]`.
+    ///
+    /// Uses [`coeus_nn::Embedding::forward_u32_device`] so accelerator backends
+    /// avoid host readback during embedding lookup and validation.
+    ///
+    /// Note: bounds checking is delegated to the backend kernel, so out-of-range
+    /// token IDs return [`ModuleError::Backend`] (unlike [`Self::forward_hidden`],
+    /// which returns [`ModuleError::ShapeMismatch`] from host validation).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on shape/vocabulary/backend failure.
+    pub fn forward_hidden_u32(
+        &self,
+        input_ids: &Tensor<u32, B>,
+        position_offset: usize,
+        kv_caches: Option<&mut [KvCache<T, B>]>,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>>
+    where
+        B: coeus_ops::EmbeddingOps<T>,
+    {
+        let h = self.embed_tokens.forward_u32_device(input_ids)?;
+        self.forward_from_embeddings(h, position_offset, kv_caches)
+    }
+
+    /// Project normalized hidden states `[..., hidden_size]` through the LM head
+    /// (tied `embed_tokens.weight` or untied `lm_head`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on shape mismatch or backend failure.
+    pub fn project_lm_head(&self, hidden: &Var<T, B>) -> Result<Var<T, B>, ModuleError<B::Error>> {
+        if let Some(ref head) = self.lm_head {
+            head.forward(hidden)
+        } else {
+            let shape = hidden.tensor.shape();
+            let d = shape[shape.len() - 1];
+            let rows: usize = shape[..shape.len() - 1].iter().product();
+            let flat = if shape.len() == 2 {
+                hidden.clone()
+            } else {
+                coeus_autograd::reshape(hidden, [rows, d])?
+            };
+            let w_t = coeus_autograd::transpose_2d(&self.embed_tokens.weight)?;
+            let logits_flat = coeus_autograd::matmul(&flat, &w_t)?;
+            if shape.len() == 2 {
+                Ok(logits_flat)
+            } else {
+                let mut out_shape = shape.to_vec();
+                if let Some(last) = out_shape.last_mut() {
+                    *last = self.config.vocab_size;
+                }
+                Ok(coeus_autograd::reshape(&logits_flat, out_shape)?)
+            }
+        }
+    }
+
+    /// Full forward pass returning logits `[batch, seq, vocab_size]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on shape/vocabulary/backend failure.
+    pub fn forward_logits(
+        &self,
+        input_ids: &Tensor<i32, B>,
+        position_offset: usize,
+        kv_caches: Option<&mut [KvCache<T, B>]>,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>> {
+        let hidden = self.forward_hidden(input_ids, position_offset, kv_caches)?;
+        self.project_lm_head(&hidden)
+    }
+
+    /// Device-resident full forward pass for `u32` token IDs returning logits
+    /// `[batch, seq, vocab_size]`.
+    ///
+    /// Delegates token-ID bounds checking to the backend kernel (returning
+    /// [`ModuleError::Backend`] on out-of-range IDs).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on shape/vocabulary/backend failure.
+    pub fn forward_logits_u32(
+        &self,
+        input_ids: &Tensor<u32, B>,
+        position_offset: usize,
+        kv_caches: Option<&mut [KvCache<T, B>]>,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>>
+    where
+        B: coeus_ops::EmbeddingOps<T>,
+    {
+        let hidden = self.forward_hidden_u32(input_ids, position_offset, kv_caches)?;
+        self.project_lm_head(&hidden)
+    }
+
+    /// Collect all trainable named parameters (only LoRA adapters if LoRA is active).
+    #[must_use]
+    pub fn trainable_named_parameters(&self) -> Vec<Parameter<T, B>> {
+        let mut params = Vec::new();
+        if !self.lora_active {
+            params.extend(
+                self.embed_tokens
+                    .named_parameters()
+                    .into_iter()
+                    .map(|p| p.with_prefix("model.embed_tokens")),
+            );
+        }
+        for (i, layer) in self.layers.iter().enumerate() {
+            params.extend(layer.trainable_named_parameters(i));
+        }
+        if !self.lora_active {
+            params.extend(
+                self.norm
+                    .named_parameters()
+                    .into_iter()
+                    .map(|p| p.with_prefix("model.norm")),
+            );
+            if let Some(ref head) = self.lm_head {
+                params.extend(
+                    head.named_parameters()
+                        .into_iter()
+                        .map(|p| p.with_prefix("lm_head")),
+                );
+            }
+        }
+        params
+    }
+
+    /// Write optimizer-updated trainable parameters back into this model.
+    pub fn load_trainable_parameters(&mut self, params: &[Parameter<T, B>]) {
+        let vars: Vec<Var<T, B>> = params.iter().map(|p| p.var.clone()).collect();
+        let mut cursor = 0;
+        if !self.lora_active {
+            self.embed_tokens.load_parameters(&vars[cursor..cursor + 1]);
+            cursor += 1;
+        }
+        for (i, layer) in self.layers.iter_mut().enumerate() {
+            let count = layer.trainable_named_parameters(i).len();
+            layer.load_trainable_parameters(&vars[cursor..cursor + count]);
+            cursor += count;
+        }
+        if !self.lora_active {
+            self.norm.load_parameters(&vars[cursor..cursor + 1]);
+            cursor += 1;
+            if let Some(ref mut head) = self.lm_head {
+                head.load_parameters(&vars[cursor..cursor + 1]);
+            }
+        }
+    }
+
+    /// Save all currently trainable weights (e.g., LoRA adapter weights) as `safetensors`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on serialization or filesystem failure.
+    pub fn save_trainable_safetensors(&self, path: &Path) -> Result<(), String> {
+        let mut state = StateDict::new();
+        for p in self.trainable_named_parameters() {
+            state.insert(p.name, p.var.tensor);
+        }
+        let mut meta = BTreeMap::new();
+        meta.insert("format".to_owned(), "coeus-llm".to_owned());
+        meta.insert(
+            "lora_active".to_owned(),
+            if self.lora_active { "true" } else { "false" }.to_owned(),
+        );
+        if self.lora_active {
+            if let Some(ref cfg) = self.lora_config {
+                meta.insert("lora_rank".to_owned(), cfg.rank.to_string());
+                meta.insert("lora_alpha".to_owned(), cfg.alpha.to_string());
+                meta.insert("lora_dropout".to_owned(), cfg.dropout.to_string());
+                meta.insert(
+                    "lora_target_modules".to_owned(),
+                    cfg.target_modules.join(","),
+                );
+            }
+        }
+        save_safetensors(&state, path, Some(meta)).map_err(|e| e.to_string())
+    }
+
+    /// Inspect and load an adapter or full-finetune checkpoint saved by
+    /// [`Self::save_trainable_safetensors`], automatically injecting matching
+    /// LoRA layers when the checkpoint metadata specifies `lora_active = "true"`
+    /// and this model does not yet have LoRA active.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if header inspection, LoRA metadata parsing,
+    /// adapter injection, or tensor loading fails.
+    pub fn load_adapter_safetensors(&mut self, path: &Path) -> Result<(), String> {
+        let header = coeus_tensor::inspect_safetensors(path, StateLimits::large_model())
+            .map_err(|e| e.to_string())?;
+        let is_lora = header
+            .metadata
+            .get("lora_active")
+            .is_some_and(|v| v == "true");
+        if !is_lora && self.lora_active {
+            return Err(
+                "cannot load non-LoRA checkpoint into a model with active LoRA adapters".to_owned(),
+            );
+        }
+        if is_lora && self.lora_active {
+            if let (Some(alpha_str), Some(ref cfg)) =
+                (header.metadata.get("lora_alpha"), &self.lora_config)
+            {
+                let ckpt_alpha: f64 = alpha_str
+                    .parse()
+                    .map_err(|_| "invalid 'lora_alpha' metadata in adapter checkpoint")?;
+                if (ckpt_alpha - cfg.alpha).abs() > 1e-9 {
+                    return Err(format!(
+                        "LoRA checkpoint alpha ({ckpt_alpha}) does not match model LoRA alpha ({})",
+                        cfg.alpha
+                    ));
+                }
+            }
+        }
+        if is_lora && !self.lora_active {
+            let rank: usize = header
+                .metadata
+                .get("lora_rank")
+                .ok_or("LoRA adapter checkpoint missing 'lora_rank' metadata")?
+                .parse()
+                .map_err(|_| "invalid 'lora_rank' metadata in adapter checkpoint")?;
+            let alpha: f64 = header
+                .metadata
+                .get("lora_alpha")
+                .ok_or("LoRA adapter checkpoint missing 'lora_alpha' metadata")?
+                .parse()
+                .map_err(|_| "invalid 'lora_alpha' metadata in adapter checkpoint")?;
+            let dropout: f64 = match header.metadata.get("lora_dropout") {
+                Some(v) => v
+                    .parse()
+                    .map_err(|_| "invalid 'lora_dropout' metadata in adapter checkpoint")?,
+                None => 0.0,
+            };
+            let targets_raw = header
+                .metadata
+                .get("lora_target_modules")
+                .ok_or("LoRA adapter checkpoint missing 'lora_target_modules' metadata")?;
+            let target_modules: Vec<String> = targets_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if target_modules.is_empty() {
+                return Err(
+                    "LoRA adapter checkpoint has empty 'lora_target_modules' metadata".to_owned(),
+                );
+            }
+            let cfg = LoraConfig {
+                rank,
+                alpha,
+                dropout,
+                target_modules,
+            };
+            self.inject_lora(&cfg, 0)?;
+        }
+        self.load_trainable_safetensors(path)
+    }
+
+    /// Load trainable adapter weights from a `safetensors` file saved by [`Self::save_trainable_safetensors`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the file cannot be read, keys are missing, or shapes mismatch.
+    pub fn load_trainable_safetensors(&mut self, path: &Path) -> Result<(), String> {
+        let state = load_safetensors::<T, B>(path, StateLimits::large_model())
+            .map_err(|e| e.to_string())?;
+        let current = self.trainable_named_parameters();
+        let mut updated = Vec::with_capacity(current.len());
+        for p in current {
+            let t = state
+                .get(&p.name)
+                .ok_or_else(|| format!("missing adapter tensor '{}'", p.name))?;
+            if t.shape() != p.var.tensor.shape() {
+                return Err(format!(
+                    "adapter tensor '{}' shape {:?} does not match expected {:?}",
+                    p.name,
+                    t.shape(),
+                    p.var.tensor.shape()
+                ));
+            }
+            let var = Var::new(t.clone(), true).map_err(|e| e.to_string())?;
+            updated.push(Parameter::new(var, p.name));
+        }
+        self.load_trainable_parameters(&updated);
+        Ok(())
+    }
+
+    /// Total number of trainable scalar elements.
+    #[must_use]
+    pub fn trainable_param_count(&self) -> usize {
+        self.trainable_named_parameters()
+            .iter()
+            .map(|p| p.var.tensor.numel())
+            .sum()
+    }
+}
