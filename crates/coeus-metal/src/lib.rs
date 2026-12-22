@@ -16,9 +16,12 @@ pub type MetalBackend = HephaestusBackend<MetalProvider>;
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::unwrap_used,
-        reason = "test assertions surface failures immediately by design"
+    #![cfg_attr(
+        target_os = "macos",
+        expect(
+            clippy::unwrap_used,
+            reason = "test assertions surface failures immediately by design"
+        )
     )]
     #[cfg(target_os = "macos")]
     use super::{metal_device_limits, metal_supports_f16};
