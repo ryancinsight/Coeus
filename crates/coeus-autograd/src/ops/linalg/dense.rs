@@ -98,8 +98,7 @@ fn matmul_operand<'a, T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
     backend: &B,
 ) -> Result<Cow<'a, Tensor<T, B>>, B::Error> {
     if tensor.is_contiguous()
-        || ((tensor.ndim() == 2 || tensor.ndim() == 3)
-            && tensor.storage().try_as_slice().is_none())
+        || ((tensor.ndim() == 2 || tensor.ndim() == 3) && tensor.storage().try_as_slice().is_none())
     {
         Ok(Cow::Borrowed(tensor))
     } else {

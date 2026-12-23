@@ -1315,3 +1315,189 @@ fn metal_dora_lskd_jsd_anneal_and_hidden_distill_parity() {
         "expected Metal DoRA+LSKD+JSD loss to decrease: {losses:?}"
     );
 }
+
+#[test]
+fn metal_unrepeated_gqa_decode_1tier_and_2tier_match_cpu_over_150_tokens() {
+    let mut cfg = tiny_config(32, false);
+    cfg.max_position_embeddings = 256;
+    cfg.qk_norm = true;
+
+    let cpu_model = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 701).unwrap();
+    let weights_file = sample_path("gqa_decode_150");
+    cpu_model
+        .save_trainable_safetensors(&weights_file.0)
+        .unwrap();
+    let mut metal_model = CausalLm::<f32, MetalBackend>::new(cfg, 702).unwrap();
+    metal_model
+        .load_trainable_safetensors_with_grad(&weights_file.0, false)
+        .unwrap();
+
+    let cpu = MoiraiBackend::new();
+    let _guard = coeus_autograd::no_grad_guard();
+
+    let prompt: Vec<usize> = vec![1, 4, 7, 10];
+    let prompt_u32: Vec<u32> = prompt.iter().map(|&x| x as u32).collect();
+    let metal = MetalBackend::default();
+    let p_cpu = Tensor::from_slice_on([1, prompt_u32.len()], &prompt_u32, &cpu).unwrap();
+    let p_gpu = Tensor::from_slice_on([1, prompt_u32.len()], &prompt_u32, &metal).unwrap();
+
+    let mut cpu_caches = cpu_model.new_kv_caches();
+    let mut gpu_caches = metal_model.new_kv_caches();
+    let _ = cpu_model
+        .forward_hidden_u32(&p_cpu, 0, Some(&mut cpu_caches))
+        .unwrap();
+    let _ = metal_model
+        .forward_hidden_u32(&p_gpu, 0, Some(&mut gpu_caches))
+        .unwrap();
+
+    let mut all_toks: Vec<u32> = prompt_u32.clone();
+    let mut saw_1tier = false;
+    let mut saw_2tier = false;
+    // Decode 156 tokens (total seq_len = 160), crossing KV_BLOCK_SIZE=64 twice.
+    for step in 0..156usize {
+        let pos = prompt.len() + step;
+        let tok = (step * 5 + 3) % 32;
+        all_toks.push(tok as u32);
+        let tok_u32 = Tensor::from_slice_on([1, 1], &[tok as u32], &cpu).unwrap();
+        let cpu_l = cpu_model
+            .forward_logits_u32(&tok_u32, pos, Some(&mut cpu_caches))
+            .unwrap();
+        let gpu_l = metal_model
+            .forward_logits_single_token(tok, pos, Some(&mut gpu_caches))
+            .unwrap();
+
+        let committed = gpu_caches[0].k.as_ref().map_or(0, |t| t.shape()[2]);
+        let total = gpu_caches[0].seq_len();
+        if committed > 0 && committed < total {
+            saw_2tier = true;
+        } else if total > 0 {
+            saw_1tier = true;
+        }
+
+        if matches!(
+            step,
+            0 | 1 | 58 | 59 | 60 | 61 | 122 | 123 | 124 | 125 | 155
+        ) {
+            let gpu_vec = gpu_l.tensor.to_vec().unwrap();
+            assert_slice_close_f32(
+                &gpu_vec,
+                cpu_l.tensor.as_slice(),
+                1e-4,
+                &format!("metal_gqa_decode_pos_{pos}"),
+            );
+            // Cross-check against uncached full repeat_kv + CausalMask sdp_attention reference.
+            if matches!(step, 1 | 60 | 124 | 155) {
+                let prefix_t = Tensor::from_slice_on([1, all_toks.len()], &all_toks, &cpu).unwrap();
+                let ref_all = cpu_model.forward_logits_u32(&prefix_t, 0, None).unwrap();
+                let v = cfg_vocab_size(&cpu_model);
+                let ref_last = ref_all
+                    .tensor
+                    .slice(&[(0, 1), (pos, pos + 1), (0, v)])
+                    .to_contiguous_on(&cpu)
+                    .unwrap();
+                assert_slice_close_f32(
+                    &gpu_vec,
+                    ref_last.as_slice(),
+                    1e-4,
+                    &format!("metal_gqa_decode_vs_uncached_pos_{pos}"),
+                );
+            }
+        }
+    }
+    assert!(
+        saw_1tier && saw_2tier,
+        "expected both 1-tier and 2-tier on Metal"
+    );
+}
+
+fn cfg_vocab_size(model: &CausalLm<f32, MoiraiBackend>) -> usize {
+    model.config.vocab_size
+}
+
+#[test]
+fn metal_auto_merged_dora_generation_matches_unmerged_dora() {
+    use coeus_llm::generate_with_metrics;
+
+    let mut cfg = tiny_config(32, false);
+    cfg.max_position_embeddings = 64;
+    let base_cpu = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 801).unwrap();
+    let base_file = sample_path("dora_merge_base");
+    base_cpu.save_trainable_safetensors(&base_file.0).unwrap();
+
+    let mut dora_src = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 801).unwrap();
+    dora_src
+        .inject_lora(
+            &LoraConfig {
+                rank: 4,
+                alpha: 8.0,
+                use_dora: true,
+                ..LoraConfig::default()
+            },
+            802,
+        )
+        .unwrap();
+    for (idx, p) in dora_src.trainable_vars_mut().into_iter().enumerate() {
+        let n = p.tensor.numel();
+        let shape = p.tensor.shape_cloned();
+        if idx % 3 == 1 {
+            let vals: Vec<f32> = (0..n)
+                .map(|j| ((j + idx) as f32 * 0.17).sin() * 0.25)
+                .collect();
+            p.tensor = Tensor::from_slice(shape, &vals).unwrap();
+        } else if idx % 3 == 2 {
+            let vals: Vec<f32> = p.tensor.as_slice().iter().map(|&v| v * 1.12).collect();
+            p.tensor = Tensor::from_slice(shape, &vals).unwrap();
+        }
+    }
+    let ad_file = sample_path("dora_merge_adapter");
+    dora_src.save_trainable_safetensors(&ad_file.0).unwrap();
+
+    let mut unmerged = CausalLm::<f32, MetalBackend>::new(cfg.clone(), 803).unwrap();
+    unmerged
+        .load_trainable_safetensors_with_grad(&base_file.0, false)
+        .unwrap();
+    unmerged
+        .load_adapter_safetensors_with_grad(&ad_file.0, false)
+        .unwrap();
+    for p in unmerged.trainable_named_parameters() {
+        assert!(
+            p.var.grad.is_none(),
+            "Metal inference adapter load must not allocate GradBuffer for '{}'",
+            p.name
+        );
+    }
+
+    let mut merged = CausalLm::<f32, MetalBackend>::new(cfg, 804).unwrap();
+    merged
+        .load_trainable_safetensors_with_grad(&base_file.0, false)
+        .unwrap();
+    merged
+        .load_adapter_safetensors_with_grad(&ad_file.0, false)
+        .unwrap();
+    merged.merge_adapters().unwrap();
+    assert!(!merged.lora_active);
+
+    {
+        let _guard = coeus_autograd::no_grad_guard();
+        let lu = unmerged.forward_logits_single_token(5, 0, None).unwrap();
+        let lm = merged.forward_logits_single_token(5, 0, None).unwrap();
+        assert_slice_close_f32(
+            &lm.tensor.to_vec().unwrap(),
+            &lu.tensor.to_vec().unwrap(),
+            1e-4,
+            "metal_dora_merged_vs_unmerged_logits",
+        );
+    }
+
+    let prompt = vec![0usize, 3, 6, 9];
+    let gen_cfg = GenerationConfig {
+        max_new_tokens: 12,
+        temperature: 0.0,
+        repetition_penalty: 1.0,
+        ..GenerationConfig::default()
+    };
+    let out_u = generate_with_metrics(&unmerged, &prompt, &gen_cfg).unwrap();
+    let out_m = generate_with_metrics(&merged, &prompt, &gen_cfg).unwrap();
+    assert_eq!(out_u.tokens, out_m.tokens);
+    assert!(out_m.decode_ms >= 0.0 && out_m.tok_per_sec >= 0.0);
+}

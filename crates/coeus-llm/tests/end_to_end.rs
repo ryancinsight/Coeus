@@ -2516,3 +2516,186 @@ fn generate_rejects_invalid_min_p_top_p_and_cli_lskd_flag() {
         "expected stderr to mention --lskd, got: {stderr}"
     );
 }
+
+#[test]
+fn zero_copy_single_token_decode_matches_forward_hidden_u32() {
+    use coeus_tensor::Tensor;
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.max_position_embeddings = 32;
+    let model = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 404).unwrap();
+    let backend = MoiraiBackend::new();
+
+    // Calling outside no_grad_guard() must fail cleanly.
+    assert!(model.forward_hidden_single_token(1, 0, None).is_err());
+
+    let _guard = coeus_autograd::no_grad_guard();
+    // Out-of-range token id must fail cleanly.
+    assert!(model
+        .forward_hidden_single_token(cfg.vocab_size, 0, None)
+        .is_err());
+
+    // Exact parity at position 0 for token 0, mid-vocab, and last token.
+    for token_id in [0usize, 7, cfg.vocab_size - 1] {
+        let tok_t = Tensor::from_slice_on([1, 1], &[token_id as u32], &backend).unwrap();
+        let ref_h = model.forward_hidden_u32(&tok_t, 0, None).unwrap();
+        let got_h = model
+            .forward_hidden_single_token(token_id, 0, None)
+            .unwrap();
+        assert_eq!(got_h.tensor.shape(), ref_h.tensor.shape());
+        for (&a, &b) in got_h
+            .tensor
+            .as_slice()
+            .iter()
+            .zip(ref_h.tensor.as_slice().iter())
+        {
+            assert!((a - b).abs() < 1e-6, "tok={token_id} hidden: {a} vs {b}");
+        }
+    }
+
+    // Exact parity with populated KV caches across multiple decode positions.
+    let prompt_ids = [1u32, 5, 9, 13];
+    let prompt_t = Tensor::from_slice_on([1, prompt_ids.len()], &prompt_ids, &backend).unwrap();
+    let mut ref_caches = model.new_kv_caches();
+    let mut got_caches = model.new_kv_caches();
+    let _ = model
+        .forward_hidden_u32(&prompt_t, 0, Some(&mut ref_caches))
+        .unwrap();
+    let _ = model
+        .forward_hidden_u32(&prompt_t, 0, Some(&mut got_caches))
+        .unwrap();
+    for (offset, &tok_id) in [2usize, 42, cfg.vocab_size - 1].iter().enumerate() {
+        let pos = prompt_ids.len() + offset;
+        let step_t = Tensor::from_slice_on([1, 1], &[tok_id as u32], &backend).unwrap();
+        let ref_l = model
+            .forward_logits_u32(&step_t, pos, Some(&mut ref_caches))
+            .unwrap();
+        let got_l = model
+            .forward_logits_single_token(tok_id, pos, Some(&mut got_caches))
+            .unwrap();
+        for (&a, &b) in got_l
+            .tensor
+            .as_slice()
+            .iter()
+            .zip(ref_l.tensor.as_slice().iter())
+        {
+            assert!((a - b).abs() < 1e-5, "pos={pos} logits: {a} vs {b}");
+        }
+    }
+}
+
+#[test]
+fn auto_merged_dora_generation_matches_unmerged_dora_and_cli_flags() {
+    use coeus_llm::generate_with_metrics;
+    use coeus_tensor::Tensor;
+
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.max_position_embeddings = 32;
+
+    let mut dora_src = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 505).unwrap();
+    dora_src
+        .inject_lora(
+            &LoraConfig {
+                rank: 4,
+                alpha: 8.0,
+                use_dora: true,
+                ..LoraConfig::default()
+            },
+            506,
+        )
+        .unwrap();
+    // Perturb lora_b and lora_magnitude so DoRA delta is strongly non-trivial.
+    for (idx, p) in dora_src.trainable_vars_mut().into_iter().enumerate() {
+        let n = p.tensor.numel();
+        let shape = p.tensor.shape_cloned();
+        if idx % 3 == 1 {
+            let vals: Vec<f32> = (0..n)
+                .map(|j| ((j + idx) as f32 * 0.13).sin() * 0.2)
+                .collect();
+            p.tensor = Tensor::from_slice(shape, &vals).unwrap();
+        } else if idx % 3 == 2 {
+            let vals: Vec<f32> = p.tensor.as_slice().iter().map(|&v| v * 1.15).collect();
+            p.tensor = Tensor::from_slice(shape, &vals).unwrap();
+        }
+    }
+    let ad_path = std::env::temp_dir().join(format!(
+        "coeus_dora_automerge_{}.safetensors",
+        std::process::id()
+    ));
+    dora_src.save_trainable_safetensors(&ad_path).unwrap();
+
+    let mut unmerged = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 505).unwrap();
+    unmerged
+        .load_adapter_safetensors_with_grad(&ad_path, false)
+        .unwrap();
+    for p in unmerged.trainable_named_parameters() {
+        assert!(
+            p.var.grad.is_none(),
+            "inference adapter load must not allocate GradBuffer for '{}'",
+            p.name
+        );
+    }
+
+    let mut merged = CausalLm::<f32, MoiraiBackend>::new(cfg, 505).unwrap();
+    merged
+        .load_adapter_safetensors_with_grad(&ad_path, false)
+        .unwrap();
+    merged.merge_adapters().unwrap();
+    assert!(!merged.lora_active);
+
+    let prompt = vec![
+        ByteTokenizer::BOS,
+        b'H' as usize,
+        b'i' as usize,
+        b'!' as usize,
+    ];
+    let gen_cfg = GenerationConfig {
+        max_new_tokens: 10,
+        temperature: 0.0,
+        repetition_penalty: 1.0,
+        ..GenerationConfig::default()
+    };
+    let out_u = generate_with_metrics(&unmerged, &prompt, &gen_cfg).unwrap();
+    let out_m = generate_with_metrics(&merged, &prompt, &gen_cfg).unwrap();
+    assert_eq!(out_u.tokens, out_m.tokens);
+    assert!(out_m.prefill_ms >= 0.0 && out_m.decode_ms >= 0.0 && out_m.tok_per_sec >= 0.0);
+    assert!(out_m.decode_tokens >= out_m.tokens.len().saturating_sub(1));
+
+    // Verify CLI help mentions --no-merge-adapter and output includes timing metrics.
+    let bin = env!("CARGO_BIN_EXE_coeus-llm");
+    let help = std::process::Command::new(bin)
+        .args(["generate", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_out = String::from_utf8_lossy(&help.stdout);
+    assert!(help_out.contains("--no-merge-adapter"));
+
+    let gen_cmd = std::process::Command::new(bin)
+        .args([
+            "generate",
+            "--scratch",
+            "--prompt",
+            "hi",
+            "--max-new-tokens",
+            "4",
+            "--no-merge-adapter",
+        ])
+        .output()
+        .unwrap();
+    assert!(gen_cmd.status.success());
+    let gen_stdout = String::from_utf8_lossy(&gen_cmd.stdout);
+    for needle in [
+        "prefill_ms=",
+        "decode_tokens=",
+        "decode_ms=",
+        "tok_per_sec=",
+    ] {
+        assert!(
+            gen_stdout.contains(needle),
+            "expected '{needle}' in CLI stdout: {gen_stdout}"
+        );
+    }
+    let _ = std::fs::remove_file(&ad_path);
+}

@@ -1054,4 +1054,93 @@ mod tests {
             assert_eq!(v, 0.0_f32);
         }
     }
+
+    #[test]
+    fn unrepeated_gqa_decode_1tier_and_2tier_match_repeat_kv_reference() {
+        let _guard = coeus_autograd::no_grad_guard();
+        let backend = MoiraiBackend;
+        let d_model = 24usize;
+        let n_heads = 6usize;
+        let n_kv_heads = 2usize;
+        let d_head = 4usize;
+        let max_len = 180usize;
+        let gqa = GroupedQueryAttention::<f32, MoiraiBackend>::new(
+            d_model, n_heads, n_kv_heads, d_head, false, true, 1e-6, 77,
+        )
+        .unwrap();
+        let rope = RotaryEmbedding::<f32, MoiraiBackend>::new(max_len, d_head, 10_000.0).unwrap();
+
+        for batch in [1usize, 2usize] {
+            let total_tokens = 160usize;
+            let x_all_data: Vec<f32> = (0..batch * total_tokens * d_model)
+                .map(|i| (((i * 29 + 13) % 127) as f32 - 63.0) * 0.03)
+                .collect();
+            let x_all = Var::new(
+                Tensor::from_slice_on([batch, total_tokens, d_model], &x_all_data, &backend)
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
+            let mut cache = KvCache::new();
+            let mut saw_1tier = false;
+            let mut saw_2tier = false;
+
+            for t in 0..total_tokens {
+                let x_t = Var::new(
+                    x_all
+                        .tensor
+                        .slice(&[(0, batch), (t, t + 1), (0, d_model)])
+                        .to_contiguous_on(&backend)
+                        .unwrap(),
+                    false,
+                )
+                .unwrap();
+                let out_t = gqa
+                    .forward_with_rope_and_cache(&x_t, &rope, t, Some(&mut cache))
+                    .unwrap();
+                match (&cache.k, &cache.tail_k) {
+                    (Some(_), Some(_)) => saw_2tier = true,
+                    (Some(_), None) | (None, Some(_)) => saw_1tier = true,
+                    _ => {}
+                }
+
+                // Check across initial 1-tier, flush boundary (64), 2-tier, second flush (128), and >150 tokens.
+                if matches!(t, 0 | 1 | 5 | 62 | 63 | 64 | 65 | 126 | 127 | 128 | 159) {
+                    let x_prefix = Var::new(
+                        x_all
+                            .tensor
+                            .slice(&[(0, batch), (0, t + 1), (0, d_model)])
+                            .to_contiguous_on(&backend)
+                            .unwrap(),
+                        false,
+                    )
+                    .unwrap();
+                    let ref_all = gqa
+                        .forward_with_rope_and_cache(&x_prefix, &rope, 0, None)
+                        .unwrap();
+                    let ref_t = ref_all
+                        .tensor
+                        .slice(&[(0, batch), (t, t + 1), (0, d_model)])
+                        .to_contiguous_on(&backend)
+                        .unwrap();
+                    for (idx, (&got, &want)) in out_t
+                        .tensor
+                        .as_slice()
+                        .iter()
+                        .zip(ref_t.as_slice().iter())
+                        .enumerate()
+                    {
+                        assert!(
+                            (got - want).abs() < 1e-4,
+                            "batch={batch} t={t} idx={idx}: got={got} want={want}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                saw_1tier && saw_2tier,
+                "expected both 1-tier and 2-tier paths to run"
+            );
+        }
+    }
 }

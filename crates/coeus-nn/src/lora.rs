@@ -659,3 +659,58 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         self.dropout.set_training(mode);
     }
 }
+
+#[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "unit test assertions surface failures immediately by design"
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dora_set_scaling_keeps_cached_scalars_in_sync() {
+        let base = Linear::<f32, MoiraiBackend>::with_seed(8, 6, false, 11).unwrap();
+        let mut dora = LoraLinear::from_linear_with_dora(base, 3, 6.0, 0.0, true, 17).unwrap();
+        // Set non-zero lora_b so scaling affects the Gram denominator.
+        let b_data: Vec<f32> = (0..18).map(|i| (i as f32) * 0.05 - 0.4).collect();
+        dora.lora_b = Var::new(Tensor::from_slice([6, 3], &b_data).unwrap(), false).unwrap();
+
+        let new_scale = 0.75_f32;
+        dora.set_scaling(new_scale).unwrap();
+        assert!((dora.scaling() - new_scale).abs() < 1e-7);
+        assert!((dora.two_s_t.as_ref().unwrap().as_slice()[0] - (2.0 * new_scale)).abs() < 1e-7);
+        assert!(
+            (dora.s_sq_t.as_ref().unwrap().as_slice()[0] - (new_scale * new_scale)).abs() < 1e-7
+        );
+        assert!(
+            (dora.dora_eps_t.as_ref().unwrap().as_slice()[0] - (dora_eps::<f32>() as f32)).abs()
+                < 1e-12
+        );
+
+        let backend = MoiraiBackend;
+        let denom = dora.compute_dora_denom(&backend).unwrap();
+        // Direct full-matrix reference row norms of W_0 + s * (B @ A).
+        let w0 = &dora.base.weight.tensor;
+        let delta = coeus_ops::matmul(&dora.lora_b.tensor, &dora.lora_a.tensor, &backend).unwrap();
+        let s_t = Tensor::full_on([1], new_scale, &backend).unwrap();
+        let w_eff = coeus_ops::add(
+            w0,
+            &coeus_ops::mul(&delta, &s_t, &backend).unwrap(),
+            &backend,
+        )
+        .unwrap();
+        let w_sq = coeus_ops::mul(&w_eff, &w_eff, &backend).unwrap();
+        let ref_nsq = coeus_ops::sum_axis(&w_sq, 1, &backend).unwrap();
+        let eps = dora_eps::<f32>() as f32;
+        for (i, (&got, &nsq)) in denom
+            .as_slice()
+            .iter()
+            .zip(ref_nsq.as_slice().iter())
+            .enumerate()
+        {
+            let want = (nsq + eps).sqrt();
+            assert!((got - want).abs() < 1e-5, "row {i}: got={got} want={want}");
+        }
+    }
+}
