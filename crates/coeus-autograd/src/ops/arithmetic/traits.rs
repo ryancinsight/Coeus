@@ -14,7 +14,7 @@ pub trait BinaryAutogradOp<
     /// Human-readable operation name for tracking.
     const OP_NAME: &'static str;
 
-    /// Whether [`Self::backward`] handles lazy `input_grads` directly via
+    /// Whether the backward pass handles lazy `input_grads` directly via
     /// [`GradBuffer::accumulate_or_set`].
     const USES_LAZY_INPUT_GRADS: bool = false;
 
@@ -135,7 +135,7 @@ pub trait ReductionAutogradOp<T: Scalar, B: coeus_ops::BackendOps<T> + Default>:
     /// Human-readable operation name for tracking.
     const OP_NAME: &'static str;
 
-    /// Whether [`Self::backward`] handles lazy `input_grads` directly via
+    /// Whether the backward pass handles lazy `input_grads` directly via
     /// [`GradBuffer::accumulate_or_set`].
     const USES_LAZY_INPUT_GRADS: bool = false;
 

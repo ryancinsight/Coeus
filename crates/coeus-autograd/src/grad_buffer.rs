@@ -101,7 +101,7 @@ impl<T: Scalar, B: ComputeBackend + Default> GradBuffer<T, B> {
     }
 
     /// Materialize a zeroed tensor if this buffer is currently
-    /// [`GradState::Lazy`] or [`GradState::Released`].
+    /// `GradState::Lazy` or `GradState::Released`.
     ///
     /// # Errors
     ///

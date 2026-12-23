@@ -1,5 +1,5 @@
 //! Hybrid sequence-mixing causal language model combining $O(N)$
-//! [`GatedDeltaNet`] layers with periodic [`GroupedQueryAttention`] layers
+//! [`coeus_nn::GatedDeltaNet`] layers with periodic [`coeus_nn::GroupedQueryAttention`] layers
 //! (e.g. Qwen3.5 / Jamba style **3:1 hybrid**: `3 × GDN + 1 × GQA`), wired
 //! directly to intermediate hidden-state distillation taps.
 
@@ -66,7 +66,7 @@ pub struct HybridConfig {
     pub sliding_window: usize,
     /// Pinned leading sink tokens for [`LayerKind::SlidingWindow`] layers.
     pub num_sink_tokens: usize,
-    /// Chunk size for chunkwise-parallel [`GatedDeltaNet`] execution.
+    /// Chunk size for chunkwise-parallel [`coeus_nn::GatedDeltaNet`] execution.
     pub linear_chunk_size: usize,
 }
 

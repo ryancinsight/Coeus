@@ -42,9 +42,8 @@ pub unsafe trait HephaestusProvider: Send + Sync + Clone + Copy + Default + 'sta
     /// Whether [`Self::fill_zero_buffer`] clears pooled buffers directly on the
     /// device without host transfer.
     ///
-    /// When `false`, [`alloc_pooled_zeroed`](crate::storage::alloc_pooled_zeroed)
-    /// skips popping from the pool to avoid wasted pop/re-push churn and inflated
-    /// hit metrics.
+    /// When `false`, pooled zeroed allocations skip popping from the pool to
+    /// avoid wasted pop/re-push churn and inflated hit metrics.
     const SUPPORTS_FILL_ZERO: bool = false;
 
     /// Whether this provider manages variable-length allocations via its own
