@@ -1,5 +1,80 @@
 # Changelog
 
+## [0.21.0] - 2026-12-23 - DoRA, LSKD, schedules, hidden-state distillation, chunked KV cache, and fast inference
+
+### Added
+
+- [minor] `coeus-nn`: add Weight-Decomposed Low-Rank Adaptation (**DoRA**,
+  `LoraConfig::use_dora`, default `false`) to `LoraLinear` via
+  `LoraLinear::from_linear_with_dora` with trainable `lora_magnitude`,
+  zero-`[d_out, d_in]`-temp detached row-norm denominator computed from
+  `[d_out, r]` and `[r, r]` intermediates, dtype-aware `dora_eps::<T>()`
+  (`1e-4` for 16-bit, `1e-12` otherwise), bias added after scaling, exact
+  `merge_into_base`/`unmerge_from_base` with `merged_denom` and zero-guard
+  backup fallback, atomic rollback in `load_parameters` when merged, and
+  `scaling()` / `set_scaling()` accessors keeping the cached device scalar in sync.
+
+- [minor] `coeus-nn`: add `GroupedQueryAttention::from_parts`,
+  `GroupedQueryAttention::forward_with_rope_cache_and_mask`, and
+  `RotaryEmbedding::forward_with_positions_u32_device` (device-resident
+  `coeus_ops::embedding_on_device` gather without host table downloads).
+
+- [minor] `coeus-llm`: add `CausalLm::from_state_dict`,
+  `CausalLm::from_safetensors_dir_with_grad`,
+  `CausalLm::from_safetensors_dir_inference` (zero random weight init and zero
+  unused `GradBuffer`s for inference), `CausalLm::forward_hidden_with_taps_u32`
+  (composable with `gradient_checkpointing`), and `CausalLm::trainable_vars_mut`.
+
+- [minor] `coeus-llm`: add Logit-Standardized Knowledge Distillation (**LSKD**,
+  `logit_standardize` / `logit_std_eps` on `HybridDistillationConfig`,
+  device-resident `standardize_logits_rows` via `mean_axis` + unit-weight
+  `RMSNorm::from_parts`, `#[serde(default)] logit_standardized: bool` on
+  `TeacherExampleRecord`, and `extract_teacher_topk_logits_chunked_with_lskd`).
+
+- [minor] `coeus-llm`: add `distill::schedule` (`TemperatureSchedule::{Constant, Linear, Cosine}`
+  and `DivergenceSchedule::{Fixed, JsdBetaCosine}`) wired into `TrainerConfig`,
+  `DistillationTrainer::train_step` (with active `StepMetrics::temperature` and
+  fixed-temperature v1 `.ckd` shard validation), and `pipeline.rs`.
+
+- [minor] `coeus-llm`: add `distill::hidden` (`LayerAlignment::{Uniform, Explicit}`,
+  `HiddenDistillKind::{Cosine, NormalizedMse}`, `HiddenDistillProjectors`, and
+  `compute_hidden_distill_loss` using device-resident `cosine_similarity` /
+  `RMSNorm::from_parts`-normalized MSE on masked active tokens).
+
+- [minor] `coeus-llm`: add `--dora`, `--lskd`, and `--jsd-anneal`
+  (`JsdBetaCosine { start_beta: 0.9, end_beta: 0.1 }`) CLI flags on
+  `coeus-llm distill`, `--lskd` on `coeus-llm cache-teacher`, and persist/validate
+  `"lora_use_dora"`, `"lora_rank"`, `"lora_alpha"`, and `"lora_target_modules"`
+  metadata in `save_trainable_safetensors` / `load_adapter_safetensors`.
+
+### Changed
+
+- [minor] `coeus-nn`: cache `scaling_var: Var<T, B>` once in `LoraLinear` and
+  apply scaling to the rank-`r` `hidden` tensor (`[rows, r]`) instead of
+  `[rows, d_out]`.
+
+- [minor] `coeus-nn`: upgrade `KvCache` to a 2-tier chunked cache
+  (`KV_BLOCK_SIZE = 64`) with IEEE-safe 2-segment online softmax single-token
+  decode (`-inf`-safe without `coeus_ops::maximum` `NaN` hazard) and validate
+  `position_offset` before mutating cache state.
+
+- [minor] `coeus-llm`: optimize `chunked_lm_head_distill_loss_and_grad` to
+  pre-gather active assistant hidden rows (`[M, D]`) via `embedding_on_device`
+  before `project_lm_head`, accumulate CE -> KD -> (project anchor) Anchor-KL
+  gradients sequentially into `d_logits` before a single `backward_with_seed`,
+  and scatter `[M, D]` gradients back via `embedding_backward_on_device`.
+
+- [minor] `coeus-llm`: wire `DistillationTrainer` to zero-COW
+  `AdamW::step_external` (releasing duplicate tensor `Arc`s from
+  `optimizer.params` while sharing `Arc<GradBuffer>`s), exclude
+  `"lora_magnitude"` from weight decay, hoist RoPE window slicing (when
+  `kv_caches` is `None`) and chunked-prefill causal masks once per forward,
+  switch `generate` and `cache-teacher` CLIs to `from_safetensors_dir_inference`,
+  and optimize `generate` with in-place `f32` sampling, persistent
+  `HashSet<usize>` repetition penalty, validated `[0.0, 1.0]` `min_p`/`top_p`,
+  logit-space `min_p` filtering, and `select_nth_unstable_by(top_k)` before
+  `exp()` and sort.
+
 ## [0.20.0] - 2026-12-23 - Metal GPU buffer pooling, zero-roundtrip matmul, streaming safetensors, and zero-COW optimization
 
 ### Added
