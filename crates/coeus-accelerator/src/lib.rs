@@ -78,7 +78,10 @@ pub use staggered::{
     StaggeredProvider,
 };
 pub use stateful_update::{StatefulUpdateBackend, StatefulUpdateProvider};
-pub use storage::{drain_buffer_pool, drain_buffer_pool_for, AllocationId, HephaestusStorage};
+pub use storage::{
+    buffer_pool_stats, drain_buffer_pool, drain_buffer_pool_for, reset_buffer_pool_stats,
+    AllocationId, BufferPoolStats, HephaestusStorage,
+};
 pub use unfold_fold::{
     unfold_fold_fold, unfold_fold_unfold, UnfoldFoldBackend, UnfoldFoldProvider,
 };

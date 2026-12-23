@@ -28,6 +28,11 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> BackwardNode<T, B> for Re
     }
 
     #[inline]
+    fn uses_lazy_input_grads(&self) -> bool {
+        true
+    }
+
+    #[inline]
     fn backward(
         &self,
         grad_out: &Tensor<T, B>,
@@ -36,8 +41,7 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> BackwardNode<T, B> for Re
         let backend = B::default();
         if let Some(Some(ref g)) = input_grads.first() {
             let reshaped_grad = grad_out.reshape(self.original_shape.clone());
-            let gl = g.write();
-            coeus_ops::add_assign(gl, &reshaped_grad, &backend)?;
+            g.accumulate_or_set(reshaped_grad, &backend)?;
         }
         Ok(())
     }
@@ -54,7 +58,6 @@ pub fn reshape<T: Scalar, B: coeus_ops::BackendOps<T> + Default, S: Into<Shape>>
         let x_cont = make_contiguous(x)?;
         return reshape(&x_cont, shape);
     }
-    let backend = B::default();
     let out_tensor = x.tensor.reshape(shape);
 
     let requires_grad = crate::grad_mode::should_track_var(x);
@@ -62,10 +65,7 @@ pub fn reshape<T: Scalar, B: coeus_ops::BackendOps<T> + Default, S: Into<Shape>>
         return Var::new(out_tensor, false);
     }
 
-    let output_grad = Arc::new(GradBuffer::new(Tensor::zeros_on(
-        out_tensor.shape_cloned(),
-        &backend,
-    )?));
+    let output_grad = Arc::new(GradBuffer::lazy(out_tensor.shape_cloned()));
     let grad = Some(output_grad.clone());
 
     let node = ReshapeNode {

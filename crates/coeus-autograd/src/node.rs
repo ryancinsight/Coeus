@@ -75,6 +75,14 @@ pub trait BackwardNode<T: Scalar, B: ComputeBackend + Default = MoiraiBackend>:
     /// Input variables that produced this node's output.
     fn inputs(&self) -> &[Var<T, B>];
 
+    /// Whether this node's [`Self::backward`] handles unallocated lazy
+    /// `input_grads` via [`GradBuffer::accumulate_or_set`] (avoiding eager
+    /// zero-fill + `add_assign` on the first incoming gradient).
+    #[inline]
+    fn uses_lazy_input_grads(&self) -> bool {
+        false
+    }
+
     /// Backward function: given the output gradient, push gradients to inputs.
     ///
     /// # Errors

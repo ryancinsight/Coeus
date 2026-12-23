@@ -122,6 +122,27 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         }
     }
 
+    /// Enable per-step DoRA denominator caching on this projection (no-op for plain `Base`).
+    pub fn begin_dora_cache(&self) {
+        if let Self::Lora(l) = self {
+            l.begin_dora_cache();
+        }
+    }
+
+    /// Disable per-step DoRA denominator caching and drop cached state (no-op for plain `Base`).
+    pub fn end_dora_cache(&self) {
+        if let Self::Lora(l) = self {
+            l.end_dora_cache();
+        }
+    }
+
+    /// Drop any cached DoRA denominator (no-op for plain `Base`).
+    pub fn clear_dora_cache(&self) {
+        if let Self::Lora(l) = self {
+            l.clear_dora_cache();
+        }
+    }
+
     /// Fold LoRA delta into the base weight and unwrap back to `Base`.
     ///
     /// # Errors
@@ -446,14 +467,15 @@ impl<
         let (k_rep, v_rep) = if n_rep == 1 {
             (k_full, v_full)
         } else {
-            let backend = B::default();
-            let zeros = Var::new(
-                Tensor::zeros_on(
-                    [batch, attn.n_kv_heads, n_rep, seq_k, attn.d_head],
-                    &backend,
-                )?,
-                false,
-            )?;
+            let owned_zeros;
+            let zeros_t = if let Some(cached) = attn.repeat_zeros_tensor() {
+                cached
+            } else {
+                let backend = B::default();
+                owned_zeros = Tensor::zeros_on([1, 1, n_rep, 1, 1], &backend)?;
+                &owned_zeros
+            };
+            let zeros = Var::new(zeros_t.clone(), false)?;
             let ke =
                 coeus_autograd::reshape(&k_full, [batch, attn.n_kv_heads, 1, seq_k, attn.d_head])?;
             let ve =
@@ -472,7 +494,7 @@ impl<
         let q_flat = coeus_autograd::reshape(&q_h, [batch * attn.n_heads, seq_q, attn.d_head])?;
         let k_flat = coeus_autograd::reshape(&k_rep, [batch * attn.n_heads, seq_k, attn.d_head])?;
         let v_flat = coeus_autograd::reshape(&v_rep, [batch * attn.n_heads, seq_k, attn.d_head])?;
-        let scale = <T as FloatElement>::from_f64(1.0 / (attn.d_head as f64).sqrt());
+        let scale = attn.scale();
 
         if position_offset.checked_add(seq_q) != Some(seq_k) {
             return Err(ModuleError::ShapeMismatch {
@@ -489,7 +511,7 @@ impl<
             B::sdp_attention_dispatch(&q_flat, &k_flat, &v_flat, scale, true)?
         } else {
             let backend = B::default();
-            let scale_t = Var::new(Tensor::full_on([1], scale, &backend)?, false)?;
+            let scale_t = Var::new(attn.scale_tensor().clone(), false)?;
             let q_scaled = coeus_autograd::mul(&q_flat, &scale_t)?;
             let k_t = coeus_autograd::permute(&k_flat, &[0, 2, 1])?;
             let mut scores = coeus_autograd::matmul(&q_scaled, &k_t)?;
@@ -659,6 +681,60 @@ impl<
         self.mlp.gate_proj.set_adapter_enabled(enabled);
         self.mlp.up_proj.set_adapter_enabled(enabled);
         self.mlp.down_proj.set_adapter_enabled(enabled);
+    }
+
+    /// Enable per-step DoRA denominator caching across all adapters in this block.
+    pub fn begin_dora_cache(&self) {
+        for opt in [
+            self.attn_q_lora.as_ref(),
+            self.attn_k_lora.as_ref(),
+            self.attn_v_lora.as_ref(),
+            self.attn_o_lora.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            opt.begin_dora_cache();
+        }
+        self.mlp.gate_proj.begin_dora_cache();
+        self.mlp.up_proj.begin_dora_cache();
+        self.mlp.down_proj.begin_dora_cache();
+    }
+
+    /// Disable per-step DoRA denominator caching across all adapters in this block.
+    pub fn end_dora_cache(&self) {
+        for opt in [
+            self.attn_q_lora.as_ref(),
+            self.attn_k_lora.as_ref(),
+            self.attn_v_lora.as_ref(),
+            self.attn_o_lora.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            opt.end_dora_cache();
+        }
+        self.mlp.gate_proj.end_dora_cache();
+        self.mlp.up_proj.end_dora_cache();
+        self.mlp.down_proj.end_dora_cache();
+    }
+
+    /// Drop any cached DoRA denominators across all adapters in this block.
+    pub fn clear_dora_cache(&self) {
+        for opt in [
+            self.attn_q_lora.as_ref(),
+            self.attn_k_lora.as_ref(),
+            self.attn_v_lora.as_ref(),
+            self.attn_o_lora.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            opt.clear_dora_cache();
+        }
+        self.mlp.gate_proj.clear_dora_cache();
+        self.mlp.up_proj.clear_dora_cache();
+        self.mlp.down_proj.clear_dora_cache();
     }
 
     /// Merge all LoRA adapters in this block into their base weights.
@@ -1344,6 +1420,27 @@ impl<
     pub fn set_adapters_enabled(&mut self, enabled: bool) {
         for layer in &mut self.layers {
             layer.set_adapters_enabled(enabled);
+        }
+    }
+
+    /// Enable per-step caching of detached DoRA denominators across all layers.
+    pub fn begin_dora_cache(&self) {
+        for layer in &self.layers {
+            layer.begin_dora_cache();
+        }
+    }
+
+    /// Disable per-step caching of detached DoRA denominators and drop cached tensors.
+    pub fn end_dora_cache(&self) {
+        for layer in &self.layers {
+            layer.end_dora_cache();
+        }
+    }
+
+    /// Clear any cached detached DoRA denominators across all layers.
+    pub fn clear_dora_cache(&self) {
+        for layer in &self.layers {
+            layer.clear_dora_cache();
         }
     }
 

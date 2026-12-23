@@ -30,6 +30,7 @@ unsafe impl HephaestusProvider for RocmProvider {
     type Device = RocmDevice;
     type Error = coeus_accelerator::HephaestusBackendError;
     const NAME: &'static str = "rocm";
+    const POOL_BUFFERS: bool = true;
 
     fn try_device() -> hephaestus_core::Result<&'static Self::Device> {
         if let Some(device) = ROCM_DEVICE.get() {

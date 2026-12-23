@@ -10,6 +10,7 @@ unsafe impl HephaestusProvider for WgpuBackend {
     type Error = WgpuBackendError;
 
     const NAME: &'static str = "wgpu";
+    const POOL_BUFFERS: bool = true;
 
     fn try_device() -> hephaestus_core::Result<&'static Self::Device> {
         try_get_wgpu_context().map(|context| &context.hephaestus_device)

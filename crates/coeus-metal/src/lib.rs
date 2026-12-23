@@ -15,6 +15,10 @@ pub use backend::{
 };
 #[doc(hidden)]
 pub use backend::{UnsupportedF16ConvOps, UnsupportedF16PoolOps, UnsupportedF16WindowOps};
+pub use coeus_accelerator::{
+    buffer_pool_stats, drain_buffer_pool, drain_buffer_pool_for, reset_buffer_pool_stats,
+    BufferPoolStats,
+};
 
 /// Convenient alias for the Metal-backed [`HephaestusBackend`].
 pub type MetalBackend = HephaestusBackend<MetalProvider>;

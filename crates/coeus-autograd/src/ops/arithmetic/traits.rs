@@ -14,6 +14,10 @@ pub trait BinaryAutogradOp<
     /// Human-readable operation name for tracking.
     const OP_NAME: &'static str;
 
+    /// Whether [`Self::backward`] handles lazy `input_grads` directly via
+    /// [`GradBuffer::accumulate_or_set`].
+    const USES_LAZY_INPUT_GRADS: bool = false;
+
     /// Execute forward pass.
     fn forward(a: &Tensor<T, B>, b: &Tensor<T, B>, backend: &B) -> Result<Tensor<T, B>, B::Error>;
 
@@ -73,6 +77,11 @@ impl<
     }
 
     #[inline]
+    fn uses_lazy_input_grads(&self) -> bool {
+        Op::USES_LAZY_INPUT_GRADS
+    }
+
+    #[inline]
     fn backward(
         &self,
         grad_out: &Tensor<T, B>,
@@ -126,6 +135,10 @@ pub trait ReductionAutogradOp<T: Scalar, B: coeus_ops::BackendOps<T> + Default>:
     /// Human-readable operation name for tracking.
     const OP_NAME: &'static str;
 
+    /// Whether [`Self::backward`] handles lazy `input_grads` directly via
+    /// [`GradBuffer::accumulate_or_set`].
+    const USES_LAZY_INPUT_GRADS: bool = false;
+
     /// Execute forward pass.
     fn forward(
         a: &Tensor<T, B>,
@@ -175,6 +188,11 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default, Op: ReductionAutogradOp<T
     #[inline]
     fn inputs(&self) -> &[Var<T, B>] {
         &self.inputs
+    }
+
+    #[inline]
+    fn uses_lazy_input_grads(&self) -> bool {
+        Op::USES_LAZY_INPUT_GRADS
     }
 
     #[inline]

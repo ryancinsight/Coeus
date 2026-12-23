@@ -204,6 +204,7 @@ pub struct DistillationTrainer<
         + coeus_ops::OptimizerOps<T>
         + coeus_ops::CatOps<T>
         + coeus_ops::EmbeddingOps<T>
+        + coeus_ops::BatchControlOps
         + Default
         + 'static,
 > {
@@ -232,6 +233,7 @@ impl<
             + coeus_ops::OptimizerOps<T>
             + coeus_ops::CatOps<T>
             + coeus_ops::EmbeddingOps<T>
+            + coeus_ops::BatchControlOps
             + Default
             + 'static,
     > DistillationTrainer<T, B>
@@ -388,6 +390,11 @@ impl<
         let backend = B::default();
         let inv_accum = 1.0 / <f64 as FloatElement>::from_count(valid_count);
         let max_pos = model.config.max_position_embeddings;
+        let vocab_limit = model
+            .config
+            .vocab_size
+            .min(model.embed_tokens.weight.tensor.shape()[0]);
+        let embed_trainable = model.embed_tokens.weight.grad.is_some();
         let mut total_loss = 0.0_f64;
 
         for sample in micro_batches {
@@ -420,59 +427,101 @@ impl<
             let ids_u32: Vec<u32> = sample
                 .input_ids
                 .iter()
-                .map(|&id| u32::try_from(id).map_err(|_| format!("token id {id} overflows u32")))
+                .map(|&id| {
+                    if id >= vocab_limit {
+                        return Err(format!("token id {id} exceeds vocab limit {vocab_limit}"));
+                    }
+                    u32::try_from(id).map_err(|_| format!("token id {id} overflows u32"))
+                })
                 .collect::<Result<_, _>>()?;
             let input_tensor = Tensor::from_slice_on([1, ids_u32.len()], &ids_u32, &backend)
                 .map_err(|e| e.to_string())?;
 
-            // Optional Anchor-KL reference hidden state (free with LoRA disabled).
-            // Capture the Result before re-enabling so adapters can NEVER stay disabled on error.
-            let anchor_hidden = if self.config.loss.anchor_kl_weight > 0.0 && model.lora_active {
-                model.set_adapters_enabled(false);
-                let ref_res = {
-                    let _guard = no_grad_guard();
-                    model
-                        .forward_hidden_u32(&input_tensor, 0, None)
-                        .map_err(|e| e.to_string())
-                };
-                model.set_adapters_enabled(true);
-                Some(ref_res?.tensor)
-            } else {
-                None
-            };
+            let mut inner_err: Option<String> = None;
+            let batch_res = backend.with_batch(|_| {
+                let res = (|| -> Result<f64, String> {
+                    // Optional Anchor-KL reference hidden state (free with LoRA disabled).
+                    // Capture the Result before re-enabling so adapters can NEVER stay disabled on error.
+                    let anchor_hidden =
+                        if self.config.loss.anchor_kl_weight > 0.0 && model.lora_active {
+                            model.set_adapters_enabled(false);
+                            let ref_res = {
+                                let _guard = no_grad_guard();
+                                model
+                                    .forward_hidden_u32_unchecked(&input_tensor, 0, None)
+                                    .map_err(|e| e.to_string())
+                            };
+                            model.set_adapters_enabled(true);
+                            Some(ref_res?.tensor)
+                        } else {
+                            None
+                        };
 
-            let hidden = model
-                .forward_hidden_u32(&input_tensor, 0, None)
-                .map_err(|e| e.to_string())?;
+                    model.begin_dora_cache();
+                    let step_res = (|| -> Result<f64, String> {
+                        let hidden = if embed_trainable {
+                            model
+                                .forward_hidden_u32(&input_tensor, 0, None)
+                                .map_err(|e| e.to_string())?
+                        } else {
+                            model
+                                .forward_hidden_u32_unchecked(&input_tensor, 0, None)
+                                .map_err(|e| e.to_string())?
+                        };
 
-            let teacher_lps_t: Option<Vec<T>> = sample.teacher_top_logprobs.as_ref().map(|lps| {
-                lps.iter()
-                    .map(|&x| <T as FloatElement>::from_f64(f64::from(x)))
-                    .collect()
-            });
-            let teacher_arg = match (&sample.teacher_top_ids, &teacher_lps_t) {
-                (Some(ids), Some(lps)) if sample.top_k > 0 => {
-                    Some((ids.as_slice(), lps.as_slice(), sample.top_k))
+                        let teacher_lps_t: Option<Vec<T>> =
+                            sample.teacher_top_logprobs.as_ref().map(|lps| {
+                                lps.iter()
+                                    .map(|&x| <T as FloatElement>::from_f64(f64::from(x)))
+                                    .collect()
+                            });
+                        let teacher_arg = match (&sample.teacher_top_ids, &teacher_lps_t) {
+                            (Some(ids), Some(lps)) if sample.top_k > 0 => {
+                                Some((ids.as_slice(), lps.as_slice(), sample.top_k))
+                            }
+                            _ => None,
+                        };
+
+                        // `inv_accum` scales BOTH `lm_head` (including tied `embed_tokens`) AND `hidden_grad`.
+                        let (sample_loss, hidden_grad) = chunked_lm_head_distill_loss_and_grad(
+                            model,
+                            &hidden,
+                            &sample.target_ids,
+                            &sample.assistant_mask,
+                            teacher_arg,
+                            anchor_hidden.as_ref(),
+                            &step_loss_cfg,
+                            inv_accum,
+                        )?;
+
+                        hidden
+                            .backward_with_seed(hidden_grad)
+                            .map_err(|e| e.to_string())?;
+                        Ok(sample_loss)
+                    })();
+                    model.end_dora_cache();
+                    step_res
+                })();
+                match res {
+                    Ok(v) => Ok(Some(v)),
+                    Err(e) => {
+                        inner_err = Some(e);
+                        Ok(None)
+                    }
                 }
-                _ => None,
+            });
+            let sample_loss = match (inner_err, batch_res) {
+                (Some(err), Ok(_)) => return Err(err),
+                (Some(err), Err(flush_err)) => {
+                    return Err(format!("{err} (batch flush also failed: {flush_err})"))
+                }
+                (None, Err(flush_err)) => return Err(flush_err.to_string()),
+                (None, Ok(Some(v))) => v,
+                (None, Ok(None)) => {
+                    return Err("deferred batch exited without result or error".to_owned())
+                }
             };
-
-            // `inv_accum` scales BOTH `lm_head` (including tied `embed_tokens`) AND `hidden_grad`.
-            let (sample_loss, hidden_grad) = chunked_lm_head_distill_loss_and_grad(
-                model,
-                &hidden,
-                &sample.target_ids,
-                &sample.assistant_mask,
-                teacher_arg,
-                anchor_hidden.as_ref(),
-                &step_loss_cfg,
-                inv_accum,
-            )?;
             total_loss += sample_loss * inv_accum;
-
-            hidden
-                .backward_with_seed(hidden_grad)
-                .map_err(|e| e.to_string())?;
         }
 
         let max_norm_t = <T as FloatElement>::from_f64(self.config.max_grad_norm);
@@ -505,6 +554,8 @@ impl<
         self.optimizer
             .step_external(&mut live_vars)
             .map_err(|e| e.to_string())?;
+        drop(live_vars);
+        model.clear_dora_cache();
 
         self.step_count += 1;
         Ok(StepMetrics {

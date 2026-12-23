@@ -12,6 +12,7 @@ unsafe impl HephaestusProvider for CudaBackend {
     type Error = CudaBackendError;
 
     const NAME: &'static str = "cuda";
+    const POOL_BUFFERS: bool = true;
 
     fn try_device() -> hephaestus_core::Result<&'static Self::Device> {
         try_get_cuda_device()

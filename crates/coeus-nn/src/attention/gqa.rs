@@ -387,6 +387,7 @@ fn explicit_sdp_attention<
 fn reshape_contig_3<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
     t: &Tensor<T, B>,
     shape: [usize; 3],
+    one_t: &Tensor<T, B>,
     backend: &B,
 ) -> Result<Tensor<T, B>, B::Error> {
     use coeus_core::Storage;
@@ -397,8 +398,7 @@ fn reshape_contig_3<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
         && (1..=8).contains(&t.ndim())
         && !t.shape().contains(&0)
     {
-        let one = Tensor::full_on([1], T::ONE, backend)?;
-        coeus_ops::mul(t, &one, backend)?
+        coeus_ops::mul(t, one_t, backend)?
     } else {
         t.to_contiguous_on(backend)?
     };
@@ -414,11 +414,10 @@ fn unmasked_single_tier_attention<
     q: &Tensor<T, B>,
     k: &Tensor<T, B>,
     v: &Tensor<T, B>,
-    scale: T,
+    scale_t: &Tensor<T, B>,
     backend: &B,
 ) -> Result<Tensor<T, B>, B::Error> {
-    let scale_t = Tensor::full_on([1], scale, backend)?;
-    let q_scaled = coeus_ops::mul(q, &scale_t, backend)?;
+    let q_scaled = coeus_ops::mul(q, scale_t, backend)?;
     let k_t = k.permute(&[0, 2, 1]);
     let scores = coeus_ops::matmul(&q_scaled, &k_t, backend)?;
     let max_s = coeus_ops::max_axis(&scores, 2, backend)?;
@@ -490,6 +489,7 @@ where
 fn repeat_kv_tracked<T: Scalar + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T> + Default>(
     kv: &Var<T, B>,
     n_rep: usize,
+    zeros_rep_t: Option<&Tensor<T, B>>,
 ) -> Result<Var<T, B>, B::Error> {
     if n_rep == 1 {
         return Ok(kv.clone());
@@ -499,13 +499,17 @@ fn repeat_kv_tracked<T: Scalar + coeus_cpu::RealScalar, B: coeus_ops::BackendOps
     let n_kv = shape[1];
     let seq = shape[2];
     let d_head = shape[3];
-    let backend = B::default();
 
     let expanded = coeus_autograd::reshape(kv, [batch, n_kv, 1, seq, d_head])?;
-    let zeros = Var::new(
-        Tensor::zeros_on([batch, n_kv, n_rep, seq, d_head], &backend)?,
-        false,
-    )?;
+    let owned_zeros;
+    let zeros_tensor = if let Some(cached) = zeros_rep_t {
+        cached
+    } else {
+        let backend = B::default();
+        owned_zeros = Tensor::zeros_on([1, 1, n_rep, 1, 1], &backend)?;
+        &owned_zeros
+    };
+    let zeros = Var::new(zeros_tensor.clone(), false)?;
     let repeated = coeus_autograd::add(&expanded, &zeros)?;
     coeus_autograd::reshape(&repeated, [batch, n_kv * n_rep, seq, d_head])
 }
@@ -541,6 +545,15 @@ pub struct GroupedQueryAttention<
     pub d_head: usize,
     /// Precomputed attention scale `1 / sqrt(d_head)`.
     scale: T,
+    /// Cached immutable 1-element device tensor holding `scale` to avoid
+    /// per-layer `Tensor::full_on` uploads and batch flushes during decode/prefill.
+    scale_t: Tensor<T, B>,
+    /// Cached immutable 1-element device tensor holding `T::ONE` to avoid
+    /// per-layer `Tensor::full_on` uploads when compacting non-contiguous views.
+    one_t: Tensor<T, B>,
+    /// Cached immutable `[1, 1, n_heads / n_kv_heads, 1, 1]` zero tensor for
+    /// broadcast-expanding K/V heads without allocating a full zeroed tensor.
+    zeros_rep_t: Option<Tensor<T, B>>,
 }
 
 impl<
@@ -589,6 +602,15 @@ impl<
             (None, None)
         };
         let scale = <T as FloatElement>::from_f64(1.0 / (d_head as f64).sqrt());
+        let backend = B::default();
+        let scale_t = Tensor::full_on([1], scale, &backend)?;
+        let one_t = Tensor::full_on([1], T::ONE, &backend)?;
+        let n_rep = n_heads / n_kv_heads;
+        let zeros_rep_t = if n_rep > 1 {
+            Some(Tensor::zeros_on([1, 1, n_rep, 1, 1], &backend)?)
+        } else {
+            None
+        };
         Ok(Self {
             q_proj,
             k_proj,
@@ -601,6 +623,9 @@ impl<
             n_kv_heads,
             d_head,
             scale,
+            scale_t,
+            one_t,
+            zeros_rep_t,
         })
     }
 
@@ -630,6 +655,15 @@ impl<
             });
         }
         let scale = <T as FloatElement>::from_f64(1.0 / (d_head as f64).sqrt());
+        let backend = B::default();
+        let scale_t = Tensor::full_on([1], scale, &backend)?;
+        let one_t = Tensor::full_on([1], T::ONE, &backend)?;
+        let n_rep = n_heads / n_kv_heads;
+        let zeros_rep_t = if n_rep > 1 {
+            Some(Tensor::zeros_on([1, 1, n_rep, 1, 1], &backend)?)
+        } else {
+            None
+        };
         Ok(Self {
             q_proj,
             k_proj,
@@ -642,6 +676,9 @@ impl<
             n_kv_heads,
             d_head,
             scale,
+            scale_t,
+            one_t,
+            zeros_rep_t,
         })
     }
 
@@ -832,6 +869,15 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             });
         }
         let scale = <T as FloatElement>::from_f64(1.0 / (d_head as f64).sqrt());
+        let backend = B::default();
+        let scale_t = Tensor::full_on([1], scale, &backend)?;
+        let one_t = Tensor::full_on([1], T::ONE, &backend)?;
+        let n_rep = n_heads / n_kv_heads;
+        let zeros_rep_t = if n_rep > 1 {
+            Some(Tensor::zeros_on([1, 1, n_rep, 1, 1], &backend)?)
+        } else {
+            None
+        };
         Ok(Self {
             q_proj,
             k_proj,
@@ -844,7 +890,35 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             n_kv_heads,
             d_head,
             scale,
+            scale_t,
+            one_t,
+            zeros_rep_t,
         })
+    }
+
+    /// Cached immutable 1-element device tensor holding `1 / sqrt(d_head)`.
+    #[must_use]
+    pub fn scale_tensor(&self) -> &Tensor<T, B> {
+        &self.scale_t
+    }
+
+    /// Cached immutable 1-element device tensor holding `T::ONE`.
+    #[must_use]
+    pub fn one_tensor(&self) -> &Tensor<T, B> {
+        &self.one_t
+    }
+
+    /// Cached immutable `[1, 1, n_heads / n_kv_heads, 1, 1]` zero tensor for
+    /// zero-copy broadcast-expansion of K/V heads (present when `n_heads > n_kv_heads`).
+    #[must_use]
+    pub fn repeat_zeros_tensor(&self) -> Option<&Tensor<T, B>> {
+        self.zeros_rep_t.as_ref()
+    }
+
+    /// Scalar attention scaling factor `1 / sqrt(d_head)`.
+    #[must_use]
+    pub fn scale(&self) -> T {
+        self.scale
     }
 
     /// Forward pass with RoPE, optional incremental [`KvCache`], and optional
@@ -994,9 +1068,8 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         // already matches `[B, H, 1, D]`, so RoPE runs directly.
         let backend = B::default();
         let (q_h, k_h) = if !grad_enabled && seq_q > 1 && backend.supports_fused_rope() {
-            let one = Tensor::full_on([1], T::ONE, &backend)?;
-            let qp = coeus_ops::mul(&q.tensor.permute(&[0, 2, 1, 3]), &one, &backend)?;
-            let kp = coeus_ops::mul(&k.tensor.permute(&[0, 2, 1, 3]), &one, &backend)?;
+            let qp = coeus_ops::mul(&q.tensor.permute(&[0, 2, 1, 3]), &self.one_t, &backend)?;
+            let kp = coeus_ops::mul(&k.tensor.permute(&[0, 2, 1, 3]), &self.one_t, &backend)?;
             let qv = Var::new(qp, false)?;
             let kv = Var::new(kp, false)?;
             (
@@ -1047,26 +1120,30 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                         let k1f = reshape_contig_3(
                             hk,
                             [batch * self.n_kv_heads, len_h, self.d_head],
+                            &self.one_t,
                             &backend,
                         )?;
                         let v1f = reshape_contig_3(
                             hv,
                             [batch * self.n_kv_heads, len_h, self.d_head],
+                            &self.one_t,
                             &backend,
                         )?;
                         let k2f = reshape_contig_3(
                             tk,
                             [batch * self.n_kv_heads, len_t, self.d_head],
+                            &self.one_t,
                             &backend,
                         )?;
                         let v2f = reshape_contig_3(
                             tv,
                             [batch * self.n_kv_heads, len_t, self.d_head],
+                            &self.one_t,
                             &backend,
                         )?;
                         if !grad_enabled {
-                            let scale_t = Tensor::full_on([1], self.scale, &backend)?;
-                            let q_scaled = coeus_ops::mul(&q_group.tensor, &scale_t, &backend)?;
+                            let q_scaled =
+                                coeus_ops::mul(&q_group.tensor, &self.scale_t, &backend)?;
                             let k1t = k1f.permute(&[0, 2, 1]);
                             let k2t = k2f.permute(&[0, 2, 1]);
                             let s1 = coeus_ops::matmul(&q_scaled, &k1t, &backend)?;
@@ -1076,8 +1153,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                             )?;
                             Var::new(out, false)?
                         } else {
-                            let scale_t =
-                                Var::new(Tensor::full_on([1], self.scale, &backend)?, false)?;
+                            let scale_t = Var::new(self.scale_t.clone(), false)?;
                             let q_scaled = coeus_autograd::mul(&q_group, &scale_t)?;
                             let k1v = Var::new(k1f, false)?;
                             let v1v = Var::new(v1f, false)?;
@@ -1099,11 +1175,13 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                         let k_flat = reshape_contig_3(
                             sk_t,
                             [batch * self.n_kv_heads, seq_k, self.d_head],
+                            &self.one_t,
                             &backend,
                         )?;
                         let v_flat = reshape_contig_3(
                             sv_t,
                             [batch * self.n_kv_heads, seq_k, self.d_head],
+                            &self.one_t,
                             &backend,
                         )?;
                         if !grad_enabled {
@@ -1111,13 +1189,12 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                                 &q_group.tensor,
                                 &k_flat,
                                 &v_flat,
-                                self.scale,
+                                &self.scale_t,
                                 &backend,
                             )?;
                             Var::new(out, false)?
                         } else {
-                            let scale_t =
-                                Var::new(Tensor::full_on([1], self.scale, &backend)?, false)?;
+                            let scale_t = Var::new(self.scale_t.clone(), false)?;
                             let q_scaled = coeus_autograd::mul(&q_group, &scale_t)?;
                             let kv = Var::new(k_flat, false)?;
                             let vv = Var::new(v_flat, false)?;
@@ -1170,8 +1247,8 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             });
         }
 
-        let k_rep = repeat_kv_tracked(&k_full_var, n_rep)?;
-        let v_rep = repeat_kv_tracked(&v_full_var, n_rep)?;
+        let k_rep = repeat_kv_tracked(&k_full_var, n_rep, self.zeros_rep_t.as_ref())?;
+        let v_rep = repeat_kv_tracked(&v_full_var, n_rep, self.zeros_rep_t.as_ref())?;
 
         let q_flat = coeus_autograd::reshape(&q_h, [batch * self.n_heads, seq_q, self.d_head])?;
         let k_flat = coeus_autograd::reshape(&k_rep, [batch * self.n_heads, seq_k, self.d_head])?;
@@ -1187,7 +1264,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             // pre-scale `q` before matmul (avoiding F16 dot-product overflow)
             // and apply causal mask so query i attends to keys 0..=position_offset+i.
             let backend = B::default();
-            let scale_t = Var::new(Tensor::full_on([1], self.scale, &backend)?, false)?;
+            let scale_t = Var::new(self.scale_t.clone(), false)?;
             let q_scaled = coeus_autograd::mul(&q_flat, &scale_t)?;
             let k_t = coeus_autograd::permute(&k_flat, &[0, 2, 1])?;
             let mut scores = coeus_autograd::matmul(&q_scaled, &k_t)?;
@@ -1595,8 +1672,8 @@ mod tests {
         let v_h = coeus_autograd::permute(&v, &[0, 2, 1, 3]).unwrap();
         let k_full = Var::new(concat_dim2(&k_past_full, &k_h.tensor).unwrap(), false).unwrap();
         let v_full = Var::new(concat_dim2(&v_past_full, &v_h.tensor).unwrap(), false).unwrap();
-        let k_rep = repeat_kv_tracked(&k_full, n_rep).unwrap();
-        let v_rep = repeat_kv_tracked(&v_full, n_rep).unwrap();
+        let k_rep = repeat_kv_tracked(&k_full, n_rep, gqa.zeros_rep_t.as_ref()).unwrap();
+        let v_rep = repeat_kv_tracked(&v_full, n_rep, gqa.zeros_rep_t.as_ref()).unwrap();
         let q_flat = coeus_autograd::reshape(&q_h, [batch * n_heads, 1, d_head]).unwrap();
         let k_flat = coeus_autograd::reshape(&k_rep, [batch * n_heads, total_len, d_head]).unwrap();
         let v_flat = coeus_autograd::reshape(&v_rep, [batch * n_heads, total_len, d_head]).unwrap();
