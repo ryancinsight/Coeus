@@ -454,4 +454,198 @@ mod tests {
         }
         assert_eq!(&gw_host[12..16], &[0.0, 0.0, 0.0, 0.0]);
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_buffer_pool_reuse_fill_zero_and_drain() {
+        use coeus_core::ComputeBackend;
+
+        let metal = MetalBackend::default();
+        coeus_accelerator::drain_buffer_pool();
+
+        // Populate a buffer with non-zero values, clear via on-GPU `fill_zero`,
+        // verify zeroed, drop into the pool, and re-allocate exact length.
+        let mut buf = metal.allocate_zeroed::<f32>(256).unwrap();
+        let dirty: Vec<f32> = (0..256).map(|i| (i as f32) + 1.0).collect();
+        metal.copy_to_device(&dirty, &mut buf).unwrap();
+        metal.fill_zero(&mut buf).unwrap();
+        let mut cleared = vec![1.0_f32; 256];
+        metal.copy_to_host(&buf, &mut cleared).unwrap();
+        assert!(cleared.iter().all(|&v| v == 0.0));
+
+        // Dirty again and drop back into the exact-length pool.
+        metal.copy_to_device(&dirty, &mut buf).unwrap();
+        drop(buf);
+
+        // Next `allocate_zeroed(256)` must return an all-zero buffer even when
+        // reusing the dirty pooled allocation via on-device `fill_zero`.
+        let reused = metal.allocate_zeroed::<f32>(256).unwrap();
+        let mut out = vec![99.0_f32; 256];
+        metal.copy_to_host(&reused, &mut out).unwrap();
+        assert!(out.iter().all(|&v| v == 0.0));
+        drop(reused);
+
+        coeus_accelerator::drain_buffer_pool_for::<MetalProvider>();
+        coeus_accelerator::drain_buffer_pool();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_strided_2d_and_batched_3d_matmul_match_cpu() {
+        use coeus_tensor::Transpose;
+
+        let cpu = coeus_core::MoiraiBackend::new();
+        let metal = MetalBackend::default();
+
+        // Strided 2D matmul: [3, 5] @ [4, 5]^T -> [3, 4] (no host roundtrip).
+        let a_data: Vec<f32> = (0..15).map(|i| (i as f32) * 0.2 - 1.0).collect();
+        let b_data: Vec<f32> = (0..20).map(|i| (i as f32) * 0.1 + 0.3).collect();
+        let a_c = coeus_tensor::Tensor::from_slice_on([3, 5], &a_data, &cpu).unwrap();
+        let b_c = coeus_tensor::Tensor::from_slice_on([4, 5], &b_data, &cpu).unwrap();
+        let a_g = coeus_tensor::Tensor::from_slice_on([3, 5], &a_data, &metal).unwrap();
+        let b_g = coeus_tensor::Tensor::from_slice_on([4, 5], &b_data, &metal).unwrap();
+
+        let out_c = coeus_ops::matmul(&a_c, &b_c.transpose(), &cpu).unwrap();
+        let out_g = coeus_ops::matmul(&a_g, &b_g.transpose(), &metal).unwrap();
+        assert_eq!(out_g.shape(), &[3, 4]);
+        for (g, c) in out_g.to_vec().unwrap().iter().zip(out_c.as_slice().iter()) {
+            assert!(
+                (g - c).abs() < 1e-4,
+                "strided 2D matmul mismatch: gpu={g} cpu={c}"
+            );
+        }
+
+        // Batched 3D matmul: [3, 2, 4] @ [3, 4, 5] -> [3, 2, 5].
+        let a3_data: Vec<f32> = (0..24).map(|i| (i as f32) * 0.15 - 1.2).collect();
+        let b3_data: Vec<f32> = (0..60).map(|i| (i as f32) * 0.05 - 0.5).collect();
+        let a3_c = coeus_tensor::Tensor::from_slice_on([3, 2, 4], &a3_data, &cpu).unwrap();
+        let b3_c = coeus_tensor::Tensor::from_slice_on([3, 4, 5], &b3_data, &cpu).unwrap();
+        let a3_g = coeus_tensor::Tensor::from_slice_on([3, 2, 4], &a3_data, &metal).unwrap();
+        let b3_g = coeus_tensor::Tensor::from_slice_on([3, 4, 5], &b3_data, &metal).unwrap();
+        let c3_c = coeus_ops::matmul(&a3_c, &b3_c, &cpu).unwrap();
+        let c3_g = coeus_ops::matmul(&a3_g, &b3_g, &metal).unwrap();
+        assert_eq!(c3_g.shape(), &[3, 2, 5]);
+        for (g, c) in c3_g.to_vec().unwrap().iter().zip(c3_c.as_slice().iter()) {
+            assert!(
+                (g - c).abs() < 1e-4,
+                "batched 3D matmul mismatch: gpu={g} cpu={c}"
+            );
+        }
+
+        // Batched 3D matmul with broadcast rhs [3, 2, 4] @ [1, 4, 5] and transposed view.
+        let b1_data: Vec<f32> = (0..20).map(|i| (i as f32) * 0.1 - 0.7).collect();
+        let b1_c = coeus_tensor::Tensor::from_slice_on([1, 5, 4], &b1_data, &cpu)
+            .unwrap()
+            .t_nd();
+        let b1_g = coeus_tensor::Tensor::from_slice_on([1, 5, 4], &b1_data, &metal)
+            .unwrap()
+            .t_nd();
+        let cb_c = coeus_ops::matmul(&a3_c, &b1_c, &cpu).unwrap();
+        let cb_g = coeus_ops::matmul(&a3_g, &b1_g, &metal).unwrap();
+        assert_eq!(cb_g.shape(), &[3, 2, 5]);
+        for (g, c) in cb_g.to_vec().unwrap().iter().zip(cb_c.as_slice().iter()) {
+            assert!(
+                (g - c).abs() < 1e-4,
+                "broadcast strided 3D matmul mismatch: gpu={g} cpu={c}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_on_device_contiguous_reshape_matches_cpu() {
+        let cpu = coeus_core::MoiraiBackend::new();
+        let metal = MetalBackend::default();
+
+        // GQA-style permute -> contiguous -> reshape.
+        let data: Vec<f32> = (0..48).map(|i| (i as f32) * 0.125 - 2.5).collect();
+        let t_c = coeus_tensor::Tensor::from_slice_on([2, 3, 2, 4], &data, &cpu).unwrap();
+        let t_g = coeus_tensor::Tensor::from_slice_on([2, 3, 2, 4], &data, &metal).unwrap();
+        let p_c = t_c.permute(&[0, 2, 1, 3]);
+        let p_g = t_g.permute(&[0, 2, 1, 3]);
+        let one_c = coeus_tensor::Tensor::full_on([1], 1.0_f32, &cpu).unwrap();
+        let one_g = coeus_tensor::Tensor::full_on([1], 1.0_f32, &metal).unwrap();
+
+        let cont_c = coeus_ops::mul(&p_c, &one_c, &cpu).unwrap();
+        let cont_g = coeus_ops::mul(&p_g, &one_g, &metal).unwrap();
+        assert!(cont_g.is_contiguous());
+        let reshaped_c = cont_c.reshape([4, 12]);
+        let reshaped_g = cont_g.reshape([4, 12]);
+        assert_eq!(reshaped_g.shape(), &[4, 12]);
+        assert_eq!(reshaped_g.to_vec().unwrap(), reshaped_c.as_slice());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_k_zero_matmul_and_batched_matmul_zero_stale_pooled_output() {
+        use coeus_core::ComputeBackend;
+
+        let metal = MetalBackend::default();
+        coeus_accelerator::drain_buffer_pool();
+
+        // Seed the exact-length pool with a dirty 2D buffer (2 * 3 = 6).
+        let mut dirty2 = metal.allocate_zeroed::<f32>(6).unwrap();
+        metal.copy_to_device(&[99.0_f32; 6], &mut dirty2).unwrap();
+        drop(dirty2);
+
+        let a2 = coeus_tensor::Tensor::<f32, MetalBackend>::zeros_on([2, 0], &metal).unwrap();
+        let b2 = coeus_tensor::Tensor::<f32, MetalBackend>::zeros_on([0, 3], &metal).unwrap();
+        let out2 = coeus_ops::matmul(&a2, &b2, &metal).unwrap();
+        assert_eq!(out2.shape(), &[2, 3]);
+        assert_eq!(out2.to_vec().unwrap(), vec![0.0_f32; 6]);
+
+        // Seed the exact-length pool with a dirty 3D buffer (2 * 2 * 3 = 12).
+        let mut dirty3 = metal.allocate_zeroed::<f32>(12).unwrap();
+        metal.copy_to_device(&[99.0_f32; 12], &mut dirty3).unwrap();
+        drop(dirty3);
+
+        let a3 = coeus_tensor::Tensor::<f32, MetalBackend>::zeros_on([2, 2, 0], &metal).unwrap();
+        let b3 = coeus_tensor::Tensor::<f32, MetalBackend>::zeros_on([2, 0, 3], &metal).unwrap();
+        let out3 = coeus_ops::matmul(&a3, &b3, &metal).unwrap();
+        assert_eq!(out3.shape(), &[2, 2, 3]);
+        assert_eq!(out3.to_vec().unwrap(), vec![0.0_f32; 12]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_save_safetensors_handles_prefix_and_offset_device_slices() {
+        let metal = MetalBackend::default();
+        let base_data: Vec<f32> = (0..12).map(|i| (i as f32) + 1.0).collect();
+        let base = coeus_tensor::Tensor::from_slice_on([4, 3], &base_data, &metal).unwrap();
+
+        // Prefix slice: offset == 0, storage.len() == 12 > numel() == 6.
+        let prefix = base.slice(&[(0, 2), (0, 3)]);
+        // Offset slice: offset == 3, storage.len() == 12 > numel() == 6.
+        let offset = base.slice(&[(1, 3), (0, 3)]);
+
+        let mut state = coeus_tensor::StateDict::<f32, MetalBackend>::new();
+        state.insert("prefix", prefix);
+        state.insert("offset", offset);
+
+        let dir = std::env::temp_dir().join(format!(
+            "coeus_metal_safetensors_slices_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("slices.safetensors");
+
+        coeus_tensor::save_safetensors(&state, &path, None).unwrap();
+        let loaded = coeus_tensor::load_safetensors::<f32, coeus_core::MoiraiBackend>(
+            &path,
+            coeus_tensor::StateLimits::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            loaded.get("prefix").unwrap().as_slice(),
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        );
+        assert_eq!(
+            loaded.get("offset").unwrap().as_slice(),
+            &[4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

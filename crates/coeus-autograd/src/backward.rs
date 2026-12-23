@@ -1,4 +1,4 @@
-use coeus_core::Scalar;
+use coeus_core::{Scalar, Storage};
 use coeus_tensor::Tensor;
 
 /// Reduce a broadcast gradient to match the original (smaller) input shape.
@@ -41,9 +41,19 @@ pub fn reduce_broadcast<
 
     let mut current = grad;
     if current.ndim() > 2 && !current.is_contiguous() {
-        current = current
-            .to_contiguous_on(&backend)
-            .expect("invariant: contiguous broadcast gradient allocation succeeds");
+        if current.storage().try_as_slice().is_none()
+            && current.ndim() <= 8
+            && !current.shape().contains(&0)
+        {
+            let one = Tensor::full_on([1], T::ONE, &backend)
+                .expect("invariant: unit scalar tensor allocation succeeds");
+            current = coeus_ops::mul(&current, &one, &backend)
+                .expect("invariant: contiguous broadcast gradient allocation succeeds");
+        } else {
+            current = current
+                .to_contiguous_on(&backend)
+                .expect("invariant: contiguous broadcast gradient allocation succeeds");
+        }
     }
 
     // Sum out leading extra dims.  Each sum_axis collapses axis 0 and we must

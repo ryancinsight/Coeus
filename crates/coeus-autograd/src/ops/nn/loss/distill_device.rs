@@ -93,13 +93,19 @@ fn forward_kl_neg_inf_penalty<T: Float, B: coeus_ops::BackendOps<T> + Default>(
     let p_pos = gt_indicator_op(p, 0.0, backend)?;
     let q_finite = gt_indicator_op(log_q, f64::NEG_INFINITY, backend)?;
     let q_neg_inf = coeus_ops::sub(one_t, &q_finite, backend)?;
+    drop(q_finite);
     let mut poison = coeus_ops::mul(&p_pos, &q_neg_inf, backend)?;
+    drop(p_pos);
+    drop(q_neg_inf);
     if let Some(rm) = row_mask {
-        poison = coeus_ops::mul(&poison, rm, backend)?;
+        coeus_ops::mul_assign(&mut poison, rm, backend)?;
     }
     let denom = coeus_ops::sub(one_t, &poison, backend)?;
-    let inv = coeus_ops::elementwise_unary(&denom, backend, coeus_ops::UnaryOp::Recip)?;
-    coeus_ops::sub(&inv, one_t, backend)
+    drop(poison);
+    let mut inv = coeus_ops::elementwise_unary(&denom, backend, coeus_ops::UnaryOp::Recip)?;
+    drop(denom);
+    coeus_ops::sub_assign(&mut inv, one_t, backend)?;
+    Ok(inv)
 }
 
 /// Materialize a compact, contiguous, zero-offset copy on-device without any
@@ -292,12 +298,14 @@ where
     let compact = ensure_compact_contiguous_device(&logits.tensor, backend)?;
     let (active_logits, rows_opt) = if m < n {
         let (g, rows_t) = gather_active_rows(&compact, n, v, &active_rows, backend)?;
+        drop(compact);
         (g, Some(rows_t))
     } else {
         (compact, None)
     };
 
     let log_q = coeus_ops::log_softmax_axis(&active_logits, 1, backend)?;
+    drop(active_logits);
     let flat_target_t = Tensor::from_slice_on([m], &flat_target_ids, backend)?;
     let target_lp_buf =
         backend.embedding_gather_storage(log_q.storage(), mv, 1, flat_target_t.storage(), m)?;
@@ -311,7 +319,8 @@ where
         return Var::new(loss_tensor, false).map(Some);
     }
 
-    let probs = coeus_ops::exp(&log_q, backend)?;
+    let mut probs = log_q;
+    coeus_ops::exp_assign(&mut probs, backend)?;
     let neg_ones = Tensor::full_on([m], T::ZERO - T::ONE, backend)?;
     let neg_one_hot_buf = backend.embedding_scatter_add_storage(
         mv,
@@ -322,7 +331,9 @@ where
         None,
     )?;
     let neg_one_hot = tensor_from_buf(neg_one_hot_buf, [m, v]);
-    let grad_unit = coeus_ops::add(&probs, &neg_one_hot, backend)?;
+    coeus_ops::add_assign(&mut probs, &neg_one_hot, backend)?;
+    drop(neg_one_hot);
+    let grad_unit = probs;
 
     let out = if let Some(rows_t) = rows_opt {
         Var::from_tracked_op(loss_tensor, true, backend, |output_grad| {
@@ -392,27 +403,40 @@ where
         coeus_ops::mul(teacher_logits, &inv_t_t, backend)?
     };
 
-    // Student log-softmax.
+    // Student log-softmax (reuse `s_exp` in-place for `q`).
     let s_max = coeus_ops::max_axis(&s_u, 1, backend)?;
     let s_shifted = coeus_ops::sub(&s_u, &s_max, backend)?;
-    let s_exp = coeus_ops::exp(&s_shifted, backend)?;
+    drop(s_u);
+    let mut s_exp = coeus_ops::exp(&s_shifted, backend)?;
     let s_sum = coeus_ops::sum_axis(&s_exp, 1, backend)?;
     let s_log_sum = coeus_ops::log(&s_sum, backend)?;
     let log_q = coeus_ops::sub(&s_shifted, &s_log_sum, backend)?;
-    let q = coeus_ops::exp(&log_q, backend)?;
+    drop(s_shifted);
+    coeus_ops::div_assign(&mut s_exp, &s_sum, backend)?;
+    let q = s_exp;
     let log_q_safe = threshold_op(&log_q, f64::NEG_INFINITY, 0.0, backend)?;
+    let log_q_for_penalty = if matches!(divergence, DivergenceKind::ForwardKl) {
+        Some(log_q)
+    } else {
+        drop(log_q);
+        None
+    };
 
-    // Teacher log-softmax (safe against individual `-inf` entries and all-`-inf` masked rows).
+    // Teacher log-softmax (safe against individual `-inf` entries and all-`-inf` masked rows;
+    // reuse `t_exp` in-place for `p`).
     let t_max_raw = coeus_ops::max_axis(&t_u, 1, backend)?;
     let t_max_safe = threshold_op(&t_max_raw, f64::NEG_INFINITY, 0.0, backend)?;
     let t_shifted = coeus_ops::sub(&t_u, &t_max_safe, backend)?;
-    let t_exp = coeus_ops::exp(&t_shifted, backend)?;
+    let mut t_exp = coeus_ops::exp(&t_shifted, backend)?;
+    drop(t_shifted);
     let t_sum = coeus_ops::sum_axis(&t_exp, 1, backend)?;
     let t_sum_safe = threshold_op(&t_sum, 0.0, 1.0, backend)?;
     let t_log_sum = coeus_ops::log(&t_sum_safe, backend)?;
     let t_lse = coeus_ops::add(&t_max_safe, &t_log_sum, backend)?;
     let log_p = coeus_ops::sub(&t_u, &t_lse, backend)?;
-    let p = coeus_ops::exp(&log_p, backend)?;
+    drop(t_u);
+    coeus_ops::div_assign(&mut t_exp, &t_sum_safe, backend)?;
+    let p = t_exp;
 
     let eps = kl_eps::<T>();
     let one_t = Tensor::full_on([1], T::ONE, backend)?;
@@ -434,27 +458,50 @@ where
     let (row_div, grad_unit_opt) = match divergence {
         DivergenceKind::ForwardKl => {
             let log_p_nz = threshold_op(&log_p, f64::NEG_INFINITY, 0.0, backend)?;
+            drop(log_p);
             let diff = coeus_ops::sub(&log_p_nz, &log_q_safe, backend)?;
+            drop(log_p_nz);
+            drop(log_q_safe);
+            let log_q = log_q_for_penalty.expect("invariant: ForwardKl retains log_q");
             let inf_pen =
                 forward_kl_neg_inf_penalty(&p, &log_q, row_mask.as_ref(), &one_t, backend)?;
-            let elem = coeus_ops::add(&coeus_ops::mul(&p, &diff, backend)?, &inf_pen, backend)?;
+            drop(log_q);
+            let mut elem = coeus_ops::mul(&p, &diff, backend)?;
+            drop(diff);
+            coeus_ops::add_assign(&mut elem, &inf_pen, backend)?;
+            drop(inf_pen);
             let rdiv = coeus_ops::sum_axis(&elem, 1, backend)?;
+            drop(elem);
             let g = if requires_grad {
-                Some(coeus_ops::sub(&q, &p, backend)?)
+                let mut g = q;
+                coeus_ops::sub_assign(&mut g, &p, backend)?;
+                drop(p);
+                Some(g)
             } else {
+                drop(q);
+                drop(p);
                 None
             };
             (rdiv, g)
         }
         DivergenceKind::ReverseKl => {
+            drop(p);
             let log_p_clamped = threshold_op(&log_p, f64::NEG_INFINITY, eps.ln(), backend)?;
-            let r = coeus_ops::sub(&log_q_safe, &log_p_clamped, backend)?;
+            drop(log_p);
+            let mut r = coeus_ops::sub(&log_q_safe, &log_p_clamped, backend)?;
+            drop(log_q_safe);
+            drop(log_p_clamped);
             let elem = coeus_ops::mul(&q, &r, backend)?;
             let rdiv = coeus_ops::sum_axis(&elem, 1, backend)?;
+            drop(elem);
             let g = if requires_grad {
-                let centered = coeus_ops::sub(&r, &rdiv, backend)?;
-                Some(coeus_ops::mul(&q, &centered, backend)?)
+                coeus_ops::sub_assign(&mut r, &rdiv, backend)?;
+                coeus_ops::mul_assign(&mut r, &q, backend)?;
+                drop(q);
+                Some(r)
             } else {
+                drop(r);
+                drop(q);
                 None
             };
             (rdiv, g)
@@ -463,29 +510,40 @@ where
             let beta_t = Tensor::full_on([1], <T as FloatElement>::from_f64(beta), backend)?;
             let omb_t = Tensor::full_on([1], <T as FloatElement>::from_f64(1.0 - beta), backend)?;
             let bp = coeus_ops::mul(&p, &beta_t, backend)?;
+            drop(p);
             let ombq = coeus_ops::mul(&q, &omb_t, backend)?;
             let m_raw = coeus_ops::add(&bp, &ombq, backend)?;
+            drop(ombq);
             let m = threshold_op(&m_raw, eps, eps, backend)?;
+            drop(m_raw);
             let log_m = coeus_ops::log(&m, backend)?;
+            drop(m);
             let log_p_nz = threshold_op(&log_p, f64::NEG_INFINITY, 0.0, backend)?;
-            let term_p =
-                coeus_ops::mul(&bp, &coeus_ops::sub(&log_p_nz, &log_m, backend)?, backend)?;
-            let w = coeus_ops::mul(
-                &coeus_ops::sub(&log_q_safe, &log_m, backend)?,
-                &omb_t,
-                backend,
-            )?;
+            drop(log_p);
+            let mut term_p = coeus_ops::sub(&log_p_nz, &log_m, backend)?;
+            drop(log_p_nz);
+            coeus_ops::mul_assign(&mut term_p, &bp, backend)?;
+            drop(bp);
+            let mut w = coeus_ops::sub(&log_q_safe, &log_m, backend)?;
+            drop(log_q_safe);
+            drop(log_m);
+            coeus_ops::mul_assign(&mut w, &omb_t, backend)?;
             let term_q = coeus_ops::mul(&q, &w, backend)?;
-            let rdiv =
-                coeus_ops::sum_axis(&coeus_ops::add(&term_p, &term_q, backend)?, 1, backend)?;
+            let sum_terms = coeus_ops::add(&term_p, &term_q, backend)?;
+            drop(term_p);
+            let rdiv = coeus_ops::sum_axis(&sum_terms, 1, backend)?;
+            drop(sum_terms);
             let g = if requires_grad {
                 let wq = coeus_ops::sum_axis(&term_q, 1, backend)?;
-                Some(coeus_ops::mul(
-                    &q,
-                    &coeus_ops::sub(&w, &wq, backend)?,
-                    backend,
-                )?)
+                drop(term_q);
+                coeus_ops::sub_assign(&mut w, &wq, backend)?;
+                coeus_ops::mul_assign(&mut w, &q, backend)?;
+                drop(q);
+                Some(w)
             } else {
+                drop(term_q);
+                drop(w);
+                drop(q);
                 None
             };
             (rdiv, g)
@@ -735,6 +793,7 @@ where
     let compact = ensure_compact_contiguous_device(&student_logits.tensor, backend)?;
     let (active_logits, rows_opt) = if m < n {
         let (g, rows_t) = gather_active_rows(&compact, n, v, &meta.active_rows, backend)?;
+        drop(compact);
         (g, Some(rows_t))
     } else {
         (compact, None)
@@ -744,17 +803,27 @@ where
         active_logits
     } else {
         let inv_t_t = Tensor::full_on([1], <T as FloatElement>::from_f64(inv_t), backend)?;
-        coeus_ops::mul(&active_logits, &inv_t_t, backend)?
+        let scaled = coeus_ops::mul(&active_logits, &inv_t_t, backend)?;
+        drop(active_logits);
+        scaled
     };
 
-    // Full student log-softmax over [M, V].
+    // Full student log-softmax over [M, V] (reuse `s_exp` for `q` only when needed).
     let s_max = coeus_ops::max_axis(&s_u, 1, backend)?;
     let s_shifted = coeus_ops::sub(&s_u, &s_max, backend)?;
-    let s_exp = coeus_ops::exp(&s_shifted, backend)?;
+    drop(s_u);
+    let mut s_exp = coeus_ops::exp(&s_shifted, backend)?;
     let s_sum = coeus_ops::sum_axis(&s_exp, 1, backend)?;
     let s_log_sum = coeus_ops::log(&s_sum, backend)?;
     let log_q = coeus_ops::sub(&s_shifted, &s_log_sum, backend)?;
-    let q = coeus_ops::exp(&log_q, backend)?;
+    drop(s_shifted);
+    let q_opt = if requires_grad {
+        coeus_ops::div_assign(&mut s_exp, &s_sum, backend)?;
+        Some(s_exp)
+    } else {
+        drop(s_exp);
+        None
+    };
 
     // Upload deduplicated O(M*K) sparse metadata.
     let flat_idx_t = Tensor::from_slice_on([e], &meta.flat_top_indices, backend)?;
@@ -771,6 +840,7 @@ where
     let log_q_top_safe = threshold_op(&log_q_top, f64::NEG_INFINITY, 0.0, backend)?;
 
     // Cancellation-free masked log-sum-exp for the residual tail bucket.
+    let retain_t_exp_tail = matches!(divergence, DivergenceKind::ForwardKl) && requires_grad;
     let tail_state = if meta.has_tail_any {
         let p_tail = Tensor::from_slice_on([m, 1], &meta.row_p_tail, backend)?;
         let log_p_tail_nz = Tensor::from_slice_on([m, 1], &meta.row_log_p_tail_nz, backend)?;
@@ -785,21 +855,32 @@ where
             ones_e.storage(),
             None,
         )?;
-        let is_top = tensor_from_buf(is_top_buf, [m, v]);
+        let mut is_top = tensor_from_buf(is_top_buf, [m, v]);
         let is_tail = coeus_ops::sub(&one_t, &is_top, backend)?;
 
         // Add finite negative penalty on top-K entries so `0 * (-inf) = NaN` and
         // `exp(log_q_top - t_max) = +inf` can never occur.
         let neg_huge = -(<T as NumericElement>::to_f64(T::MAX) * 0.25).min(1e30);
         let neg_huge_t = Tensor::full_on([1], <T as FloatElement>::from_f64(neg_huge), backend)?;
-        let top_penalty = coeus_ops::mul(&is_top, &neg_huge_t, backend)?;
-        let log_q_tail_masked = coeus_ops::add(&log_q, &top_penalty, backend)?;
+        coeus_ops::mul_assign(&mut is_top, &neg_huge_t, backend)?;
+        let mut log_q_tail_masked = is_top;
+        coeus_ops::add_assign(&mut log_q_tail_masked, &log_q, backend)?;
+        drop(log_q);
 
         let t_max = coeus_ops::max_axis(&log_q_tail_masked, 1, backend)?;
         let t_max_safe = threshold_op(&t_max, f64::NEG_INFINITY, 0.0, backend)?;
-        let t_shifted = coeus_ops::sub(&log_q_tail_masked, &t_max_safe, backend)?;
-        let t_exp_tail = coeus_ops::mul(&coeus_ops::exp(&t_shifted, backend)?, &is_tail, backend)?;
+        let mut t_exp_tail = log_q_tail_masked;
+        coeus_ops::sub_assign(&mut t_exp_tail, &t_max_safe, backend)?;
+        coeus_ops::exp_assign(&mut t_exp_tail, backend)?;
+        coeus_ops::mul_assign(&mut t_exp_tail, &is_tail, backend)?;
+        drop(is_tail);
         let t_sum = coeus_ops::sum_axis(&t_exp_tail, 1, backend)?;
+        let t_exp_tail_opt = if retain_t_exp_tail {
+            Some(t_exp_tail)
+        } else {
+            drop(t_exp_tail);
+            None
+        };
         let t_sum_pos = gt_indicator_op(&t_sum, 0.0, backend)?;
         let tail_active = coeus_ops::mul(&has_tail_mask, &t_sum_pos, backend)?;
         let t_sum_safe = threshold_op(&t_sum, 0.0, 1.0, backend)?;
@@ -816,12 +897,13 @@ where
             log_p_tail_nz,
             has_tail_mask,
             tail_active,
-            t_exp_tail,
+            t_exp_tail_opt,
             t_sum_safe,
             log_q_tail_safe,
             q_tail,
         ))
     } else {
+        drop(log_q);
         None
     };
 
@@ -871,26 +953,22 @@ where
                     p_top.storage(),
                     None,
                 )?;
-                let p_top_dense = tensor_from_buf(p_top_dense_buf, [m, v]);
-                let p_dense = if let Some((
-                    ref p_tail,
-                    _,
-                    _,
-                    ref tail_active,
-                    ref t_exp_tail,
-                    ref t_sum_safe,
-                    _,
-                    _,
-                )) = tail_state
+                let mut p_dense = tensor_from_buf(p_top_dense_buf, [m, v]);
+                if let Some((p_tail, _, _, tail_active, t_exp_tail_opt, t_sum_safe, _, _)) =
+                    tail_state
                 {
-                    let tail_weight = coeus_ops::mul(p_tail, tail_active, backend)?;
-                    let tail_frac = coeus_ops::div(t_exp_tail, t_sum_safe, backend)?;
-                    let tail_share = coeus_ops::mul(&tail_weight, &tail_frac, backend)?;
-                    coeus_ops::add(&p_top_dense, &tail_share, backend)?
-                } else {
-                    p_top_dense
-                };
-                Some(coeus_ops::sub(&q, &p_dense, backend)?)
+                    let mut tail_share = t_exp_tail_opt
+                        .expect("invariant: ForwardKl with requires_grad retains t_exp_tail");
+                    coeus_ops::div_assign(&mut tail_share, &t_sum_safe, backend)?;
+                    let tail_weight = coeus_ops::mul(&p_tail, &tail_active, backend)?;
+                    coeus_ops::mul_assign(&mut tail_share, &tail_weight, backend)?;
+                    coeus_ops::add_assign(&mut p_dense, &tail_share, backend)?;
+                    drop(tail_share);
+                }
+                let mut g = q_opt.expect("invariant: requires_grad computes q");
+                coeus_ops::sub_assign(&mut g, &p_dense, backend)?;
+                drop(p_dense);
+                Some(g)
             } else {
                 None
             };
@@ -978,9 +1056,12 @@ where
                     delta_a.storage(),
                     None,
                 )?;
-                let delta_dense = tensor_from_buf(delta_dense_buf, [m, v]);
-                let coeff = coeus_ops::add(&base_coeff, &delta_dense, backend)?;
-                Some(coeus_ops::mul(&q, &coeff, backend)?)
+                let mut coeff = tensor_from_buf(delta_dense_buf, [m, v]);
+                coeus_ops::add_assign(&mut coeff, &base_coeff, backend)?;
+                let q = q_opt.expect("invariant: requires_grad computes q");
+                coeus_ops::mul_assign(&mut coeff, &q, backend)?;
+                drop(q);
+                Some(coeff)
             } else {
                 None
             };
@@ -1106,9 +1187,12 @@ where
                     delta_a.storage(),
                     None,
                 )?;
-                let delta_dense = tensor_from_buf(delta_dense_buf, [m, v]);
-                let coeff = coeus_ops::add(&base_coeff, &delta_dense, backend)?;
-                Some(coeus_ops::mul(&q, &coeff, backend)?)
+                let mut coeff = tensor_from_buf(delta_dense_buf, [m, v]);
+                coeus_ops::add_assign(&mut coeff, &base_coeff, backend)?;
+                let q = q_opt.expect("invariant: requires_grad computes q");
+                coeus_ops::mul_assign(&mut coeff, &q, backend)?;
+                drop(q);
+                Some(coeff)
             } else {
                 None
             };

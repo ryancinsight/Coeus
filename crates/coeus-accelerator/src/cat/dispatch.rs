@@ -73,9 +73,13 @@ where
     let device = P::try_device()?;
     let out_numel = out_layout.numel();
     if out_numel == 0 {
-        return device.alloc_zeroed::<T>(0);
+        return crate::storage::alloc_pooled_zeroed::<P, T>(device, 0, themis::MemoryTier::Device);
     }
-    let output = device.alloc_uninitialized::<T>(out_numel)?;
+    let output = crate::storage::alloc_pooled_uninitialized::<P, T>(
+        device,
+        out_numel,
+        themis::MemoryTier::Device,
+    )?;
     let views: Vec<StridedView<'_, Buffer<P, T>, N>> = inputs
         .iter()
         .zip(in_ranked.iter())

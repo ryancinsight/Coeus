@@ -33,6 +33,25 @@ pub unsafe trait HephaestusProvider: Send + Sync + Clone + Copy + Default + 'sta
     /// Stable backend name used by Coeus diagnostics.
     const NAME: &'static str;
 
+    /// Whether allocations for this provider participate in the bounded
+    /// exact-length device buffer pool.
+    ///
+    /// Defaults to `false` so synthetic test providers remain deterministic.
+    const POOL_BUFFERS: bool = false;
+
+    /// Clear `buffer` to zero bytes directly on the provider device when
+    /// supported.
+    ///
+    /// Returning `None` falls back to uploading a zeroed host slice via
+    /// [`ComputeBackend::copy_to_device`].
+    #[inline]
+    fn fill_zero_buffer<T: Scalar>(
+        _device: &Self::Device,
+        _buffer: &mut <Self::Device as ComputeDevice>::Buffer<T>,
+    ) -> Option<hephaestus_core::Result<()>> {
+        None
+    }
+
     /// Acquire the provider device, reporting acquisition failures.
     ///
     /// There is no infallible accessor: every caller propagates the typed
@@ -100,6 +119,23 @@ where
         HephaestusStorage::new(len).map_err(|source| {
             P::Error::from(HephaestusBackendError::device("allocate_zeroed", source))
         })
+    }
+
+    fn fill_zero<T: Scalar>(&self, dst: &mut Self::DeviceBuffer<T>) -> Result<(), Self::Error> {
+        if dst.buffer().is_empty() {
+            return Ok(());
+        }
+        if let Ok(device) = P::try_device() {
+            dst.make_unique()?;
+            if let Some(res) = dst.with_buffer_mut(|buf| P::fill_zero_buffer(device, buf)) {
+                res.map_err(|source| {
+                    P::Error::from(HephaestusBackendError::device("fill_zero", source))
+                })?;
+                return Ok(());
+            }
+        }
+        let values = vec![T::ZERO; dst.buffer().len()];
+        self.copy_to_device(&values, dst)
     }
 
     fn fill<T: Scalar>(&self, dst: &mut Self::DeviceBuffer<T>, val: T) -> Result<(), Self::Error> {

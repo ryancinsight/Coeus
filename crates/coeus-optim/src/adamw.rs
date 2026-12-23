@@ -325,6 +325,120 @@ impl<T: Float + coeus_core::FloatElement, B: coeus_ops::BackendOps<T> + Default>
             weight_decay,
         )
     }
+
+    /// Perform one AdamW step updating each live variable in `live_vars`
+    /// directly in-place using this optimizer's moments and per-group
+    /// hyperparameters.
+    ///
+    /// Callers that drop duplicate `Parameter` handles (or pass uniquely owned
+    /// model `Var`s) avoid copy-on-write parameter duplication on every step.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error if `live_vars.len()` does not match the
+    /// optimizer moment buffers, a variable shape mismatches its moments, or
+    /// the backend rejects validation or execution. A runtime failure mid-loop
+    /// (for example, OOM inside `storage_mut_and_layout`) may leave earlier
+    /// parameters and moment buffers mutated while `self.t` stays unchanged,
+    /// matching [`Optimizer::step`].
+    pub fn step_external(
+        &mut self,
+        live_vars: &mut [&mut coeus_autograd::Var<T, B>],
+    ) -> Result<(), B::Error>
+    where
+        B: coeus_ops::OptimizerOps<T>,
+    {
+        if live_vars.len() != self.m.len() || live_vars.len() != self.v.len() {
+            return Err(coeus_core::BackendError::Storage {
+                operation: "adamw_step_external",
+                reason: format!(
+                    "expected {} live variables, got {} (m={}, v={})",
+                    self.m.len(),
+                    live_vars.len(),
+                    self.m.len(),
+                    self.v.len()
+                ),
+            }
+            .into());
+        }
+        let next_t = self.t.saturating_add(1);
+        let backend = B::default();
+
+        for (i, var) in live_vars.iter().enumerate() {
+            if var.tensor.shape() != self.m[i].shape() || var.tensor.shape() != self.v[i].shape() {
+                return Err(coeus_core::BackendError::ShapeMismatch {
+                    operation: "adamw_step_external",
+                    lhs: var.tensor.shape().to_vec(),
+                    rhs: self.m[i].shape().to_vec(),
+                }
+                .into());
+            }
+            if let Some(ref g) = var.grad {
+                let grad_tensor = g.read();
+                let lr_i = self.param_lrs.get(i).copied().unwrap_or(self.lr);
+                let wd_i = self
+                    .param_weight_decays
+                    .get(i)
+                    .copied()
+                    .unwrap_or(self.weight_decay);
+                backend.validate_optimizer_step(OptimizerStepValidation {
+                    parameter: (var.tensor.storage(), var.tensor.layout()),
+                    gradient: (grad_tensor.storage(), grad_tensor.layout()),
+                    state: OptimizerStateRef::Two(
+                        self.m[i].storage(),
+                        self.m[i].layout(),
+                        self.v[i].storage(),
+                        self.v[i].layout(),
+                    ),
+                    rule: OptimizerStepRule::AdamW {
+                        learning_rate: lr_i,
+                        beta_one: self.beta1,
+                        beta_two: self.beta2,
+                        epsilon: self.eps,
+                        weight_decay: wd_i,
+                        step: next_t,
+                    },
+                })?;
+            }
+        }
+
+        for (i, var) in live_vars.iter_mut().enumerate() {
+            if let Some(ref g) = var.grad {
+                let grad_tensor = g.read();
+                let m_tensor = &mut self.m[i];
+                let v_tensor = &mut self.v[i];
+                let lr_i = self.param_lrs.get(i).copied().unwrap_or(self.lr);
+                let wd_i = self
+                    .param_weight_decays
+                    .get(i)
+                    .copied()
+                    .unwrap_or(self.weight_decay);
+
+                let (param_storage, param_layout) = var.tensor.storage_mut_and_layout()?;
+                let (m_storage, m_layout) = m_tensor.storage_mut_and_layout()?;
+                let (v_storage, v_layout) = v_tensor.storage_mut_and_layout()?;
+
+                backend.adamw_step(
+                    param_storage,
+                    param_layout,
+                    grad_tensor.storage(),
+                    grad_tensor.layout(),
+                    m_storage,
+                    m_layout,
+                    v_storage,
+                    v_layout,
+                    lr_i,
+                    self.beta1,
+                    self.beta2,
+                    self.eps,
+                    wd_i,
+                    next_t,
+                )?;
+            }
+        }
+        self.t = next_t;
+        Ok(())
+    }
 }
 
 impl<T: Float, B: coeus_ops::BackendOps<T> + coeus_ops::OptimizerOps<T> + Default> Optimizer<T, B>

@@ -49,11 +49,15 @@ where
     }
     let device = P::try_device()?;
     if num_indices == 0 {
-        return device.alloc_zeroed::<T>(0);
+        return crate::storage::alloc_pooled_zeroed::<P, T>(device, 0, themis::MemoryTier::Device);
     }
     // Always dispatch when `num_indices > 0` (even if `embedding_dim == 0`) so
     // the device kernel still validates index bounds consistently with CPU.
-    let output = device.alloc_uninitialized::<T>(out_len)?;
+    let output = crate::storage::alloc_pooled_uninitialized::<P, T>(
+        device,
+        out_len,
+        themis::MemoryTier::Device,
+    )?;
     let ops = P::Operations::default();
     ops.gather_into(
         device,
@@ -120,7 +124,8 @@ where
         });
     }
     let device = P::try_device()?;
-    let grad_weight = device.alloc_zeroed::<T>(gw_len)?;
+    let grad_weight =
+        crate::storage::alloc_pooled_zeroed::<P, T>(device, gw_len, themis::MemoryTier::Device)?;
     if num_indices == 0 {
         return Ok(grad_weight);
     }

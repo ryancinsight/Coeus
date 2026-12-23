@@ -184,6 +184,10 @@ where
         }
     }
 
+    // Release our cloned handles before Pass 2 so `mul_assign` does not force
+    // a COW copy of every clipped device gradient buffer.
+    drop(device_grads);
+
     let total_norm = if saw_nan {
         <T as Float>::NAN
     } else if saw_nonfinite {

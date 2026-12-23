@@ -5,7 +5,7 @@
 //! backends implement this trait directly and receive `BackendOps` via the
 //! blanket impl.
 
-use coeus_core::{ComputeBackend, Float, Layout, Scalar, StorageMut};
+use coeus_core::{ComputeBackend, Float, Layout, Scalar, Storage, StorageMut};
 
 use super::super::ops::{BinaryOp, UnaryOp};
 
@@ -50,7 +50,10 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
         b_layout: &Layout,
     ) -> Result<(), Self::Error> {
         let output_layout = Layout::new(a_layout.shape_cloned());
-        let mut output = self.allocate_zeroed(output_layout.numel())?;
+        // SAFETY: `ElementwiseOps::elementwise_binary` writes every logical
+        // element of `output_layout` without reading prior contents, and any
+        // error discards `output` before returning.
+        let mut output = unsafe { self.allocate(output_layout.numel())? };
         self.elementwise_binary(op, a, a_layout, b, b_layout, &mut output, &output_layout)?;
         *a = output;
         *a_layout = output_layout;
@@ -72,6 +75,27 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
         rhs: &Self::DeviceBuffer<T>,
         rhs_layout: &Layout,
     ) -> Result<(), Self::Error> {
+        if destination_layout.is_contiguous()
+            && destination_layout.offset() == 0
+            && destination.len() == destination_layout.numel()
+        {
+            // SAFETY: Every element of `destination` is covered by the compact
+            // offset-0 layout; `elementwise_binary` writes every element of
+            // `out` without reading prior contents, and any error drops `out`
+            // leaving `destination` untouched.
+            let mut out = unsafe { self.allocate(destination_layout.numel())? };
+            self.elementwise_binary(
+                op,
+                destination,
+                destination_layout,
+                rhs,
+                rhs_layout,
+                &mut out,
+                destination_layout,
+            )?;
+            *destination = out;
+            return Ok(());
+        }
         let source = destination.clone();
         let mut candidate = source.clone();
         candidate.make_unique()?;
@@ -110,7 +134,10 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
         input_layout: &mut Layout,
     ) -> Result<(), Self::Error> {
         let output_layout = Layout::new(input_layout.shape_cloned());
-        let mut output = self.allocate_zeroed(output_layout.numel())?;
+        // SAFETY: `ElementwiseOps::elementwise_unary` writes every logical
+        // element of `output_layout` without reading prior contents, and any
+        // error discards `output` before returning.
+        let mut output = unsafe { self.allocate(output_layout.numel())? };
         self.elementwise_unary(op, input, input_layout, &mut output, &output_layout)?;
         *input = output;
         *input_layout = output_layout;

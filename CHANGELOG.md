@@ -1,5 +1,76 @@
 # Changelog
 
+## [0.20.0] - 2026-12-23 - Metal GPU buffer pooling, zero-roundtrip matmul, streaming safetensors, and zero-COW optimization
+
+### Added
+
+- [minor] `coeus-accelerator` / `coeus-metal`: add a bounded exact-length GPU
+  buffer pool (`Arc<PooledBuffer<P, T>>`, keyed by provider, scalar type,
+  `MemoryTier`, and length; `256 MiB` default / `COEUS_GPU_POOL_MAX_BYTES`,
+  `64 MiB` max entry, depth `16`/bucket, FIFO eviction with compaction and
+  out-of-lock drops) with `drain_buffer_pool()`, `drain_buffer_pool_for::<P>()`,
+  and automatic drain-and-retry on `HephaestusError::AllocationFailed`. Enabled
+  via `HephaestusProvider::POOL_BUFFERS = true` on `MetalProvider` (default
+  `false` for deterministic test providers).
+
+- [minor] `coeus-accelerator` / `coeus-metal`: add
+  `HephaestusProvider::fill_zero_buffer` implemented on `MetalProvider` via
+  `MetalCommandStream::fill_zero` (`encoder.clear_buffer`), override
+  `HephaestusBackend::fill_zero` to use it, and reuse/GPU-clear pooled buffers
+  in `alloc_pooled_zeroed` and `embedding`/`cat`/`rotate_half` dispatch.
+
+- [minor] `coeus-optim`: add `AdamW::step_external(&mut self, live_vars: &mut [&mut Var<T, B>]) -> Result<(), B::Error>`
+  to validate matching counts/shapes and update uniquely owned live variables
+  directly in-place using optimizer moments and per-group hyperparameters
+  without duplicate `Parameter` COW copies.
+
+### Changed
+
+- [minor] `coeus-autograd` / `coeus-ops` / `coeus-accelerator`: pass
+  device-resident 2D strided/transposed matmul operands directly into
+  `coeus_ops::matmul` without host roundtrips; materialize non-contiguous
+  device views (rank `1..=8`, non-empty) on-GPU via unit-broadcast `mul` in
+  `dense.rs`, `contiguous.rs`, and `backward.rs`; override
+  `MatmulOps::batched_matmul` on `HephaestusBackend` to dispatch directly to
+  `DenseProductOps::batched_matmul_into`; switch `elementwise_binary_assign` /
+  `elementwise_unary_assign` to uninitialized `allocate`; and swap in a fresh
+  uninitialized output in `elementwise_binary_update` for compact offset-0
+  destinations to eliminate synchronous COW `copy_buffer` stalls.
+
+- [minor] `coeus-tensor`: reuse scratch `raw` / `values` buffers across tensors
+  in `load_safetensors`, sort tensor reads by ascending `data_offsets[0]` for
+  sequential I/O, add a zero-`unsafe` direct `F32 -> f32` decode fast path, and
+  convert `save_safetensors` to a two-pass streaming `BufWriter` writer.
+
+- [minor] `coeus-optim`: drop cloned `device_grads` handles before Pass 2
+  `mul_assign` in `clip_grad_norm` to avoid COW copies of clipped device
+  gradient buffers.
+
+- [minor] `coeus-autograd`: compress peak VRAM in `distill_device.rs` via eager
+  drops of dead `[M, V]` / `[N, V]` intermediates, in-place `div_assign` /
+  `exp_assign` / `add_assign` / `sub_assign` / `mul_assign` reuse, computing
+  `q` only when `requires_grad` on sparse top-K, and retaining `t_exp_tail`
+  only for `ForwardKl` with `requires_grad`.
+
+### Fixed
+
+- [patch] `coeus-tensor`: in streaming `save_safetensors`, only call direct
+  `copy_to_host` when `is_contiguous() && offset() == 0 && storage().len() == numel()`,
+  otherwise compact via `to_vec_on(&backend)` so narrowed/offset device slices
+  never read past the view.
+
+- [patch] `coeus-accelerator`: explicitly zero-fill `matmul` / `batched_matmul`
+  outputs when `K == 0` and `c_layout.numel() > 0` (using `P::fill_zero_buffer`
+  on compact offset-0 provider buffers and preserving outside elements on
+  strided views) so pooled allocations never expose stale prior data.
+
+- [patch] Versions: `coeus-core` and `coeus-sparse` remain `0.16.1`,
+  `coeus-python` remains `0.12.1`, and `coeus-tensor`, `coeus-cpu`, `coeus-ops`,
+  `coeus-accelerator`, `coeus-autograd`, `coeus-nn`, `coeus-optim`,
+  `coeus-dist`, `coeus-fft`, `coeus-wgpu`, `coeus-cuda`, `coeus-rocm`,
+  `coeus-metal`, and `coeus-llm` move to `0.20.0`. The manual CPU batch in
+  `rust-release.yml` lists the updated versions under the `0.20.0` release line.
+
 ## [0.19.0] - 2026-12-23 - Hephaestus 0.40 / 0.38 upgrade, 2 GiB Metal bindings, GPU padding_idx, and single-submit rank-3 reductions
 
 ### Changed
