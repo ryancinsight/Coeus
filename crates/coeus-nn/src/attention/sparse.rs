@@ -222,6 +222,17 @@ where
         }
         .into());
     }
+    if expected_q == 0 || expected_k == 0 {
+        return Ok(vec![0.0_f64; num_blocks]);
+    }
+    if !q_group.is_contiguous() || !k_min_stacked.is_contiguous() || !k_max_stacked.is_contiguous()
+    {
+        return Err(coeus_core::BackendError::Storage {
+            operation: "score_blocks_quest_stacked_host",
+            reason: "q_group, k_min_stacked, and k_max_stacked must be contiguous".to_owned(),
+        }
+        .into());
+    }
 
     let q_4d = q_group.reshape([bh, n_rep, 1, d_head]);
     let kmin_4d = k_min_stacked.reshape([bh, 1, num_blocks, d_head]);
@@ -284,7 +295,21 @@ where
     if num_blocks == 0 {
         return Ok(Vec::new());
     }
-    let expected_q = batch * n_kv * n_rep * d_head;
+    let bh = batch
+        .checked_mul(n_kv)
+        .ok_or_else(|| coeus_core::BackendError::ShapeMismatch {
+            operation: "score_blocks_quest_host",
+            lhs: vec![batch, n_kv],
+            rhs: vec![usize::MAX],
+        })?;
+    let expected_q = bh
+        .checked_mul(n_rep)
+        .and_then(|v| v.checked_mul(d_head))
+        .ok_or_else(|| coeus_core::BackendError::ShapeMismatch {
+            operation: "score_blocks_quest_host",
+            lhs: vec![batch, n_kv, n_rep, d_head],
+            rhs: vec![q_group.numel()],
+        })?;
     if q_group.numel() != expected_q {
         return Err(coeus_core::BackendError::ShapeMismatch {
             operation: "score_blocks_quest_host",
@@ -293,7 +318,13 @@ where
         }
         .into());
     }
-    let expected_k = batch * n_kv * d_head;
+    let expected_k =
+        bh.checked_mul(d_head)
+            .ok_or_else(|| coeus_core::BackendError::ShapeMismatch {
+                operation: "score_blocks_quest_host",
+                lhs: vec![batch, n_kv, 1, d_head],
+                rhs: vec![usize::MAX],
+            })?;
     let mut mins: Vec<&Tensor<T, B>> = Vec::with_capacity(num_blocks);
     let mut maxs: Vec<&Tensor<T, B>> = Vec::with_capacity(num_blocks);
     for summary in summaries {

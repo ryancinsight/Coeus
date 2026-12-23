@@ -249,9 +249,13 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
     }
 
     /// Optional fused two-tier single-token Split-K flash attention decode over
-    /// compact zero-offset Tier 1 (`k1`, `v1`, described by `params`) followed
-    /// by contiguous Tier 2 (`k2`, `v2`, layout `[B, n_kv, kv2_stride, d_head]`,
+    /// compact zero-offset Tier 1 (`k1`, `v1`, layout `[B, n_kv, kv_stride, d_head]`
+    /// with valid prefix `[0..kv_len)`, supporting padded `kv_len <= kv_stride`)
+    /// followed by contiguous Tier 2 (`k2`, `v2`, layout `[B, n_kv, kv2_stride, d_head]`,
     /// valid prefix `kv2_len`).
+    ///
+    /// `params.window_size` and `params.num_sink_tokens` are evaluated over the
+    /// unified logical timeline `[0..params.kv_len + kv2_len)`.
     ///
     /// Returning `None` directs callers to use the standard unfused composition.
     #[allow(clippy::too_many_arguments)]
@@ -273,6 +277,10 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
     /// decode over stacked uniform-size Tier 1 KV blocks (`k_blocks`, `v_blocks`,
     /// `block_indices`) followed by a contiguous Tier 2 tail (`k_tail`, `v_tail`,
     /// layout `[B, n_kv, tail_stride, d_head]`, valid prefix `tail_len`).
+    ///
+    /// `params.kv_len` is ignored in favor of `total_paged_tokens`, and
+    /// `params.window_size` / `params.num_sink_tokens` are evaluated over the
+    /// unified logical timeline `[0..total_paged_tokens + tail_len)`.
     ///
     /// # Preconditions
     ///

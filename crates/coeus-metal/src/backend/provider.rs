@@ -112,6 +112,9 @@ pub fn metal_storage_pool_stats() -> hephaestus_core::Result<StoragePoolStats> {
 
 /// Drain all idle buffers held in the active Metal device's size-class slab pool.
 ///
+/// Automatically clears the dynamic-offset bind-group cache so retained slab
+/// references held by cached bind groups are released promptly.
+///
 /// # Errors
 ///
 /// Returns a typed Hephaestus acquisition error if no Metal device is available.
@@ -123,6 +126,11 @@ pub fn drain_metal_storage_pool() -> hephaestus_core::Result<()> {
 
 /// Return a snapshot of the active Metal device's bind-group cache telemetry.
 ///
+/// Cached dynamic-offset bind groups retain strong `wgpu::Buffer` handles (up to
+/// 2,048 entries). Call [`clear_metal_bind_group_cache`] at model or phase
+/// boundaries to release memory eagerly; [`drain_metal_storage_pool`] also
+/// clears this cache automatically.
+///
 /// # Errors
 ///
 /// Returns a typed Hephaestus acquisition error if no Metal device is available.
@@ -132,6 +140,11 @@ pub fn metal_bind_group_cache_stats() -> hephaestus_core::Result<BindGroupCacheS
 }
 
 /// Clear all entries held in the active Metal device's bind-group cache.
+///
+/// Safe to call at model or phase boundaries to eagerly release strong
+/// `wgpu::Buffer` handles retained by cached dynamic-offset bind groups (up to
+/// 2,048 entries); subsequent dispatches rebuild entries lazily. Also invoked
+/// automatically by [`drain_metal_storage_pool`].
 ///
 /// # Errors
 ///

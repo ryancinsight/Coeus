@@ -977,3 +977,81 @@ fn kv_cache_sliding_window_absolute_syncs_committed_tier() {
         assert!(cache.v.is_none());
     }
 }
+
+#[test]
+fn kv_cache_multi_append_sink_full_prefill_quest_guards_and_empty_selection() {
+    let cpu = MoiraiBackend::new();
+
+    // 1. Multi-append sink fill spanning num_sink_tokens (2 + 3 with sink=4).
+    let mut swa = KvCache::<f32, MoiraiBackend>::with_policy(KvCachePolicy::SlidingWindow {
+        window_size: 128,
+        num_sink_tokens: 4,
+        rope_mode: SinkRopeMode::Absolute,
+    });
+    let a2 = Tensor::zeros_on([1, 2, 2, 4], &cpu).unwrap();
+    let a3 = Tensor::zeros_on([1, 2, 3, 4], &cpu).unwrap();
+    swa.append_into_tiers(&a2, &a2).unwrap();
+    assert_eq!(swa.k.as_ref().unwrap().shape()[2], 2);
+    assert_eq!(swa.seq_len(), 2);
+    swa.append_into_tiers(&a3, &a3).unwrap();
+    assert_eq!(swa.k.as_ref().unwrap().shape()[2], 4);
+    assert_eq!(swa.seq_len(), 5);
+    assert_eq!(swa.total_seen(), 5);
+
+    // 2. Full multi-block prefill (seq_q = 150 -> 2 sealed blocks = 128, tail = 22).
+    let mut full = KvCache::<f32, MoiraiBackend>::new();
+    let k150 = Tensor::zeros_on([1, 2, 150, 4], &cpu).unwrap();
+    full.append_into_tiers(&k150, &k150).unwrap();
+    assert_eq!(full.num_sealed_blocks(), 2);
+    assert_eq!(full.k.as_ref().unwrap().shape()[2], 128);
+    assert_eq!(full.seq_len(), 150);
+
+    // 3. score_blocks_quest_stacked_host zero-dim return & non-contiguous rejection.
+    let q_zero = Tensor::<f32, _>::zeros_on([0, 2, 4], &cpu).unwrap();
+    let k_zero = Tensor::<f32, _>::zeros_on([0, 2, 4], &cpu).unwrap();
+    let z_scores =
+        score_blocks_quest_stacked_host(&q_zero, &k_zero, &k_zero, 2, 0, 1, 2, 4, &cpu).unwrap();
+    assert_eq!(z_scores, vec![0.0_f64; 2]);
+
+    let q_nc = Tensor::from_slice_on([2, 4], &[1.0_f32; 8], &cpu)
+        .unwrap()
+        .permute(&[1, 0]);
+    let k_c = Tensor::zeros_on([1, 1, 2, 4], &cpu).unwrap();
+    assert!(
+        score_blocks_quest_stacked_host(&q_nc, &k_c, &k_c, 2, 1, 1, 2, 4, &cpu).is_err(),
+        "non-contiguous q_group must be rejected without panicking"
+    );
+
+    // 4. BlockSparse with selected.is_empty() (top_k=0, sink=0, recent=0):
+    //    succeeds when tail is Some, fails cleanly when tail is None.
+    let d_model = 16usize;
+    let gqa =
+        GroupedQueryAttention::<f32, MoiraiBackend>::new(d_model, 4, 2, 4, false, true, 1e-6, 77)
+            .unwrap();
+    let rope = RotaryEmbedding::<f32, MoiraiBackend>::new(256, 4, 10_000.0).unwrap();
+    let policy = KvCachePolicy::BlockSparse {
+        top_k_blocks: 0,
+        num_sink_blocks: 0,
+        num_recent_blocks: 0,
+    };
+    let mut sp_tail = KvCache::with_policy(policy);
+    let xp = Var::new(Tensor::zeros([1, 64, d_model]).unwrap(), false).unwrap();
+    let _ = gqa
+        .forward_with_rope_and_cache(&xp, &rope, 0, Some(&mut sp_tail))
+        .unwrap();
+    let x1 = Var::new(Tensor::zeros([1, 1, d_model]).unwrap(), false).unwrap();
+    let out_tail = gqa
+        .forward_with_rope_and_cache(&x1, &rope, 64, Some(&mut sp_tail))
+        .unwrap();
+    assert!(out_tail.tensor.as_slice().iter().all(|v| v.is_finite()));
+
+    let mut sp_empty = KvCache::with_policy(policy);
+    let xp63 = Var::new(Tensor::zeros([1, 63, d_model]).unwrap(), false).unwrap();
+    let _ = gqa
+        .forward_with_rope_and_cache(&xp63, &rope, 0, Some(&mut sp_empty))
+        .unwrap();
+    // Token 63 seals block 0 and leaves tail = None -> selected is empty and tail is empty.
+    assert!(gqa
+        .forward_with_rope_and_cache(&x1, &rope, 63, Some(&mut sp_empty))
+        .is_err());
+}

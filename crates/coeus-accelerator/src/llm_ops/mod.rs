@@ -231,9 +231,14 @@ where
 }
 
 /// Dispatch fused two-tier single-token Split-K flash attention decode over
-/// compact zero-offset Tier 1 (`k1`, `v1`) followed by contiguous Tier 2
-/// (`k2`, `v2`, layout `[B, n_kv, kv2_stride, d_head]`, valid prefix `kv2_len`),
-/// allocating the output from the provider's device buffer pool.
+/// compact zero-offset Tier 1 (`k1`, `v1`, layout `[B, n_kv, kv_stride, d_head]`
+/// with valid prefix `[0..kv_len)`, supporting padded `kv_len <= kv_stride`)
+/// followed by contiguous Tier 2 (`k2`, `v2`, layout `[B, n_kv, kv2_stride, d_head]`,
+/// valid prefix `kv2_len`), allocating the output from the provider's device
+/// buffer pool.
+///
+/// `cfg.window_size` and `cfg.num_sink_tokens` are evaluated over the unified
+/// logical timeline `[0..cfg.kv_len + kv2_len)`.
 ///
 /// # Errors
 ///
@@ -286,6 +291,10 @@ where
 /// over uniform-size Tier 1 KV blocks (`k_blocks`, `v_blocks`, `block_indices`)
 /// followed by a contiguous Tier 2 tail (`k_tail`, `v_tail`), allocating the
 /// output from the provider's device buffer pool.
+///
+/// `cfg.kv_len` is ignored in favor of `total_paged_tokens`, and
+/// `cfg.window_size` / `cfg.num_sink_tokens` are evaluated over the unified
+/// logical timeline `[0..total_paged_tokens + tail_len)`.
 ///
 /// # Preconditions
 ///

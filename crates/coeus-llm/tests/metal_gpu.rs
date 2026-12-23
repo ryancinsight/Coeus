@@ -3714,5 +3714,165 @@ fn metal_two_tier_full_swa_and_paged_sparse_flash_decode_parity() {
                 .collect();
             assert_slice_close_f32(&yg_f32, yc.tensor.as_slice(), 2e-2, label);
         }
+
+        // Direct F16 parity check of `score_blocks_quest_stacked_host` vs f64 `quest_upper_bound_dot`.
+        use coeus_nn::{quest_upper_bound_dot, score_blocks_quest_stacked_host};
+        let q_f32: Vec<f32> = (0..(n_kv * (n_heads / n_kv) * d_head))
+            .map(|i| (((i * 7 + 3) % 23) as f32 - 11.0) * 0.05)
+            .collect();
+        let num_blks = 4usize;
+        let kmin_f32: Vec<f32> = (0..(n_kv * num_blks * d_head))
+            .map(|i| (((i * 5 + 1) % 19) as f32 - 15.0) * 0.04)
+            .collect();
+        let kmax_f32: Vec<f32> = kmin_f32
+            .iter()
+            .enumerate()
+            .map(|(i, &lo)| lo + (((i * 3) % 11) as f32 + 1.0) * 0.05)
+            .collect();
+        let to_f16 = |src: &[f32]| -> Vec<F16> {
+            src.iter().map(|&v| F16::from_f64(f64::from(v))).collect()
+        };
+        let q_g16 =
+            Tensor::from_slice_on([n_kv, n_heads / n_kv, d_head], &to_f16(&q_f32), &metal).unwrap();
+        let kmin_g16 =
+            Tensor::from_slice_on([1, n_kv, num_blks, d_head], &to_f16(&kmin_f32), &metal).unwrap();
+        let kmax_g16 =
+            Tensor::from_slice_on([1, n_kv, num_blks, d_head], &to_f16(&kmax_f32), &metal).unwrap();
+        let gpu_scores = score_blocks_quest_stacked_host(
+            &q_g16,
+            &kmin_g16,
+            &kmax_g16,
+            num_blks,
+            1,
+            n_kv,
+            n_heads / n_kv,
+            d_head,
+            &metal,
+        )
+        .unwrap();
+        let n_rep = n_heads / n_kv;
+        for blk in 0..num_blks {
+            let mut ref_score = 0.0_f64;
+            for h in 0..n_kv {
+                let lo: Vec<f64> = (0..d_head)
+                    .map(|d| f64::from(kmin_f32[(h * num_blks + blk) * d_head + d]))
+                    .collect();
+                let hi: Vec<f64> = (0..d_head)
+                    .map(|d| f64::from(kmax_f32[(h * num_blks + blk) * d_head + d]))
+                    .collect();
+                let mut best_rep = f64::NEG_INFINITY;
+                for r in 0..n_rep {
+                    let qv: Vec<f64> = (0..d_head)
+                        .map(|d| f64::from(q_f32[(h * n_rep + r) * d_head + d]))
+                        .collect();
+                    best_rep = best_rep.max(quest_upper_bound_dot(&qv, &lo, &hi));
+                }
+                ref_score += best_rep;
+            }
+            assert!(
+                (gpu_scores[blk] - ref_score).abs() < 2e-2,
+                "quest_stacked_f16[{blk}]: gpu={} ref={ref_score}",
+                gpu_scores[blk]
+            );
+        }
+    }
+
+    // 6. Batch = 2 parity check across Full 2-tier, SlidingWindow Absolute, and BlockSparse paged+tail.
+    let batch2 = 2usize;
+    for &(label, policy, total_len) in &[
+        ("batch2_full_2tier", KvCachePolicy::Full, 130usize),
+        (
+            "batch2_swa_abs",
+            KvCachePolicy::SlidingWindow {
+                window_size: 128,
+                num_sink_tokens: 4,
+                rope_mode: SinkRopeMode::Absolute,
+            },
+            200,
+        ),
+        (
+            "batch2_sparse_paged_tail",
+            KvCachePolicy::BlockSparse {
+                top_k_blocks: 2,
+                num_sink_blocks: 1,
+                num_recent_blocks: 1,
+            },
+            6 * 64 + 17,
+        ),
+    ] {
+        let prompt_len = total_len - 2;
+        let x_data: Vec<f32> = (0..(batch2 * total_len * d_model))
+            .map(|i| (((i * 23 + 11) % 43) as f32 - 21.0) * 0.02)
+            .collect();
+        let stride_t = prompt_len * d_model;
+        let mut xp = Vec::with_capacity(batch2 * stride_t);
+        for b in 0..batch2 {
+            let base = b * total_len * d_model;
+            xp.extend_from_slice(&x_data[base..base + stride_t]);
+        }
+        let mut cc = KvCache::with_policy(policy);
+        let mut cg = KvCache::with_policy(policy);
+        let _ = gqa_cpu
+            .forward_with_rope_and_cache(
+                &Var::new(
+                    Tensor::from_slice_on([batch2, prompt_len, d_model], &xp, &cpu).unwrap(),
+                    false,
+                )
+                .unwrap(),
+                &rope_cpu,
+                0,
+                Some(&mut cc),
+            )
+            .unwrap();
+        let _ = gqa_gpu
+            .forward_with_rope_and_cache(
+                &Var::new(
+                    Tensor::from_slice_on([batch2, prompt_len, d_model], &xp, &metal).unwrap(),
+                    false,
+                )
+                .unwrap(),
+                &rope_gpu,
+                0,
+                Some(&mut cg),
+            )
+            .unwrap();
+        for pos in prompt_len..total_len {
+            let mut xt = Vec::with_capacity(batch2 * d_model);
+            for b in 0..batch2 {
+                let off = (b * total_len + pos) * d_model;
+                xt.extend_from_slice(&x_data[off..off + d_model]);
+            }
+            let yc = gqa_cpu
+                .forward_with_rope_and_cache(
+                    &Var::new(
+                        Tensor::from_slice_on([batch2, 1, d_model], &xt, &cpu).unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    &rope_cpu,
+                    pos,
+                    Some(&mut cc),
+                )
+                .unwrap();
+            let yg = gqa_gpu
+                .forward_with_rope_and_cache(
+                    &Var::new(
+                        Tensor::from_slice_on([batch2, 1, d_model], &xt, &metal).unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    &rope_gpu,
+                    pos,
+                    Some(&mut cg),
+                )
+                .unwrap();
+            let yg_host = yg.tensor.to_vec().unwrap();
+            assert_slice_close_f32(
+                &yg_host,
+                yc.tensor.as_slice(),
+                2e-4,
+                &format!("{label}_pos{pos}"),
+            );
+        }
     }
 }
