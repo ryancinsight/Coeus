@@ -1,5 +1,53 @@
 # Changelog
 
+## [0.25.0] - 2026-12-23 - BindGroupCache, 2-tier & paged-tail Flash-Decoding, and zero-gather Quest
+
+### Performance
+
+- [minor] Workspace dependencies: bump `hephaestus-core` to `0.43.0` and
+  `hephaestus-{wgpu,metal,cuda,rocm}` to `0.41.0` (Hephaestus PR #647),
+  adopting dynamic-offset `BindGroupCache` with telemetry, two-tier
+  (`flash_decode_two_tier_into`), and paged-plus-tail
+  (`flash_decode_paged_two_tier_into`) Split-K Flash-Decoding kernels.
+
+- [minor] `coeus-ops`, `coeus-accelerator`, `coeus-metal`, `coeus-wgpu`: expose
+  `try_flash_decode_two_tier_storage` / `try_flash_decode_paged_two_tier_storage`
+  on `ElementwiseOps`, `flash_decode_two_tier` / `flash_decode_paged_two_tier`
+  in `coeus-accelerator` (with pool-allocated outputs and config validation
+  before empty early-returns), `f32` and `F16` Metal implementations, `f32` WGPU
+  implementations, and `metal_bind_group_cache_stats()`,
+  `clear_metal_bind_group_cache()`, and re-exported `BindGroupCacheStats` on
+  `coeus-metal`.
+
+- [minor] `coeus-nn`, `coeus-llm`: eliminate per-token `materialize()` /
+  `cat_on_device()` overhead across all three KV-cache policies:
+  - Maintain contiguous committed `(k, v)` only when blocks seal or sink fills
+    (`Full`: sealed history; `SlidingWindow` with `SinkRopeMode::Absolute`:
+    `[sink | retained_blocks]`; `BlockSparse`: physical block pool).
+    `SinkRopeMode::CacheRelative` skips `(k, v)` maintenance.
+  - Maintain pre-stacked Quest summaries `(summary_k_min, summary_k_max)` on
+    `KvCache` and add `score_blocks_quest_stacked_host` with checked dimension,
+    zero-dim, and contiguity guards (re-exported from `coeus-nn`).
+  - Add `KvCache::all_sealed_blocks_selected(&self) -> bool` to short-circuit
+    Quest scoring and D2H sync when all sealed blocks are retained.
+  - Wire single-token `!grad_enabled` decode directly to 2-tier Flash-Decoding
+    (`Full`, `SlidingWindow Absolute` with exact `(Some(window_size), num_sink_tokens)`,
+    and all-selected `BlockSparse`) and zero-gather paged / paged-plus-tail
+    Flash-Decoding for true sparse `BlockSparse` retrieval.
+
+### Reliability & Correctness
+
+- [minor] `coeus-nn`: make `KvCache::append_into_tiers` atomic (commit fields
+  and `total_seen` only after every fallible operation succeeds), validate
+  committed `(k, v)` and stacked Quest summary shapes before mutation, reject
+  `SlidingWindow { window_size: 0, num_sink_tokens: 0, .. }`, and unify
+  `total_visible == 0` windowed fallbacks to return zeros matching Hephaestus.
+
+### Breaking / SemVer Notes
+
+- [major] Workspace dependencies now require `hephaestus-core = "0.43.0"` and
+  `hephaestus-{wgpu,metal,cuda,rocm} = "0.41.0"`.
+
 ## [0.24.0] - 2026-12-23 - Flash-Decoding, coalesced batching, size-class slab pool, allocation/safetensors/training memory overhaul, and subquadratic attention suite
 
 ### Performance
