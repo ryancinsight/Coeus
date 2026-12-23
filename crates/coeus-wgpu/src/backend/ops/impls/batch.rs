@@ -5,14 +5,22 @@ impl coeus_ops::BatchControlOps for WgpuBackend {
         &self,
         f: impl FnOnce(&Self) -> Result<R, Self::Error>,
     ) -> Result<R, Self::Error> {
-        // WORKAROUND(hephaestus-wgpu 0.39.0): `elementwise_seam::dispatch_prepared`
-        // (and `elementwise::encode_elementwise`, `fusion::dispatch`, `reduction::dispatch`)
-        // pass `[]` to `WgpuDevice::submit_or_batch`, recycling pooled uniform buffers
-        // before the deferred encoder submits. Re-enable `begin_batch()` / `finish()`
-        // once hephaestus-wgpu retains prepared uniform buffers until after submit.
-        let _context = try_get_wgpu_context()
+        let context = try_get_wgpu_context()
             .map_err(|source| WgpuBackendError::dispatch("with_batch", source))?;
-        f(self)
+        let guard = context.hephaestus_device.begin_batch();
+        let result = f(self);
+        let end_result = guard.finish();
+        match (result, end_result) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Ok(_), Err(source)) => Err(WgpuBackendError::dispatch("with_batch", source)),
+            (Err(err), Ok(())) => Err(err),
+            (Err(inner_err), Err(flush_err)) => Err(WgpuBackendError::dispatch(
+                "with_batch",
+                hephaestus_core::HephaestusError::DispatchFailed {
+                    message: format!("{inner_err} (batch flush also failed: {flush_err})"),
+                },
+            )),
+        }
     }
 
     fn flush_batch(&self) -> Result<(), Self::Error> {

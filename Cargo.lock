@@ -1063,9 +1063,9 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-wgpu"
-version = "0.39.0"
+version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41f762ce2012d526b97e29e92650046324c01b00530e478cdb4b33e4fe663e4e"
+checksum = "998bb7b2da2f4a2fc18e3fbc82bde7d5f093bb4b2da68882dcd3a655dbda362c"
 dependencies = [
  "aequitas",
  "eunomia",

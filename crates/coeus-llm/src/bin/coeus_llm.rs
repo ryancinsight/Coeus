@@ -827,6 +827,7 @@ fn run_generate_with_model<T, B>(
     prompt_text: &str,
     max_new_tokens: usize,
     temperature: f64,
+    repetition_penalty: f64,
     template: ChatTemplate,
     device_label: &str,
     dtype_label: &str,
@@ -877,6 +878,7 @@ where
         &GenerationConfig {
             max_new_tokens,
             temperature,
+            repetition_penalty,
             stop_token_ids,
             ..GenerationConfig::default()
         },
@@ -901,6 +903,7 @@ fn run_generate_on<B>(
     merge_adapter: bool,
     max_new_tokens: usize,
     temperature: f64,
+    repetition_penalty: f64,
     template: ChatTemplate,
     dtype: DtypeKind,
     device_label: &str,
@@ -942,6 +945,7 @@ where
                 prompt_text,
                 max_new_tokens,
                 temperature,
+                repetition_penalty,
                 template,
                 device_label,
                 "f32",
@@ -967,6 +971,7 @@ where
                 prompt_text,
                 max_new_tokens,
                 temperature,
+                repetition_penalty,
                 template,
                 device_label,
                 "f16",
@@ -1171,6 +1176,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut no_merge_adapter = false;
             let mut max_new_tokens = None;
             let mut temperature = None;
+            let mut repetition_penalty = None;
             let mut template = None;
             let mut dtype = None;
             let mut device = None;
@@ -1235,6 +1241,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let raw = take_flag_value(&args, &mut i, flag, inline)?;
                         set_once(&mut temperature, parse_nonneg_f64(raw, flag)?, flag)?;
                     }
+                    "--repetition-penalty" => {
+                        let raw = take_flag_value(&args, &mut i, flag, inline)?;
+                        set_once(&mut repetition_penalty, parse_pos_f64(raw, flag)?, flag)?;
+                    }
                     "--template" => {
                         set_once(
                             &mut template,
@@ -1260,7 +1270,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             if show_help {
-                write_line("usage: coeus-llm generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--template plain|chatml|llama3] [--dtype f32|f16] [--device cpu|metal]")
+                write_line("usage: coeus-llm generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--template plain|chatml|llama3] [--dtype f32|f16] [--device cpu|metal]")
                     .map_err(|e| e.to_string())
             } else if model_dir.is_some() && scratch {
                 Err("cannot specify both --model-dir and --scratch".to_owned())
@@ -1286,6 +1296,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
+                let temp = temperature.unwrap_or(0.0);
+                // Default to 1.0 for greedy decoding so the zero-readback GPU argmax fast path runs.
+                let rep_pen = repetition_penalty.unwrap_or(if temp <= 1e-6 { 1.0 } else { 1.05 });
                 dispatch_device!(
                     dev,
                     run_generate_on,
@@ -1294,7 +1307,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     adapter.as_deref(),
                     !no_merge_adapter,
                     max_new_tokens.unwrap_or(32),
-                    temperature.unwrap_or(0.0),
+                    temp,
+                    rep_pen,
                     template.unwrap_or(ChatTemplate::Plain),
                     dt,
                 )
@@ -1307,7 +1321,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => Err(err),
         },
         "help" | "--help" | "-h" => write_line(
-            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--template plain|chatml|llama3] [--dtype f32|f16] [--device cpu|metal]",
+            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--template plain|chatml|llama3] [--dtype f32|f16] [--device cpu|metal]",
         )
         .map_err(|e| e.to_string()),
         other => Err(format!(

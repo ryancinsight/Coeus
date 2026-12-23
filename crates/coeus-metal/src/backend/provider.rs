@@ -120,14 +120,25 @@ unsafe impl HephaestusProvider for MetalProvider {
         device: &Self::Device,
         f: impl FnOnce(&Self::Device) -> Result<R, Self::Error>,
     ) -> Result<R, Self::Error> {
-        // WORKAROUND(hephaestus-wgpu 0.39.0): `elementwise_seam::dispatch_prepared`
-        // (and `elementwise::encode_elementwise`, `fusion::dispatch`, `reduction::dispatch`)
-        // pass `[]` to `WgpuDevice::submit_or_batch`, so pooled uniform buffers
-        // (`_meta_buffer` / `_scalar_buffer`) are recycled and overwritten by the next
-        // op's `queue.write_buffer` before the deferred command encoder submits.
-        // Re-enable `device.begin_batch()` / `guard.finish()` once hephaestus-wgpu
-        // retains prepared uniform buffers until after `queue.submit()`.
-        f(device)
+        let guard = device.begin_batch();
+        let result = f(device);
+        let end_result = guard.finish();
+        match (result, end_result) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Ok(_), Err(source)) => Err(coeus_accelerator::HephaestusBackendError::device(
+                "with_batch",
+                source,
+            )),
+            (Err(err), Ok(())) => Err(err),
+            (Err(inner_err), Err(flush_err)) => {
+                Err(coeus_accelerator::HephaestusBackendError::device(
+                    "with_batch",
+                    hephaestus_core::HephaestusError::DispatchFailed {
+                        message: format!("{inner_err} (batch flush also failed: {flush_err})"),
+                    },
+                ))
+            }
+        }
     }
 
     fn flush_batch(device: &Self::Device) -> hephaestus_core::Result<()> {

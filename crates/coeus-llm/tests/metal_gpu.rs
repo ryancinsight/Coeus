@@ -2088,6 +2088,28 @@ fn metal_subgroups_query_and_cli_dtype_f16_smoke() {
     assert!(help.status.success());
     let stdout = String::from_utf8_lossy(&help.stdout);
     assert!(stdout.contains("--dtype f32|f16"), "help output: {stdout}");
+    assert!(
+        stdout.contains("--repetition-penalty <f64>"),
+        "help output: {stdout}"
+    );
+
+    let bad_rep = std::process::Command::new(env!("CARGO_BIN_EXE_coeus-llm"))
+        .args([
+            "generate",
+            "--prompt",
+            "hi",
+            "--scratch",
+            "--repetition-penalty",
+            "0.0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_rep.status.success());
+    let bad_rep_err = String::from_utf8_lossy(&bad_rep.stderr);
+    assert!(
+        bad_rep_err.contains("--repetition-penalty must be finite and > 0"),
+        "unexpected stderr for bad --repetition-penalty: {bad_rep_err}"
+    );
 
     let bad = std::process::Command::new(env!("CARGO_BIN_EXE_coeus-llm"))
         .args(["generate", "--prompt", "hi", "--scratch", "--dtype", "bf16"])
