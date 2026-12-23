@@ -239,6 +239,77 @@ where
     coeus_ops::cat_on_device(&[a, b], 2)
 }
 
+/// Reshape a tensor to rank 3, materializing on-device only if non-contiguous.
+fn reshape_contig_3<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
+    t: &Tensor<T, B>,
+    shape: [usize; 3],
+    backend: &B,
+) -> Result<Tensor<T, B>, B::Error> {
+    use coeus_core::Storage;
+    if t.is_contiguous() {
+        return Ok(t.reshape(shape));
+    }
+    let contig = if t.storage().try_as_slice().is_none()
+        && (1..=8).contains(&t.ndim())
+        && !t.shape().contains(&0)
+    {
+        let one = Tensor::full_on([1], T::ONE, backend)?;
+        coeus_ops::mul(t, &one, backend)?
+    } else {
+        t.to_contiguous_on(backend)?
+    };
+    Ok(contig.reshape(shape))
+}
+
+/// Pure on-device single-tier unmasked scaled dot-product attention for
+/// `seq_q == 1` decode (zero host synchronization, zero `repeat_kv`).
+fn unmasked_single_tier_attention<
+    T: Float + FloatElement + coeus_cpu::RealScalar,
+    B: coeus_ops::BackendOps<T> + Default,
+>(
+    q: &Tensor<T, B>,
+    k: &Tensor<T, B>,
+    v: &Tensor<T, B>,
+    scale: T,
+    backend: &B,
+) -> Result<Tensor<T, B>, B::Error> {
+    let scale_t = Tensor::full_on([1], scale, backend)?;
+    let k_t = k.permute(&[0, 2, 1]);
+    let scores = coeus_ops::mul(&coeus_ops::matmul(q, &k_t, backend)?, &scale_t, backend)?;
+    let max_s = coeus_ops::max_axis(&scores, 2, backend)?;
+    let shifted = coeus_ops::sub(&scores, &max_s, backend)?;
+    let exp_s = coeus_ops::exp(&shifted, backend)?;
+    let sum_s = coeus_ops::sum_axis(&exp_s, 2, backend)?;
+    let probs = coeus_ops::div(&exp_s, &sum_s, backend)?;
+    coeus_ops::matmul(&probs, v, backend)
+}
+
+/// Pure on-device 2-segment online softmax attention merge for unmasked
+/// single-token decode (all finite scores, zero host synchronization).
+fn two_segment_online_softmax_unmasked<
+    T: Float + FloatElement + coeus_cpu::RealScalar,
+    B: coeus_ops::BackendOps<T> + Default,
+>(
+    s1: &Tensor<T, B>,
+    v1: &Tensor<T, B>,
+    s2: &Tensor<T, B>,
+    v2: &Tensor<T, B>,
+    backend: &B,
+) -> Result<Tensor<T, B>, B::Error> {
+    let m1 = coeus_ops::max_axis(s1, 2, backend)?;
+    let m2 = coeus_ops::max_axis(s2, 2, backend)?;
+    let m_max = coeus_ops::maximum(&m1, &m2, backend)?;
+    let p1 = coeus_ops::exp(&coeus_ops::sub(s1, &m_max, backend)?, backend)?;
+    let p2 = coeus_ops::exp(&coeus_ops::sub(s2, &m_max, backend)?, backend)?;
+    let l1 = coeus_ops::sum_axis(&p1, 2, backend)?;
+    let l2 = coeus_ops::sum_axis(&p2, 2, backend)?;
+    let o1 = coeus_ops::matmul(&p1, v1, backend)?;
+    let o2 = coeus_ops::matmul(&p2, v2, backend)?;
+    let num = coeus_ops::add(&o1, &o2, backend)?;
+    let denom = coeus_ops::add(&l1, &l2, backend)?;
+    coeus_ops::div(&num, &denom, backend)
+}
+
 /// Repeat key/value heads `n_rep` times along axis 1 (`[B, n_kv, S, D] -> [B, n_kv * n_rep, S, D]`)
 /// using purely tracked, backend-generic reshape + broadcast-add operations.
 fn repeat_kv_tracked<T: Scalar + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T> + Default>(
@@ -500,68 +571,110 @@ impl<
                 }
                 cache.append_into_tiers(&k_h.tensor, &v_h.tensor)?;
                 let seq_k = cache.seq_len();
-                let q_flat = coeus_autograd::reshape(&q_h, [batch * self.n_heads, 1, self.d_head])?;
+                let q_group =
+                    coeus_autograd::reshape(&q_h, [batch * self.n_kv_heads, n_rep, self.d_head])?;
+                let grad_enabled = coeus_autograd::is_grad_enabled();
                 let attn_out = match (&cache.k, &cache.v, &cache.tail_k, &cache.tail_v) {
                     (Some(hk), Some(hv), Some(tk), Some(tv)) => {
                         let backend = B::default();
-                        let scale_t = Var::new(Tensor::full_on([1], self.scale, &backend)?, false)?;
                         let len_h = hk.shape()[2];
                         let len_t = tk.shape()[2];
-                        let k1 = repeat_kv_tracked(&Var::new(hk.clone(), false)?, n_rep)?;
-                        let v1 = repeat_kv_tracked(&Var::new(hv.clone(), false)?, n_rep)?;
-                        let k2 = repeat_kv_tracked(&Var::new(tk.clone(), false)?, n_rep)?;
-                        let v2 = repeat_kv_tracked(&Var::new(tv.clone(), false)?, n_rep)?;
-                        let k1f = coeus_autograd::reshape(
-                            &k1,
-                            [batch * self.n_heads, len_h, self.d_head],
+                        let k1f = reshape_contig_3(
+                            hk,
+                            [batch * self.n_kv_heads, len_h, self.d_head],
+                            &backend,
                         )?;
-                        let v1f = coeus_autograd::reshape(
-                            &v1,
-                            [batch * self.n_heads, len_h, self.d_head],
+                        let v1f = reshape_contig_3(
+                            hv,
+                            [batch * self.n_kv_heads, len_h, self.d_head],
+                            &backend,
                         )?;
-                        let k2f = coeus_autograd::reshape(
-                            &k2,
-                            [batch * self.n_heads, len_t, self.d_head],
+                        let k2f = reshape_contig_3(
+                            tk,
+                            [batch * self.n_kv_heads, len_t, self.d_head],
+                            &backend,
                         )?;
-                        let v2f = coeus_autograd::reshape(
-                            &v2,
-                            [batch * self.n_heads, len_t, self.d_head],
+                        let v2f = reshape_contig_3(
+                            tv,
+                            [batch * self.n_kv_heads, len_t, self.d_head],
+                            &backend,
                         )?;
-                        let s1 = coeus_autograd::mul(
-                            &coeus_autograd::matmul(
-                                &q_flat,
-                                &coeus_autograd::permute(&k1f, &[0, 2, 1])?,
-                            )?,
-                            &scale_t,
-                        )?;
-                        let s2 = coeus_autograd::mul(
-                            &coeus_autograd::matmul(
-                                &q_flat,
-                                &coeus_autograd::permute(&k2f, &[0, 2, 1])?,
-                            )?,
-                            &scale_t,
-                        )?;
-                        two_segment_online_softmax_attention(&s1, &v1f, &s2, &v2f, &backend)?
+                        if !grad_enabled {
+                            let scale_t = Tensor::full_on([1], self.scale, &backend)?;
+                            let k1t = k1f.permute(&[0, 2, 1]);
+                            let k2t = k2f.permute(&[0, 2, 1]);
+                            let s1 = coeus_ops::mul(
+                                &coeus_ops::matmul(&q_group.tensor, &k1t, &backend)?,
+                                &scale_t,
+                                &backend,
+                            )?;
+                            let s2 = coeus_ops::mul(
+                                &coeus_ops::matmul(&q_group.tensor, &k2t, &backend)?,
+                                &scale_t,
+                                &backend,
+                            )?;
+                            let out = two_segment_online_softmax_unmasked(
+                                &s1, &v1f, &s2, &v2f, &backend,
+                            )?;
+                            Var::new(out, false)?
+                        } else {
+                            let scale_t =
+                                Var::new(Tensor::full_on([1], self.scale, &backend)?, false)?;
+                            let k1v = Var::new(k1f, false)?;
+                            let v1v = Var::new(v1f, false)?;
+                            let k2v = Var::new(k2f, false)?;
+                            let v2v = Var::new(v2f, false)?;
+                            let s1 = coeus_autograd::mul(
+                                &coeus_autograd::matmul(
+                                    &q_group,
+                                    &coeus_autograd::permute(&k1v, &[0, 2, 1])?,
+                                )?,
+                                &scale_t,
+                            )?;
+                            let s2 = coeus_autograd::mul(
+                                &coeus_autograd::matmul(
+                                    &q_group,
+                                    &coeus_autograd::permute(&k2v, &[0, 2, 1])?,
+                                )?,
+                                &scale_t,
+                            )?;
+                            two_segment_online_softmax_attention(&s1, &v1v, &s2, &v2v, &backend)?
+                        }
                     }
                     (Some(sk_t), Some(sv_t), None, None) | (None, None, Some(sk_t), Some(sv_t)) => {
-                        let k_rep = repeat_kv_tracked(&Var::new(sk_t.clone(), false)?, n_rep)?;
-                        let v_rep = repeat_kv_tracked(&Var::new(sv_t.clone(), false)?, n_rep)?;
-                        let k_flat = coeus_autograd::reshape(
-                            &k_rep,
-                            [batch * self.n_heads, seq_k, self.d_head],
+                        let backend = B::default();
+                        let k_flat = reshape_contig_3(
+                            sk_t,
+                            [batch * self.n_kv_heads, seq_k, self.d_head],
+                            &backend,
                         )?;
-                        let v_flat = coeus_autograd::reshape(
-                            &v_rep,
-                            [batch * self.n_heads, seq_k, self.d_head],
+                        let v_flat = reshape_contig_3(
+                            sv_t,
+                            [batch * self.n_kv_heads, seq_k, self.d_head],
+                            &backend,
                         )?;
-                        let (out, _aw) = coeus_autograd::sdp_attention::<T, B, NullMask>(
-                            &q_flat, &k_flat, &v_flat, None, self.scale,
-                        )
-                        .map_err(|source| ModuleError::Backend {
-                            module: "GroupedQueryAttention",
-                            source,
-                        })?;
-                        out
+                        if !grad_enabled {
+                            let out = unmasked_single_tier_attention(
+                                &q_group.tensor,
+                                &k_flat,
+                                &v_flat,
+                                self.scale,
+                                &backend,
+                            )?;
+                            Var::new(out, false)?
+                        } else {
+                            let scale_t =
+                                Var::new(Tensor::full_on([1], self.scale, &backend)?, false)?;
+                            let kv = Var::new(k_flat, false)?;
+                            let vv = Var::new(v_flat, false)?;
+                            let kt = coeus_autograd::permute(&kv, &[0, 2, 1])?;
+                            let scores = coeus_autograd::mul(
+                                &coeus_autograd::matmul(&q_group, &kt)?,
+                                &scale_t,
+                            )?;
+                            let probs = coeus_autograd::softmax(&scores, 2)?;
+                            coeus_autograd::matmul(&probs, &vv)?
+                        }
                     }
                     _ => {
                         return Err(ModuleError::Backend {
@@ -574,11 +687,8 @@ impl<
                         });
                     }
                 };
-                let merged_split =
-                    coeus_autograd::reshape(&attn_out, [batch, self.n_heads, 1, self.d_head])?;
-                let merged_perm = coeus_autograd::permute(&merged_split, &[0, 2, 1, 3])?;
                 let merged =
-                    coeus_autograd::reshape(&merged_perm, [batch, 1, self.n_heads * self.d_head])?;
+                    coeus_autograd::reshape(&attn_out, [batch, 1, self.n_heads * self.d_head])?;
                 return self.o_proj.forward(&merged);
             }
         }
