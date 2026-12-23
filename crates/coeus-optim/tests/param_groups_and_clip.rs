@@ -221,3 +221,88 @@ fn clip_grad_norm_batched_path_handles_strided_tiny_overflow_nan_inf_and_zero() 
     p2.set_grad(make_strided(&[f32::NAN, 0.0, 0.0, 0.0]));
     assert!(clip_grad_norm(&[p1, p2], 1.0_f32).unwrap().is_nan());
 }
+
+#[test]
+fn adamw_step_external_matches_step_and_validates_inputs() {
+    let make_group_opt = |w1: &Var<f32, MoiraiBackend>, w2: &Var<f32, MoiraiBackend>| {
+        AdamW::from_groups(
+            vec![
+                AdamWParamGroup {
+                    params: vec![Parameter::new(w1.clone(), "w1")],
+                    lr: 0.05,
+                    weight_decay: 0.1,
+                },
+                AdamWParamGroup {
+                    params: vec![Parameter::new(w2.clone(), "w2")],
+                    lr: 0.02,
+                    weight_decay: 0.0,
+                },
+            ],
+            0.9,
+            0.999,
+            1e-8,
+        )
+        .unwrap()
+    };
+
+    let ref_w1 = Var::<f32, MoiraiBackend>::new(
+        Tensor::from_slice([2, 2], &[1.0, -2.0, 3.0, -0.5]).unwrap(),
+        true,
+    )
+    .unwrap();
+    let ref_w2 =
+        Var::<f32, MoiraiBackend>::new(Tensor::from_slice([2], &[0.25, -1.5]).unwrap(), true)
+            .unwrap();
+    let mut ref_opt = make_group_opt(&ref_w1, &ref_w2);
+
+    let mut ext_w1 = Var::<f32, MoiraiBackend>::new(
+        Tensor::from_slice([2, 2], &[1.0, -2.0, 3.0, -0.5]).unwrap(),
+        true,
+    )
+    .unwrap();
+    let mut ext_w2 =
+        Var::<f32, MoiraiBackend>::new(Tensor::from_slice([2], &[0.25, -1.5]).unwrap(), true)
+            .unwrap();
+    let mut ext_opt = make_group_opt(&ext_w1, &ext_w2);
+    // Drop duplicate Parameter handles so `ext_w1` / `ext_w2` are uniquely owned.
+    ext_opt.params.clear();
+
+    // Validation rejects wrong count and mismatched shape without advancing `t`.
+    assert!(ext_opt.step_external(&mut [&mut ext_w1]).is_err());
+    let mut bad_shape =
+        Var::<f32, MoiraiBackend>::new(Tensor::from_slice([3], &[1.0, 2.0, 3.0]).unwrap(), true)
+            .unwrap();
+    assert!(ext_opt
+        .step_external(&mut [&mut ext_w1, &mut bad_shape])
+        .is_err());
+    assert_eq!(ext_opt.t, 0);
+
+    for (g1, g2) in [
+        ([0.5_f32, -0.25, 1.0, -0.75], [0.2_f32, -0.4]),
+        ([-0.3, 0.8, -0.1, 0.4], [-0.5, 0.1]),
+    ] {
+        ref_w1.set_grad(Tensor::from_slice([2, 2], &g1).unwrap());
+        ref_w2.set_grad(Tensor::from_slice([2], &g2).unwrap());
+        ext_w1.set_grad(Tensor::from_slice([2, 2], &g1).unwrap());
+        ext_w2.set_grad(Tensor::from_slice([2], &g2).unwrap());
+
+        ref_opt.step().unwrap();
+        ext_opt
+            .step_external(&mut [&mut ext_w1, &mut ext_w2])
+            .unwrap();
+    }
+
+    assert_eq!(ext_opt.t, ref_opt.t);
+    assert_eq!(
+        ext_w1.tensor.as_slice(),
+        ref_opt.params[0].var.tensor.as_slice()
+    );
+    assert_eq!(
+        ext_w2.tensor.as_slice(),
+        ref_opt.params[1].var.tensor.as_slice()
+    );
+    assert_eq!(ext_opt.m[0].as_slice(), ref_opt.m[0].as_slice());
+    assert_eq!(ext_opt.v[0].as_slice(), ref_opt.v[0].as_slice());
+    assert_eq!(ext_opt.m[1].as_slice(), ref_opt.m[1].as_slice());
+    assert_eq!(ext_opt.v[1].as_slice(), ref_opt.v[1].as_slice());
+}
