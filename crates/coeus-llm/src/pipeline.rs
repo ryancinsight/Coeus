@@ -366,6 +366,7 @@ where
         + coeus_ops::OptimizerOps<T>
         + coeus_ops::CatOps<T>
         + coeus_ops::EmbeddingOps<T>
+        + coeus_ops::BatchControlOps
         + Default
         + 'static,
 {

@@ -1,5 +1,5 @@
 use coeus_core::{BackendError, ComputeBackend, Scalar, Storage, StorageMut};
-use hephaestus_core::{CommandStream, ComputeDevice, KernelDevice};
+use hephaestus_core::ComputeDevice;
 use std::sync::OnceLock;
 
 mod error;
@@ -200,14 +200,8 @@ unsafe impl ComputeBackend for WgpuBackend {
             .map_err(|source| WgpuBackendError::dispatch("fill_zero", source))?
             .hephaestus_device;
         dst.make_unique()?;
-        let mut stream = device
-            .stream()
-            .map_err(|source| WgpuBackendError::dispatch("fill_zero", source))?;
-        stream
-            .fill_zero(dst.buffer())
-            .map_err(|source| WgpuBackendError::dispatch("fill_zero", source))?;
-        stream
-            .submit()
+        device
+            .clear_buffer_zero(dst.buffer())
             .map_err(|source| WgpuBackendError::dispatch("fill_zero", source))
     }
 

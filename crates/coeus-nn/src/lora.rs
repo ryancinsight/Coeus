@@ -32,6 +32,50 @@ use coeus_autograd::Var;
 use coeus_core::{Float, FloatElement, MoiraiBackend};
 use coeus_ops::RandomInitOps;
 use coeus_tensor::Tensor;
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// Opt-in per-step cache for detached DoRA row-norm denominators.
+///
+/// Inactive (`active == false`) by default so direct parameter mutation outside
+/// a training step scope can never observe a stale denominator. The monotonic
+/// `generation` counter prevents an unlocked `compute_dora_denom` call from
+/// writing back a stale tensor after a concurrent `clear_dora_cache()`.
+struct DoraDenomCache<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> {
+    active: bool,
+    generation: u64,
+    denom: Option<Tensor<T, B>>,
+}
+
+impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> Default
+    for DoraDenomCache<T, B>
+{
+    fn default() -> Self {
+        Self {
+            active: false,
+            generation: 0,
+            denom: None,
+        }
+    }
+}
+
+/// RAII scope guard that activates a [`LoraLinear`] DoRA denominator cache on
+/// creation and guarantees [`LoraLinear::end_dora_cache`] runs on drop (even on
+/// early return or panic).
+pub struct DoraCacheGuard<
+    'a,
+    T: Float + FloatElement + coeus_cpu::RealScalar,
+    B: coeus_ops::BackendOps<T> + Default,
+> {
+    layer: &'a LoraLinear<T, B>,
+}
+
+impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T> + Default> Drop
+    for DoraCacheGuard<'_, T, B>
+{
+    fn drop(&mut self) {
+        self.layer.end_dora_cache();
+    }
+}
 
 /// Numerical stabilizer added inside `sqrt(||W||_row^2 + eps)` for DoRA.
 ///
@@ -119,6 +163,9 @@ pub struct LoraLinear<
     s_sq_t: Option<Tensor<T, B>>,
     /// Cached device-resident `[1]` tensor holding `dora_eps::<T>()` (only when `use_dora` is true).
     dora_eps_t: Option<Tensor<T, B>>,
+    /// Opt-in per-step cache for detached DoRA row-norm denominators, shared
+    /// across `Clone` so checkpoint recomputation reuses the forward denominator.
+    dora_denom_cache: Arc<Mutex<DoraDenomCache<T, B>>>,
     /// Detached denominator saved during DoRA [`Self::merge_into_base`] for exact unmerge.
     merged_denom: Option<Tensor<T, B>>,
     /// Backup of `W_0` saved during DoRA merge only if any magnitude entry is near zero.
@@ -262,6 +309,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             two_s_t,
             s_sq_t,
             dora_eps_t,
+            dora_denom_cache: Arc::new(Mutex::new(DoraDenomCache::default())),
             merged_denom: None,
             unmerged_base_backup: None,
             dropout: Dropout::new(dropout_p),
@@ -290,7 +338,84 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             self.s_sq_t = Some(Tensor::full_on([1], scaling * scaling, &backend)?);
         }
         self.scaling = scaling;
+        self.clear_dora_cache();
         Ok(())
+    }
+
+    /// Enable per-step caching of the detached DoRA denominator and clear any
+    /// previous cached value.
+    ///
+    /// Prefer [`Self::dora_cache_guard`] for panic/early-return safety.
+    pub fn begin_dora_cache(&self) {
+        let mut cache = self
+            .dora_denom_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.active = true;
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.denom = None;
+    }
+
+    /// Return an RAII guard that enables DoRA denominator caching for its
+    /// lifetime and clears/disables it on drop.
+    #[must_use]
+    pub fn dora_cache_guard(&self) -> DoraCacheGuard<'_, T, B> {
+        self.begin_dora_cache();
+        DoraCacheGuard { layer: self }
+    }
+
+    /// Disable per-step caching of the detached DoRA denominator and drop any
+    /// cached tensor immediately.
+    pub fn end_dora_cache(&self) {
+        let mut cache = self
+            .dora_denom_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.active = false;
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.denom = None;
+    }
+
+    /// Drop any cached detached DoRA denominator without changing whether the
+    /// cache scope is active.
+    pub fn clear_dora_cache(&self) {
+        let mut cache = self
+            .dora_denom_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.denom = None;
+    }
+
+    /// Return the detached DoRA denominator, reusing the cached value only
+    /// when a step cache scope is active via [`Self::begin_dora_cache`].
+    fn get_or_compute_dora_denom(&self, backend: &B) -> Result<Tensor<T, B>, B::Error> {
+        let start_gen = {
+            let cache = self
+                .dora_denom_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if cache.active {
+                if let Some(ref cached) = cache.denom {
+                    return Ok(cached.clone());
+                }
+                cache.generation
+            } else {
+                drop(cache);
+                return self.compute_dora_denom(backend);
+            }
+        };
+        let denom = self.compute_dora_denom(backend)?;
+        {
+            let mut cache = self
+                .dora_denom_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if cache.active && cache.generation == start_gen {
+                cache.denom = Some(denom.clone());
+            }
+        }
+        Ok(denom)
     }
 
     /// Compute detached DoRA row norm denominator `sqrt(max(||W_0 + s B A||_row^2, 0) + eps)`
@@ -351,6 +476,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
     /// output for Anchor-KL regularization.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
+        self.clear_dora_cache();
     }
 
     /// Fold the adapter update into `base.weight` in place.
@@ -373,7 +499,9 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         let out_features = self.base.weight.tensor.shape()[0];
         let delta = coeus_ops::matmul(&self.lora_b.tensor, &self.lora_a.tensor, &backend)?;
         let scaled = coeus_ops::mul(&delta, &self.scaling_var.tensor, &backend)?;
+        drop(delta);
         let w_plus = coeus_ops::add(&self.base.weight.tensor, &scaled, &backend)?;
+        drop(scaled);
         if self.use_dora {
             let mag = self
                 .lora_magnitude
@@ -392,11 +520,14 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             };
             let ratio = coeus_ops::div(&mag.tensor, &denom, &backend)?.reshape([out_features, 1]);
             let merged_w = coeus_ops::mul(&w_plus, &ratio, &backend)?;
+            drop(w_plus);
+            drop(ratio);
             self.merged_denom = Some(denom);
             self.base.weight = Var::new(merged_w, false)?;
         } else {
             self.base.weight = Var::new(w_plus, false)?;
         }
+        self.clear_dora_cache();
         self.merged = true;
         Ok(())
     }
@@ -442,6 +573,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             let unmerged_w = coeus_ops::sub(&self.base.weight.tensor, &scaled, &backend)?;
             self.base.weight = Var::new(unmerged_w, false)?;
         }
+        self.clear_dora_cache();
         self.merged = false;
         Ok(())
     }
@@ -571,7 +703,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             let w_t = coeus_autograd::transpose_2d(&self.base.weight)?;
             let base_lin = coeus_autograd::matmul(&flat_in, &w_t)?;
             let combined = coeus_autograd::add(&base_lin, &delta_flat)?;
-            let denom = self.compute_dora_denom(&backend)?;
+            let denom = self.get_or_compute_dora_denom(&backend)?;
             let denom_var = Var::new(denom, false)?;
             let mag = self
                 .lora_magnitude
@@ -652,6 +784,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         if self.use_dora && params.len() > 2 {
             self.lora_magnitude = Some(params[2].clone());
         }
+        self.clear_dora_cache();
     }
 
     fn train(&mut self, mode: bool) {
@@ -712,5 +845,85 @@ mod tests {
             let want = (nsq + eps).sqrt();
             assert!((got - want).abs() < 1e-5, "row {i}: got={got} want={want}");
         }
+    }
+
+    #[test]
+    fn dora_denom_cache_scope_reuses_within_step_and_never_stales_outside() {
+        let base = Linear::<f32, MoiraiBackend>::with_seed(6, 4, false, 23).unwrap();
+        let mut dora = LoraLinear::from_linear_with_dora(base, 2, 4.0, 0.0, true, 29).unwrap();
+        let backend = MoiraiBackend;
+        let x = Var::new(
+            Tensor::from_slice_on(
+                [2, 6],
+                &(0..12).map(|i| i as f32 * 0.1 - 0.5).collect::<Vec<_>>(),
+                &backend,
+            )
+            .unwrap(),
+            false,
+        )
+        .unwrap();
+
+        let y0 = dora.forward(&x).unwrap();
+        // Mutating lora_b outside a cache scope must be reflected immediately.
+        let b1 = vec![0.4_f32; 8];
+        dora.lora_b =
+            Var::new(Tensor::from_slice_on([4, 2], &b1, &backend).unwrap(), false).unwrap();
+        let y1 = dora.forward(&x).unwrap();
+        let diff_01: f32 = y0
+            .tensor
+            .as_slice()
+            .iter()
+            .zip(y1.tensor.as_slice().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            diff_01 > 1e-3,
+            "expected output change after mutating lora_b"
+        );
+
+        // Inside cache scope, output matches uncached exact output and populates cache.
+        dora.begin_dora_cache();
+        let y1_cached = dora.forward(&x).unwrap();
+        let has_cached = dora
+            .dora_denom_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .denom
+            .is_some();
+        assert!(
+            has_cached,
+            "expected DoRA denom cache to populate during active scope"
+        );
+        for (&a, &b) in y1
+            .tensor
+            .as_slice()
+            .iter()
+            .zip(y1_cached.tensor.as_slice().iter())
+        {
+            assert!((a - b).abs() < 1e-6);
+        }
+
+        // Ending the scope clears the cache and keeps subsequent mutations fresh.
+        dora.end_dora_cache();
+        let cleared = dora
+            .dora_denom_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .denom
+            .is_none();
+        assert!(cleared, "expected end_dora_cache to drop cached denom");
+
+        let b2 = vec![-0.3_f32; 8];
+        dora.lora_b =
+            Var::new(Tensor::from_slice_on([4, 2], &b2, &backend).unwrap(), false).unwrap();
+        let y2 = dora.forward(&x).unwrap();
+        let diff_12: f32 = y1
+            .tensor
+            .as_slice()
+            .iter()
+            .zip(y2.tensor.as_slice().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(diff_12 > 1e-3, "expected fresh denom after end_dora_cache");
     }
 }

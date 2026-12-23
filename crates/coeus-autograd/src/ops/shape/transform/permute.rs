@@ -28,6 +28,13 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> BackwardNode<T, B> for Pe
     }
 
     #[inline]
+    fn uses_lazy_input_grads(&self) -> bool {
+        // Keep `false` so `backward_with_seed` provides a contiguous buffer
+        // for `permuted_grad` to be materialized into in a single pass.
+        false
+    }
+
+    #[inline]
     fn backward(
         &self,
         grad_out: &Tensor<T, B>,
@@ -49,7 +56,6 @@ pub fn permute<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
     x: &Var<T, B>,
     dims: &[usize],
 ) -> Result<Var<T, B>, B::Error> {
-    let backend = B::default();
     let out_tensor = x.tensor.permute(dims);
 
     let requires_grad = crate::grad_mode::should_track_var(x);
@@ -57,10 +63,7 @@ pub fn permute<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
         return Var::new(out_tensor, false);
     }
 
-    let output_grad = Arc::new(GradBuffer::new(Tensor::zeros_on(
-        out_tensor.shape_cloned(),
-        &backend,
-    )?));
+    let output_grad = Arc::new(GradBuffer::lazy(out_tensor.shape_cloned()));
     let grad = Some(output_grad.clone());
 
     // Compute inverse permutation

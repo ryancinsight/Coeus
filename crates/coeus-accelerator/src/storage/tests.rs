@@ -239,3 +239,86 @@ fn make_unique_reports_provider_copy_failure_without_replacing_storage() {
         .expect("invariant: retained allocation remains readable");
     assert_eq!(actual, [3, 5, 7, 11]);
 }
+
+#[derive(Clone, Copy, Default)]
+struct PooledTestProvider;
+
+// SAFETY: `TestDevice` uses `Arc<Mutex<_>>` buffers with no thread-affine state.
+unsafe impl HephaestusProvider for PooledTestProvider {
+    type Device = TestDevice;
+    type Error = crate::error::HephaestusBackendError;
+
+    const NAME: &'static str = "pooled-test";
+    const POOL_BUFFERS: bool = true;
+
+    fn try_device() -> hephaestus_core::Result<&'static Self::Device> {
+        TestProvider::try_device()
+    }
+}
+
+#[test]
+fn buffer_pool_retains_56_layer_buffers_tracks_stats_and_evicts_past_64() {
+    drain_buffer_pool_for::<PooledTestProvider>();
+    let before = buffer_pool_stats();
+
+    let device =
+        PooledTestProvider::try_device().expect("invariant: test device acquisition succeeds");
+    // Allocate 56 same-shape buffers (e.g. 2 per layer across 28 Qwen3 layers) and drop them.
+    let mut bufs = Vec::with_capacity(56);
+    for _ in 0..56 {
+        let b =
+            alloc_pooled_uninitialized::<PooledTestProvider, u32>(device, 1024, MemoryTier::Device)
+                .expect("invariant: pooled allocation succeeds");
+        bufs.push(PooledBuffer::<PooledTestProvider, u32>::new(b));
+    }
+    drop(bufs);
+
+    let after_drop = buffer_pool_stats();
+    assert!(
+        after_drop.misses >= before.misses + 56,
+        "expected >=56 misses, got {} -> {}",
+        before.misses,
+        after_drop.misses
+    );
+    assert!(
+        after_drop.peak_bytes >= 56 * 1024 * 4,
+        "expected peak_bytes >= {} bytes, got {}",
+        56 * 1024 * 4,
+        after_drop.peak_bytes
+    );
+
+    // Re-allocating all 56 buffers must hit the pool cleanly without evicting at depth 56 < 64.
+    let mut reused = Vec::with_capacity(56);
+    for _ in 0..56 {
+        let b =
+            alloc_pooled_uninitialized::<PooledTestProvider, u32>(device, 1024, MemoryTier::Device)
+                .expect("invariant: pooled reuse succeeds");
+        reused.push(PooledBuffer::<PooledTestProvider, u32>::new(b));
+    }
+    let after_reuse = buffer_pool_stats();
+    assert!(
+        after_reuse.hits >= after_drop.hits + 56,
+        "expected 56 hits on second pass, got {} -> {}",
+        after_drop.hits,
+        after_reuse.hits
+    );
+    drop(reused);
+
+    // Pushing 70 buffers of a unique length must evict at least 6 entries (MAX_BUCKET_DEPTH = 64).
+    let evict_before = buffer_pool_stats().evictions;
+    let mut overflow = Vec::with_capacity(70);
+    for _ in 0..70 {
+        let b =
+            alloc_pooled_uninitialized::<PooledTestProvider, u32>(device, 1025, MemoryTier::Device)
+                .expect("invariant: overflow allocation succeeds");
+        overflow.push(PooledBuffer::<PooledTestProvider, u32>::new(b));
+    }
+    drop(overflow);
+    let evict_after = buffer_pool_stats().evictions;
+    assert!(
+        evict_after >= evict_before + 6,
+        "expected >=6 evictions past MAX_BUCKET_DEPTH=64, got {evict_before} -> {evict_after}"
+    );
+
+    drain_buffer_pool_for::<PooledTestProvider>();
+}

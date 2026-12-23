@@ -12,6 +12,7 @@ impl<T: Scalar, B: coeus_ops::ElementwiseOps<T> + coeus_ops::ReductionOps<T> + D
     BinaryAutogradOp<T, B> for AddOp
 {
     const OP_NAME: &'static str = "add";
+    const USES_LAZY_INPUT_GRADS: bool = true;
 
     #[inline(always)]
     fn forward(a: &Tensor<T, B>, b: &Tensor<T, B>, backend: &B) -> Result<Tensor<T, B>, B::Error> {
@@ -29,21 +30,19 @@ impl<T: Scalar, B: coeus_ops::ElementwiseOps<T> + coeus_ops::ReductionOps<T> + D
         backend: &B,
     ) -> Result<(), B::Error> {
         if let Some(Some(ref g)) = input_grads.first() {
-            let gl = g.write();
             if grad_out.shape() == &a_shape[..] {
-                coeus_ops::add_assign(gl, grad_out, backend)?;
+                g.accumulate_or_set(grad_out.clone(), backend)?;
             } else {
                 let reduced = reduce_broadcast(grad_out.clone(), a_shape);
-                coeus_ops::add_assign(gl, &reduced, backend)?;
+                g.accumulate_or_set(reduced, backend)?;
             }
         }
         if let Some(Some(ref g)) = input_grads.get(1) {
-            let gl = g.write();
             if grad_out.shape() == &b_shape[..] {
-                coeus_ops::add_assign(gl, grad_out, backend)?;
+                g.accumulate_or_set(grad_out.clone(), backend)?;
             } else {
                 let reduced = reduce_broadcast(grad_out.clone(), b_shape);
-                coeus_ops::add_assign(gl, &reduced, backend)?;
+                g.accumulate_or_set(reduced, backend)?;
             }
         }
         Ok(())
@@ -100,6 +99,7 @@ impl<T: Scalar, B: coeus_ops::ElementwiseOps<T> + coeus_ops::ReductionOps<T> + D
     BinaryAutogradOp<T, B> for MulOp
 {
     const OP_NAME: &'static str = "mul";
+    const USES_LAZY_INPUT_GRADS: bool = true;
 
     #[inline(always)]
     fn forward(a: &Tensor<T, B>, b: &Tensor<T, B>, backend: &B) -> Result<Tensor<T, B>, B::Error> {
@@ -118,22 +118,20 @@ impl<T: Scalar, B: coeus_ops::ElementwiseOps<T> + coeus_ops::ReductionOps<T> + D
     ) -> Result<(), B::Error> {
         if let Some(Some(ref g)) = input_grads.first() {
             let prod = coeus_ops::mul(grad_out, b, backend)?;
-            let gl = g.write();
             if prod.shape() == a.shape() {
-                coeus_ops::add_assign(gl, &prod, backend)?;
+                g.accumulate_or_set(prod, backend)?;
             } else {
                 let reduced = reduce_broadcast(prod, a.shape());
-                coeus_ops::add_assign(gl, &reduced, backend)?;
+                g.accumulate_or_set(reduced, backend)?;
             }
         }
         if let Some(Some(ref g)) = input_grads.get(1) {
             let prod = coeus_ops::mul(grad_out, a, backend)?;
-            let gl = g.write();
             if prod.shape() == b.shape() {
-                coeus_ops::add_assign(gl, &prod, backend)?;
+                g.accumulate_or_set(prod, backend)?;
             } else {
                 let reduced = reduce_broadcast(prod, b.shape());
-                coeus_ops::add_assign(gl, &reduced, backend)?;
+                g.accumulate_or_set(reduced, backend)?;
             }
         }
         Ok(())

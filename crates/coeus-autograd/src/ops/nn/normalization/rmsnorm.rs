@@ -40,6 +40,11 @@ impl<T: Float + coeus_core::FloatElement, B: coeus_ops::BackendOps<T> + Default>
     }
 
     #[inline]
+    fn uses_lazy_input_grads(&self) -> bool {
+        true
+    }
+
+    #[inline]
     fn backward(
         &self,
         grad_out: &Tensor<T, B>,
@@ -56,8 +61,7 @@ impl<T: Float + coeus_core::FloatElement, B: coeus_ops::BackendOps<T> + Default>
                 &backend,
             )?;
             let dg = dg_t.reshape([self.d]);
-            let gl = gw.write();
-            coeus_ops::add_assign(gl, &dg, &backend)?;
+            gw.accumulate_or_set(dg, &backend)?;
         }
 
         // ── dL/dx ──
@@ -72,8 +76,7 @@ impl<T: Float + coeus_core::FloatElement, B: coeus_ops::BackendOps<T> + Default>
             let mut dx = dy_w;
             coeus_ops::div_assign(&mut dx, &self.rms_clone, &backend)?; // [N, D]
 
-            let gl = gx.write();
-            coeus_ops::add_assign(gl, &dx, &backend)?;
+            gx.accumulate_or_set(dx, &backend)?;
         }
 
         Ok(())
@@ -88,14 +91,10 @@ pub fn rmsnorm<T: Float + coeus_core::FloatElement, B: coeus_ops::BackendOps<T> 
     x_hat: Tensor<T, B>,
     rms: Tensor<T, B>,
 ) -> Result<Var<T, B>, B::Error> {
-    let backend = B::default();
     let requires_grad =
         crate::grad_mode::should_track_var(input) || crate::grad_mode::should_track_var(weight);
     let grad = if requires_grad {
-        Some(Arc::new(GradBuffer::new(Tensor::zeros_on(
-            out_tensor.shape_cloned(),
-            &backend,
-        )?)))
+        Some(Arc::new(GradBuffer::lazy(out_tensor.shape_cloned())))
     } else {
         None
     };

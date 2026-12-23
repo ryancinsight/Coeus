@@ -57,7 +57,7 @@ pub struct Var<T: Scalar, B: ComputeBackend + Default = MoiraiBackend> {
 }
 
 impl<T: Scalar, B: ComputeBackend + Default> Var<T, B> {
-    /// Allocate a zeroed gradient buffer for an operation result shape.
+    /// Allocate a zeroed gradient buffer for a leaf variable shape.
     #[inline(always)]
     pub(crate) fn grad_buffer(
         shape: Shape,
@@ -66,13 +66,20 @@ impl<T: Scalar, B: ComputeBackend + Default> Var<T, B> {
         Ok(Arc::new(GradBuffer::new(Tensor::zeros_on(shape, backend)?)))
     }
 
+    /// Allocate an unallocated lazy gradient buffer for a non-leaf intermediate.
+    #[inline(always)]
+    pub(crate) fn lazy_grad_buffer(shape: Shape) -> Arc<GradBuffer<T, B>> {
+        Arc::new(GradBuffer::lazy(shape))
+    }
+
     /// Build an operation result, attaching gradient state and creator only
-    /// when tracking is enabled.
+    /// when tracking is enabled. Non-leaf intermediates defer GPU gradient
+    /// storage allocation until the backward pass pushes their first gradient.
     #[inline(always)]
     pub(crate) fn from_tracked_op<N, F>(
         tensor: Tensor<T, B>,
         requires_grad: bool,
-        backend: &B,
+        _backend: &B,
         build_node: F,
     ) -> Result<Self, B::Error>
     where
@@ -87,7 +94,7 @@ impl<T: Scalar, B: ComputeBackend + Default> Var<T, B> {
             });
         }
 
-        let output_grad = Self::grad_buffer(tensor.shape_cloned(), backend)?;
+        let output_grad = Self::lazy_grad_buffer(tensor.shape_cloned());
         let creator = Arc::new(build_node(Arc::clone(&output_grad))) as Arc<dyn BackwardNode<T, B>>;
         Ok(Self {
             tensor,
@@ -186,14 +193,14 @@ impl<T: Scalar, B: ComputeBackend + Default> Var<T, B> {
     /// ```
     #[inline]
     pub fn grad(&self) -> Option<Tensor<T, B>> {
-        self.grad.as_ref().map(|g| g.clone_tensor())
+        self.grad.as_ref().and_then(|g| g.try_clone_tensor())
     }
 
     /// Set the gradient tensor.
     #[inline]
     pub fn set_grad(&self, grad: Tensor<T, B>) {
         if let Some(ref g) = self.grad {
-            *g.write() = grad;
+            g.set(grad);
         }
     }
 
@@ -230,8 +237,19 @@ impl<T: Scalar, B: ComputeBackend + Default> Var<T, B> {
     /// ```
     #[inline]
     pub fn zero_grad(&self) -> Result<(), B::Error> {
+        use coeus_core::Storage;
         if let Some(ref g) = self.grad {
-            B::default().fill(g.write().storage_mut()?, T::ZERO)?;
+            if let Some(tensor) = g.try_write() {
+                let backend = B::default();
+                if tensor.is_contiguous()
+                    && tensor.layout().offset() == 0
+                    && tensor.storage().len() == tensor.numel()
+                {
+                    backend.fill_zero(tensor.storage_mut()?)?;
+                } else {
+                    *tensor = Tensor::zeros_on(tensor.shape_cloned(), &backend)?;
+                }
+            }
         }
         Ok(())
     }
@@ -304,16 +322,32 @@ impl<T: Scalar, B: ComputeBackend + Default> Var<T, B> {
             crate::backward_cache::topological_sort_with_cache(self.creator.as_ref(), &cache);
 
         // Seed with the provided gradient
+        let root_grad_ptr = self.grad.as_ref().map(Arc::as_ptr);
         if let Some(ref g) = self.grad {
-            *g.write() = seed;
+            g.set(seed);
         }
 
+        let backend = B::default();
         // Propagate in reverse topological order
         for node in order.into_iter().rev() {
-            let out_grad = node.output_grad().read();
+            let out_grad_buf = node.output_grad();
+            let Some(out_grad) = out_grad_buf.try_read() else {
+                continue;
+            };
             let input_grads: Vec<Option<Arc<GradBuffer<T, B>>>> =
                 node.inputs().iter().map(|v| v.grad.clone()).collect();
+            if !node.uses_lazy_input_grads() {
+                for ig in input_grads.iter().flatten() {
+                    ig.ensure_allocated(&backend)?;
+                }
+            }
             node.backward(out_grad, &input_grads)?;
+            // Eagerly release non-leaf intermediate output gradients after their
+            // owning node completes so pooled device buffers can be reused by
+            // upstream nodes during the same backward pass.
+            if root_grad_ptr != Some(Arc::as_ptr(out_grad_buf)) {
+                out_grad_buf.release();
+            }
         }
         Ok(())
     }
@@ -377,5 +411,180 @@ mod tests {
                 reason: "injected gradient accumulation failure".to_owned(),
             })
         );
+    }
+
+    #[test]
+    fn lazy_intermediate_grad_buffers_defer_alloc_and_release_after_backward() {
+        let x = Var::<f32, MoiraiBackend>::new(
+            Tensor::from_slice([2, 2], &[1.0, 2.0, 3.0, 4.0])
+                .expect("invariant: test tensor creation succeeds"),
+            true,
+        )
+        .expect("invariant: leaf creation succeeds");
+        let w = Var::<f32, MoiraiBackend>::new(
+            Tensor::from_slice([2, 2], &[2.0, -1.0, 0.5, 3.0])
+                .expect("invariant: test tensor creation succeeds"),
+            true,
+        )
+        .expect("invariant: leaf creation succeeds");
+
+        // Diamond/fan-out graph exercising add, mul, reshape, and permute.
+        let p = crate::mul(&x, &w).expect("invariant: mul succeeds");
+        let s = crate::add(&p, &x).expect("invariant: add succeeds");
+        let r = crate::reshape(&s, [4]).expect("invariant: reshape succeeds");
+        let t = crate::permute(&p, &[1, 0]).expect("invariant: permute succeeds");
+        let t_flat = crate::reshape(&t, [4]).expect("invariant: reshape succeeds");
+        let combined = crate::add(&r, &t_flat).expect("invariant: add succeeds");
+        let loss = crate::sum(&combined).expect("invariant: sum succeeds");
+
+        // Non-leaf intermediates must NOT allocate GradBuffers during forward.
+        assert!(p.grad.as_ref().expect("tracked").is_lazy());
+        assert!(s.grad.as_ref().expect("tracked").is_lazy());
+        assert!(r.grad.as_ref().expect("tracked").is_lazy());
+        assert!(t.grad.as_ref().expect("tracked").is_lazy());
+        assert!(combined.grad.as_ref().expect("tracked").is_lazy());
+        // Leaf variables keep their allocated gradient buffers.
+        assert!(x.grad.as_ref().expect("tracked").is_allocated());
+        assert!(w.grad.as_ref().expect("tracked").is_allocated());
+
+        loss.backward().expect("invariant: backward succeeds");
+
+        // Non-root intermediates are released immediately after backward.
+        assert!(!p.grad.as_ref().expect("tracked").is_allocated());
+        assert!(!s.grad.as_ref().expect("tracked").is_allocated());
+        assert!(!r.grad.as_ref().expect("tracked").is_allocated());
+        assert!(!t.grad.as_ref().expect("tracked").is_allocated());
+        assert!(!combined.grad.as_ref().expect("tracked").is_allocated());
+
+        // Analytically:
+        //   loss = sum(x * w + x + (x * w)^T) = sum(2 * x * w + x)
+        //   dL/dx = 2 * w + 1 = [5, -1, 2, 7]
+        //   dL/dw = 2 * x     = [2,  4, 6, 8]
+        let gx = x.grad().expect("leaf grad must remain intact");
+        let gw = w.grad().expect("leaf grad must remain intact");
+        let expected_x = [5.0_f32, -1.0, 2.0, 7.0];
+        let expected_w = [2.0_f32, 4.0, 6.0, 8.0];
+        for (&got, &want) in gx.as_slice().iter().zip(expected_x.iter()) {
+            assert!((got - want).abs() < 1e-5, "dL/dx: got={got} want={want}");
+        }
+        for (&got, &want) in gw.as_slice().iter().zip(expected_w.iter()) {
+            assert!((got - want).abs() < 1e-5, "dL/dw: got={got} want={want}");
+        }
+
+        // zero_grad resets leaf buffers on-device and leaves fresh graph accumulation exact.
+        x.zero_grad().expect("invariant: zero_grad succeeds");
+        w.zero_grad().expect("invariant: zero_grad succeeds");
+        assert!(x
+            .grad()
+            .expect("leaf grad")
+            .as_slice()
+            .iter()
+            .all(|&v| v == 0.0));
+        assert!(w
+            .grad()
+            .expect("leaf grad")
+            .as_slice()
+            .iter()
+            .all(|&v| v == 0.0));
+
+        // Second pass accumulates twice (simulating grad_accum_steps = 2) on shared Var `add(x, x)`.
+        for _ in 0..2 {
+            let doubled = crate::add(&x, &x).expect("invariant: add(x, x) succeeds");
+            let l2 = crate::sum(&doubled).expect("invariant: sum succeeds");
+            l2.backward().expect("invariant: backward succeeds");
+        }
+        let gx2 = x.grad().expect("leaf grad");
+        assert!(gx2.as_slice().iter().all(|&v| (v - 4.0).abs() < 1e-5));
+    }
+
+    #[test]
+    fn multi_backward_over_shared_released_intermediate_re_materializes_without_panic() {
+        let x = Var::<f32, MoiraiBackend>::new(
+            Tensor::from_slice([2], &[2.0, 3.0]).expect("invariant: test tensor"),
+            true,
+        )
+        .expect("invariant: leaf");
+        let w = Var::<f32, MoiraiBackend>::new(
+            Tensor::from_slice([2], &[4.0, 5.0]).expect("invariant: test tensor"),
+            true,
+        )
+        .expect("invariant: leaf");
+
+        // Shared non-leaf intermediate `mid` feeds two separate losses.
+        let mid = crate::mul(&x, &w).expect("invariant: mul");
+        let l1 = crate::sum(&crate::add(&mid, &x).expect("add")).expect("sum");
+        let l2 = crate::sum(&crate::mul(&mid, &w).expect("mul")).expect("sum");
+
+        l1.backward().expect("invariant: first backward succeeds");
+        assert!(
+            !mid.grad.as_ref().expect("tracked").is_allocated(),
+            "non-root intermediate should be released after first backward"
+        );
+        // Second backward through the same released `mid` must safely re-allocate.
+        l2.backward().expect("invariant: second backward succeeds");
+
+        // Analytically:
+        //   dL1/dx = w + 1,   dL2/dx = w^2       => total = w^2 + w + 1 = [21, 31]
+        //   dL1/dw = x,       dL2/dw = 2 * x * w => total = x + 2*x*w   = [18, 33]
+        let gx = x.grad().expect("leaf grad");
+        let gw = w.grad().expect("leaf grad");
+        assert!((gx.as_slice()[0] - 21.0).abs() < 1e-4);
+        assert!((gx.as_slice()[1] - 31.0).abs() < 1e-4);
+        assert!((gw.as_slice()[0] - 18.0).abs() < 1e-4);
+        assert!((gw.as_slice()[1] - 33.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn lazy_grad_buffers_match_uncheckpointed_with_checkpoint_and_diamond() {
+        let x1 = Var::<f32, MoiraiBackend>::new(
+            Tensor::from_slice([2, 2], &[0.5, -1.0, 1.5, 2.0])
+                .expect("invariant: test tensor creation succeeds"),
+            true,
+        )
+        .expect("invariant: leaf creation succeeds");
+        let w1 = Var::<f32, MoiraiBackend>::new(
+            Tensor::from_slice([2, 2], &[1.2, 0.3, -0.7, 0.9])
+                .expect("invariant: test tensor creation succeeds"),
+            true,
+        )
+        .expect("invariant: leaf creation succeeds");
+
+        let x2 = Var::<f32, MoiraiBackend>::new(x1.tensor.clone(), true)
+            .expect("invariant: leaf creation succeeds");
+        let w2 = Var::<f32, MoiraiBackend>::new(w1.tensor.clone(), true)
+            .expect("invariant: leaf creation succeeds");
+
+        let p1 = crate::mul(&x1, &w1).expect("mul");
+        let y1 = crate::add(&p1, &x1).expect("add");
+        let l1 = crate::sum(&y1).expect("sum");
+        l1.backward().expect("backward");
+
+        let w_cap = w2.clone();
+        let y2 = crate::checkpoint_with_params(std::slice::from_ref(&x2), true, move |inputs| {
+            let p = crate::mul(&inputs[0], &w_cap)?;
+            crate::add(&p, &inputs[0])
+        })
+        .expect("checkpoint");
+        let l2 = crate::sum(&y2).expect("sum");
+        l2.backward().expect("backward");
+
+        for (&a, &b) in x1
+            .grad()
+            .expect("x1 grad")
+            .as_slice()
+            .iter()
+            .zip(x2.grad().expect("x2 grad").as_slice().iter())
+        {
+            assert!((a - b).abs() < 1e-5, "x grad mismatch: {a} vs {b}");
+        }
+        for (&a, &b) in w1
+            .grad()
+            .expect("w1 grad")
+            .as_slice()
+            .iter()
+            .zip(w2.grad().expect("w2 grad").as_slice().iter())
+        {
+            assert!((a - b).abs() < 1e-5, "w grad mismatch: {a} vs {b}");
+        }
     }
 }

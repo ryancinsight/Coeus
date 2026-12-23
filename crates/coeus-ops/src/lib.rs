@@ -24,9 +24,9 @@ pub use backend_ops::{
     cross_fold, AttentionOps, AttentionScalar, Axis, BackendOps, BatchControlOps, BinaryOp, CatOps,
     ConvOps, ConvolutionBackward, ConvolutionForward, CpuBackend, CrossEntropyOps, CrossOps,
     CtcBatch, CtcOps, DigammaOps, ElementwiseOps, EmbeddingOps, FiniteDifference3DOps,
-    FiniteDifference3DScheme, MatmulOps, OptimizerOps, OptimizerStateRef, OptimizerStepRule,
-    OptimizerStepValidation, PoolOps, RandomInitOps, ReductionOp, ReductionOps, RotateHalfOps,
-    ScalarPowerOps, Spacing3, StaggeredPairOps, UnaryOp, UnfoldFoldOps,
+    FiniteDifference3DScheme, FlashDecodeParams, MatmulOps, OptimizerOps, OptimizerStateRef,
+    OptimizerStepRule, OptimizerStepValidation, PoolOps, RandomInitOps, ReductionOp, ReductionOps,
+    RotateHalfOps, ScalarPowerOps, Spacing3, StaggeredPairOps, UnaryOp, UnfoldFoldOps,
 };
 /// Element-wise binary operations (add, sub, mul, div).
 pub mod binary;

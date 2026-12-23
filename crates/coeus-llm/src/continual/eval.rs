@@ -151,6 +151,7 @@ where
         + coeus_ops::RandomInitOps<T>
         + coeus_ops::CatOps<T>
         + coeus_ops::EmbeddingOps<T>
+        + coeus_ops::BatchControlOps
         + Default
         + 'static,
 {
@@ -187,6 +188,7 @@ where
         + coeus_ops::RandomInitOps<T>
         + coeus_ops::CatOps<T>
         + coeus_ops::EmbeddingOps<T>
+        + coeus_ops::BatchControlOps
         + Default
         + 'static,
 {
@@ -196,6 +198,10 @@ where
     let mut total_tokens = 0usize;
     let seq_cap = max_seq_len.max(1).min(model.config.max_position_embeddings);
     let chunk_size = chunk_tokens.max(1);
+    let vocab_limit = model
+        .config
+        .vocab_size
+        .min(model.embed_tokens.weight.tensor.shape()[0]);
 
     for rec in records {
         let enc = template.encode_conversation(&rec.turns, tokenizer);
@@ -209,72 +215,109 @@ where
         }
         let ids_u32: Vec<u32> = enc.input_ids[..take]
             .iter()
-            .map(|&id| u32::try_from(id).map_err(|_| format!("token id {id} overflows u32")))
+            .map(|&id| {
+                if id >= vocab_limit {
+                    return Err(format!("token id {id} exceeds vocab limit {vocab_limit}"));
+                }
+                u32::try_from(id).map_err(|_| format!("token id {id} overflows u32"))
+            })
             .collect::<Result<_, _>>()?;
         let inp =
             Tensor::from_slice_on([1, take], &ids_u32, &backend).map_err(|e| e.to_string())?;
-        let hidden = model
-            .forward_hidden_u32(&inp, 0, None)
-            .map_err(|e| e.to_string())?;
-        let d = model.config.hidden_size;
-        let hidden_flat = hidden.tensor.reshape([take, d]);
-        let mut example_nll_dev: Option<Tensor<T, B>> = None;
-        let mut cached_active: Option<(usize, Tensor<T, B>)> = None;
-        let mut example_tokens = 0usize;
-        let mut start = 0usize;
-        while start < take {
-            let end = (start + chunk_size).min(take);
-            let chunk_active = enc.assistant_mask[start..end]
-                .iter()
-                .filter(|&&m| m)
-                .count();
-            if chunk_active == 0 {
-                start = end;
-                continue;
-            }
-            let h_slice = hidden_flat.slice(&[(start, end), (0, d)]);
-            let h_var = coeus_autograd::Var::new(h_slice, false).map_err(|e| e.to_string())?;
-            let logits_2d = model.project_lm_head(&h_var).map_err(|e| e.to_string())?;
-            let targets: Vec<usize> = enc.target_ids[start..end]
-                .iter()
-                .zip(enc.assistant_mask[start..end].iter())
-                .map(|(&t, &m)| if m { t } else { IGNORE_INDEX })
-                .collect();
-            let loss = masked_cross_entropy_loss(&logits_2d, &targets, IGNORE_INDEX)
-                .map_err(|e| e.to_string())?;
-            let active_t = match cached_active {
-                Some((a, ref t)) if a == chunk_active => t.clone(),
-                _ => {
-                    let t = Tensor::full_on(
-                        [1],
-                        <T as FloatElement>::from_f64(<f64 as FloatElement>::from_count(
-                            chunk_active,
-                        )),
-                        &backend,
-                    )
+        let mut inner_err: Option<String> = None;
+        let batch_res = backend.with_batch(|_| {
+            let res = (|| -> Result<Option<(f64, usize)>, String> {
+                let hidden = model
+                    .forward_hidden_u32_unchecked(&inp, 0, None)
                     .map_err(|e| e.to_string())?;
-                    cached_active = Some((chunk_active, t.clone()));
-                    t
+                let d = model.config.hidden_size;
+                let hidden_flat = hidden.tensor.reshape([take, d]);
+                let mut example_nll_dev: Option<Tensor<T, B>> = None;
+                let mut cached_active: Option<(usize, Tensor<T, B>)> = None;
+                let mut example_tokens = 0usize;
+                let mut start = 0usize;
+                while start < take {
+                    let end = (start + chunk_size).min(take);
+                    let chunk_active = enc.assistant_mask[start..end]
+                        .iter()
+                        .filter(|&&m| m)
+                        .count();
+                    if chunk_active == 0 {
+                        start = end;
+                        continue;
+                    }
+                    let h_slice = hidden_flat.slice(&[(start, end), (0, d)]);
+                    let h_var =
+                        coeus_autograd::Var::new(h_slice, false).map_err(|e| e.to_string())?;
+                    let logits_2d = model.project_lm_head(&h_var).map_err(|e| e.to_string())?;
+                    let targets: Vec<usize> = enc.target_ids[start..end]
+                        .iter()
+                        .zip(enc.assistant_mask[start..end].iter())
+                        .map(|(&t, &m)| if m { t } else { IGNORE_INDEX })
+                        .collect();
+                    let loss = masked_cross_entropy_loss(&logits_2d, &targets, IGNORE_INDEX)
+                        .map_err(|e| e.to_string())?;
+                    let active_t = match cached_active {
+                        Some((a, ref t)) if a == chunk_active => t.clone(),
+                        _ => {
+                            let t = Tensor::full_on(
+                                [1],
+                                <T as FloatElement>::from_f64(<f64 as FloatElement>::from_count(
+                                    chunk_active,
+                                )),
+                                &backend,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            cached_active = Some((chunk_active, t.clone()));
+                            t
+                        }
+                    };
+                    let weighted = coeus_ops::mul(&loss.tensor, &active_t, &backend)
+                        .map_err(|e| e.to_string())?;
+                    example_nll_dev = Some(match example_nll_dev {
+                        Some(acc) => {
+                            coeus_ops::add(&acc, &weighted, &backend).map_err(|e| e.to_string())?
+                        }
+                        None => weighted,
+                    });
+                    example_tokens += chunk_active;
+                    start = end;
                 }
-            };
-            let weighted =
-                coeus_ops::mul(&loss.tensor, &active_t, &backend).map_err(|e| e.to_string())?;
-            example_nll_dev = Some(match example_nll_dev {
-                Some(acc) => {
-                    coeus_ops::add(&acc, &weighted, &backend).map_err(|e| e.to_string())?
+                if let Some(ref nll_dev) = example_nll_dev {
+                    let mut scalar = [T::ZERO; 1];
+                    backend
+                        .copy_to_host(nll_dev.storage(), &mut scalar)
+                        .map_err(|e| e.to_string())?;
+                    Ok(Some((
+                        <T as NumericElement>::to_f64(scalar[0]),
+                        example_tokens,
+                    )))
+                } else {
+                    Ok(None)
                 }
-                None => weighted,
-            });
-            example_tokens += chunk_active;
-            start = end;
-        }
-        if let Some(ref nll_dev) = example_nll_dev {
-            let mut scalar = [T::ZERO; 1];
-            backend
-                .copy_to_host(nll_dev.storage(), &mut scalar)
-                .map_err(|e| e.to_string())?;
-            total_nll += <T as NumericElement>::to_f64(scalar[0]);
-            total_tokens += example_tokens;
+            })();
+            match res {
+                Ok(v) => Ok(Some(v)),
+                Err(e) => {
+                    inner_err = Some(e);
+                    Ok(None)
+                }
+            }
+        });
+        let sample_stats = match (inner_err, batch_res) {
+            (Some(err), Ok(_)) => return Err(err),
+            (Some(err), Err(flush_err)) => {
+                return Err(format!("{err} (batch flush also failed: {flush_err})"))
+            }
+            (None, Err(flush_err)) => return Err(flush_err.to_string()),
+            (None, Ok(Some(v))) => v,
+            (None, Ok(None)) => {
+                return Err("deferred batch exited without result or error".to_owned())
+            }
+        };
+        if let Some((nll, toks)) = sample_stats {
+            total_nll += nll;
+            total_tokens += toks;
         }
     }
 
@@ -312,6 +355,7 @@ impl BenchmarkSuite {
             + coeus_ops::RandomInitOps<T>
             + coeus_ops::CatOps<T>
             + coeus_ops::EmbeddingOps<T>
+            + coeus_ops::BatchControlOps
             + coeus_nn::SdpAttentionDispatch<T>
             + Default
             + 'static,
@@ -347,6 +391,7 @@ impl BenchmarkSuite {
             + coeus_ops::RandomInitOps<T>
             + coeus_ops::CatOps<T>
             + coeus_ops::EmbeddingOps<T>
+            + coeus_ops::BatchControlOps
             + coeus_nn::SdpAttentionDispatch<T>
             + Default
             + 'static,

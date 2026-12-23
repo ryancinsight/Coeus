@@ -39,6 +39,63 @@ pub unsafe trait HephaestusProvider: Send + Sync + Clone + Copy + Default + 'sta
     /// Defaults to `false` so synthetic test providers remain deterministic.
     const POOL_BUFFERS: bool = false;
 
+    /// Whether [`Self::fill_zero_buffer`] clears pooled buffers directly on the
+    /// device without host transfer.
+    ///
+    /// When `false`, pooled zeroed allocations skip popping from the pool to
+    /// avoid wasted pop/re-push churn and inflated hit metrics.
+    const SUPPORTS_FILL_ZERO: bool = false;
+
+    /// Whether this provider manages variable-length allocations via its own
+    /// size-class slab pool ([`Self::alloc_slab_uninitialized`] and
+    /// [`Self::recycle_slab_buffer`]), bypassing Coeus's exact-length pool to
+    /// avoid double-pooling.
+    ///
+    /// # Safety Contract
+    ///
+    /// Providers setting this to `true` must ensure slab allocations report
+    /// exact logical `buf.len() == len` on [`themis::MemoryTier::Device`] and
+    /// only accept uniquely owned, unaliased handles back into the slab pool.
+    const USES_SLAB_POOL: bool = false;
+
+    /// Allocate an uninitialized buffer from the provider's slab pool when
+    /// [`Self::USES_SLAB_POOL`] is `true`.
+    ///
+    /// Returning `None` falls back to standard device allocation.
+    ///
+    /// # Safety Contract
+    ///
+    /// On `Ok(buf)`, `buf.len()` must equal `len` and `buf.tier()` must be
+    /// [`themis::MemoryTier::Device`].
+    #[inline]
+    fn alloc_slab_uninitialized<T: eunomia::Pod>(
+        _device: &Self::Device,
+        _len: usize,
+    ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<T>>> {
+        None
+    }
+
+    /// Return a uniquely owned buffer to the provider's slab pool when
+    /// [`Self::USES_SLAB_POOL`] is `true`.
+    ///
+    /// # Safety Contract
+    ///
+    /// Callers must pass only uniquely owned, unaliased device buffers that are
+    /// no longer referenced or queued for future mutation. Implementations must
+    /// ignore foreign handles and duplicate recycles rather than corrupting
+    /// pool state.
+    #[inline]
+    fn recycle_slab_buffer<T: eunomia::Pod>(
+        _device: &Self::Device,
+        _buffer: <Self::Device as ComputeDevice>::Buffer<T>,
+    ) {
+    }
+
+    /// Drain all idle buffers held in the provider's slab pool (used during OOM
+    /// recovery).
+    #[inline]
+    fn drain_slab_pool(_device: &Self::Device) {}
+
     /// Clear `buffer` to zero bytes directly on the provider device when
     /// supported.
     ///

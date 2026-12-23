@@ -68,7 +68,7 @@ pub use cross::CrossOps;
 pub use cross_entropy::CrossEntropyOps;
 pub use ctc::{CtcBatch, CtcOps};
 pub use digamma::DigammaOps;
-pub use elementwise::{ElementwiseOps, ScalarPowerOps};
+pub use elementwise::{ElementwiseOps, FlashDecodeParams, ScalarPowerOps};
 pub use embedding::EmbeddingOps;
 pub use finite_difference::{
     Axis, FiniteDifference3DOps, FiniteDifference3DScheme, Spacing3, StaggeredPairOps,

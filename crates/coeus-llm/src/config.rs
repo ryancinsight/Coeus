@@ -1,6 +1,6 @@
 //! Model configuration and HuggingFace `config.json` parsing for decoder-only LMs.
 
-use coeus_nn::RopeScaling;
+use coeus_nn::{KvCachePolicy, RopeScaling, SinkRopeMode};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
@@ -169,6 +169,19 @@ pub struct CausalLmConfig {
     /// Enable activation checkpointing on each decoder block during training.
     #[serde(default)]
     pub gradient_checkpointing: bool,
+    /// Optional sliding-window attention span (non-sink tokens retained in KV cache).
+    #[serde(default)]
+    pub sliding_window: Option<usize>,
+    /// Number of leading attention-sink tokens pinned under sliding-window caching.
+    #[serde(default)]
+    pub num_sink_tokens: usize,
+    /// Optional Quest block-sparse top-K sealed blocks retrieved per decode step.
+    #[serde(default)]
+    pub kv_sparse_top_k: Option<usize>,
+    /// Use StreamingLLM cache-relative RoPE (keys stored pre-RoPE and rotated
+    /// by active slot index) when `sliding_window` is active.
+    #[serde(default)]
+    pub cache_relative_rope: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -202,6 +215,8 @@ struct HfConfigJson {
     pad_token_id: Option<TokenIdField>,
     #[serde(default)]
     rope_scaling: Option<serde_json::Value>,
+    #[serde(default)]
+    sliding_window: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -265,6 +280,44 @@ impl CausalLmConfig {
             eos_token_ids: vec![257],
             pad_token_id: Some(258),
             gradient_checkpointing: false,
+            sliding_window: None,
+            num_sink_tokens: 0,
+            kv_sparse_top_k: None,
+            cache_relative_rope: false,
+        }
+    }
+
+    /// Resolve the [`KvCachePolicy`] implied by this configuration.
+    ///
+    /// Precedence:
+    /// 1. `kv_sparse_top_k = Some(k)` -> [`KvCachePolicy::BlockSparse`] (0 sink blocks when `num_sink_tokens == 0`, 1 recent block).
+    /// 2. `sliding_window = Some(w)` -> [`KvCachePolicy::SlidingWindow`] (`cache_relative_rope` selects `CacheRelative` vs `Absolute`).
+    /// 3. Otherwise -> [`KvCachePolicy::Full`].
+    #[must_use]
+    pub fn kv_cache_policy(&self) -> KvCachePolicy {
+        if let Some(top_k) = self.kv_sparse_top_k {
+            let sink_blocks = if self.num_sink_tokens == 0 {
+                0
+            } else {
+                self.num_sink_tokens.div_ceil(coeus_nn::KV_BLOCK_SIZE)
+            };
+            KvCachePolicy::BlockSparse {
+                top_k_blocks: top_k,
+                num_sink_blocks: sink_blocks,
+                num_recent_blocks: 1,
+            }
+        } else if let Some(window_size) = self.sliding_window {
+            KvCachePolicy::SlidingWindow {
+                window_size,
+                num_sink_tokens: self.num_sink_tokens,
+                rope_mode: if self.cache_relative_rope {
+                    SinkRopeMode::CacheRelative
+                } else {
+                    SinkRopeMode::Absolute
+                },
+            }
+        } else {
+            KvCachePolicy::Full
         }
     }
 
@@ -318,6 +371,24 @@ impl CausalLmConfig {
         if self.max_position_embeddings == 0 {
             return Err(ConfigError::Invalid(
                 "max_position_embeddings must be > 0".to_owned(),
+            ));
+        }
+        if self.sliding_window == Some(0) {
+            return Err(ConfigError::Invalid(
+                "sliding_window must be > 0 when specified".to_owned(),
+            ));
+        }
+        if self.sliding_window.is_some() && self.kv_sparse_top_k.is_some() {
+            return Err(ConfigError::Invalid(
+                "sliding_window and kv_sparse_top_k are mutually exclusive".to_owned(),
+            ));
+        }
+        if self.num_sink_tokens > 0
+            && self.sliding_window.is_none()
+            && self.kv_sparse_top_k.is_none()
+        {
+            return Err(ConfigError::Invalid(
+                "num_sink_tokens > 0 requires sliding_window or kv_sparse_top_k".to_owned(),
             ));
         }
         for (name, id) in [
@@ -419,6 +490,10 @@ impl CausalLmConfig {
             eos_token_ids,
             pad_token_id: raw.pad_token_id.as_ref().and_then(TokenIdField::first),
             gradient_checkpointing: false,
+            sliding_window: raw.sliding_window,
+            num_sink_tokens: 0,
+            kv_sparse_top_k: None,
+            cache_relative_rope: false,
         };
         cfg.validate()?;
         Ok(cfg)

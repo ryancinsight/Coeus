@@ -484,6 +484,29 @@ where
         })
     }
 
+    fn try_rms_norm_offset_storage(
+        &self,
+        x: &Self::DeviceBuffer<T>,
+        x_offset: usize,
+        weight: &Self::DeviceBuffer<T>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        P::try_rms_norm_offset(x.buffer(), x_offset, weight.buffer(), rows, hidden, eps).map(
+            |res| {
+                res.map(|buffer| {
+                    // SAFETY: `rms_norm_offset_into` initializes all `rows * hidden`
+                    // output elements (or allocates zeroed length 0).
+                    unsafe { HephaestusStorage::from_buffer(buffer) }
+                })
+                .map_err(|source| {
+                    P::Error::from(HephaestusBackendError::device("rms_norm_offset", source))
+                })
+            },
+        )
+    }
+
     fn try_swiglu_storage(
         &self,
         gate: &Self::DeviceBuffer<T>,
@@ -497,6 +520,80 @@ where
                 unsafe { HephaestusStorage::from_buffer(buffer) }
             })
             .map_err(|source| P::Error::from(HephaestusBackendError::device("swiglu", source)))
+        })
+    }
+
+    fn try_flash_decode_storage(
+        &self,
+        q: &Self::DeviceBuffer<T>,
+        k: &Self::DeviceBuffer<T>,
+        v: &Self::DeviceBuffer<T>,
+        params: coeus_ops::FlashDecodeParams,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        let cfg = hephaestus_core::FlashDecodeConfig {
+            batch: params.batch,
+            n_q: params.n_q,
+            n_kv: params.n_kv,
+            d_head: params.d_head,
+            kv_stride: params.kv_stride,
+            kv_len: params.kv_len,
+            scale: params.scale,
+            window_size: params.window_size,
+            num_sink_tokens: params.num_sink_tokens,
+        };
+        P::try_flash_decode(q.buffer(), k.buffer(), v.buffer(), cfg).map(|res| {
+            res.map(|buffer| {
+                // SAFETY: `flash_decode_into` initializes all `batch * n_q * d_head`
+                // output elements (or allocates zeroed length 0).
+                unsafe { HephaestusStorage::from_buffer(buffer) }
+            })
+            .map_err(|source| {
+                P::Error::from(HephaestusBackendError::device("flash_decode", source))
+            })
+        })
+    }
+
+    fn try_flash_decode_paged_storage(
+        &self,
+        q: &Self::DeviceBuffer<T>,
+        k_blocks: &Self::DeviceBuffer<T>,
+        v_blocks: &Self::DeviceBuffer<T>,
+        block_indices: &Self::DeviceBuffer<u32>,
+        params: coeus_ops::FlashDecodeParams,
+        blocks_per_head: usize,
+        block_size: usize,
+        total_valid_tokens: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        let cfg = hephaestus_core::FlashDecodeConfig {
+            batch: params.batch,
+            n_q: params.n_q,
+            n_kv: params.n_kv,
+            d_head: params.d_head,
+            kv_stride: params.kv_stride,
+            kv_len: params.kv_len,
+            scale: params.scale,
+            window_size: params.window_size,
+            num_sink_tokens: params.num_sink_tokens,
+        };
+        P::try_flash_decode_paged(
+            q.buffer(),
+            k_blocks.buffer(),
+            v_blocks.buffer(),
+            block_indices.buffer(),
+            cfg,
+            blocks_per_head,
+            block_size,
+            total_valid_tokens,
+        )
+        .map(|res| {
+            res.map(|buffer| {
+                // SAFETY: `flash_decode_paged_into` initializes all `batch * n_q * d_head`
+                // output elements (or allocates zeroed length 0).
+                unsafe { HephaestusStorage::from_buffer(buffer) }
+            })
+            .map_err(|source| {
+                P::Error::from(HephaestusBackendError::device("flash_decode_paged", source))
+            })
         })
     }
 }

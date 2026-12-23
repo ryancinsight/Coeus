@@ -1,8 +1,9 @@
 //! Native HuggingFace `safetensors` reader and writer (single-file and sharded).
 //!
 //! Supports validated loading and dtype conversion of `F32`, `F64`, `F16`, and
-//! `BF16` tensors into any `T: Float + FloatElement` without `unsafe` byte
-//! reinterpretation.
+//! `BF16` tensors into any `T: Float + FloatElement` without arbitrary byte
+//! reinterpretation (the only `unsafe` cast is an exact `TypeId`-checked slice
+//! identity cast for direct LE-byte encoding).
 
 use crate::checkpoint::{StateDict, StateLimits};
 use crate::Tensor;
@@ -17,6 +18,7 @@ use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use thiserror::Error;
 
 /// Errors raised while reading, validating, or writing `safetensors` files.
@@ -330,6 +332,23 @@ pub fn inspect_safetensors(
     validate_and_parse_header(&mut file, limits)
 }
 
+/// Lazily initialized 128 KiB lookup table mapping every BF16 bit pattern to
+/// its bit-exact RNE-rounded F16 bit pattern matching
+/// `F16::from_f64(Bf16(bits).to_f64()).0`.
+fn bf16_to_f16_lut() -> &'static [u16; 65_536] {
+    static LUT: OnceLock<Box<[u16; 65_536]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = vec![0u16; 65_536].into_boxed_slice();
+        for (bits, slot) in table.iter_mut().enumerate() {
+            let b = u16::try_from(bits).expect("invariant: 0..65536 fits in u16");
+            *slot = F16::from_f64(Bf16(b).to_f64()).0;
+        }
+        table
+            .try_into()
+            .expect("invariant: boxed slice has exact length 65536")
+    })
+}
+
 fn decode_bytes_to_float_into<T: Float + FloatElement>(
     dtype: &str,
     raw: &[u8],
@@ -394,10 +413,23 @@ fn decode_bytes_to_float_into<T: Float + FloatElement>(
         "BF16" => {
             // Note: BF16 has a wider exponent range than F16; values with
             // |w| > 65504.0 saturate/overflow to ±inf when converting to F16.
-            for chunk in raw.chunks_exact(2) {
-                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
-                let v = Bf16(bits).to_f64();
-                out.push(<T as FloatElement>::from_f64(v));
+            if let Some(out_f16) = (out as &mut dyn Any).downcast_mut::<Vec<F16>>() {
+                let lut = bf16_to_f16_lut();
+                for chunk in raw.chunks_exact(2) {
+                    let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    out_f16.push(F16(lut[usize::from(bits)]));
+                }
+            } else if let Some(out_f32) = (out as &mut dyn Any).downcast_mut::<Vec<f32>>() {
+                for chunk in raw.chunks_exact(2) {
+                    let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    out_f32.push(f32::from_bits(u32::from(bits) << 16));
+                }
+            } else {
+                for chunk in raw.chunks_exact(2) {
+                    let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    let v = Bf16(bits).to_f64();
+                    out.push(<T as FloatElement>::from_f64(v));
+                }
             }
         }
         other => return Err(SafetensorsError::UnsupportedDtype(other.to_owned())),
@@ -422,36 +454,45 @@ fn float_dtype_tag_and_width<T: Float + FloatElement + 'static>(
     }
 }
 
+/// Cast `&[T]` to `&[U]` only when `T` and `U` are the exact same concrete
+/// `'static` type.
+#[inline]
+fn try_cast_exact_slice<T: 'static, U: 'static>(values: &[T]) -> Option<&[U]> {
+    if TypeId::of::<T>() == TypeId::of::<U>() {
+        // SAFETY: `TypeId::of::<T>() == TypeId::of::<U>()` guarantees identical
+        // concrete type, alignment, layout, and validity invariants.
+        Some(unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<U>(), values.len()) })
+    } else {
+        None
+    }
+}
+
 fn encode_float_to_bytes_into<T: Float + FloatElement + 'static>(
     values: &[T],
     out: &mut Vec<u8>,
 ) -> Result<(), SafetensorsError> {
     out.clear();
-    if TypeId::of::<T>() == TypeId::of::<f64>() {
-        out.reserve(values.len() * 8);
-        for &v in values {
-            let f = <T as NumericElement>::to_f64(v);
+    if let Some(slice) = try_cast_exact_slice::<T, f64>(values) {
+        out.reserve(slice.len() * 8);
+        for &f in slice {
             out.extend_from_slice(&f.to_le_bytes());
         }
         Ok(())
-    } else if TypeId::of::<T>() == TypeId::of::<f32>() {
-        out.reserve(values.len() * 4);
-        for &v in values {
-            let f = <T as NumericElement>::to_f64(v) as f32;
+    } else if let Some(slice) = try_cast_exact_slice::<T, f32>(values) {
+        out.reserve(slice.len() * 4);
+        for &f in slice {
             out.extend_from_slice(&f.to_le_bytes());
         }
         Ok(())
-    } else if TypeId::of::<T>() == TypeId::of::<F16>() {
-        out.reserve(values.len() * 2);
-        for &v in values {
-            let h = F16::from_f64(<T as NumericElement>::to_f64(v));
+    } else if let Some(slice) = try_cast_exact_slice::<T, F16>(values) {
+        out.reserve(slice.len() * 2);
+        for &h in slice {
             out.extend_from_slice(&h.0.to_le_bytes());
         }
         Ok(())
-    } else if TypeId::of::<T>() == TypeId::of::<Bf16>() {
-        out.reserve(values.len() * 2);
-        for &v in values {
-            let h = Bf16::from_f64(<T as NumericElement>::to_f64(v));
+    } else if let Some(slice) = try_cast_exact_slice::<T, Bf16>(values) {
+        out.reserve(slice.len() * 2);
+        for &h in slice {
             out.extend_from_slice(&h.0.to_le_bytes());
         }
         Ok(())
@@ -997,5 +1038,78 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bf16_to_f16_lut_and_bf16_to_f32_are_bit_exact_for_all_65536_values() {
+        let mut raw = Vec::with_capacity(65_536 * 2);
+        for bits in 0u32..65_536 {
+            raw.extend_from_slice(&(bits as u16).to_le_bytes());
+        }
+
+        // Verify BF16 -> F16 LUT matches Bf16(bits).to_f64() -> F16::from_f64 bit-for-bit.
+        let mut got_f16: Vec<F16> = Vec::new();
+        decode_bytes_to_float_into::<F16>("BF16", &raw, 65_536, &mut got_f16).unwrap();
+        assert_eq!(got_f16.len(), 65_536);
+        for (bits, got) in got_f16.iter().enumerate() {
+            let expected = F16::from_f64(Bf16(bits as u16).to_f64());
+            assert_eq!(
+                got.0, expected.0,
+                "BF16->F16 bit mismatch for bits=0x{bits:04x}: got=0x{:04x}, expected=0x{:04x}",
+                got.0, expected.0
+            );
+        }
+
+        // Verify BF16 -> f32 shift path matches Bf16(bits).to_f64() as f32 bit-for-bit
+        // (for non-NaN bit patterns and preserving NaN-ness on all NaN patterns).
+        let mut got_f32: Vec<f32> = Vec::new();
+        decode_bytes_to_float_into::<f32>("BF16", &raw, 65_536, &mut got_f32).unwrap();
+        assert_eq!(got_f32.len(), 65_536);
+        for (bits, &got) in got_f32.iter().enumerate() {
+            let expected = Bf16(bits as u16).to_f64() as f32;
+            if expected.is_nan() {
+                assert!(
+                    got.is_nan(),
+                    "BF16->f32 NaN lost for bits=0x{bits:04x}: got={got}"
+                );
+            } else {
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "BF16->f32 bit mismatch for bits=0x{bits:04x}: got=0x{:08x}, expected=0x{:08x}",
+                    got.to_bits(),
+                    expected.to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn direct_le_encode_round_trips_f16_and_bf16_bit_exact() {
+        let f16_vals: Vec<F16> = [
+            0x0000_u16, 0x8000, 0x0001, 0x3c00, 0xbc00, 0x7bff, 0xfbff, 0x7c00, 0xfc00, 0x7e00,
+        ]
+        .into_iter()
+        .map(F16)
+        .collect();
+        let mut raw_f16 = Vec::new();
+        encode_float_to_bytes_into(&f16_vals, &mut raw_f16).unwrap();
+        let mut dec_f16 = Vec::new();
+        decode_bytes_to_float_into::<F16>("F16", &raw_f16, f16_vals.len(), &mut dec_f16).unwrap();
+        for (a, b) in f16_vals.iter().zip(dec_f16.iter()) {
+            assert_eq!(a.0, b.0);
+        }
+
+        let bf16_vals: Vec<Bf16> = [
+            0x0000_u16, 0x8000, 0x0001, 0x3f80, 0xbf80, 0x7f7f, 0xff7f, 0x7f80, 0xff80, 0x7fc1,
+        ]
+        .into_iter()
+        .map(Bf16)
+        .collect();
+        let mut raw_bf16 = Vec::new();
+        encode_float_to_bytes_into(&bf16_vals, &mut raw_bf16).unwrap();
+        for (val, chunk) in bf16_vals.iter().zip(raw_bf16.chunks_exact(2)) {
+            assert_eq!(u16::from_le_bytes([chunk[0], chunk[1]]), val.0);
+        }
     }
 }

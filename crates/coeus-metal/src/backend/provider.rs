@@ -2,10 +2,11 @@ use super::unsupported_f16::{
     UnsupportedF16ConvOps, UnsupportedF16PoolOps, UnsupportedF16WindowOps,
 };
 use coeus_accelerator::{
-    argmax_last_dim_u32, fused_rms_norm, fused_rope, fused_swiglu, ActivationUnaryOperations,
-    ArgReduceProvider, ArithmeticUnaryOperations, AttentionProvider, CatProvider,
-    ConvolutionProvider, CrossEntropyProvider, CrossProductProvider, ElementwiseProvider,
-    EmbeddingProvider, HephaestusProvider, MatmulProvider, ParameterizedElementwiseProvider,
+    argmax_last_dim_u32, fused_flash_decode, fused_flash_decode_paged, fused_rms_norm,
+    fused_rms_norm_offset, fused_rope, fused_swiglu, ActivationUnaryOperations, ArgReduceProvider,
+    ArithmeticUnaryOperations, AttentionProvider, CatProvider, ConvolutionProvider,
+    CrossEntropyProvider, CrossProductProvider, ElementwiseProvider, EmbeddingProvider,
+    FlashDecodeProvider, HephaestusProvider, MatmulProvider, ParameterizedElementwiseProvider,
     PoolingProvider, RandomInitProvider, ReductionProvider, RmsNormProvider,
     RotaryEmbeddingProvider, RotateHalfProvider, ScalarPowerProvider, StaggeredProvider,
     StatefulUpdateProvider, SwiGluProvider, UnfoldFoldProvider,
@@ -19,9 +20,10 @@ use hephaestus_core::{
 use hephaestus_metal::{
     MetalArgReduceOps, MetalAttentionOps, MetalAxisReductionOps, MetalCatOps, MetalConvolutionOps,
     MetalCrossEntropyOps, MetalCrossProductOps, MetalDenseProductOps, MetalDevice,
-    MetalElementwiseOps, MetalEmbeddingOps, MetalParameterizedUnaryOps, MetalPoolingOps,
-    MetalRandomOps, MetalRmsNormOps, MetalRotaryEmbeddingOps, MetalScanOps, MetalSlidingWindowOps,
-    MetalStaggered3DOps, MetalSwiGluOps,
+    MetalElementwiseOps, MetalEmbeddingOps, MetalFlashAttentionDecodeOps,
+    MetalParameterizedUnaryOps, MetalPoolingOps, MetalRandomOps, MetalRmsNormOps,
+    MetalRotaryEmbeddingOps, MetalScanOps, MetalSlidingWindowOps, MetalStaggered3DOps,
+    MetalSwiGluOps, StoragePoolStats,
 };
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -96,6 +98,27 @@ pub fn metal_supports_subgroups() -> hephaestus_core::Result<bool> {
     Ok(device.supports_device_feature(DeviceFeature::Subgroups))
 }
 
+/// Return a snapshot of the active Metal device's size-class slab pool stats.
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus acquisition error if no Metal device is available.
+pub fn metal_storage_pool_stats() -> hephaestus_core::Result<StoragePoolStats> {
+    let device = MetalProvider::try_device()?;
+    Ok(device.storage_pool_stats())
+}
+
+/// Drain all idle buffers held in the active Metal device's size-class slab pool.
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus acquisition error if no Metal device is available.
+pub fn drain_metal_storage_pool() -> hephaestus_core::Result<()> {
+    let device = MetalProvider::try_device()?;
+    device.drain_storage_pool();
+    Ok(())
+}
+
 // SAFETY: Metal buffers retain the WGPU/Metal device context and WGPU queue
 // submission supplies the synchronization boundary required by the handle.
 unsafe impl HephaestusProvider for MetalProvider {
@@ -103,17 +126,33 @@ unsafe impl HephaestusProvider for MetalProvider {
     type Error = coeus_accelerator::HephaestusBackendError;
     const NAME: &'static str = "metal";
     const POOL_BUFFERS: bool = true;
+    const SUPPORTS_FILL_ZERO: bool = true;
+    const USES_SLAB_POOL: bool = true;
 
     fn fill_zero_buffer<T: Scalar>(
         device: &Self::Device,
         buffer: &mut <Self::Device as hephaestus_core::ComputeDevice>::Buffer<T>,
     ) -> Option<hephaestus_core::Result<()>> {
-        use hephaestus_core::{CommandStream, KernelDevice};
-        Some((|| {
-            let mut stream = device.stream()?;
-            stream.fill_zero(buffer)?;
-            stream.submit()
-        })())
+        Some(device.clear_buffer_zero(buffer))
+    }
+
+    fn alloc_slab_uninitialized<T: eunomia::Pod>(
+        device: &Self::Device,
+        len: usize,
+    ) -> Option<hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<T>>>
+    {
+        Some(device.allocate_uninitialized_slab(len))
+    }
+
+    fn recycle_slab_buffer<T: eunomia::Pod>(
+        device: &Self::Device,
+        buffer: <Self::Device as hephaestus_core::ComputeDevice>::Buffer<T>,
+    ) {
+        device.recycle_storage_buffer(buffer);
+    }
+
+    fn drain_slab_pool(device: &Self::Device) {
+        device.drain_storage_pool();
     }
 
     fn with_batch<R>(
@@ -224,6 +263,14 @@ impl ArgReduceProvider<F16> for MetalProvider {
     type Operations = MetalArgReduceOps;
 }
 
+impl FlashDecodeProvider<f32> for MetalProvider {
+    type Operations = MetalFlashAttentionDecodeOps;
+}
+
+impl FlashDecodeProvider<F16> for MetalProvider {
+    type Operations = MetalFlashAttentionDecodeOps;
+}
+
 // SAFETY: Provider kernels overwrite every logical output on success without reading prior contents.
 unsafe impl ElementwiseProvider<f32> for MetalProvider {
     type Operations = MetalElementwiseOps;
@@ -241,6 +288,21 @@ unsafe impl ElementwiseProvider<f32> for MetalProvider {
         Some(fused_rms_norm::<Self, f32>(x, weight, rows, hidden, eps))
     }
 
+    fn try_rms_norm_offset(
+        x: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        x_offset: usize,
+        weight: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_rms_norm_offset::<Self, f32>(
+            x, x_offset, weight, rows, hidden, eps,
+        ))
+    }
+
     fn try_swiglu(
         gate: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
         up: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
@@ -249,6 +311,41 @@ unsafe impl ElementwiseProvider<f32> for MetalProvider {
         hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
     > {
         Some(fused_swiglu::<Self, f32>(gate, up, len))
+    }
+
+    fn try_flash_decode(
+        q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        k: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        v: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        cfg: hephaestus_core::FlashDecodeConfig,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_flash_decode::<Self, f32>(q, k, v, cfg))
+    }
+
+    fn try_flash_decode_paged(
+        q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        k_blocks: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        v_blocks: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        block_indices: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        cfg: hephaestus_core::FlashDecodeConfig,
+        blocks_per_head: usize,
+        block_size: usize,
+        total_valid_tokens: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_flash_decode_paged::<Self, f32>(
+            q,
+            k_blocks,
+            v_blocks,
+            block_indices,
+            cfg,
+            blocks_per_head,
+            block_size,
+            total_valid_tokens,
+        ))
     }
 }
 
@@ -269,6 +366,21 @@ unsafe impl ElementwiseProvider<F16> for MetalProvider {
         Some(fused_rms_norm::<Self, F16>(x, weight, rows, hidden, eps))
     }
 
+    fn try_rms_norm_offset(
+        x: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        x_offset: usize,
+        weight: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>>,
+    > {
+        Some(fused_rms_norm_offset::<Self, F16>(
+            x, x_offset, weight, rows, hidden, eps,
+        ))
+    }
+
     fn try_swiglu(
         gate: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
         up: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
@@ -277,6 +389,41 @@ unsafe impl ElementwiseProvider<F16> for MetalProvider {
         hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>>,
     > {
         Some(fused_swiglu::<Self, F16>(gate, up, len))
+    }
+
+    fn try_flash_decode(
+        q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        k: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        v: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        cfg: hephaestus_core::FlashDecodeConfig,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>>,
+    > {
+        Some(fused_flash_decode::<Self, F16>(q, k, v, cfg))
+    }
+
+    fn try_flash_decode_paged(
+        q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        k_blocks: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        v_blocks: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        block_indices: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        cfg: hephaestus_core::FlashDecodeConfig,
+        blocks_per_head: usize,
+        block_size: usize,
+        total_valid_tokens: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>>,
+    > {
+        Some(fused_flash_decode_paged::<Self, F16>(
+            q,
+            k_blocks,
+            v_blocks,
+            block_indices,
+            cfg,
+            blocks_per_head,
+            block_size,
+            total_valid_tokens,
+        ))
     }
 }
 

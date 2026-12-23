@@ -74,9 +74,11 @@ pub use activation::{
     Tanhshrink, Threshold, ThresholdNode, ELU, GLU,
 };
 pub use attention::{
-    multi_head_attention_cross, AttentionMask, CausalMask, GroupedQueryAttention, KvCache,
-    MhaProjectionParams, MultiHeadAttention, NullMask, ScaledDotProductAttention,
-    SdpAttentionDispatch,
+    multi_head_attention_cross, quest_upper_bound_dot, score_blocks_quest_host,
+    select_top_k_blocks, AttentionMask, BlockSummary, CausalMask, GatedDeltaNet,
+    GatedLinearAttention, GroupedQueryAttention, KvBlock, KvCache, KvCachePolicy,
+    MhaProjectionParams, MultiHeadAttention, NullMask, RecurrentState, ScaledDotProductAttention,
+    SdpAttentionDispatch, SinkRopeMode, KV_BLOCK_SIZE, LINEAR_ATTN_CHUNK_SIZE,
 };
 pub use bilinear::{bilinear, Bilinear};
 pub use conv::{

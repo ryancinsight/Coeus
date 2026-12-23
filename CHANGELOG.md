@@ -1,5 +1,91 @@
 # Changelog
 
+## [0.24.0] - 2026-12-23 - Flash-Decoding, coalesced batching, size-class slab pool, allocation/safetensors/training memory overhaul, and subquadratic attention suite
+
+### Performance
+
+- [minor] Workspace dependencies: bump `hephaestus-core` to `0.42.0`,
+  `hephaestus-wgpu` to `0.40.1` (adding `BatchUniformArena`), and
+  `hephaestus-{metal,cuda,rocm}` to `0.40.0`, adopting coalesced
+  `ComputePass` encoding, `BATCH_AUTO_FLUSH_OPS = 2048`,
+  `UNIFORM_POOL_MAX_BUFFERS = 8192`, packed 96-byte matmul uniforms, direct
+  `WgpuElementwiseOps`, 16-byte `F16` GEMV, 2-stage multi-workgroup `argmax`,
+  $O(S \cdot D)$ attention backward, batch-safe `clear_buffer_zero`, 4-sub-bin
+  log2 size-class storage slab pooling with `StoragePoolStats`,
+  `RmsNormOps::rms_norm_offset_into`, and Split-K `FlashAttentionDecodeOps`.
+
+- [minor] `coeus-ops`, `coeus-accelerator`, `coeus-metal`, `coeus-wgpu`,
+  `coeus-nn`: wire `FlashDecodeParams` / `FlashDecodeProvider` /
+  `try_flash_decode_storage` (and `try_flash_decode_paged_storage` seam) into
+  single-token decode (`Full` single-tier, `SlidingWindow`, and `BlockSparse`
+  post-gather) with `d_head <= 256` and grid-bound guards plus unfused
+  fallback; wire `try_rms_norm_offset_storage` for contiguous Layer 0
+  `embed_tokens.weight` slices (including `x_offset == 0` subslices and
+  unaligned element offsets); replace mid-batch `fill_zero` flushes on Metal
+  and WGPU with `device.clear_buffer_zero`; and route device allocations
+  through the Hephaestus slab pool on Metal/WGPU (`USES_SLAB_POOL = true`)
+  without double-pooling, exposing `metal_storage_pool_stats()`,
+  `drain_metal_storage_pool()`, and `StoragePoolStats`.
+
+- [minor] `coeus-nn`, `coeus-llm`: cache immutable `scale_t`, `one_t`, and
+  `zeros_rep_t` tensors on `GroupedQueryAttention` (eliminating per-layer
+  host-to-device uploads and batch flushes during decode/prefill); hoist chunk
+  scalar tensors in `distill/mod.rs`; use host-validated unchecked embedding
+  and forward paths in training/distillation; wrap `DistillationTrainer`,
+  continual distillation cycles, and eval perplexity loops in
+  `BatchControlOps::with_batch`; and add RAII-scoped DoRA `denom` caching with
+  generation checks (`DoraCacheGuard`) on `LoraLinear` plus eager merge drops.
+
+- [minor] `coeus-tensor`: add fast `BF16 -> F16` safetensors decode via a
+  lazily initialized 128 KiB exact RNE lookup table (bit-exact across all
+  65,536 `BF16` patterns), fast `BF16 -> f32` shift decode, and direct
+  little-endian `F16`/`Bf16` save paths.
+
+- [minor] `coeus-accelerator`, `coeus-cuda`, `coeus-rocm`, `coeus-wgpu`:
+  replace per-drop `Box<dyn Any>` heap allocations with homogeneous
+  `TypedBucket`s, raise `MAX_BUCKET_DEPTH` from `16` to `64`, shard the
+  fallback `BufferPool` across 8 shards with CAS byte-cap accounting and
+  `BufferPoolStats`, gate `alloc_pooled_zeroed` on `SUPPORTS_FILL_ZERO`, and
+  enable `POOL_BUFFERS = true` across all GPU providers.
+
+- [minor] `coeus-autograd`: switch `Var::zero_grad()` to on-device
+  `fill_zero`, lazily allocate non-leaf intermediate `GradBuffer`s on first
+  incoming gradient, and eagerly release non-leaf `output_grad` storage via
+  `GradState::Released(Shape)` so multi-backward retries stay safe.
+
+### Features
+
+- [minor] `coeus-nn`, `coeus-llm`: upgrade `KvCache` to a blocked
+  `VecDeque<KvBlock>` design (`KV_BLOCK_SIZE = 64`) with `total_seen()`
+  tracking and `KvCachePolicy::{Full, SlidingWindow, BlockSparse}`:
+  - Zero-shot `SlidingWindow` + pinned sink tokens with both
+    `SinkRopeMode::Absolute` and StreamingLLM `SinkRopeMode::CacheRelative`
+    (supporting decoding past `max_position_embeddings`), pre-eviction
+    multi-token prefill attention, and rolling-tail cap when
+    `window_size < KV_BLOCK_SIZE`.
+  - Zero-shot `Quest` `BlockSparse` top-`k` block retrieval using on-device
+    `k_min`/`k_max` upper-bound scoring (single D2H sync per layer).
+  - Add `--sliding-window`, `--sink-tokens`, and `--kv-sparse-top-k` CLI flags
+    on `coeus-llm generate` with mutual-exclusion and zero/orphan validation.
+
+- [minor] `coeus-nn`, `coeus-llm`: add constant-state $O(N)$
+  `GatedLinearAttention` (`GLA`) and `GatedDeltaNet` (`GDN`) with
+  `RecurrentState`, exact overflow-free chunkwise-parallel WY training via
+  recursive 2×2 block lower-triangular inversion (backend-generic autograd ops
+  for both `f32` and `F16`), `LayerKind`, and the 3:1 `HybridCausalLm` helper
+  with named parameter round-trips and hidden-state distillation wiring.
+
+### Breaking / SemVer Notes
+
+- [major] Workspace dependencies now require `hephaestus-core = "0.42.0"`,
+  `hephaestus-wgpu = "0.40.1"`, and `hephaestus-{metal,cuda,rocm} = "0.40.0"`.
+- [major] `CausalLmConfig` adds `#[serde(default)]` fields
+  (`sliding_window`, `num_sink_tokens`, `kv_sparse_top_k`,
+  `cache_relative_rope`); exhaustive struct literals must update.
+- [major] Selected trainer/evaluation entry points in `coeus-llm` now require
+  `B: coeus_ops::BatchControlOps` (implemented by `MoiraiBackend` and
+  `HephaestusBackend<P>`).
+
 ## [0.23.0] - 2026-12-23 - Hephaestus 0.41/0.39.1 upgrade, fused LLM kernels, deferred batching, zero-readback argmax/embedding, and native F16 Metal inference
 
 ### Performance

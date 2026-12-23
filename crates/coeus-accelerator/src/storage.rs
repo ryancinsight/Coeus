@@ -3,15 +3,92 @@ use crate::error::HephaestusBackendError;
 use coeus_core::{Scalar, Storage, StorageMut};
 use hephaestus_core::{ComputeDevice, DeviceBuffer, HephaestusError};
 use std::any::{Any, TypeId};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use themis::{MemoryTier, PlacementHint};
 
 const DEFAULT_POOL_MAX_BYTES: usize = 256 * 1024 * 1024; // 256 MiB
 const MAX_POOL_ENTRY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
-const MAX_BUCKET_DEPTH: usize = 16;
+const MAX_BUCKET_DEPTH: usize = 64;
+const NUM_SHARDS: usize = 8;
+
+/// Snapshot of global GPU buffer pool counters and occupancy metrics.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BufferPoolStats {
+    /// Number of allocations satisfied from a pooled buffer.
+    pub hits: u64,
+    /// Number of allocations that missed the pool and allocated from the device.
+    pub misses: u64,
+    /// Number of buffers evicted due to bucket-depth or total-byte caps.
+    pub evictions: u64,
+    /// Number of times the pool was drained to recover from an OOM allocation error.
+    pub oom_drains: u64,
+    /// Current bytes retained across all pool shards.
+    pub pooled_bytes: usize,
+    /// High-water mark of pooled bytes observed since stats reset or process start.
+    pub peak_bytes: usize,
+}
+
+static POOL_HITS: AtomicU64 = AtomicU64::new(0);
+static POOL_MISSES: AtomicU64 = AtomicU64::new(0);
+static POOL_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+static POOL_OOM_DRAINS: AtomicU64 = AtomicU64::new(0);
+static POOL_BYTES: AtomicUsize = AtomicUsize::new(0);
+static POOL_PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Return a snapshot of the global GPU buffer pool statistics.
+#[must_use]
+pub fn buffer_pool_stats() -> BufferPoolStats {
+    BufferPoolStats {
+        hits: POOL_HITS.load(Ordering::Relaxed),
+        misses: POOL_MISSES.load(Ordering::Relaxed),
+        evictions: POOL_EVICTIONS.load(Ordering::Relaxed),
+        oom_drains: POOL_OOM_DRAINS.load(Ordering::Relaxed),
+        pooled_bytes: POOL_BYTES.load(Ordering::Relaxed),
+        peak_bytes: POOL_PEAK_BYTES.load(Ordering::Relaxed),
+    }
+}
+
+/// Reset cumulative GPU buffer pool counters, keeping live `pooled_bytes` and
+/// resetting `peak_bytes` to the current live `pooled_bytes`.
+pub fn reset_buffer_pool_stats() {
+    POOL_HITS.store(0, Ordering::Relaxed);
+    POOL_MISSES.store(0, Ordering::Relaxed);
+    POOL_EVICTIONS.store(0, Ordering::Relaxed);
+    POOL_OOM_DRAINS.store(0, Ordering::Relaxed);
+    let current = POOL_BYTES.load(Ordering::Relaxed);
+    POOL_PEAK_BYTES.store(current, Ordering::Relaxed);
+}
+
+#[inline]
+fn try_reserve_pool_bytes(bytes: usize, max_bytes: usize) -> bool {
+    let mut cur = POOL_BYTES.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_add(bytes);
+        if next > max_bytes {
+            return false;
+        }
+        match POOL_BYTES.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => {
+                POOL_PEAK_BYTES.fetch_max(next, Ordering::Relaxed);
+                return true;
+            }
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+#[inline]
+fn record_pool_bytes_sub(bytes: usize) {
+    let _ = POOL_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        Some(cur.saturating_sub(bytes))
+    });
+}
 
 fn pool_max_bytes() -> usize {
     static MAX_BYTES: OnceLock<usize> = OnceLock::new();
@@ -31,21 +108,86 @@ struct PoolKey {
     len: usize,
 }
 
-struct PoolEntry {
-    seq: u64,
-    bytes: usize,
-    buffer: Box<dyn Any + Send + Sync>,
+#[inline]
+fn shard_index_for(key: PoolKey) -> usize {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    (hasher.finish() as usize) % NUM_SHARDS
 }
 
-struct BufferPool {
-    buckets: HashMap<PoolKey, VecDeque<PoolEntry>>,
+struct TypedEntry<B> {
+    seq: u64,
+    bytes: usize,
+    buffer: B,
+}
+
+/// Type-erased bucket storing homogeneous `TypedEntry<B>` values contiguously
+/// in a `VecDeque`, eliminating per-drop `Box<dyn Any>` heap allocations.
+struct TypedBucket<B>(VecDeque<TypedEntry<B>>);
+
+trait AnyBucket: Send + Sync {
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool;
+    fn front_seq(&self) -> Option<u64>;
+    fn for_each_seq(&self, key: PoolKey, out: &mut Vec<(u64, PoolKey)>);
+    fn evict_front(&mut self) -> Option<(usize, Box<dyn Any + Send + Sync>)>;
+    fn drain_into(&mut self, evicted: &mut Vec<Box<dyn Any + Send + Sync>>) -> (usize, usize);
+}
+
+impl<B: Send + Sync + 'static> AnyBucket for TypedBucket<B> {
+    #[inline]
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    fn front_seq(&self) -> Option<u64> {
+        self.0.front().map(|entry| entry.seq)
+    }
+
+    fn for_each_seq(&self, key: PoolKey, out: &mut Vec<(u64, PoolKey)>) {
+        for entry in &self.0 {
+            out.push((entry.seq, key));
+        }
+    }
+
+    fn evict_front(&mut self) -> Option<(usize, Box<dyn Any + Send + Sync>)> {
+        let entry = self.0.pop_front()?;
+        Some((entry.bytes, Box::new(entry.buffer)))
+    }
+
+    fn drain_into(&mut self, evicted: &mut Vec<Box<dyn Any + Send + Sync>>) -> (usize, usize) {
+        let mut freed_bytes = 0usize;
+        let mut freed_count = 0usize;
+        while let Some(entry) = self.0.pop_front() {
+            freed_bytes = freed_bytes.saturating_add(entry.bytes);
+            freed_count = freed_count.saturating_add(1);
+            evicted.push(Box::new(entry.buffer));
+        }
+        (freed_bytes, freed_count)
+    }
+}
+
+struct PoolShard {
+    buckets: HashMap<PoolKey, Box<dyn AnyBucket>>,
     fifo: VecDeque<(u64, PoolKey)>,
     total_bytes: usize,
     live_count: usize,
     next_seq: u64,
 }
 
-impl BufferPool {
+impl PoolShard {
     fn new() -> Self {
         Self {
             buckets: HashMap::new(),
@@ -56,86 +198,50 @@ impl BufferPool {
         }
     }
 
-    fn try_pop<P, T>(
-        &mut self,
-        len: usize,
-        tier: MemoryTier,
-    ) -> Option<<P::Device as ComputeDevice>::Buffer<T>>
+    fn try_pop<P, T>(&mut self, key: PoolKey) -> Option<<P::Device as ComputeDevice>::Buffer<T>>
     where
         P: HephaestusProvider,
         T: eunomia::Pod,
     {
-        let key = PoolKey {
-            provider: TypeId::of::<P>(),
-            scalar: TypeId::of::<T>(),
-            tier,
-            len,
-        };
         let bucket = self.buckets.get_mut(&key)?;
+        let typed = bucket
+            .as_any_mut()
+            .downcast_mut::<TypedBucket<SendSyncBuffer<<P::Device as ComputeDevice>::Buffer<T>>>>(
+            )?;
         // LIFO reuse keeps the hottest freed buffer active while `fifo`
         // tracks the oldest front entry in each bucket for eviction.
-        let entry = bucket.pop_back()?;
+        let entry = typed.0.pop_back()?;
         self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
         self.live_count = self.live_count.saturating_sub(1);
-        if bucket.is_empty() {
+        record_pool_bytes_sub(entry.bytes);
+        if typed.0.is_empty() {
             self.buckets.remove(&key);
         }
         if self.fifo.len() > self.live_count.saturating_mul(4).saturating_add(256) {
             self.compact_fifo();
         }
-        entry
-            .buffer
-            .downcast::<SendSyncBuffer<<P::Device as ComputeDevice>::Buffer<T>>>()
-            .ok()
-            .map(|boxed| boxed.0)
+        Some(entry.buffer.0)
     }
 
-    fn push<P, T>(
-        &mut self,
-        buffer: <P::Device as ComputeDevice>::Buffer<T>,
-        evicted: &mut Vec<Box<dyn Any + Send + Sync>>,
-    ) where
-        P: HephaestusProvider,
-        T: eunomia::Pod,
-    {
-        let len = buffer.len();
-        let Some(bytes) = len.checked_mul(std::mem::size_of::<T>()) else {
-            return;
-        };
-        let max_bytes = pool_max_bytes();
-        if bytes == 0 || bytes > MAX_POOL_ENTRY_BYTES || bytes > max_bytes {
-            return;
-        }
-        let key = PoolKey {
-            provider: TypeId::of::<P>(),
-            scalar: TypeId::of::<T>(),
-            tier: buffer.tier(),
-            len,
-        };
-        if let Some(bucket) = self.buckets.get_mut(&key) {
-            while bucket.len() >= MAX_BUCKET_DEPTH {
-                if let Some(old) = bucket.pop_front() {
-                    self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
-                    self.live_count = self.live_count.saturating_sub(1);
-                    evicted.push(old.buffer);
-                }
-            }
-        }
-        while self.total_bytes.saturating_add(bytes) > max_bytes {
-            let Some((seq, evict_key)) = self.fifo.pop_front() else {
-                break;
-            };
+    fn evict_one_oldest(&mut self, evicted: &mut Vec<Box<dyn Any + Send + Sync>>) -> Option<usize> {
+        while let Some((seq, evict_key)) = self.fifo.pop_front() {
             let should_evict = self
                 .buckets
                 .get(&evict_key)
-                .and_then(VecDeque::front)
-                .is_some_and(|front| front.seq == seq);
+                .and_then(|bucket| bucket.front_seq())
+                .is_some_and(|front| front == seq);
             if should_evict {
                 if let Some(bucket) = self.buckets.get_mut(&evict_key) {
-                    if let Some(old) = bucket.pop_front() {
-                        self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+                    if let Some((freed_bytes, boxed)) = bucket.evict_front() {
+                        self.total_bytes = self.total_bytes.saturating_sub(freed_bytes);
                         self.live_count = self.live_count.saturating_sub(1);
-                        evicted.push(old.buffer);
+                        record_pool_bytes_sub(freed_bytes);
+                        POOL_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+                        evicted.push(boxed);
+                        if bucket.is_empty() {
+                            self.buckets.remove(&evict_key);
+                        }
+                        return Some(freed_bytes);
                     }
                     if bucket.is_empty() {
                         self.buckets.remove(&evict_key);
@@ -143,27 +249,71 @@ impl BufferPool {
                 }
             }
         }
+        None
+    }
+
+    fn push<P, T>(
+        &mut self,
+        key: PoolKey,
+        bytes: usize,
+        max_bytes: usize,
+        buffer: <P::Device as ComputeDevice>::Buffer<T>,
+        evicted: &mut Vec<Box<dyn Any + Send + Sync>>,
+    ) -> bool
+    where
+        P: HephaestusProvider,
+        T: eunomia::Pod,
+    {
+        if let Some(bucket) = self.buckets.get_mut(&key) {
+            while bucket.len() >= MAX_BUCKET_DEPTH {
+                if let Some((freed_bytes, boxed)) = bucket.evict_front() {
+                    self.total_bytes = self.total_bytes.saturating_sub(freed_bytes);
+                    self.live_count = self.live_count.saturating_sub(1);
+                    record_pool_bytes_sub(freed_bytes);
+                    POOL_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+                    evicted.push(boxed);
+                } else {
+                    break;
+                }
+            }
+        }
+        while !try_reserve_pool_bytes(bytes, max_bytes) {
+            if self.evict_one_oldest(evicted).is_none() {
+                return false;
+            }
+        }
+        let bucket = self.buckets.entry(key).or_insert_with(|| {
+            Box::new(TypedBucket::<
+                SendSyncBuffer<<P::Device as ComputeDevice>::Buffer<T>>,
+            >(VecDeque::new()))
+        });
+        let Some(typed) = bucket
+            .as_any_mut()
+            .downcast_mut::<TypedBucket<SendSyncBuffer<<P::Device as ComputeDevice>::Buffer<T>>>>()
+        else {
+            record_pool_bytes_sub(bytes);
+            return false;
+        };
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         self.fifo.push_back((seq, key));
-        self.buckets.entry(key).or_default().push_back(PoolEntry {
+        typed.0.push_back(TypedEntry {
             seq,
             bytes,
-            buffer: Box::new(SendSyncBuffer(buffer)),
+            buffer: SendSyncBuffer(buffer),
         });
         self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.live_count = self.live_count.saturating_add(1);
         if self.fifo.len() > self.live_count.saturating_mul(4).saturating_add(256) {
             self.compact_fifo();
         }
+        true
     }
 
     fn compact_fifo(&mut self) {
         let mut live: Vec<(u64, PoolKey)> = Vec::with_capacity(self.live_count);
         for (&key, bucket) in &self.buckets {
-            for entry in bucket {
-                live.push((entry.seq, key));
-            }
+            bucket.for_each_seq(key, &mut live);
         }
         live.sort_unstable_by_key(|(seq, _)| *seq);
         self.fifo = live.into_iter().collect();
@@ -171,9 +321,8 @@ impl BufferPool {
 
     fn drain_all(&mut self, evicted: &mut Vec<Box<dyn Any + Send + Sync>>) {
         for (_, mut bucket) in self.buckets.drain() {
-            while let Some(entry) = bucket.pop_front() {
-                evicted.push(entry.buffer);
-            }
+            let (freed_bytes, _) = bucket.drain_into(evicted);
+            record_pool_bytes_sub(freed_bytes);
         }
         self.fifo.clear();
         self.total_bytes = 0;
@@ -189,11 +338,10 @@ impl BufferPool {
             .collect();
         for key in keys_to_remove {
             if let Some(mut bucket) = self.buckets.remove(&key) {
-                while let Some(entry) = bucket.pop_front() {
-                    self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
-                    self.live_count = self.live_count.saturating_sub(1);
-                    evicted.push(entry.buffer);
-                }
+                let (freed_bytes, freed_count) = bucket.drain_into(evicted);
+                self.total_bytes = self.total_bytes.saturating_sub(freed_bytes);
+                self.live_count = self.live_count.saturating_sub(freed_count);
+                record_pool_bytes_sub(freed_bytes);
             }
         }
         self.fifo.retain(|(_, key)| key.provider != provider);
@@ -202,30 +350,30 @@ impl BufferPool {
 
 /// Private wrapper for storing provider device buffers in the global pool.
 ///
-/// Constructed exclusively inside [`BufferPool::push`] for `P: HephaestusProvider`
+/// Constructed exclusively inside [`PoolShard::push`] for `P: HephaestusProvider`
 /// buffers, whose trait safety contract guarantees cross-thread transfer and
 /// synchronized sharing safety.
 struct SendSyncBuffer<B>(B);
 
-// SAFETY: `SendSyncBuffer` is only constructed inside `BufferPool::push<P, T>`
+// SAFETY: `SendSyncBuffer` is only constructed inside `PoolShard::push<P, T>`
 // for `P: HephaestusProvider` buffers, which are required to be safe to move
 // between threads.
 unsafe impl<B> Send for SendSyncBuffer<B> {}
-// SAFETY: `SendSyncBuffer` is only constructed inside `BufferPool::push<P, T>`
+// SAFETY: `SendSyncBuffer` is only constructed inside `PoolShard::push<P, T>`
 // for `P: HephaestusProvider` buffers and is only accessed while holding the
-// global pool mutex.
+// owning shard mutex.
 unsafe impl<B> Sync for SendSyncBuffer<B> {}
 
-fn buffer_pool() -> &'static Mutex<BufferPool> {
-    static POOL: OnceLock<Mutex<BufferPool>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(BufferPool::new()))
+fn buffer_pool_shards() -> &'static [Mutex<PoolShard>; NUM_SHARDS] {
+    static SHARDS: OnceLock<[Mutex<PoolShard>; NUM_SHARDS]> = OnceLock::new();
+    SHARDS.get_or_init(|| std::array::from_fn(|_| Mutex::new(PoolShard::new())))
 }
 
 /// Release all cached buffers held in the global GPU buffer pool.
 pub fn drain_buffer_pool() {
     let mut evicted = Vec::new();
-    {
-        let mut pool = buffer_pool().lock().unwrap_or_else(PoisonError::into_inner);
+    for shard in buffer_pool_shards() {
+        let mut pool = shard.lock().unwrap_or_else(PoisonError::into_inner);
         pool.drain_all(&mut evicted);
     }
     drop(evicted);
@@ -234,10 +382,11 @@ pub fn drain_buffer_pool() {
 /// Release all cached buffers associated with provider `P` from the global
 /// GPU buffer pool.
 pub fn drain_buffer_pool_for<P: HephaestusProvider>() {
+    let provider = TypeId::of::<P>();
     let mut evicted = Vec::new();
-    {
-        let mut pool = buffer_pool().lock().unwrap_or_else(PoisonError::into_inner);
-        pool.drain_provider(TypeId::of::<P>(), &mut evicted);
+    for shard in buffer_pool_shards() {
+        let mut pool = shard.lock().unwrap_or_else(PoisonError::into_inner);
+        pool.drain_provider(provider, &mut evicted);
     }
     drop(evicted);
 }
@@ -250,8 +399,21 @@ where
     P: HephaestusProvider,
     T: eunomia::Pod,
 {
-    let mut pool = buffer_pool().lock().unwrap_or_else(PoisonError::into_inner);
-    pool.try_pop::<P, T>(len, tier)
+    let key = PoolKey {
+        provider: TypeId::of::<P>(),
+        scalar: TypeId::of::<T>(),
+        tier,
+        len,
+    };
+    let shard = &buffer_pool_shards()[shard_index_for(key)];
+    let mut pool = shard.lock().unwrap_or_else(PoisonError::into_inner);
+    let hit = pool.try_pop::<P, T>(key);
+    if hit.is_some() {
+        POOL_HITS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        POOL_MISSES.fetch_add(1, Ordering::Relaxed);
+    }
+    hit
 }
 
 fn return_buffer_to_pool<P, T>(buffer: <P::Device as ComputeDevice>::Buffer<T>)
@@ -259,10 +421,51 @@ where
     P: HephaestusProvider,
     T: eunomia::Pod,
 {
+    let len = buffer.len();
+    let Some(bytes) = len.checked_mul(std::mem::size_of::<T>()) else {
+        return;
+    };
+    let max_bytes = pool_max_bytes();
+    if bytes == 0 || bytes > MAX_POOL_ENTRY_BYTES || bytes > max_bytes {
+        // Unpoolable buffer size: drop directly without counting as a cap eviction.
+        return;
+    }
+    let key = PoolKey {
+        provider: TypeId::of::<P>(),
+        scalar: TypeId::of::<T>(),
+        tier: buffer.tier(),
+        len,
+    };
+    let target_idx = shard_index_for(key);
+    let shards = buffer_pool_shards();
     let mut evicted = Vec::new();
-    {
-        let mut pool = buffer_pool().lock().unwrap_or_else(PoisonError::into_inner);
-        pool.push::<P, T>(buffer, &mut evicted);
+    // If the global cap is currently saturated by other shards, opportunistically
+    // evict from them with `try_lock` (never blocking or creating lock cycles).
+    if POOL_BYTES.load(Ordering::Relaxed).saturating_add(bytes) > max_bytes {
+        for (idx, shard) in shards.iter().enumerate() {
+            if idx == target_idx {
+                continue;
+            }
+            if let Ok(mut other) = shard.try_lock() {
+                while POOL_BYTES.load(Ordering::Relaxed).saturating_add(bytes) > max_bytes {
+                    if other.evict_one_oldest(&mut evicted).is_none() {
+                        break;
+                    }
+                }
+            }
+            if POOL_BYTES.load(Ordering::Relaxed).saturating_add(bytes) <= max_bytes {
+                break;
+            }
+        }
+    }
+    let pushed = {
+        let mut pool = shards[target_idx]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pool.push::<P, T>(key, bytes, max_bytes, buffer, &mut evicted)
+    };
+    if !pushed {
+        POOL_EVICTIONS.fetch_add(1, Ordering::Relaxed);
     }
     drop(evicted);
 }
@@ -278,14 +481,37 @@ where
     P: HephaestusProvider,
     T: eunomia::Pod,
 {
-    if P::POOL_BUFFERS && len > 0 {
+    if P::USES_SLAB_POOL && len > 0 && tier == MemoryTier::Device {
+        if let Some(res) = P::alloc_slab_uninitialized::<T>(device, len) {
+            let buf = match res {
+                Ok(buf) => buf,
+                Err(HephaestusError::AllocationFailed { .. }) => {
+                    POOL_OOM_DRAINS.fetch_add(1, Ordering::Relaxed);
+                    P::drain_slab_pool(device);
+                    P::alloc_slab_uninitialized::<T>(device, len).unwrap_or_else(|| {
+                        device.alloc_uninitialized_with_hint(len, PlacementHint::Tier(tier))
+                    })?
+                }
+                Err(err) => return Err(err),
+            };
+            debug_assert_eq!(buf.len(), len);
+            return Ok(buf);
+        }
+    }
+    if P::POOL_BUFFERS && !P::USES_SLAB_POOL && len > 0 {
         if let Some(pooled) = try_pop_buffer::<P, T>(len, tier) {
             return Ok(pooled);
         }
     }
     match device.alloc_uninitialized_with_hint(len, PlacementHint::Tier(tier)) {
         Ok(buf) => Ok(buf),
+        Err(HephaestusError::AllocationFailed { .. }) if P::USES_SLAB_POOL => {
+            POOL_OOM_DRAINS.fetch_add(1, Ordering::Relaxed);
+            P::drain_slab_pool(device);
+            device.alloc_uninitialized_with_hint(len, PlacementHint::Tier(tier))
+        }
         Err(HephaestusError::AllocationFailed { .. }) if P::POOL_BUFFERS => {
+            POOL_OOM_DRAINS.fetch_add(1, Ordering::Relaxed);
             drain_buffer_pool_for::<P>();
             device.alloc_uninitialized_with_hint(len, PlacementHint::Tier(tier))
         }
@@ -305,7 +531,28 @@ where
     P: HephaestusProvider,
     T: Scalar,
 {
-    if P::POOL_BUFFERS && len > 0 {
+    if P::USES_SLAB_POOL && P::SUPPORTS_FILL_ZERO && len > 0 && tier == MemoryTier::Device {
+        if let Some(res) = P::alloc_slab_uninitialized::<T>(device, len) {
+            let mut buf = match res {
+                Ok(buf) => buf,
+                Err(HephaestusError::AllocationFailed { .. }) => {
+                    POOL_OOM_DRAINS.fetch_add(1, Ordering::Relaxed);
+                    P::drain_slab_pool(device);
+                    P::alloc_slab_uninitialized::<T>(device, len).unwrap_or_else(|| {
+                        device.alloc_uninitialized_with_hint(len, PlacementHint::Tier(tier))
+                    })?
+                }
+                Err(err) => return Err(err),
+            };
+            debug_assert_eq!(buf.len(), len);
+            if let Some(clear_res) = P::fill_zero_buffer::<T>(device, &mut buf) {
+                clear_res?;
+                return Ok(buf);
+            }
+            P::recycle_slab_buffer::<T>(device, buf);
+        }
+    }
+    if P::POOL_BUFFERS && !P::USES_SLAB_POOL && P::SUPPORTS_FILL_ZERO && len > 0 {
         if let Some(mut pooled) = try_pop_buffer::<P, T>(len, tier) {
             if let Some(res) = P::fill_zero_buffer::<T>(device, &mut pooled) {
                 res?;
@@ -316,7 +563,13 @@ where
     }
     match device.alloc_zeroed_with_hint(len, PlacementHint::Tier(tier)) {
         Ok(buf) => Ok(buf),
+        Err(HephaestusError::AllocationFailed { .. }) if P::USES_SLAB_POOL => {
+            POOL_OOM_DRAINS.fetch_add(1, Ordering::Relaxed);
+            P::drain_slab_pool(device);
+            device.alloc_zeroed_with_hint(len, PlacementHint::Tier(tier))
+        }
         Err(HephaestusError::AllocationFailed { .. }) if P::POOL_BUFFERS => {
+            POOL_OOM_DRAINS.fetch_add(1, Ordering::Relaxed);
             drain_buffer_pool_for::<P>();
             device.alloc_zeroed_with_hint(len, PlacementHint::Tier(tier))
         }
@@ -383,7 +636,16 @@ where
 {
     fn drop(&mut self) {
         if let Some(buffer) = self.buffer.take() {
-            if P::POOL_BUFFERS && buffer.len() > 0 {
+            if buffer.len() == 0 {
+                return;
+            }
+            if P::USES_SLAB_POOL && buffer.tier() == MemoryTier::Device {
+                if let Ok(device) = P::try_device() {
+                    P::recycle_slab_buffer::<T>(device, buffer);
+                    return;
+                }
+            }
+            if P::POOL_BUFFERS && !P::USES_SLAB_POOL {
                 return_buffer_to_pool::<P, T>(buffer);
             }
         }
