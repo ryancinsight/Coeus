@@ -229,6 +229,10 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
     /// Optional fused paged/block-sparse single-token Split-K flash attention
     /// decode over stacked uniform-size KV blocks and selected `u32` block indices.
     ///
+    /// Callers must ensure every physical block ID in `block_indices` is
+    /// strictly less than `params.kv_stride / block_size` (indices are not
+    /// downloaded for host-side bounds checks).
+    ///
     /// Returning `None` directs callers to use the standard unfused composition.
     fn try_flash_decode_paged_storage(
         &self,

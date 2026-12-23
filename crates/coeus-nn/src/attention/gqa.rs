@@ -953,7 +953,13 @@ fn unmasked_single_tier_attention<
     let k_compact = k.is_contiguous() && k.layout().offset() == 0 && k.storage().len() == k.numel();
     let v_compact = v.is_contiguous() && v.layout().offset() == 0 && v.storage().len() == v.numel();
     let scale_f32 = (1.0_f64 / (d_head as f64).sqrt()) as f32;
-    if q_compact && k_compact && v_compact && seq_k > 0 && d_head > 0 && scale_f32.is_finite() {
+    let dims_supported = d_head > 0
+        && d_head <= 256
+        && seq_k > 0
+        && u32::try_from(seq_k).is_ok()
+        && batch.checked_mul(n_kv).is_some_and(|bh| bh <= 65_535)
+        && n_q <= 65_535;
+    if q_compact && k_compact && v_compact && dims_supported && scale_f32.is_finite() {
         let params = coeus_ops::FlashDecodeParams {
             batch,
             n_q,

@@ -139,10 +139,11 @@ impl<
                 }
             } else if input.tensor.is_contiguous()
                 && w_compact
-                && x_offset > 0
                 && x_offset
                     .checked_add(input.tensor.numel())
-                    .is_some_and(|end| end <= input.tensor.storage().len())
+                    .is_some_and(|end| {
+                        end <= input.tensor.storage().len() && u32::try_from(end).is_ok()
+                    })
             {
                 if let Some(res) = backend.try_rms_norm_offset_storage(
                     input.tensor.storage(),

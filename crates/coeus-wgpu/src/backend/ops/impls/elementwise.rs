@@ -2,18 +2,23 @@
 
 use crate::backend::{WgpuBackend, WgpuScalar};
 use coeus_accelerator::{
-    fused_flash_decode, fused_flash_decode_paged, ActivationUnaryOperations,
+    fused_flash_decode, fused_flash_decode_paged, fused_rms_norm_offset, ActivationUnaryOperations,
     ArithmeticUnaryOperations, ElementwiseProvider, FlashDecodeProvider, HephaestusBackend,
-    ParameterizedElementwiseProvider, ScalarPowerProvider,
+    ParameterizedElementwiseProvider, RmsNormProvider, ScalarPowerProvider,
 };
 use coeus_core::Layout;
 use hephaestus_core::DialectScalar;
 use hephaestus_wgpu::{
-    WgpuElementwiseOps, WgpuFlashAttentionDecodeOps, WgpuParameterizedUnaryOps, Wgsl,
+    WgpuElementwiseOps, WgpuFlashAttentionDecodeOps, WgpuParameterizedUnaryOps, WgpuRmsNormOps,
+    Wgsl,
 };
 
 impl ParameterizedElementwiseProvider for WgpuBackend {
     type Operations = WgpuParameterizedUnaryOps;
+}
+
+impl RmsNormProvider<f32> for WgpuBackend {
+    type Operations = WgpuRmsNormOps;
 }
 
 impl FlashDecodeProvider<f32> for WgpuBackend {
@@ -24,6 +29,21 @@ impl FlashDecodeProvider<f32> for WgpuBackend {
 unsafe impl ElementwiseProvider<f32> for WgpuBackend {
     type Operations = WgpuElementwiseOps;
     type UnaryOperations = ActivationUnaryOperations;
+
+    fn try_rms_norm_offset(
+        x: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        x_offset: usize,
+        weight: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_rms_norm_offset::<Self, f32>(
+            x, x_offset, weight, rows, hidden, eps,
+        ))
+    }
 
     fn try_flash_decode(
         q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,

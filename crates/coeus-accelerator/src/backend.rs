@@ -51,12 +51,23 @@ pub unsafe trait HephaestusProvider: Send + Sync + Clone + Copy + Default + 'sta
     /// size-class slab pool ([`Self::alloc_slab_uninitialized`] and
     /// [`Self::recycle_slab_buffer`]), bypassing Coeus's exact-length pool to
     /// avoid double-pooling.
+    ///
+    /// # Safety Contract
+    ///
+    /// Providers setting this to `true` must ensure slab allocations report
+    /// exact logical `buf.len() == len` on [`themis::MemoryTier::Device`] and
+    /// only accept uniquely owned, unaliased handles back into the slab pool.
     const USES_SLAB_POOL: bool = false;
 
     /// Allocate an uninitialized buffer from the provider's slab pool when
     /// [`Self::USES_SLAB_POOL`] is `true`.
     ///
     /// Returning `None` falls back to standard device allocation.
+    ///
+    /// # Safety Contract
+    ///
+    /// On `Ok(buf)`, `buf.len()` must equal `len` and `buf.tier()` must be
+    /// [`themis::MemoryTier::Device`].
     #[inline]
     fn alloc_slab_uninitialized<T: eunomia::Pod>(
         _device: &Self::Device,
@@ -67,6 +78,13 @@ pub unsafe trait HephaestusProvider: Send + Sync + Clone + Copy + Default + 'sta
 
     /// Return a uniquely owned buffer to the provider's slab pool when
     /// [`Self::USES_SLAB_POOL`] is `true`.
+    ///
+    /// # Safety Contract
+    ///
+    /// Callers must pass only uniquely owned, unaliased device buffers that are
+    /// no longer referenced or queued for future mutation. Implementations must
+    /// ignore foreign handles and duplicate recycles rather than corrupting
+    /// pool state.
     #[inline]
     fn recycle_slab_buffer<T: eunomia::Pod>(
         _device: &Self::Device,

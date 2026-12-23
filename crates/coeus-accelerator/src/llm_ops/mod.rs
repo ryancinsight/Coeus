@@ -4,9 +4,10 @@
 use crate::{storage, HephaestusProvider};
 use coeus_core::Scalar;
 use hephaestus_core::{
-    validate_arg_reduce_shape, validate_rms_norm_shape, validate_rope_shape, validate_swiglu_shape,
-    ArgReduceOps, ComputeDevice, DeviceBuffer, FlashAttentionDecodeOps, FlashDecodeConfig,
-    HephaestusError, RmsNormOps, RotaryEmbeddingOps, StridedView, SwiGluOps,
+    validate_arg_reduce_shape, validate_flash_decode_config, validate_flash_decode_paged_config,
+    validate_rms_norm_shape, validate_rope_shape, validate_swiglu_shape, ArgReduceOps,
+    ComputeDevice, DeviceBuffer, FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError,
+    RmsNormOps, RotaryEmbeddingOps, StridedView, SwiGluOps,
 };
 use leto::Layout as LetoLayout;
 use themis::MemoryTier;
@@ -151,14 +152,7 @@ where
         .ok_or_else(|| HephaestusError::InvalidConfiguration {
             message: "flash_decode q dimensions overflow usize".to_owned(),
         })?;
-    if q.len() != q_len {
-        return Err(HephaestusError::InvalidConfiguration {
-            message: format!(
-                "flash_decode q buffer length {} does not match {q_len}",
-                q.len()
-            ),
-        });
-    }
+    validate_flash_decode_config(q.len(), k.len(), v.len(), q_len, cfg)?;
     let device = P::try_device()?;
     if q_len == 0 {
         return storage::alloc_pooled_zeroed::<P, T>(device, 0, MemoryTier::Device);
@@ -171,6 +165,12 @@ where
 /// Dispatch fused paged/block-sparse single-token Split-K flash attention
 /// decode over uniform-size KV blocks and selected `u32` block indices,
 /// allocating the output from the provider's device buffer pool.
+///
+/// # Preconditions
+///
+/// Every physical block ID stored in `block_indices` must be strictly less than
+/// `cfg.kv_stride / block_size` (out-of-range block IDs are not inspected on
+/// the host to avoid device-to-host synchronization).
 ///
 /// # Errors
 ///
@@ -198,14 +198,17 @@ where
         .ok_or_else(|| HephaestusError::InvalidConfiguration {
             message: "flash_decode_paged q dimensions overflow usize".to_owned(),
         })?;
-    if q.len() != q_len {
-        return Err(HephaestusError::InvalidConfiguration {
-            message: format!(
-                "flash_decode_paged q buffer length {} does not match {q_len}",
-                q.len()
-            ),
-        });
-    }
+    validate_flash_decode_paged_config(
+        q.len(),
+        k_blocks.len(),
+        v_blocks.len(),
+        block_indices.len(),
+        q_len,
+        cfg,
+        blocks_per_head,
+        block_size,
+        total_valid_tokens,
+    )?;
     let device = P::try_device()?;
     if q_len == 0 {
         return storage::alloc_pooled_zeroed::<P, T>(device, 0, MemoryTier::Device);
