@@ -10,11 +10,11 @@ use coeus_core::{ComputeBackend, Float, FloatElement, NumericElement, Storage};
 use eunomia::{Bf16, F16};
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use std::any::TypeId;
+use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
@@ -330,17 +330,25 @@ pub fn inspect_safetensors(
     validate_and_parse_header(&mut file, limits)
 }
 
-fn decode_bytes_to_float<T: Float + FloatElement>(
+fn decode_bytes_to_float_into<T: Float + FloatElement>(
     dtype: &str,
     raw: &[u8],
     numel: usize,
-) -> Result<Vec<T>, SafetensorsError> {
-    let mut out = Vec::with_capacity(numel);
+    out: &mut Vec<T>,
+) -> Result<(), SafetensorsError> {
+    out.clear();
+    out.reserve(numel);
     match dtype {
         "F32" => {
-            for chunk in raw.chunks_exact(4) {
-                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                out.push(<T as FloatElement>::from_f64(f64::from(v)));
+            if let Some(out_f32) = (out as &mut dyn Any).downcast_mut::<Vec<f32>>() {
+                for chunk in raw.chunks_exact(4) {
+                    out_f32.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+            } else {
+                for chunk in raw.chunks_exact(4) {
+                    let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    out.push(<T as FloatElement>::from_f64(f64::from(v)));
+                }
             }
         }
         "F64" => {
@@ -367,40 +375,59 @@ fn decode_bytes_to_float<T: Float + FloatElement>(
         }
         other => return Err(SafetensorsError::UnsupportedDtype(other.to_owned())),
     }
-    Ok(out)
+    Ok(())
 }
 
-fn encode_float_to_bytes<T: Float + FloatElement + 'static>(
-    values: &[T],
-) -> Result<(&'static str, Vec<u8>), SafetensorsError> {
+fn float_dtype_tag_and_width<T: Float + FloatElement + 'static>(
+) -> Result<(&'static str, usize), SafetensorsError> {
     if TypeId::of::<T>() == TypeId::of::<f64>() {
-        let mut bytes = Vec::with_capacity(values.len() * 8);
+        Ok(("F64", 8))
+    } else if TypeId::of::<T>() == TypeId::of::<f32>() {
+        Ok(("F32", 4))
+    } else if TypeId::of::<T>() == TypeId::of::<F16>() {
+        Ok(("F16", 2))
+    } else if TypeId::of::<T>() == TypeId::of::<Bf16>() {
+        Ok(("BF16", 2))
+    } else {
+        Err(SafetensorsError::UnsupportedDtype(
+            std::any::type_name::<T>().to_owned(),
+        ))
+    }
+}
+
+fn encode_float_to_bytes_into<T: Float + FloatElement + 'static>(
+    values: &[T],
+    out: &mut Vec<u8>,
+) -> Result<(), SafetensorsError> {
+    out.clear();
+    if TypeId::of::<T>() == TypeId::of::<f64>() {
+        out.reserve(values.len() * 8);
         for &v in values {
             let f = <T as NumericElement>::to_f64(v);
-            bytes.extend_from_slice(&f.to_le_bytes());
+            out.extend_from_slice(&f.to_le_bytes());
         }
-        Ok(("F64", bytes))
+        Ok(())
     } else if TypeId::of::<T>() == TypeId::of::<f32>() {
-        let mut bytes = Vec::with_capacity(values.len() * 4);
+        out.reserve(values.len() * 4);
         for &v in values {
             let f = <T as NumericElement>::to_f64(v) as f32;
-            bytes.extend_from_slice(&f.to_le_bytes());
+            out.extend_from_slice(&f.to_le_bytes());
         }
-        Ok(("F32", bytes))
+        Ok(())
     } else if TypeId::of::<T>() == TypeId::of::<F16>() {
-        let mut bytes = Vec::with_capacity(values.len() * 2);
+        out.reserve(values.len() * 2);
         for &v in values {
             let h = F16::from_f64(<T as NumericElement>::to_f64(v));
-            bytes.extend_from_slice(&h.0.to_le_bytes());
+            out.extend_from_slice(&h.0.to_le_bytes());
         }
-        Ok(("F16", bytes))
+        Ok(())
     } else if TypeId::of::<T>() == TypeId::of::<Bf16>() {
-        let mut bytes = Vec::with_capacity(values.len() * 2);
+        out.reserve(values.len() * 2);
         for &v in values {
             let h = Bf16::from_f64(<T as NumericElement>::to_f64(v));
-            bytes.extend_from_slice(&h.0.to_le_bytes());
+            out.extend_from_slice(&h.0.to_le_bytes());
         }
-        Ok(("BF16", bytes))
+        Ok(())
     } else {
         Err(SafetensorsError::UnsupportedDtype(
             std::any::type_name::<T>().to_owned(),
@@ -428,17 +455,30 @@ where
     let backend = B::default();
     let mut state = StateDict::new();
 
-    for (name, entry) in header.tensors {
+    // Read tensors in ascending byte-offset order so I/O stays sequential,
+    // reusing scratch buffers across tensors.
+    let mut ordered: Vec<(String, SafetensorsEntry)> = header.tensors.into_iter().collect();
+    ordered.sort_unstable_by_key(|(_, entry)| entry.data_offsets[0]);
+
+    let mut raw: Vec<u8> = Vec::new();
+    let mut values: Vec<T> = Vec::new();
+    let mut cursor = data_base;
+
+    for (name, entry) in ordered {
         if !is_supported_float_dtype(&entry.dtype) {
             return Err(SafetensorsError::UnsupportedDtype(entry.dtype));
         }
         let [start, end] = entry.data_offsets;
         let byte_len = end - start;
         let numel: usize = entry.shape.iter().product();
-        let mut raw = vec![0u8; byte_len];
-        file.seek(SeekFrom::Start(data_base + start as u64))?;
+        let target = data_base + start as u64;
+        if cursor != target {
+            file.seek(SeekFrom::Start(target))?;
+        }
+        raw.resize(byte_len, 0);
         file.read_exact(&mut raw)?;
-        let values = decode_bytes_to_float::<T>(&entry.dtype, &raw, numel)?;
+        cursor = target + byte_len as u64;
+        decode_bytes_to_float_into::<T>(&entry.dtype, &raw, numel, &mut values)?;
         let tensor = Tensor::from_slice_on(entry.shape, &values, &backend)
             .map_err(|e| SafetensorsError::Backend(e.to_string()))?;
         state.insert(name, tensor);
@@ -597,50 +637,43 @@ where
     B: ComputeBackend + Default,
 {
     let backend = B::default();
+    let (dtype_str, dtype_width) = float_dtype_tag_and_width::<T>()?;
     let mut names: Vec<&String> = state.tensors.keys().collect();
     names.sort_unstable();
 
+    // Pass 1: build the deterministic JSON header and byte offsets without
+    // materializing the full model payload in host memory.
     let mut header_map = serde_json::Map::new();
     if let Some(meta) = metadata {
         header_map.insert("__metadata__".to_owned(), serde_json::to_value(meta)?);
     }
 
-    let mut data_section = Vec::new();
-    for name in names {
-        if name.is_empty() || name == "__metadata__" {
+    let mut offset = 0usize;
+    for name in &names {
+        if name.is_empty() || name.as_str() == "__metadata__" {
             return Err(SafetensorsError::InvalidFormat(format!(
                 "invalid tensor name '{name}'"
             )));
         }
         let tensor = state
             .tensors
-            .get(name)
+            .get(*name)
             .ok_or_else(|| SafetensorsError::InvalidFormat(format!("missing key '{name}'")))?;
-        let contiguous = tensor
-            .to_contiguous_on(&backend)
-            .map_err(|e| SafetensorsError::Backend(e.to_string()))?;
-        let shape: Vec<usize> = contiguous.shape().to_vec();
-        let host_values: Vec<T> = if let Some(slice) = contiguous.storage().try_as_slice() {
-            let off = contiguous.layout().offset();
-            slice[off..off + contiguous.numel()].to_vec()
-        } else {
-            let mut host = vec![T::ZERO; contiguous.numel()];
-            backend
-                .copy_to_host(contiguous.storage(), &mut host)
-                .map_err(|e| SafetensorsError::Backend(e.to_string()))?;
-            host
-        };
-        let (dtype_str, raw_bytes) = encode_float_to_bytes(&host_values)?;
-        let start = data_section.len();
-        data_section.extend_from_slice(&raw_bytes);
-        let end = data_section.len();
+        let byte_len = tensor.numel().checked_mul(dtype_width).ok_or_else(|| {
+            SafetensorsError::InvalidFormat(format!("tensor '{name}' byte size overflows usize"))
+        })?;
+        let start = offset;
+        let end = start.checked_add(byte_len).ok_or_else(|| {
+            SafetensorsError::InvalidFormat("archive data offset overflows usize".to_owned())
+        })?;
+        offset = end;
 
         let entry_json = serde_json::json!({
             "dtype": dtype_str,
-            "shape": shape,
+            "shape": tensor.shape(),
             "data_offsets": [start, end],
         });
-        header_map.insert(name.clone(), entry_json);
+        header_map.insert((*name).clone(), entry_json);
     }
 
     let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header_map))?;
@@ -652,6 +685,7 @@ where
         )));
     }
 
+    // Pass 2: stream each tensor through reusable host/byte scratch buffers.
     static SAVE_NONCE: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -671,10 +705,46 @@ where
         _ => Path::new(&tmp_name).to_path_buf(),
     };
     let write_res = (|| -> Result<(), SafetensorsError> {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(&header_len.to_le_bytes())?;
-        file.write_all(&header_bytes)?;
-        file.write_all(&data_section)?;
+        let file = File::create(&tmp_path)?;
+        let mut writer = BufWriter::new(file);
+        writer.write_all(&header_len.to_le_bytes())?;
+        writer.write_all(&header_bytes)?;
+
+        let mut host_scratch: Vec<T> = Vec::new();
+        let mut raw_scratch: Vec<u8> = Vec::new();
+
+        for name in &names {
+            let tensor = state
+                .tensors
+                .get(*name)
+                .ok_or_else(|| SafetensorsError::InvalidFormat(format!("missing key '{name}'")))?;
+            let owned_contig;
+            let contiguous = if tensor.is_contiguous() {
+                tensor
+            } else {
+                owned_contig = tensor
+                    .to_contiguous_on(&backend)
+                    .map_err(|e| SafetensorsError::Backend(e.to_string()))?;
+                &owned_contig
+            };
+            let values_slice: &[T] = if let Some(slice) = contiguous.storage().try_as_slice() {
+                let off = contiguous.layout().offset();
+                &slice[off..off + contiguous.numel()]
+            } else {
+                host_scratch.resize(contiguous.numel(), T::ZERO);
+                backend
+                    .copy_to_host(contiguous.storage(), &mut host_scratch)
+                    .map_err(|e| SafetensorsError::Backend(e.to_string()))?;
+                &host_scratch
+            };
+            encode_float_to_bytes_into(values_slice, &mut raw_scratch)?;
+            writer.write_all(&raw_scratch)?;
+        }
+
+        writer.flush()?;
+        let file = writer
+            .into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?;
         file.sync_all()?;
         Ok(())
     })();

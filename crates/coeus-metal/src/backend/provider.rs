@@ -85,6 +85,19 @@ unsafe impl HephaestusProvider for MetalProvider {
     type Device = MetalDevice;
     type Error = coeus_accelerator::HephaestusBackendError;
     const NAME: &'static str = "metal";
+    const POOL_BUFFERS: bool = true;
+
+    fn fill_zero_buffer<T: Scalar>(
+        device: &Self::Device,
+        buffer: &mut <Self::Device as hephaestus_core::ComputeDevice>::Buffer<T>,
+    ) -> Option<hephaestus_core::Result<()>> {
+        use hephaestus_core::{CommandStream, KernelDevice};
+        Some((|| {
+            let mut stream = device.stream()?;
+            stream.fill_zero(buffer)?;
+            stream.submit()
+        })())
+    }
 
     fn try_device() -> hephaestus_core::Result<&'static Self::Device> {
         if let Some(device) = METAL_DEVICE.get() {

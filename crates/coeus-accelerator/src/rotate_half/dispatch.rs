@@ -52,7 +52,11 @@ where
     let output_first = ranked_layout::<N>(&output_first)?;
     let output_second = ranked_layout::<N>(&output_second)?;
     let device = P::try_device()?;
-    let output = device.alloc_uninitialized::<T>(layout.numel())?;
+    let output = crate::storage::alloc_pooled_uninitialized::<P, T>(
+        device,
+        layout.numel(),
+        themis::MemoryTier::Device,
+    )?;
     let operations = P::Operations::default();
 
     operations.unary_into::<NegOp, N>(
