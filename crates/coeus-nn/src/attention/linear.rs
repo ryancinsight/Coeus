@@ -67,40 +67,57 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> RecurrentState<T, B> {
         self.total_seen = self.total_seen.saturating_add(delta);
     }
 
-    /// Return the current state tensor, allocating a zero state if empty.
+    /// Return the current state tensor (validating exact `[bh, d_v, d_k]`
+    /// shape), or allocate a zero state if empty.
     ///
     /// # Errors
     ///
-    /// Returns a backend error if zero allocation fails.
+    /// Returns a [`coeus_core::BackendError::ShapeMismatch`] if an existing
+    /// state has incompatible dimensions, or a backend error if zero allocation
+    /// fails.
     pub fn get_or_zero(
         &self,
         bh: usize,
         d_v: usize,
         d_k: usize,
         backend: &B,
-    ) -> Result<Tensor<T, B>, B::Error> {
+    ) -> Result<Tensor<T, B>, B::Error>
+    where
+        B::Error: From<coeus_core::BackendError>,
+    {
         match &self.state {
-            Some(s) => Ok(s.clone()),
+            Some(s) => {
+                let expected = [bh, d_v, d_k];
+                if s.shape() != expected {
+                    return Err(coeus_core::BackendError::ShapeMismatch {
+                        operation: "RecurrentState::get_or_zero",
+                        lhs: expected.to_vec(),
+                        rhs: s.shape().to_vec(),
+                    }
+                    .into());
+                }
+                Ok(s.clone())
+            }
             None => Tensor::zeros_on([bh, d_v, d_k], backend),
         }
     }
 }
 
-/// Backend-generic autograd node concatenating rank-3 tensors `[bh, L_i, d]`
-/// along axis 1 via `coeus_ops::cat_on_device` (zero `CpuAddressableStorage`).
-struct CatDim1Node<T: Scalar, B: coeus_ops::BackendOps<T> + coeus_ops::CatOps<T> + Default> {
+/// Backend-generic autograd node concatenating rank-3 tensors along `dim` (1 or 2)
+/// via `coeus_ops::cat_on_device` (zero `CpuAddressableStorage`).
+struct CatRank3Node<T: Scalar, B: coeus_ops::BackendOps<T> + coeus_ops::CatOps<T> + Default> {
     output_grad: Arc<GradBuffer<T, B>>,
     inputs: Vec<Var<T, B>>,
-    bh: usize,
-    d: usize,
+    dim: usize,
+    out_shape: [usize; 3],
     lengths: Vec<usize>,
 }
 
 impl<T: Scalar, B: coeus_ops::BackendOps<T> + coeus_ops::CatOps<T> + Default> BackwardNode<T, B>
-    for CatDim1Node<T, B>
+    for CatRank3Node<T, B>
 {
     fn op_name(&self) -> &'static str {
-        "cat_dim1_chunks"
+        "cat_rank3_chunks"
     }
 
     fn output_grad(&self) -> &Arc<GradBuffer<T, B>> {
@@ -121,7 +138,24 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + coeus_ops::CatOps<T> + Default> Ba
         for (len, maybe_g) in self.lengths.iter().zip(input_grads.iter()) {
             let end = offset + *len;
             if let Some(ref g) = maybe_g {
-                let slice = grad_out.slice(&[(0, self.bh), (offset, end), (0, self.d)]);
+                let ranges = match self.dim {
+                    1 => [
+                        (0, self.out_shape[0]),
+                        (offset, end),
+                        (0, self.out_shape[2]),
+                    ],
+                    2 => [
+                        (0, self.out_shape[0]),
+                        (0, self.out_shape[1]),
+                        (offset, end),
+                    ],
+                    _ => [
+                        (offset, end),
+                        (0, self.out_shape[1]),
+                        (0, self.out_shape[2]),
+                    ],
+                };
+                let slice = grad_out.slice(&ranges);
                 let contig = compact_tensor(&slice, &backend)?;
                 coeus_ops::add_assign(g.write(), &contig, &backend)?;
             }
@@ -131,9 +165,8 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + coeus_ops::CatOps<T> + Default> Ba
     }
 }
 
-/// Concatenate rank-3 chunk outputs `[bh, L_i, d]` along axis 1 with full
-/// backend-generic autograd support.
-fn cat_dim1_tracked<T, B>(chunks: &[Var<T, B>], _backend: &B) -> Result<Var<T, B>, B::Error>
+/// Concatenate rank-3 tensors along `dim` with full backend-generic autograd support.
+fn cat_rank3_tracked<T, B>(chunks: &[Var<T, B>], dim: usize) -> Result<Var<T, B>, B::Error>
 where
     T: Scalar,
     B: coeus_ops::BackendOps<T> + coeus_ops::CatOps<T> + Default,
@@ -142,22 +175,25 @@ where
     if chunks.len() == 1 {
         return Ok(chunks[0].clone());
     }
-    let bh = chunks[0].tensor.shape()[0];
-    let d = chunks[0].tensor.shape()[2];
-    let lengths: Vec<usize> = chunks.iter().map(|c| c.tensor.shape()[1]).collect();
+    let lengths: Vec<usize> = chunks.iter().map(|c| c.tensor.shape()[dim]).collect();
     let refs: Vec<&Tensor<T, B>> = chunks.iter().map(|c| &c.tensor).collect();
-    let out_tensor = coeus_ops::cat_on_device(&refs, 1)?;
+    let out_tensor = coeus_ops::cat_on_device(&refs, dim)?;
+    let out_shape = [
+        out_tensor.shape()[0],
+        out_tensor.shape()[1],
+        out_tensor.shape()[2],
+    ];
     let requires_grad =
         coeus_autograd::is_grad_enabled() && chunks.iter().any(|v| v.grad.is_some());
     if !requires_grad {
         return Var::new(out_tensor, false);
     }
     let output_grad = Arc::new(GradBuffer::lazy(out_tensor.shape_cloned()));
-    let node = CatDim1Node {
+    let node = CatRank3Node {
         output_grad: Arc::clone(&output_grad),
         inputs: chunks.to_vec(),
-        bh,
-        d,
+        dim,
+        out_shape,
         lengths,
     };
     Ok(Var::with_creator(
@@ -167,13 +203,14 @@ where
     ))
 }
 
-/// Compact a non-contiguous view on-device via unit multiply (or CPU copy).
+/// Compact a non-contiguous, offset, or oversized-storage view on-device via
+/// unit multiply (or CPU copy).
 fn compact_tensor<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
     t: &Tensor<T, B>,
     backend: &B,
 ) -> Result<Tensor<T, B>, B::Error> {
     use coeus_core::Storage;
-    if t.is_contiguous() {
+    if t.is_contiguous() && t.layout().offset() == 0 && t.storage().len() == t.numel() {
         return Ok(t.clone());
     }
     if t.storage().try_as_slice().is_none()
@@ -249,40 +286,106 @@ where
     coeus_autograd::div(x, &norm)
 }
 
-/// Exact inverse `(I + A)^{-1}` for a strictly lower-triangular `[bh, L, L]`
-/// matrix `A` via the nilpotent Euler product:
+/// Exact, numerically stable inverse `(I + A)^{-1}` for a strictly
+/// lower-triangular `[bh, L, L]` matrix `A` via recursive 2×2 block
+/// lower-triangular inversion:
 ///
 /// ```text
-/// (I + A)^{-1} = (I - A) (I + A^2) (I + A^4) ... (I + A^{2^k})
+/// [ L11  0  ]^{-1}   [        L11^{-1}          0     ]
+/// [ L21 L22 ]      = [ -L22^{-1} L21 L11^{-1}  L22^{-1} ]
 /// ```
 ///
-/// Because `A` is strictly lower-triangular of size `L`, `A^L == 0` identically,
-/// so the finite product is algebraically exact in `ceil(log2(L))` squarings
-/// with zero sequential token loops and full autograd differentiability.
-fn invert_unit_lower_tri_euler<T, B>(
+/// Base cases `L <= 4` invert directly using the tiny nilpotent identity
+/// `(I - A)(I + A^2)` (exact and overflow-free even when `beta = 1.0` and keys
+/// are collinear `k_i = e_1` in both `f32` and `F16`). Works for arbitrary
+/// non-power-of-two tail lengths by splitting at `mid = len / 2`.
+fn invert_unit_lower_tri_block<T, B>(
     a: &Var<T, B>,
     eye: &Var<T, B>,
+    bh: usize,
     len: usize,
+    backend: &B,
 ) -> Result<Var<T, B>, B::Error>
+where
+    T: Float + FloatElement,
+    B: coeus_ops::BackendOps<T> + coeus_ops::CatOps<T> + Default,
+    B::Error: From<coeus_core::BackendError>,
+{
+    if len <= 1 {
+        return Ok(eye.clone());
+    }
+    if len == 2 {
+        return coeus_autograd::sub(eye, a);
+    }
+    if len <= 4 {
+        let one_minus_a = coeus_autograd::sub(eye, a)?;
+        let a2 = coeus_autograd::matmul(a, a)?;
+        let one_plus_a2 = coeus_autograd::add(eye, &a2)?;
+        return coeus_autograd::matmul(&one_minus_a, &one_plus_a2);
+    }
+    let mid = len / 2;
+    let rem = len - mid;
+    let a11 = coeus_autograd::slice(a, &[(0, bh), (0, mid), (0, mid)])?;
+    let a21 = coeus_autograd::slice(a, &[(0, bh), (mid, len), (0, mid)])?;
+    let a22 = coeus_autograd::slice(a, &[(0, bh), (mid, len), (mid, len)])?;
+    let e11 = coeus_autograd::slice(eye, &[(0, bh), (0, mid), (0, mid)])?;
+    let e22 = coeus_autograd::slice(eye, &[(0, bh), (mid, len), (mid, len)])?;
+
+    let inv11 = invert_unit_lower_tri_block(&a11, &e11, bh, mid, backend)?;
+    let inv22 = invert_unit_lower_tri_block(&a22, &e22, bh, rem, backend)?;
+    // Off-diagonal block: `-L22^{-1} @ L21 @ L11^{-1}` (note `L21 == A21`).
+    let tmp = coeus_autograd::matmul(&inv22, &a21)?;
+    let lower_left = coeus_autograd::neg(&coeus_autograd::matmul(&tmp, &inv11)?)?;
+    let zeros_tr = Var::new(Tensor::zeros_on([bh, mid, rem], backend)?, false)?;
+
+    let top = cat_rank3_tracked(&[inv11, zeros_tr], 2)?;
+    let bot = cat_rank3_tracked(&[lower_left, inv22], 2)?;
+    cat_rank3_tracked(&[top, bot], 1)
+}
+
+/// Clamp raw pre-softplus decay logits before `softplus` and negate so the
+/// resulting log-decay `g_t <= 0` is strictly finite in both `f32` and `F16`
+/// (preventing `(-inf) - (-inf) = NaN` in `gamma_diff`).
+fn bounded_neg_softplus<T, B>(raw: &Var<T, B>) -> Result<Var<T, B>, B::Error>
 where
     T: Float + FloatElement,
     B: coeus_ops::BackendOps<T> + Default,
 {
-    let mut inv = coeus_autograd::sub(eye, a)?;
-    if len <= 2 {
-        return Ok(inv);
+    let cap = if std::mem::size_of::<T>() <= 2 {
+        10.0
+    } else {
+        40.0
+    };
+    let clamped = coeus_autograd::clamp(
+        raw,
+        <T as FloatElement>::from_f64(-cap),
+        <T as FloatElement>::from_f64(cap),
+    )?;
+    coeus_autograd::neg(&coeus_autograd::softplus(&clamped)?)
+}
+
+fn validate_rank3_input<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default>(
+    module: &'static str,
+    x: &Var<T, B>,
+    expected_d_model: usize,
+) -> Result<(usize, usize), ModuleError<B::Error>> {
+    let shape = x.tensor.shape();
+    if shape.len() != 3 {
+        return Err(ModuleError::InvalidRank {
+            module,
+            expected: "3",
+            actual: shape.len(),
+        });
     }
-    let mut power = coeus_autograd::matmul(a, a)?;
-    let mut degree = 2usize;
-    while degree < len {
-        let factor = coeus_autograd::add(eye, &power)?;
-        inv = coeus_autograd::matmul(&inv, &factor)?;
-        degree = degree.saturating_mul(2);
-        if degree < len {
-            power = coeus_autograd::matmul(&power, &power)?;
-        }
+    if shape[2] != expected_d_model {
+        return Err(ModuleError::ShapeMismatch {
+            module,
+            parameter: "d_model",
+            expected: vec![expected_d_model],
+            actual: vec![shape[2]],
+        });
     }
-    Ok(inv)
+    Ok((shape[0], shape[1]))
 }
 
 /// Gated Linear Attention (GLA) layer with scalar-per-head log-decay gates,
@@ -342,10 +445,28 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
     where
         B: coeus_ops::RandomInitOps<T>,
     {
-        if d_model == 0 || n_heads == 0 || d_k == 0 || d_v == 0 || chunk_size == 0 {
+        if d_model == 0 || n_heads == 0 {
             return Err(InitializationError::InvalidHeadConfiguration {
                 d_model,
                 heads: n_heads,
+            });
+        }
+        if d_k == 0 {
+            return Err(InitializationError::InvalidFan {
+                parameter: "d_k",
+                value: 0,
+            });
+        }
+        if d_v == 0 {
+            return Err(InitializationError::InvalidFan {
+                parameter: "d_v",
+                value: 0,
+            });
+        }
+        if chunk_size == 0 {
+            return Err(InitializationError::InvalidFan {
+                parameter: "chunk_size",
+                value: 0,
             });
         }
         let qk_dim = n_heads * d_k;
@@ -402,8 +523,8 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         let g_raw =
             coeus_autograd::reshape(&self.g_proj.forward(x)?, [batch, seq, self.n_heads, 1])?;
 
-        // Strictly non-positive log-decay gate `g_t = -softplus(g_raw) <= 0`.
-        let g_neg = coeus_autograd::neg(&coeus_autograd::softplus(&g_raw)?)?;
+        // Strictly non-positive, strictly finite log-decay gate `g_t = -softplus(clamp(g_raw)) <= 0`.
+        let g_neg = bounded_neg_softplus(&g_raw)?;
 
         let scale_var = Var::new(Tensor::full_on([1], self.scale, backend)?, false)?;
         let q_h = coeus_autograd::mul(
@@ -459,8 +580,13 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         B::Error: From<coeus_core::BackendError>,
     {
         let backend = B::default();
-        let batch = x.tensor.shape()[0];
-        let seq = x.tensor.shape()[1];
+        let (batch, seq) = validate_rank3_input("GatedLinearAttention", x, self.d_model)?;
+        if seq == 0 {
+            return Ok(Var::new(
+                Tensor::zeros_on([batch, 0, self.d_model], &backend)?,
+                false,
+            )?);
+        }
         let bh = batch * self.n_heads;
         let (q_h, k_h, v_h, g_h, out_gate) = self.project_inputs(x, &backend)?;
 
@@ -489,7 +615,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             st.state = Some(s.tensor);
             st.advance(seq);
         }
-        let out_all = cat_dim1_tracked(&outs, &backend)?;
+        let out_all = cat_rank3_tracked(&outs, 1)?;
         self.finalize_output(&out_all, &out_gate, batch, seq)
     }
 
@@ -509,8 +635,13 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         B::Error: From<coeus_core::BackendError>,
     {
         let backend = B::default();
-        let batch = x.tensor.shape()[0];
-        let seq = x.tensor.shape()[1];
+        let (batch, seq) = validate_rank3_input("GatedLinearAttention", x, self.d_model)?;
+        if seq == 0 {
+            return Ok(Var::new(
+                Tensor::zeros_on([batch, 0, self.d_model], &backend)?,
+                false,
+            )?);
+        }
         let bh = batch * self.n_heads;
         let (q_h, k_h, v_h, g_h, out_gate) = self.project_inputs(x, &backend)?;
 
@@ -574,7 +705,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             st.state = Some(s.tensor);
             st.advance(seq);
         }
-        let out_all = cat_dim1_tracked(&outs, &backend)?;
+        let out_all = cat_rank3_tracked(&outs, 1)?;
         self.finalize_output(&out_all, &out_gate, batch, seq)
     }
 
@@ -694,10 +825,28 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
     where
         B: coeus_ops::RandomInitOps<T>,
     {
-        if d_model == 0 || n_heads == 0 || d_k == 0 || d_v == 0 || chunk_size == 0 {
+        if d_model == 0 || n_heads == 0 {
             return Err(InitializationError::InvalidHeadConfiguration {
                 d_model,
                 heads: n_heads,
+            });
+        }
+        if d_k == 0 {
+            return Err(InitializationError::InvalidFan {
+                parameter: "d_k",
+                value: 0,
+            });
+        }
+        if d_v == 0 {
+            return Err(InitializationError::InvalidFan {
+                parameter: "d_v",
+                value: 0,
+            });
+        }
+        if chunk_size == 0 {
+            return Err(InitializationError::InvalidFan {
+                parameter: "chunk_size",
+                value: 0,
             });
         }
         let qk_dim = n_heads * d_k;
@@ -772,8 +921,8 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         let b_raw =
             coeus_autograd::reshape(&self.b_proj.forward(x)?, [batch, seq, self.n_heads, 1])?;
 
-        // `g = -softplus(a) <= 0` so `alpha = exp(g) in (0, 1]`.
-        let g_neg = coeus_autograd::neg(&coeus_autograd::softplus(&a_raw)?)?;
+        // `g = -softplus(clamp(a)) <= 0` so `alpha = exp(g) in (0, 1]` and strictly finite.
+        let g_neg = bounded_neg_softplus(&a_raw)?;
         let beta = coeus_autograd::sigmoid(&b_raw)?;
 
         let q_flat = coeus_autograd::reshape(
@@ -836,8 +985,13 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         B::Error: From<coeus_core::BackendError>,
     {
         let backend = B::default();
-        let batch = x.tensor.shape()[0];
-        let seq = x.tensor.shape()[1];
+        let (batch, seq) = validate_rank3_input("GatedDeltaNet", x, self.d_model)?;
+        if seq == 0 {
+            return Ok(Var::new(
+                Tensor::zeros_on([batch, 0, self.d_model], &backend)?,
+                false,
+            )?);
+        }
         let bh = batch * self.n_heads;
         let (q_h, k_h, v_h, g_h, beta_h, out_gate) = self.project_inputs(x, &backend)?;
 
@@ -871,7 +1025,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             st.state = Some(s.tensor);
             st.advance(seq);
         }
-        let out_all = cat_dim1_tracked(&outs, &backend)?;
+        let out_all = cat_rank3_tracked(&outs, 1)?;
         self.finalize_output(&out_all, &out_gate, batch, seq)
     }
 
@@ -892,8 +1046,13 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         B::Error: From<coeus_core::BackendError>,
     {
         let backend = B::default();
-        let batch = x.tensor.shape()[0];
-        let seq = x.tensor.shape()[1];
+        let (batch, seq) = validate_rank3_input("GatedDeltaNet", x, self.d_model)?;
+        if seq == 0 {
+            return Ok(Var::new(
+                Tensor::zeros_on([batch, 0, self.d_model], &backend)?,
+                false,
+            )?);
+        }
         let bh = batch * self.n_heads;
         let (q_h, k_h, v_h, g_h, beta_h, out_gate) = self.project_inputs(x, &backend)?;
 
@@ -946,7 +1105,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             let kc_t = coeus_autograd::permute(&kc, &[0, 2, 1])?;
             let kk = coeus_autograd::matmul(&kc, &kc_t)?;
             let a_mat = coeus_autograd::mul(&coeus_autograd::mul(&bc, &decay_strict)?, &kk)?;
-            let t_inv = invert_unit_lower_tri_euler(&a_mat, &masks.eye, len)?;
+            let t_inv = invert_unit_lower_tri_block(&a_mat, &masks.eye, bh, len, &backend)?;
 
             let exp_gamma = coeus_autograd::exp(&gamma)?;
             let v_tilde = coeus_autograd::mul(&bc, &vc)?;
@@ -978,7 +1137,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             st.state = Some(s.tensor);
             st.advance(seq);
         }
-        let out_all = cat_dim1_tracked(&outs, &backend)?;
+        let out_all = cat_rank3_tracked(&outs, 1)?;
         self.finalize_output(&out_all, &out_gate, batch, seq)
     }
 
@@ -1205,5 +1364,183 @@ mod tests {
                 "GDN finite-diff mismatch at idx={idx}: analytic={an} fd={fd} err={err}"
             );
         }
+    }
+
+    #[test]
+    fn gdn_chunk32_collinear_keys_high_beta_is_exact_in_f32_and_f16() {
+        use coeus_core::NumericElement;
+        use eunomia::F16;
+
+        let backend = MoiraiBackend;
+        let seq = 32usize;
+        let d_model = 8usize;
+        let n_heads = 2usize;
+        let d_k = 4usize;
+        let d_v = 4usize;
+
+        // Stress test: beta = 0.99 (b_raw ≈ 4.6), near-zero decay (a_raw ≈ -4.0),
+        // and collinear keys k_i ≈ e_1 where naive Euler degree-32 blows up to ~1e8!
+        let mut gdn_f32 =
+            GatedDeltaNet::<f32, MoiraiBackend>::new(d_model, n_heads, d_k, d_v, 32, 1e-6, 77)
+                .unwrap();
+        let mut k_w = vec![0.0_f32; (n_heads * d_k) * d_model];
+        for h in 0..n_heads {
+            k_w[(h * d_k) * d_model] = 10.0; // align all keys strongly with e_0
+        }
+        gdn_f32.k_proj.weight = Var::new(
+            Tensor::from_slice_on([n_heads * d_k, d_model], &k_w, &backend).unwrap(),
+            false,
+        )
+        .unwrap();
+        gdn_f32.a_proj.weight = Var::new(
+            Tensor::zeros_on([n_heads, d_model], &backend).unwrap(),
+            false,
+        )
+        .unwrap();
+        gdn_f32.a_proj.bias = Some(
+            Var::new(
+                Tensor::full_on([n_heads], -4.0_f32, &backend).unwrap(),
+                false,
+            )
+            .unwrap(),
+        );
+        gdn_f32.b_proj.weight = Var::new(
+            Tensor::zeros_on([n_heads, d_model], &backend).unwrap(),
+            false,
+        )
+        .unwrap();
+        gdn_f32.b_proj.bias = Some(
+            Var::new(
+                Tensor::full_on([n_heads], 4.6_f32, &backend).unwrap(),
+                false,
+            )
+            .unwrap(),
+        );
+
+        let mut x_data = vec![0.0_f32; seq * d_model];
+        for t in 0..seq {
+            x_data[t * d_model] = 1.0; // ensures aligned key input > 0
+            for d in 1..d_model {
+                x_data[t * d_model + d] = (((t * 11 + d * 7) % 17) as f32 - 8.0) * 0.05;
+            }
+        }
+        let x_f32 = Var::new(
+            Tensor::from_slice_on([1, seq, d_model], &x_data, &backend).unwrap(),
+            false,
+        )
+        .unwrap();
+
+        let y_rec = gdn_f32.forward_recurrent(&x_f32, None).unwrap();
+        let y_chk = gdn_f32.forward_chunkwise(&x_f32, None).unwrap();
+        assert!(y_chk.tensor.as_slice().iter().all(|v| v.is_finite()));
+        let max_diff_f32 = y_rec
+            .tensor
+            .as_slice()
+            .iter()
+            .zip(y_chk.tensor.as_slice().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff_f32 < 1e-4,
+            "f32 GDN C=32 collinear high-beta max_diff={max_diff_f32}"
+        );
+
+        // Repeat in binary16 (F16): block inversion must remain finite & accurate.
+        let to_f16 = |t: &Tensor<f32, MoiraiBackend>| {
+            let vals: Vec<F16> = t
+                .as_slice()
+                .iter()
+                .map(|&v| F16::from_f64(f64::from(v)))
+                .collect();
+            Tensor::from_slice_on(t.shape_cloned(), &vals, &backend).unwrap()
+        };
+        let to_f16_lin = |lin: &Linear<f32, MoiraiBackend>| Linear::<F16, MoiraiBackend> {
+            weight: Var::new(to_f16(&lin.weight.tensor), false).unwrap(),
+            bias: lin
+                .bias
+                .as_ref()
+                .map(|b| Var::new(to_f16(&b.tensor), false).unwrap()),
+        };
+        let gdn_f16 = GatedDeltaNet::<F16, MoiraiBackend> {
+            q_proj: to_f16_lin(&gdn_f32.q_proj),
+            k_proj: to_f16_lin(&gdn_f32.k_proj),
+            v_proj: to_f16_lin(&gdn_f32.v_proj),
+            a_proj: to_f16_lin(&gdn_f32.a_proj),
+            b_proj: to_f16_lin(&gdn_f32.b_proj),
+            out_gate_proj: to_f16_lin(&gdn_f32.out_gate_proj),
+            o_proj: to_f16_lin(&gdn_f32.o_proj),
+            out_norm: RMSNorm::from_parts(
+                Var::new(to_f16(&gdn_f32.out_norm.weight.tensor), false).unwrap(),
+                1e-4,
+            )
+            .unwrap(),
+            d_model,
+            n_heads,
+            d_k,
+            d_v,
+            chunk_size: 32,
+            l2_eps: 1e-4,
+            scale: F16::from_f64(1.0 / (d_k as f64).sqrt()),
+        };
+        let x_f16 = Var::new(to_f16(&x_f32.tensor), false).unwrap();
+        let y_rec_16 = gdn_f16.forward_recurrent(&x_f16, None).unwrap();
+        let y_chk_16 = gdn_f16.forward_chunkwise(&x_f16, None).unwrap();
+        assert!(
+            y_chk_16
+                .tensor
+                .as_slice()
+                .iter()
+                .all(|v| v.to_f64().is_finite()),
+            "F16 GDN C=32 collinear high-beta produced non-finite output"
+        );
+        let max_diff_f16 = y_rec_16
+            .tensor
+            .as_slice()
+            .iter()
+            .zip(y_chk_16.tensor.as_slice().iter())
+            .map(|(a, b)| (a.to_f64() - b.to_f64()).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff_f16 < 5e-2,
+            "F16 GDN C=32 collinear high-beta max_diff={max_diff_f16}"
+        );
+    }
+
+    #[test]
+    fn gla_and_gdn_validate_rank_empty_seq_and_state_shape() {
+        let backend = MoiraiBackend;
+        let gla = GatedLinearAttention::<f32, MoiraiBackend>::new(8, 2, 4, 4, 8, 1e-6, 11).unwrap();
+        let gdn = GatedDeltaNet::<f32, MoiraiBackend>::new(8, 2, 4, 4, 8, 1e-6, 13).unwrap();
+
+        // Rank-2 input returns InvalidRank (no panic).
+        let x2 = Var::new(Tensor::zeros_on([2, 8], &backend).unwrap(), false).unwrap();
+        assert!(matches!(
+            gla.forward_chunkwise(&x2, None),
+            Err(ModuleError::InvalidRank { .. })
+        ));
+        assert!(matches!(
+            gdn.forward_chunkwise(&x2, None),
+            Err(ModuleError::InvalidRank { .. })
+        ));
+
+        // seq == 0 returns empty [B, 0, d_model] cleanly.
+        let x0 = Var::new(Tensor::zeros_on([2, 0, 8], &backend).unwrap(), false).unwrap();
+        assert_eq!(
+            gla.forward_chunkwise(&x0, None).unwrap().tensor.shape(),
+            &[2, 0, 8]
+        );
+        assert_eq!(
+            gdn.forward_recurrent(&x0, None).unwrap().tensor.shape(),
+            &[2, 0, 8]
+        );
+
+        // Mismatched RecurrentState shape returns ShapeMismatch (no panic).
+        let x_ok = Var::new(Tensor::zeros_on([1, 3, 8], &backend).unwrap(), false).unwrap();
+        let mut bad_state = RecurrentState {
+            state: Some(Tensor::zeros_on([1, 4, 4], &backend).unwrap()), // expected bh=2
+            total_seen: 1,
+        };
+        assert!(gla.forward_chunkwise(&x_ok, Some(&mut bad_state)).is_err());
+        assert!(gdn.forward_recurrent(&x_ok, Some(&mut bad_state)).is_err());
     }
 }

@@ -39,6 +39,14 @@ pub unsafe trait HephaestusProvider: Send + Sync + Clone + Copy + Default + 'sta
     /// Defaults to `false` so synthetic test providers remain deterministic.
     const POOL_BUFFERS: bool = false;
 
+    /// Whether [`Self::fill_zero_buffer`] clears pooled buffers directly on the
+    /// device without host transfer.
+    ///
+    /// When `false`, [`alloc_pooled_zeroed`](crate::storage::alloc_pooled_zeroed)
+    /// skips popping from the pool to avoid wasted pop/re-push churn and inflated
+    /// hit metrics.
+    const SUPPORTS_FILL_ZERO: bool = false;
+
     /// Clear `buffer` to zero bytes directly on the provider device when
     /// supported.
     ///

@@ -103,6 +103,7 @@ unsafe impl HephaestusProvider for MetalProvider {
     type Error = coeus_accelerator::HephaestusBackendError;
     const NAME: &'static str = "metal";
     const POOL_BUFFERS: bool = true;
+    const SUPPORTS_FILL_ZERO: bool = true;
 
     fn fill_zero_buffer<T: Scalar>(
         device: &Self::Device,

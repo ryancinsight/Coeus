@@ -164,7 +164,8 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
         backend: &B,
     ) -> Result<(Vec<usize>, Vec<f64>), B::Error>
     where
-        T: coeus_core::NumericElement,
+        T: coeus_core::Float + coeus_core::NumericElement,
+        B: coeus_ops::CatOps<T>,
         B::Error: From<coeus_core::BackendError>,
     {
         let KvCachePolicy::BlockSparse {
@@ -281,22 +282,77 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                     (Some(tk), Some(tv)) => (concat_dim2(tk, k_new)?, concat_dim2(tv, v_new)?),
                     _ => (k_new.clone(), v_new.clone()),
                 };
-                if tail_k.shape()[2] >= KV_BLOCK_SIZE {
+                let total_tail = tail_k.shape()[2];
+                if total_tail >= KV_BLOCK_SIZE {
+                    let batch = tail_k.shape()[0];
+                    let n_kv = tail_k.shape()[1];
+                    let d_head = tail_k.shape()[3];
+                    let seal_end = (total_tail / KV_BLOCK_SIZE) * KV_BLOCK_SIZE;
+                    let mut pos = 0usize;
+                    while pos < seal_end {
+                        let end = pos + KV_BLOCK_SIZE;
+                        let bk = compact_dim2_if_needed(
+                            &tail_k.slice(&[(0, batch), (0, n_kv), (pos, end), (0, d_head)]),
+                            &backend,
+                        )?;
+                        let bv = compact_dim2_if_needed(
+                            &tail_v.slice(&[(0, batch), (0, n_kv), (pos, end), (0, d_head)]),
+                            &backend,
+                        )?;
+                        self.blocks.push_back(KvBlock {
+                            k: bk,
+                            v: bv,
+                            summary: None,
+                        });
+                        pos = end;
+                    }
+                    let seal_k = if seal_end == total_tail {
+                        tail_k.clone()
+                    } else {
+                        compact_dim2_if_needed(
+                            &tail_k.slice(&[(0, batch), (0, n_kv), (0, seal_end), (0, d_head)]),
+                            &backend,
+                        )?
+                    };
+                    let seal_v = if seal_end == total_tail {
+                        tail_v.clone()
+                    } else {
+                        compact_dim2_if_needed(
+                            &tail_v.slice(&[(0, batch), (0, n_kv), (0, seal_end), (0, d_head)]),
+                            &backend,
+                        )?
+                    };
                     let (hist_k, hist_v) = match (&self.k, &self.v) {
                         (Some(hk), Some(hv)) => {
-                            (concat_dim2(hk, &tail_k)?, concat_dim2(hv, &tail_v)?)
+                            (concat_dim2(hk, &seal_k)?, concat_dim2(hv, &seal_v)?)
                         }
-                        _ => (tail_k.clone(), tail_v.clone()),
+                        _ => (seal_k, seal_v),
                     };
-                    self.blocks.push_back(KvBlock {
-                        k: tail_k,
-                        v: tail_v,
-                        summary: None,
-                    });
                     self.k = Some(hist_k);
                     self.v = Some(hist_v);
-                    self.tail_k = None;
-                    self.tail_v = None;
+                    if seal_end < total_tail {
+                        self.tail_k = Some(compact_dim2_if_needed(
+                            &tail_k.slice(&[
+                                (0, batch),
+                                (0, n_kv),
+                                (seal_end, total_tail),
+                                (0, d_head),
+                            ]),
+                            &backend,
+                        )?);
+                        self.tail_v = Some(compact_dim2_if_needed(
+                            &tail_v.slice(&[
+                                (0, batch),
+                                (0, n_kv),
+                                (seal_end, total_tail),
+                                (0, d_head),
+                            ]),
+                            &backend,
+                        )?);
+                    } else {
+                        self.tail_k = None;
+                        self.tail_v = None;
+                    }
                 } else {
                     self.tail_k = Some(tail_k);
                     self.tail_v = Some(tail_v);
@@ -351,32 +407,19 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                         }
                         _ => (rem_k, rem_v),
                     };
-                    let mut pos = 0usize;
                     let total_tail = tail_k.shape()[2];
-                    while total_tail - pos >= KV_BLOCK_SIZE {
-                        let end = pos + KV_BLOCK_SIZE;
-                        let bk = compact_dim2_if_needed(
-                            &tail_k.slice(&[(0, batch), (0, n_kv), (pos, end), (0, d_head)]),
-                            &backend,
-                        )?;
-                        let bv = compact_dim2_if_needed(
-                            &tail_v.slice(&[(0, batch), (0, n_kv), (pos, end), (0, d_head)]),
-                            &backend,
-                        )?;
-                        self.blocks.push_back(KvBlock {
-                            k: bk,
-                            v: bv,
-                            summary: None,
-                        });
-                        pos = end;
-                    }
-                    if pos > 0 {
-                        if pos < total_tail {
+                    if window_size < KV_BLOCK_SIZE {
+                        // Major M1: when window_size < KV_BLOCK_SIZE, never push
+                        // into `self.blocks`; maintain strictly the rolling tail
+                        // of length <= window_size so memory never spikes past
+                        // `num_sink_tokens + window_size`.
+                        if total_tail > window_size {
+                            let start = total_tail - window_size;
                             tail_k = compact_dim2_if_needed(
                                 &tail_k.slice(&[
                                     (0, batch),
                                     (0, n_kv),
-                                    (pos, total_tail),
+                                    (start, total_tail),
                                     (0, d_head),
                                 ]),
                                 &backend,
@@ -385,51 +428,75 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                                 &tail_v.slice(&[
                                     (0, batch),
                                     (0, n_kv),
-                                    (pos, total_tail),
+                                    (start, total_tail),
                                     (0, d_head),
                                 ]),
                                 &backend,
                             )?;
-                            self.tail_k = Some(tail_k);
-                            self.tail_v = Some(tail_v);
-                        } else {
-                            self.tail_k = None;
-                            self.tail_v = None;
                         }
-                    } else {
                         self.tail_k = Some(tail_k);
                         self.tail_v = Some(tail_v);
-                    }
-
-                    // O(1) front-block eviction once retained non-sink blocks fill window.
-                    let mut sealed_len: usize = self.blocks.iter().map(KvBlock::len).sum();
-                    let tail_len = self.tail_k.as_ref().map_or(0, |t| t.shape()[2]);
-                    while let Some(front) = self.blocks.front() {
-                        if sealed_len - front.len() + tail_len >= window_size {
-                            let popped = self.blocks.pop_front();
-                            if let Some(p) = popped {
-                                sealed_len = sealed_len.saturating_sub(p.len());
+                    } else {
+                        let mut pos = 0usize;
+                        while total_tail - pos >= KV_BLOCK_SIZE {
+                            let end = pos + KV_BLOCK_SIZE;
+                            let bk = compact_dim2_if_needed(
+                                &tail_k.slice(&[(0, batch), (0, n_kv), (pos, end), (0, d_head)]),
+                                &backend,
+                            )?;
+                            let bv = compact_dim2_if_needed(
+                                &tail_v.slice(&[(0, batch), (0, n_kv), (pos, end), (0, d_head)]),
+                                &backend,
+                            )?;
+                            self.blocks.push_back(KvBlock {
+                                k: bk,
+                                v: bv,
+                                summary: None,
+                            });
+                            pos = end;
+                        }
+                        if pos > 0 {
+                            if pos < total_tail {
+                                tail_k = compact_dim2_if_needed(
+                                    &tail_k.slice(&[
+                                        (0, batch),
+                                        (0, n_kv),
+                                        (pos, total_tail),
+                                        (0, d_head),
+                                    ]),
+                                    &backend,
+                                )?;
+                                tail_v = compact_dim2_if_needed(
+                                    &tail_v.slice(&[
+                                        (0, batch),
+                                        (0, n_kv),
+                                        (pos, total_tail),
+                                        (0, d_head),
+                                    ]),
+                                    &backend,
+                                )?;
+                                self.tail_k = Some(tail_k);
+                                self.tail_v = Some(tail_v);
+                            } else {
+                                self.tail_k = None;
+                                self.tail_v = None;
                             }
                         } else {
-                            break;
+                            self.tail_k = Some(tail_k);
+                            self.tail_v = Some(tail_v);
                         }
-                    }
-                    // If window_size < KV_BLOCK_SIZE (no sealed blocks fit), trim tail directly.
-                    if self.blocks.is_empty() {
-                        if let (Some(tk), Some(tv)) = (&self.tail_k, &self.tail_v) {
-                            let tlen = tk.shape()[2];
-                            if tlen > window_size {
-                                let start = tlen - window_size;
-                                let trimmed_k = compact_dim2_if_needed(
-                                    &tk.slice(&[(0, batch), (0, n_kv), (start, tlen), (0, d_head)]),
-                                    &backend,
-                                )?;
-                                let trimmed_v = compact_dim2_if_needed(
-                                    &tv.slice(&[(0, batch), (0, n_kv), (start, tlen), (0, d_head)]),
-                                    &backend,
-                                )?;
-                                self.tail_k = Some(trimmed_k);
-                                self.tail_v = Some(trimmed_v);
+
+                        // O(1) front-block eviction once retained non-sink blocks fill window.
+                        let mut sealed_len: usize = self.blocks.iter().map(KvBlock::len).sum();
+                        let tail_len = self.tail_k.as_ref().map_or(0, |t| t.shape()[2]);
+                        while let Some(front) = self.blocks.front() {
+                            if sealed_len - front.len() + tail_len >= window_size {
+                                let popped = self.blocks.pop_front();
+                                if let Some(p) = popped {
+                                    sealed_len = sealed_len.saturating_sub(p.len());
+                                }
+                            } else {
+                                break;
                             }
                         }
                     }
@@ -1789,6 +1856,10 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             }
         }
 
+        // For `SlidingWindow` multi-token prefill (BLOCKER B1), attend over the
+        // FULL pre-eviction `[prev_retained, k_h]` first with exact causal masking
+        // and aligned RoPE slots, and only evict old tokens into `cache` afterward.
+        let mut pending_swa_append = None;
         let (k_full_var, v_full_var, seq_k, causal_offset) = if let Some(cache) = kv_cache {
             let expected_pos = cache.total_seen();
             if position_offset != expected_pos || position_offset.checked_add(seq_q).is_none() {
@@ -1799,21 +1870,48 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                     actual: vec![position_offset.saturating_add(seq_q)],
                 });
             }
-            let (mut k_cat, v_cat) = cache.append(&k_h.tensor, &v_h.tensor)?;
-            let sk = k_cat.shape()[2];
-            if cache_relative_rope {
-                let k_var = Var::new(k_cat, false)?;
-                k_cat = rope.forward_heads_first_with_offset(&k_var, 0)?.tensor;
-                let q_off = sk.saturating_sub(seq_q);
-                q_h = rope.forward_heads_first_with_offset(&q_h, q_off)?;
+            if matches!(cache.policy(), KvCachePolicy::SlidingWindow { .. }) {
+                let (mut k_pre, v_pre) = if cache.seq_len() > 0 {
+                    let (pk, pv) = cache.materialize()?;
+                    (
+                        concat_dim2(&pk, &k_h.tensor)?,
+                        concat_dim2(&pv, &v_h.tensor)?,
+                    )
+                } else {
+                    (k_h.tensor.clone(), v_h.tensor.clone())
+                };
+                let sk = k_pre.shape()[2];
+                let eff_off = sk.saturating_sub(seq_q);
+                if cache_relative_rope {
+                    let k_compact = compact_dim2_if_needed(&k_pre, &backend)?;
+                    let k_var = Var::new(k_compact, false)?;
+                    k_pre = rope.forward_heads_first_with_offset(&k_var, 0)?.tensor;
+                    q_h = rope.forward_heads_first_with_offset(&q_h, eff_off)?;
+                }
+                pending_swa_append = Some((cache, (k_h.tensor, v_h.tensor)));
+                (
+                    Var::new(k_pre, false)?,
+                    Var::new(v_pre, false)?,
+                    sk,
+                    eff_off,
+                )
+            } else {
+                let (mut k_cat, v_cat) = cache.append(&k_h.tensor, &v_h.tensor)?;
+                let sk = k_cat.shape()[2];
+                let eff_off = sk.saturating_sub(seq_q);
+                if cache_relative_rope {
+                    let k_compact = compact_dim2_if_needed(&k_cat, &backend)?;
+                    let k_var = Var::new(k_compact, false)?;
+                    k_cat = rope.forward_heads_first_with_offset(&k_var, 0)?.tensor;
+                    q_h = rope.forward_heads_first_with_offset(&q_h, eff_off)?;
+                }
+                (
+                    Var::new(k_cat, false)?,
+                    Var::new(v_cat, false)?,
+                    sk,
+                    eff_off,
+                )
             }
-            let eff_off = sk.saturating_sub(seq_q);
-            (
-                Var::new(k_cat, false)?,
-                Var::new(v_cat, false)?,
-                sk,
-                eff_off,
-            )
         } else {
             let sk = k_h.tensor.shape()[2];
             if position_offset.checked_add(seq_q) != Some(sk) {
@@ -1826,6 +1924,9 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             }
             (k_h, v_h, sk, position_offset)
         };
+        if let Some((cache, (k_new, v_new))) = pending_swa_append {
+            cache.append_into_tiers(&k_new, &v_new)?;
+        }
 
         let k_rep = repeat_kv_tracked(&k_full_var, n_rep, self.zeros_rep_t.as_ref())?;
         let v_rep = repeat_kv_tracked(&v_full_var, n_rep, self.zeros_rep_t.as_ref())?;
@@ -2587,5 +2688,182 @@ mod tests {
             .unwrap();
         assert_eq!(y.tensor.shape(), &[1, 1, d_model]);
         assert!(y.tensor.as_slice().iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn sliding_window_lt_block_size_stays_bounded_past_kv_block_size_64() {
+        let _guard = coeus_autograd::no_grad_guard();
+        let backend = MoiraiBackend;
+        let d_model = 16usize;
+        let gqa = GroupedQueryAttention::<f32, MoiraiBackend>::new(
+            d_model, 4, 2, 4, false, true, 1e-6, 7,
+        )
+        .unwrap();
+        let rope = RotaryEmbedding::<f32, MoiraiBackend>::new(200, 4, 10_000.0).unwrap();
+        let mut cache = KvCache::with_policy(KvCachePolicy::SlidingWindow {
+            window_size: 8,
+            num_sink_tokens: 2,
+            rope_mode: SinkRopeMode::Absolute,
+        });
+        for t in 0..160usize {
+            let data: Vec<f32> = (0..d_model).map(|i| ((t + i) % 13) as f32 * 0.05).collect();
+            let xt = Var::new(
+                Tensor::from_slice_on([1, 1, d_model], &data, &backend).unwrap(),
+                false,
+            )
+            .unwrap();
+            let _ = gqa
+                .forward_with_rope_and_cache(&xt, &rope, t, Some(&mut cache))
+                .unwrap();
+            assert_eq!(cache.num_sealed_blocks(), 0);
+            assert!(
+                cache.seq_len() <= 10,
+                "t={t}: window_size<64 spiked seq_len() to {}",
+                cache.seq_len()
+            );
+            assert_eq!(cache.total_seen(), t + 1);
+        }
+    }
+
+    #[test]
+    fn sliding_window_prefill_gt_window_preserves_exact_causality_both_rope_modes() {
+        let _guard = coeus_autograd::no_grad_guard();
+        let backend = MoiraiBackend;
+        let d_model = 16usize;
+        let seq = 20usize; // strictly > sink (2) + window (6) = 8
+        let gqa = GroupedQueryAttention::<f32, MoiraiBackend>::new(
+            d_model, 4, 2, 4, false, true, 1e-6, 9,
+        )
+        .unwrap();
+        let rope = RotaryEmbedding::<f32, MoiraiBackend>::new(64, 4, 10_000.0).unwrap();
+
+        let base_data: Vec<f32> = (0..seq * d_model)
+            .map(|i| (((i * 19 + 3) % 43) as f32 - 21.0) * 0.04)
+            .collect();
+        let mut future_mut = base_data.clone();
+        // Perturb future token t=12..20 dramatically.
+        for v in &mut future_mut[12 * d_model..] {
+            *v += 5.0;
+        }
+        let x_base = Var::new(
+            Tensor::from_slice_on([1, seq, d_model], &base_data, &backend).unwrap(),
+            false,
+        )
+        .unwrap();
+        let x_mut = Var::new(
+            Tensor::from_slice_on([1, seq, d_model], &future_mut, &backend).unwrap(),
+            false,
+        )
+        .unwrap();
+        let y_ref = gqa
+            .forward_with_rope_and_cache(&x_base, &rope, 0, None)
+            .unwrap();
+
+        for mode in [SinkRopeMode::Absolute, SinkRopeMode::CacheRelative] {
+            let mut c_base = KvCache::with_policy(KvCachePolicy::SlidingWindow {
+                window_size: 6,
+                num_sink_tokens: 2,
+                rope_mode: mode,
+            });
+            let mut c_mut = KvCache::with_policy(KvCachePolicy::SlidingWindow {
+                window_size: 6,
+                num_sink_tokens: 2,
+                rope_mode: mode,
+            });
+            let y_base = gqa
+                .forward_with_rope_and_cache(&x_base, &rope, 0, Some(&mut c_base))
+                .unwrap();
+            let y_mut = gqa
+                .forward_with_rope_and_cache(&x_mut, &rope, 0, Some(&mut c_mut))
+                .unwrap();
+
+            // After prefill, cache MUST be bounded to sink + window = 8.
+            assert_eq!(c_base.seq_len(), 8);
+            assert_eq!(c_base.total_seen(), seq);
+
+            // Output matches full un-evicted causal prefill EXACTLY on all tokens 0..seq.
+            for (i, (&a, &b)) in y_base
+                .tensor
+                .as_slice()
+                .iter()
+                .zip(y_ref.tensor.as_slice().iter())
+                .enumerate()
+            {
+                assert!(
+                    (a - b).abs() < 1e-4,
+                    "mode={mode:?} idx={i}: prefill {a} != ref {b}"
+                );
+            }
+            // Modifying tokens >= 12 must NOT affect outputs at tokens 0..12.
+            for (i, (&a, &b)) in y_base.tensor.as_slice()[..12 * d_model]
+                .iter()
+                .zip(y_mut.tensor.as_slice()[..12 * d_model].iter())
+                .enumerate()
+            {
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "mode={mode:?} causality leak at {i}: {a} vs {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quest_block_sparse_edge_cases_and_disagreeing_gqa_replicas() {
+        let backend = MoiraiBackend;
+        // 1. top_k_blocks == 0 pins only sink + recent blocks.
+        let sel0 = select_top_k_blocks(&[1.0, 99.0, 50.0, 2.0, 3.0], 5, 0, 1, 1);
+        assert_eq!(sel0, vec![0, 4]);
+        // 2. num_blocks <= sink + top_k + recent selects all blocks.
+        let sel_all = select_top_k_blocks(&[1.0, 2.0, 3.0], 3, 2, 1, 1);
+        assert_eq!(sel_all, vec![0, 1, 2]);
+
+        // 3. batch = 2, disagreeing query head replicas (n_rep = 2): max across replicas
+        // picks the block favored by replica 1 even when replica 0 prefers a different block.
+        let batch = 2usize;
+        let n_kv = 1usize;
+        let n_rep = 2usize;
+        let d_head = 2usize;
+        let mut cache = KvCache::with_policy(KvCachePolicy::BlockSparse {
+            top_k_blocks: 1,
+            num_sink_blocks: 0,
+            num_recent_blocks: 0,
+        });
+        // Block 0: keys along +e0; Block 1: keys along +e1 (magnitude 10).
+        let mut k0 = vec![0.0_f32; batch * n_kv * KV_BLOCK_SIZE * d_head];
+        let mut k1 = vec![0.0_f32; batch * n_kv * KV_BLOCK_SIZE * d_head];
+        for b in 0..batch {
+            for t in 0..KV_BLOCK_SIZE {
+                k0[(b * KV_BLOCK_SIZE + t) * d_head] = 1.0;
+                k1[(b * KV_BLOCK_SIZE + t) * d_head + 1] = 10.0;
+            }
+        }
+        let v_zero = Tensor::zeros_on([batch, n_kv, KV_BLOCK_SIZE, d_head], &backend).unwrap();
+        cache
+            .append_into_tiers(
+                &Tensor::from_slice_on([batch, n_kv, KV_BLOCK_SIZE, d_head], &k0, &backend)
+                    .unwrap(),
+                &v_zero,
+            )
+            .unwrap();
+        cache
+            .append_into_tiers(
+                &Tensor::from_slice_on([batch, n_kv, KV_BLOCK_SIZE, d_head], &k1, &backend)
+                    .unwrap(),
+                &v_zero,
+            )
+            .unwrap();
+        // Replica 0 wants +e0 (score 2 on block 0, 0 on block 1);
+        // Replica 1 wants +e1 (score 0 on block 0, 100 on block 1).
+        let q_data = [
+            2.0_f32, 0.0, 0.0, 10.0, // batch 0
+            2.0, 0.0, 0.0, 10.0, // batch 1
+        ];
+        let q = Tensor::from_slice_on([batch * n_kv, n_rep, d_head], &q_data, &backend).unwrap();
+        let (sel, scores) = cache
+            .select_sparse_blocks(&q, batch, n_kv, n_rep, d_head, &backend)
+            .unwrap();
+        assert_eq!(sel, vec![1]);
+        assert!(scores[1] > scores[0]);
     }
 }

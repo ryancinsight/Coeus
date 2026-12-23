@@ -237,9 +237,18 @@ impl<T: Scalar, B: ComputeBackend + Default> Var<T, B> {
     /// ```
     #[inline]
     pub fn zero_grad(&self) -> Result<(), B::Error> {
+        use coeus_core::Storage;
         if let Some(ref g) = self.grad {
             if let Some(tensor) = g.try_write() {
-                B::default().fill_zero(tensor.storage_mut()?)?;
+                let backend = B::default();
+                if tensor.is_contiguous()
+                    && tensor.layout().offset() == 0
+                    && tensor.storage().len() == tensor.numel()
+                {
+                    backend.fill_zero(tensor.storage_mut()?)?;
+                } else {
+                    *tensor = Tensor::zeros_on(tensor.shape_cloned(), &backend)?;
+                }
             }
         }
         Ok(())
@@ -486,6 +495,43 @@ mod tests {
         }
         let gx2 = x.grad().expect("leaf grad");
         assert!(gx2.as_slice().iter().all(|&v| (v - 4.0).abs() < 1e-5));
+    }
+
+    #[test]
+    fn multi_backward_over_shared_released_intermediate_re_materializes_without_panic() {
+        let x = Var::<f32, MoiraiBackend>::new(
+            Tensor::from_slice([2], &[2.0, 3.0]).expect("invariant: test tensor"),
+            true,
+        )
+        .expect("invariant: leaf");
+        let w = Var::<f32, MoiraiBackend>::new(
+            Tensor::from_slice([2], &[4.0, 5.0]).expect("invariant: test tensor"),
+            true,
+        )
+        .expect("invariant: leaf");
+
+        // Shared non-leaf intermediate `mid` feeds two separate losses.
+        let mid = crate::mul(&x, &w).expect("invariant: mul");
+        let l1 = crate::sum(&crate::add(&mid, &x).expect("add")).expect("sum");
+        let l2 = crate::sum(&crate::mul(&mid, &w).expect("mul")).expect("sum");
+
+        l1.backward().expect("invariant: first backward succeeds");
+        assert!(
+            !mid.grad.as_ref().expect("tracked").is_allocated(),
+            "non-root intermediate should be released after first backward"
+        );
+        // Second backward through the same released `mid` must safely re-allocate.
+        l2.backward().expect("invariant: second backward succeeds");
+
+        // Analytically:
+        //   dL1/dx = w + 1,   dL2/dx = w^2       => total = w^2 + w + 1 = [21, 31]
+        //   dL1/dw = x,       dL2/dw = 2 * x * w => total = x + 2*x*w   = [18, 33]
+        let gx = x.grad().expect("leaf grad");
+        let gw = w.grad().expect("leaf grad");
+        assert!((gx.as_slice()[0] - 21.0).abs() < 1e-4);
+        assert!((gx.as_slice()[1] - 31.0).abs() < 1e-4);
+        assert!((gw.as_slice()[0] - 18.0).abs() < 1e-4);
+        assert!((gw.as_slice()[1] - 33.0).abs() < 1e-4);
     }
 
     #[test]

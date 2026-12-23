@@ -37,9 +37,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// Opt-in per-step cache for detached DoRA row-norm denominators.
 ///
 /// Inactive (`active == false`) by default so direct parameter mutation outside
-/// a training step scope can never observe a stale denominator.
+/// a training step scope can never observe a stale denominator. The monotonic
+/// `generation` counter prevents an unlocked `compute_dora_denom` call from
+/// writing back a stale tensor after a concurrent `clear_dora_cache()`.
 struct DoraDenomCache<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> {
     active: bool,
+    generation: u64,
     denom: Option<Tensor<T, B>>,
 }
 
@@ -49,8 +52,28 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> Default
     fn default() -> Self {
         Self {
             active: false,
+            generation: 0,
             denom: None,
         }
+    }
+}
+
+/// RAII scope guard that activates a [`LoraLinear`] DoRA denominator cache on
+/// creation and guarantees [`LoraLinear::end_dora_cache`] runs on drop (even on
+/// early return or panic).
+pub struct DoraCacheGuard<
+    'a,
+    T: Float + FloatElement + coeus_cpu::RealScalar,
+    B: coeus_ops::BackendOps<T> + Default,
+> {
+    layer: &'a LoraLinear<T, B>,
+}
+
+impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T> + Default> Drop
+    for DoraCacheGuard<'_, T, B>
+{
+    fn drop(&mut self) {
+        self.layer.end_dora_cache();
     }
 }
 
@@ -322,16 +345,23 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
     /// Enable per-step caching of the detached DoRA denominator and clear any
     /// previous cached value.
     ///
-    /// Call [`Self::end_dora_cache`] once the optimizer step (or micro-batch
-    /// forward+backward) completes so subsequent parameter mutations always
-    /// observe a fresh denominator.
+    /// Prefer [`Self::dora_cache_guard`] for panic/early-return safety.
     pub fn begin_dora_cache(&self) {
         let mut cache = self
             .dora_denom_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         cache.active = true;
+        cache.generation = cache.generation.wrapping_add(1);
         cache.denom = None;
+    }
+
+    /// Return an RAII guard that enables DoRA denominator caching for its
+    /// lifetime and clears/disables it on drop.
+    #[must_use]
+    pub fn dora_cache_guard(&self) -> DoraCacheGuard<'_, T, B> {
+        self.begin_dora_cache();
+        DoraCacheGuard { layer: self }
     }
 
     /// Disable per-step caching of the detached DoRA denominator and drop any
@@ -342,6 +372,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         cache.active = false;
+        cache.generation = cache.generation.wrapping_add(1);
         cache.denom = None;
     }
 
@@ -352,13 +383,14 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             .dora_denom_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        cache.generation = cache.generation.wrapping_add(1);
         cache.denom = None;
     }
 
     /// Return the detached DoRA denominator, reusing the cached value only
     /// when a step cache scope is active via [`Self::begin_dora_cache`].
     fn get_or_compute_dora_denom(&self, backend: &B) -> Result<Tensor<T, B>, B::Error> {
-        {
+        let start_gen = {
             let cache = self
                 .dora_denom_cache
                 .lock()
@@ -367,18 +399,19 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 if let Some(ref cached) = cache.denom {
                     return Ok(cached.clone());
                 }
+                cache.generation
             } else {
                 drop(cache);
                 return self.compute_dora_denom(backend);
             }
-        }
+        };
         let denom = self.compute_dora_denom(backend)?;
         {
             let mut cache = self
                 .dora_denom_cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if cache.active {
+            if cache.active && cache.generation == start_gen {
                 cache.denom = Some(denom.clone());
             }
         }

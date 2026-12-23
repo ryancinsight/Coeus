@@ -55,7 +55,7 @@ pub fn buffer_pool_stats() -> BufferPoolStats {
 }
 
 /// Reset cumulative GPU buffer pool counters, keeping live `pooled_bytes` and
-/// resetting `peak_bytes` to the current `pooled_bytes`.
+/// resetting `peak_bytes` to the current live `pooled_bytes`.
 pub fn reset_buffer_pool_stats() {
     POOL_HITS.store(0, Ordering::Relaxed);
     POOL_MISSES.store(0, Ordering::Relaxed);
@@ -66,10 +66,21 @@ pub fn reset_buffer_pool_stats() {
 }
 
 #[inline]
-fn record_pool_bytes_add(bytes: usize) {
-    let prev = POOL_BYTES.fetch_add(bytes, Ordering::Relaxed);
-    let new_total = prev.saturating_add(bytes);
-    POOL_PEAK_BYTES.fetch_max(new_total, Ordering::Relaxed);
+fn try_reserve_pool_bytes(bytes: usize, max_bytes: usize) -> bool {
+    let mut cur = POOL_BYTES.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_add(bytes);
+        if next > max_bytes {
+            return false;
+        }
+        match POOL_BYTES.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => {
+                POOL_PEAK_BYTES.fetch_max(next, Ordering::Relaxed);
+                return true;
+            }
+            Err(observed) => cur = observed,
+        }
+    }
 }
 
 #[inline]
@@ -266,14 +277,11 @@ impl PoolShard {
                 }
             }
         }
-        while POOL_BYTES.load(Ordering::Relaxed).saturating_add(bytes) > max_bytes {
+        while !try_reserve_pool_bytes(bytes, max_bytes) {
             if self.evict_one_oldest(evicted).is_none() {
                 return false;
             }
         }
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
-        self.fifo.push_back((seq, key));
         let bucket = self.buckets.entry(key).or_insert_with(|| {
             Box::new(TypedBucket::<
                 SendSyncBuffer<<P::Device as ComputeDevice>::Buffer<T>>,
@@ -283,8 +291,12 @@ impl PoolShard {
             .as_any_mut()
             .downcast_mut::<TypedBucket<SendSyncBuffer<<P::Device as ComputeDevice>::Buffer<T>>>>()
         else {
+            record_pool_bytes_sub(bytes);
             return false;
         };
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.fifo.push_back((seq, key));
         typed.0.push_back(TypedEntry {
             seq,
             bytes,
@@ -292,7 +304,6 @@ impl PoolShard {
         });
         self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.live_count = self.live_count.saturating_add(1);
-        record_pool_bytes_add(bytes);
         if self.fifo.len() > self.live_count.saturating_mul(4).saturating_add(256) {
             self.compact_fifo();
         }
@@ -416,7 +427,7 @@ where
     };
     let max_bytes = pool_max_bytes();
     if bytes == 0 || bytes > MAX_POOL_ENTRY_BYTES || bytes > max_bytes {
-        POOL_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+        // Unpoolable buffer size: drop directly without counting as a cap eviction.
         return;
     }
     let key = PoolKey {
@@ -498,7 +509,7 @@ where
     P: HephaestusProvider,
     T: Scalar,
 {
-    if P::POOL_BUFFERS && len > 0 {
+    if P::POOL_BUFFERS && P::SUPPORTS_FILL_ZERO && len > 0 {
         if let Some(mut pooled) = try_pop_buffer::<P, T>(len, tier) {
             if let Some(res) = P::fill_zero_buffer::<T>(device, &mut pooled) {
                 res?;

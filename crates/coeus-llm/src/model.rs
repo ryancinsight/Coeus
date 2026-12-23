@@ -1558,6 +1558,9 @@ impl<
             && kv_caches.is_none()
             && coeus_autograd::is_grad_enabled();
         let seq_q = h.tensor.shape()[1];
+        let cache_relative = kv_caches
+            .as_deref()
+            .is_some_and(|cs| !cs.is_empty() && cs.iter().all(KvCache::is_cache_relative_rope));
         let end = position_offset
             .checked_add(seq_q)
             .ok_or_else(|| ModuleError::ShapeMismatch {
@@ -1566,12 +1569,20 @@ impl<
                 expected: vec![self.rope.max_len],
                 actual: vec![usize::MAX],
             })?;
-        if end > self.rope.max_len {
+        if !cache_relative && end > self.rope.max_len {
             return Err(ModuleError::ShapeMismatch {
                 module: "CausalLm",
                 parameter: "input sequence end position",
                 expected: vec![self.rope.max_len],
                 actual: vec![end],
+            });
+        }
+        if cache_relative && seq_q > self.rope.max_len {
+            return Err(ModuleError::ShapeMismatch {
+                module: "CausalLm",
+                parameter: "cache-relative seq_q exceeds rope.max_len",
+                expected: vec![self.rope.max_len],
+                actual: vec![seq_q],
             });
         }
         // Only slice the RoPE window when KV cache is absent; cached decode passes

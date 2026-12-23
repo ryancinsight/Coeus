@@ -1,8 +1,9 @@
 //! Native HuggingFace `safetensors` reader and writer (single-file and sharded).
 //!
 //! Supports validated loading and dtype conversion of `F32`, `F64`, `F16`, and
-//! `BF16` tensors into any `T: Float + FloatElement` without `unsafe` byte
-//! reinterpretation.
+//! `BF16` tensors into any `T: Float + FloatElement` without arbitrary byte
+//! reinterpretation (the only `unsafe` cast is an exact `TypeId`-checked slice
+//! identity cast for direct LE-byte encoding).
 
 use crate::checkpoint::{StateDict, StateLimits};
 use crate::Tensor;
@@ -453,41 +454,46 @@ fn float_dtype_tag_and_width<T: Float + FloatElement + 'static>(
     }
 }
 
+/// Cast `&[T]` to `&[U]` only when `T` and `U` are the exact same concrete
+/// `'static` type.
+#[inline]
+fn try_cast_exact_slice<T: 'static, U: 'static>(values: &[T]) -> Option<&[U]> {
+    if TypeId::of::<T>() == TypeId::of::<U>() {
+        // SAFETY: `TypeId::of::<T>() == TypeId::of::<U>()` guarantees identical
+        // concrete type, alignment, layout, and validity invariants.
+        Some(unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<U>(), values.len()) })
+    } else {
+        None
+    }
+}
+
 fn encode_float_to_bytes_into<T: Float + FloatElement + 'static>(
     values: &[T],
     out: &mut Vec<u8>,
 ) -> Result<(), SafetensorsError> {
     out.clear();
-    if TypeId::of::<T>() == TypeId::of::<f64>() {
-        out.reserve(values.len() * 8);
-        for v in values {
-            if let Some(&f) = (v as &dyn Any).downcast_ref::<f64>() {
-                out.extend_from_slice(&f.to_le_bytes());
-            }
+    if let Some(slice) = try_cast_exact_slice::<T, f64>(values) {
+        out.reserve(slice.len() * 8);
+        for &f in slice {
+            out.extend_from_slice(&f.to_le_bytes());
         }
         Ok(())
-    } else if TypeId::of::<T>() == TypeId::of::<f32>() {
-        out.reserve(values.len() * 4);
-        for v in values {
-            if let Some(&f) = (v as &dyn Any).downcast_ref::<f32>() {
-                out.extend_from_slice(&f.to_le_bytes());
-            }
+    } else if let Some(slice) = try_cast_exact_slice::<T, f32>(values) {
+        out.reserve(slice.len() * 4);
+        for &f in slice {
+            out.extend_from_slice(&f.to_le_bytes());
         }
         Ok(())
-    } else if TypeId::of::<T>() == TypeId::of::<F16>() {
-        out.reserve(values.len() * 2);
-        for v in values {
-            if let Some(&h) = (v as &dyn Any).downcast_ref::<F16>() {
-                out.extend_from_slice(&h.0.to_le_bytes());
-            }
+    } else if let Some(slice) = try_cast_exact_slice::<T, F16>(values) {
+        out.reserve(slice.len() * 2);
+        for &h in slice {
+            out.extend_from_slice(&h.0.to_le_bytes());
         }
         Ok(())
-    } else if TypeId::of::<T>() == TypeId::of::<Bf16>() {
-        out.reserve(values.len() * 2);
-        for v in values {
-            if let Some(&h) = (v as &dyn Any).downcast_ref::<Bf16>() {
-                out.extend_from_slice(&h.0.to_le_bytes());
-            }
+    } else if let Some(slice) = try_cast_exact_slice::<T, Bf16>(values) {
+        out.reserve(slice.len() * 2);
+        for &h in slice {
+            out.extend_from_slice(&h.0.to_le_bytes());
         }
         Ok(())
     } else {

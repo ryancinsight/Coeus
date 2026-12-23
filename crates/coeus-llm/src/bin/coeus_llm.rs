@@ -1397,6 +1397,16 @@ fn parse_generate_args(args: &[String]) -> Result<Option<GenerateArgs>, String> 
     if model_dir.is_none() && !scratch {
         return Err("generate requires either --model-dir <dir> or --scratch".to_owned());
     }
+    if sliding_window == Some(0) {
+        return Err("--sliding-window must be > 0".to_owned());
+    }
+    if sliding_window.is_some() && kv_sparse_top_k.is_some() {
+        return Err("--sliding-window and --kv-sparse-top-k are mutually exclusive".to_owned());
+    }
+    let resolved_sink = sink_tokens.unwrap_or(0);
+    if resolved_sink > 0 && sliding_window.is_none() && kv_sparse_top_k.is_none() {
+        return Err("--sink-tokens > 0 requires --sliding-window or --kv-sparse-top-k".to_owned());
+    }
     let prompt = prompt.ok_or("missing required --prompt <text>")?;
     Ok(Some(GenerateArgs {
         prompt,
@@ -1407,7 +1417,7 @@ fn parse_generate_args(args: &[String]) -> Result<Option<GenerateArgs>, String> 
         temperature: temperature.unwrap_or(0.0),
         repetition_penalty,
         sliding_window,
-        sink_tokens: sink_tokens.unwrap_or(0),
+        sink_tokens: resolved_sink,
         kv_sparse_top_k,
         template: template.unwrap_or(ChatTemplate::Plain),
         dtype: dtype.unwrap_or(DtypeKind::F32),
@@ -1421,7 +1431,7 @@ mod tests {
 
     #[test]
     fn parse_generate_args_accepts_subquadratic_kv_flags() {
-        let raw: Vec<String> = [
+        let raw_swa: Vec<String> = [
             "--scratch",
             "--prompt",
             "hello",
@@ -1429,19 +1439,27 @@ mod tests {
             "256",
             "--sink-tokens",
             "4",
-            "--kv-sparse-top-k",
-            "8",
         ]
         .into_iter()
         .map(str::to_owned)
         .collect();
-        let parsed = parse_generate_args(&raw)
-            .expect("valid flags must parse")
+        let parsed = parse_generate_args(&raw_swa)
+            .expect("valid SWA flags must parse")
             .expect("not help");
         assert_eq!(parsed.prompt, "hello");
         assert_eq!(parsed.sliding_window, Some(256));
         assert_eq!(parsed.sink_tokens, 4);
-        assert_eq!(parsed.kv_sparse_top_k, Some(8));
+        assert_eq!(parsed.kv_sparse_top_k, None);
+
+        let raw_sparse: Vec<String> = ["--scratch", "--prompt", "hello", "--kv-sparse-top-k", "8"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let parsed_sp = parse_generate_args(&raw_sparse)
+            .expect("valid sparse flags must parse")
+            .expect("not help");
+        assert_eq!(parsed_sp.kv_sparse_top_k, Some(8));
+        assert_eq!(parsed_sp.sink_tokens, 0);
     }
 
     #[test]
@@ -1457,5 +1475,37 @@ mod tests {
             .map(str::to_owned)
             .collect();
         assert!(parse_generate_args(&bad_k).is_err());
+
+        let conflict: Vec<String> = [
+            "--scratch",
+            "--prompt",
+            "hi",
+            "--sliding-window",
+            "64",
+            "--kv-sparse-top-k",
+            "4",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert!(parse_generate_args(&conflict)
+            .expect_err("expected mutual exclusion error")
+            .contains("mutually exclusive"));
+
+        let zero_win: Vec<String> = ["--scratch", "--prompt", "hi", "--sliding-window", "0"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(parse_generate_args(&zero_win)
+            .expect_err("expected > 0 error")
+            .contains("> 0"));
+
+        let orphan_sink: Vec<String> = ["--scratch", "--prompt", "hi", "--sink-tokens", "4"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(parse_generate_args(&orphan_sink)
+            .expect_err("expected requires error")
+            .contains("requires"));
     }
 }

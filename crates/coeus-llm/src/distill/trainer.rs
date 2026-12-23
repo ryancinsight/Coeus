@@ -441,66 +441,142 @@ impl<
             let batch_res = backend.with_batch(|_| {
                 let res = (|| -> Result<f64, String> {
                     // Optional Anchor-KL reference hidden state (free with LoRA disabled).
-                    // Capture the Result before re-enabling so adapters can NEVER stay disabled on error.
+                    // Use an RAII guard so adapters are ALWAYS re-enabled on error OR panic.
                     let anchor_hidden =
                         if self.config.loss.anchor_kl_weight > 0.0 && model.lora_active {
+                            struct AdapterRestoreGuard<'m, T2, B2>
+                            where
+                                T2: coeus_ops::AttentionScalar
+                                    + FloatElement
+                                    + coeus_cpu::RealScalar
+                                    + 'static,
+                                B2: coeus_ops::BackendOps<T2>
+                                    + coeus_nn::SdpAttentionDispatch<T2>
+                                    + coeus_ops::AttentionOps<T2>
+                                    + coeus_ops::RotateHalfOps<T2>
+                                    + coeus_ops::RandomInitOps<T2>
+                                    + coeus_ops::CatOps<T2>
+                                    + coeus_ops::EmbeddingOps<T2>
+                                    + Default
+                                    + 'static,
+                            {
+                                model: &'m mut CausalLm<T2, B2>,
+                            }
+                            impl<T2, B2> Drop for AdapterRestoreGuard<'_, T2, B2>
+                            where
+                                T2: coeus_ops::AttentionScalar
+                                    + FloatElement
+                                    + coeus_cpu::RealScalar
+                                    + 'static,
+                                B2: coeus_ops::BackendOps<T2>
+                                    + coeus_nn::SdpAttentionDispatch<T2>
+                                    + coeus_ops::AttentionOps<T2>
+                                    + coeus_ops::RotateHalfOps<T2>
+                                    + coeus_ops::RandomInitOps<T2>
+                                    + coeus_ops::CatOps<T2>
+                                    + coeus_ops::EmbeddingOps<T2>
+                                    + Default
+                                    + 'static,
+                            {
+                                fn drop(&mut self) {
+                                    self.model.set_adapters_enabled(true);
+                                }
+                            }
                             model.set_adapters_enabled(false);
-                            let ref_res = {
-                                let _guard = no_grad_guard();
-                                model
-                                    .forward_hidden_u32_unchecked(&input_tensor, 0, None)
-                                    .map_err(|e| e.to_string())
-                            };
-                            model.set_adapters_enabled(true);
-                            Some(ref_res?.tensor)
+                            let adapter_guard = AdapterRestoreGuard { model };
+                            let _no_grad = no_grad_guard();
+                            let ref_h = adapter_guard
+                                .model
+                                .forward_hidden_u32_unchecked(&input_tensor, 0, None)
+                                .map_err(|e| e.to_string())?
+                                .tensor;
+                            drop(adapter_guard);
+                            Some(ref_h)
                         } else {
                             None
                         };
 
+                    // RAII guard ensures `end_dora_cache()` executes on early return or panic.
+                    struct DoraStepGuard<'m, T2, B2>
+                    where
+                        T2: coeus_ops::AttentionScalar
+                            + FloatElement
+                            + coeus_cpu::RealScalar
+                            + 'static,
+                        B2: coeus_ops::BackendOps<T2>
+                            + coeus_nn::SdpAttentionDispatch<T2>
+                            + coeus_ops::AttentionOps<T2>
+                            + coeus_ops::RotateHalfOps<T2>
+                            + coeus_ops::RandomInitOps<T2>
+                            + coeus_ops::CatOps<T2>
+                            + coeus_ops::EmbeddingOps<T2>
+                            + Default
+                            + 'static,
+                    {
+                        model: &'m CausalLm<T2, B2>,
+                    }
+                    impl<T2, B2> Drop for DoraStepGuard<'_, T2, B2>
+                    where
+                        T2: coeus_ops::AttentionScalar
+                            + FloatElement
+                            + coeus_cpu::RealScalar
+                            + 'static,
+                        B2: coeus_ops::BackendOps<T2>
+                            + coeus_nn::SdpAttentionDispatch<T2>
+                            + coeus_ops::AttentionOps<T2>
+                            + coeus_ops::RotateHalfOps<T2>
+                            + coeus_ops::RandomInitOps<T2>
+                            + coeus_ops::CatOps<T2>
+                            + coeus_ops::EmbeddingOps<T2>
+                            + Default
+                            + 'static,
+                    {
+                        fn drop(&mut self) {
+                            self.model.end_dora_cache();
+                        }
+                    }
                     model.begin_dora_cache();
-                    let step_res = (|| -> Result<f64, String> {
-                        let hidden = if embed_trainable {
-                            model
-                                .forward_hidden_u32(&input_tensor, 0, None)
-                                .map_err(|e| e.to_string())?
-                        } else {
-                            model
-                                .forward_hidden_u32_unchecked(&input_tensor, 0, None)
-                                .map_err(|e| e.to_string())?
-                        };
+                    let _dora_guard = DoraStepGuard { model };
 
-                        let teacher_lps_t: Option<Vec<T>> =
-                            sample.teacher_top_logprobs.as_ref().map(|lps| {
-                                lps.iter()
-                                    .map(|&x| <T as FloatElement>::from_f64(f64::from(x)))
-                                    .collect()
-                            });
-                        let teacher_arg = match (&sample.teacher_top_ids, &teacher_lps_t) {
-                            (Some(ids), Some(lps)) if sample.top_k > 0 => {
-                                Some((ids.as_slice(), lps.as_slice(), sample.top_k))
-                            }
-                            _ => None,
-                        };
+                    let hidden = if embed_trainable {
+                        model
+                            .forward_hidden_u32(&input_tensor, 0, None)
+                            .map_err(|e| e.to_string())?
+                    } else {
+                        model
+                            .forward_hidden_u32_unchecked(&input_tensor, 0, None)
+                            .map_err(|e| e.to_string())?
+                    };
 
-                        // `inv_accum` scales BOTH `lm_head` (including tied `embed_tokens`) AND `hidden_grad`.
-                        let (sample_loss, hidden_grad) = chunked_lm_head_distill_loss_and_grad(
-                            model,
-                            &hidden,
-                            &sample.target_ids,
-                            &sample.assistant_mask,
-                            teacher_arg,
-                            anchor_hidden.as_ref(),
-                            &step_loss_cfg,
-                            inv_accum,
-                        )?;
+                    let teacher_lps_t: Option<Vec<T>> =
+                        sample.teacher_top_logprobs.as_ref().map(|lps| {
+                            lps.iter()
+                                .map(|&x| <T as FloatElement>::from_f64(f64::from(x)))
+                                .collect()
+                        });
+                    let teacher_arg = match (&sample.teacher_top_ids, &teacher_lps_t) {
+                        (Some(ids), Some(lps)) if sample.top_k > 0 => {
+                            Some((ids.as_slice(), lps.as_slice(), sample.top_k))
+                        }
+                        _ => None,
+                    };
 
-                        hidden
-                            .backward_with_seed(hidden_grad)
-                            .map_err(|e| e.to_string())?;
-                        Ok(sample_loss)
-                    })();
-                    model.end_dora_cache();
-                    step_res
+                    // `inv_accum` scales BOTH `lm_head` (including tied `embed_tokens`) AND `hidden_grad`.
+                    let (sample_loss, hidden_grad) = chunked_lm_head_distill_loss_and_grad(
+                        model,
+                        &hidden,
+                        &sample.target_ids,
+                        &sample.assistant_mask,
+                        teacher_arg,
+                        anchor_hidden.as_ref(),
+                        &step_loss_cfg,
+                        inv_accum,
+                    )?;
+
+                    hidden
+                        .backward_with_seed(hidden_grad)
+                        .map_err(|e| e.to_string())?;
+                    Ok(sample_loss)
                 })();
                 match res {
                     Ok(v) => Ok(Some(v)),

@@ -4,13 +4,26 @@
 //! directly to intermediate hidden-state distillation taps.
 
 use crate::model::SwiGluMlp;
-use coeus_autograd::Var;
+use coeus_autograd::{Parameter, Var};
 use coeus_core::{Float, FloatElement, MoiraiBackend};
 use coeus_nn::{
     Embedding, GatedDeltaNet, GroupedQueryAttention, KvCache, KvCachePolicy, Linear, Module,
     ModuleError, RMSNorm, RecurrentState, RotaryEmbedding, SdpAttentionDispatch, SinkRopeMode,
     LINEAR_ATTN_CHUNK_SIZE,
 };
+
+fn prefixed_parameters<T, B, M>(prefix: &str, module: &M) -> Vec<Parameter<T, B>>
+where
+    T: Float + FloatElement,
+    B: coeus_ops::BackendOps<T> + Default,
+    M: Module<T, B>,
+{
+    module
+        .named_parameters()
+        .into_iter()
+        .map(|p| Parameter::new(p.var, format!("{prefix}.{}", p.name)))
+        .collect()
+}
 use coeus_tensor::Tensor;
 use serde::{Deserialize, Serialize};
 
@@ -120,12 +133,12 @@ pub struct HybridLayer<
     T: Float + FloatElement,
     B: coeus_ops::BackendOps<T> + Default = MoiraiBackend,
 > {
-    /// Declared mixing kind.
-    pub kind: LayerKind,
+    /// Declared mixing kind (kept consistent with `mixer` by construction).
+    kind: LayerKind,
     /// Pre-mixer RMSNorm.
     pub input_layernorm: RMSNorm<T, B>,
     /// Sequence mixer (`Attention` or `DeltaNet`).
-    pub mixer: HybridMixer<T, B>,
+    mixer: HybridMixer<T, B>,
     /// Pre-MLP RMSNorm.
     pub post_attention_layernorm: RMSNorm<T, B>,
     /// SwiGLU feed-forward block.
@@ -137,6 +150,18 @@ impl<
         B: coeus_ops::BackendOps<T> + coeus_ops::AttentionOps<T> + Default,
     > HybridLayer<T, B>
 {
+    /// Declared mixing kind of this layer.
+    #[must_use]
+    pub fn kind(&self) -> LayerKind {
+        self.kind
+    }
+
+    /// Read-only view of this layer's sequence mixer.
+    #[must_use]
+    pub fn mixer(&self) -> &HybridMixer<T, B> {
+        &self.mixer
+    }
+
     /// Forward pass through this hybrid layer.
     ///
     /// # Errors
@@ -204,6 +229,96 @@ impl<
         p.extend(self.mlp.parameters());
         p
     }
+
+    /// Collect named trainable parameters matching HuggingFace-style prefixes.
+    #[must_use]
+    pub fn named_parameters(&self) -> Vec<Parameter<T, B>> {
+        let mut p = prefixed_parameters("input_layernorm", &self.input_layernorm);
+        match &self.mixer {
+            HybridMixer::Attention(a) => {
+                for param in a.named_parameters_general() {
+                    p.push(Parameter::new(
+                        param.var,
+                        format!("self_attn.{}", param.name),
+                    ));
+                }
+            }
+            HybridMixer::DeltaNet(g) => {
+                for param in g.named_parameters() {
+                    p.push(Parameter::new(
+                        param.var,
+                        format!("linear_attn.{}", param.name),
+                    ));
+                }
+            }
+        }
+        p.extend(prefixed_parameters(
+            "post_attention_layernorm",
+            &self.post_attention_layernorm,
+        ));
+        p.extend(self.mlp.named_parameters("mlp"));
+        p
+    }
+
+    /// Write optimizer-updated parameters back into this hybrid block.
+    pub fn load_parameters(&mut self, params: &[Var<T, B>]) {
+        let mut cursor = 0usize;
+        let n_in = self.input_layernorm.parameters().len();
+        self.input_layernorm
+            .load_parameters(&params[cursor..cursor + n_in]);
+        cursor += n_in;
+        match &mut self.mixer {
+            HybridMixer::Attention(a) => {
+                let n = a.parameters_general().len();
+                a.load_parameters_general(&params[cursor..cursor + n]);
+                cursor += n;
+            }
+            HybridMixer::DeltaNet(g) => {
+                let n = g.parameters().len();
+                g.load_parameters(&params[cursor..cursor + n]);
+                cursor += n;
+            }
+        }
+        let n_post = self.post_attention_layernorm.parameters().len();
+        self.post_attention_layernorm
+            .load_parameters(&params[cursor..cursor + n_post]);
+        cursor += n_post;
+        let n_mlp = self.mlp.parameters().len();
+        self.mlp.load_parameters(&params[cursor..cursor + n_mlp]);
+    }
+
+    /// Write optimizer-updated parameters back by name (matching [`Self::named_parameters`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError::ShapeMismatch`] if counts, names, or shapes disagree.
+    pub fn load_named_parameters(
+        &mut self,
+        params: &[Parameter<T, B>],
+    ) -> Result<(), ModuleError<B::Error>> {
+        let expected = self.named_parameters();
+        if params.len() != expected.len() {
+            return Err(ModuleError::ShapeMismatch {
+                module: "HybridLayer",
+                parameter: "named_parameters count",
+                expected: vec![expected.len()],
+                actual: vec![params.len()],
+            });
+        }
+        for (exp, act) in expected.iter().zip(params.iter()) {
+            if exp.name != act.name || exp.var.tensor.shape() != act.var.tensor.shape() {
+                return Err(ModuleError::ShapeMismatch {
+                    module: "HybridLayer",
+                    parameter: "named_parameter",
+                    expected: exp.var.tensor.shape().to_vec(),
+                    actual: act.var.tensor.shape().to_vec(),
+                });
+            }
+        }
+        let vars: Vec<Var<T, B>> = params.iter().map(|p| p.var.clone()).collect();
+        self.load_parameters(&vars);
+        Ok(())
+    }
 }
 
 /// Hybrid decoder-only causal language model supporting arbitrary mixtures of
@@ -245,8 +360,33 @@ impl<
         if config.layer_kinds.is_empty() {
             return Err("HybridConfig::layer_kinds must be non-empty".to_owned());
         }
-        let embed_tokens =
-            Embedding::new(config.vocab_size, config.hidden_size).map_err(|e| e.to_string())?;
+        if config.vocab_size == 0 || config.hidden_size == 0 || config.intermediate_size == 0 {
+            return Err("vocab_size, hidden_size, and intermediate_size must be > 0".to_owned());
+        }
+        if config.num_attention_heads == 0
+            || config.num_key_value_heads == 0
+            || !config
+                .num_attention_heads
+                .is_multiple_of(config.num_key_value_heads)
+        {
+            return Err("invalid hybrid head configuration".to_owned());
+        }
+        if config.head_dim == 0 || !config.head_dim.is_multiple_of(2) {
+            return Err("head_dim must be positive and even for RoPE".to_owned());
+        }
+        if config.max_position_embeddings == 0 {
+            return Err("max_position_embeddings must be > 0".to_owned());
+        }
+        if config.linear_chunk_size == 0 {
+            return Err("linear_chunk_size must be > 0".to_owned());
+        }
+        if config.layer_kinds.contains(&LayerKind::SlidingWindow) && config.sliding_window == 0 {
+            return Err(
+                "sliding_window must be > 0 when SlidingWindow layers are present".to_owned(),
+            );
+        }
+        let embed_tokens = Embedding::new_normal(config.vocab_size, config.hidden_size, 0.02, seed)
+            .map_err(|e| e.to_string())?;
         let mut layers = Vec::with_capacity(config.layer_kinds.len());
         for (i, &kind) in config.layer_kinds.iter().enumerate() {
             let l_seed = seed.wrapping_add((i as u64).wrapping_mul(17));
@@ -375,6 +515,16 @@ impl<
                 });
             }
         }
+        if let Some(ref s) = states {
+            if s.len() != self.layers.len() {
+                return Err(ModuleError::ShapeMismatch {
+                    module: "HybridCausalLm",
+                    parameter: "states.len()",
+                    expected: vec![self.layers.len()],
+                    actual: vec![s.len()],
+                });
+            }
+        }
         let mut h = self.embed_tokens.forward_u32_device(input_ids)?;
         let mut taps: Vec<Option<Var<T, B>>> = vec![None; tap_layers.len()];
         for (i, layer) in self.layers.iter().enumerate() {
@@ -422,5 +572,81 @@ impl<
         p.extend(self.norm.parameters());
         p.extend(self.lm_head.parameters());
         p
+    }
+
+    /// Collect named trainable parameters matching HuggingFace-style prefixes.
+    #[must_use]
+    pub fn named_parameters(&self) -> Vec<Parameter<T, B>> {
+        let mut p = Vec::new();
+        for param in self.embed_tokens.named_parameters() {
+            p.push(Parameter::new(
+                param.var,
+                format!("model.embed_tokens.{}", param.name),
+            ));
+        }
+        for (i, layer) in self.layers.iter().enumerate() {
+            for param in layer.named_parameters() {
+                p.push(Parameter::new(
+                    param.var,
+                    format!("model.layers.{i}.{}", param.name),
+                ));
+            }
+        }
+        p.extend(prefixed_parameters("model.norm", &self.norm));
+        p.extend(prefixed_parameters("lm_head", &self.lm_head));
+        p
+    }
+
+    /// Write optimizer-updated parameters back into this hybrid model.
+    pub fn load_parameters(&mut self, params: &[Var<T, B>]) {
+        let mut cursor = 0usize;
+        let n_emb = self.embed_tokens.parameters().len();
+        self.embed_tokens
+            .load_parameters(&params[cursor..cursor + n_emb]);
+        cursor += n_emb;
+        for layer in &mut self.layers {
+            let n = layer.parameters().len();
+            layer.load_parameters(&params[cursor..cursor + n]);
+            cursor += n;
+        }
+        let n_norm = self.norm.parameters().len();
+        self.norm.load_parameters(&params[cursor..cursor + n_norm]);
+        cursor += n_norm;
+        let n_head = self.lm_head.parameters().len();
+        self.lm_head
+            .load_parameters(&params[cursor..cursor + n_head]);
+    }
+
+    /// Write optimizer-updated parameters back by name (matching [`Self::named_parameters`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError::ShapeMismatch`] if counts, names, or shapes disagree.
+    pub fn load_named_parameters(
+        &mut self,
+        params: &[Parameter<T, B>],
+    ) -> Result<(), ModuleError<B::Error>> {
+        let expected = self.named_parameters();
+        if params.len() != expected.len() {
+            return Err(ModuleError::ShapeMismatch {
+                module: "HybridCausalLm",
+                parameter: "named_parameters count",
+                expected: vec![expected.len()],
+                actual: vec![params.len()],
+            });
+        }
+        for (exp, act) in expected.iter().zip(params.iter()) {
+            if exp.name != act.name || exp.var.tensor.shape() != act.var.tensor.shape() {
+                return Err(ModuleError::ShapeMismatch {
+                    module: "HybridCausalLm",
+                    parameter: "named_parameter",
+                    expected: exp.var.tensor.shape().to_vec(),
+                    actual: act.var.tensor.shape().to_vec(),
+                });
+            }
+        }
+        let vars: Vec<Var<T, B>> = params.iter().map(|p| p.var.clone()).collect();
+        self.load_parameters(&vars);
+        Ok(())
     }
 }

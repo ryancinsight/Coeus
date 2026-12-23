@@ -143,17 +143,19 @@ pub fn quest_upper_bound_dot(q: &[f64], k_min: &[f64], k_max: &[f64]) -> f64 {
     sum
 }
 
-/// Compute per-block Quest upper-bound scores aggregated over batch, KV heads,
-/// and query head replicas (`max` across `n_rep` per KV head so the bound is
-/// valid for every query head in the group, summed across KV heads and batch).
+/// Compute per-block Quest upper-bound scores **on-device** aggregated over
+/// batch, KV heads, and query head replicas (`max` across `n_rep` per KV head
+/// so the bound holds for every query head in the group, summed across KV heads
+/// and batch), performing only a single device-to-host readback of the scalar
+/// `[batch * n_kv, num_blocks]` scores per layer.
 ///
-/// Expects `q_host` laid out as `[batch, n_kv, n_rep, d_head]` and each summary
-/// pair laid out as `[batch, n_kv, d_head]`.
+/// Expects `q_group` shaped `[batch * n_kv, n_rep, d_head]` and each summary
+/// tensor shaped `[batch, n_kv, 1, d_head]`.
 ///
 /// # Errors
 ///
 /// Returns a [`coeus_core::BackendError::ShapeMismatch`] if buffer lengths do
-/// not match the declared GQA dimensions.
+/// not match the declared GQA dimensions, or a backend dispatch error.
 pub fn score_blocks_quest_host<T, B>(
     q_group: &Tensor<T, B>,
     summaries: &[&BlockSummary<T, B>],
@@ -164,64 +166,85 @@ pub fn score_blocks_quest_host<T, B>(
     backend: &B,
 ) -> Result<Vec<f64>, B::Error>
 where
-    T: coeus_core::Scalar + coeus_core::NumericElement,
-    B: coeus_ops::BackendOps<T> + Default,
+    T: coeus_core::Float + coeus_core::NumericElement,
+    B: coeus_ops::BackendOps<T> + coeus_ops::CatOps<T> + Default,
     B::Error: From<coeus_core::BackendError>,
 {
+    let num_blocks = summaries.len();
+    if num_blocks == 0 {
+        return Ok(Vec::new());
+    }
     let expected_q = batch * n_kv * n_rep * d_head;
-    let q_host = q_group.host_cow_on(backend)?;
-    if q_host.len() != expected_q {
+    if q_group.numel() != expected_q {
         return Err(coeus_core::BackendError::ShapeMismatch {
             operation: "score_blocks_quest_host",
             lhs: vec![expected_q],
-            rhs: vec![q_host.len()],
+            rhs: vec![q_group.numel()],
         }
         .into());
     }
     let expected_k = batch * n_kv * d_head;
-    let mut q_f64 = vec![0.0_f64; expected_q];
-    for (dst, &src) in q_f64.iter_mut().zip(q_host.iter()) {
-        *dst = coeus_core::NumericElement::to_f64(src);
-    }
-
-    let mut scores = Vec::with_capacity(summaries.len());
-    let mut kmin_f64 = vec![0.0_f64; expected_k];
-    let mut kmax_f64 = vec![0.0_f64; expected_k];
+    let mut mins: Vec<&Tensor<T, B>> = Vec::with_capacity(num_blocks);
+    let mut maxs: Vec<&Tensor<T, B>> = Vec::with_capacity(num_blocks);
     for summary in summaries {
-        let min_host = summary.k_min.host_cow_on(backend)?;
-        let max_host = summary.k_max.host_cow_on(backend)?;
-        if min_host.len() != expected_k || max_host.len() != expected_k {
+        if summary.k_min.numel() != expected_k {
             return Err(coeus_core::BackendError::ShapeMismatch {
                 operation: "score_blocks_quest_host",
                 lhs: vec![expected_k],
-                rhs: vec![min_host.len()],
+                rhs: vec![summary.k_min.numel()],
             }
             .into());
         }
-        for (dst, &src) in kmin_f64.iter_mut().zip(min_host.iter()) {
-            *dst = coeus_core::NumericElement::to_f64(src);
-        }
-        for (dst, &src) in kmax_f64.iter_mut().zip(max_host.iter()) {
-            *dst = coeus_core::NumericElement::to_f64(src);
-        }
-        let mut block_score = 0.0_f64;
-        for b in 0..batch {
-            for g in 0..n_kv {
-                let k_off = (b * n_kv + g) * d_head;
-                let lo = &kmin_f64[k_off..k_off + d_head];
-                let hi = &kmax_f64[k_off..k_off + d_head];
-                let mut group_max = f64::NEG_INFINITY;
-                for r in 0..n_rep {
-                    let q_off = ((b * n_kv + g) * n_rep + r) * d_head;
-                    let s = quest_upper_bound_dot(&q_f64[q_off..q_off + d_head], lo, hi);
-                    if s > group_max {
-                        group_max = s;
-                    }
-                }
-                block_score += group_max;
+        if summary.k_max.numel() != expected_k {
+            return Err(coeus_core::BackendError::ShapeMismatch {
+                operation: "score_blocks_quest_host",
+                lhs: vec![expected_k],
+                rhs: vec![summary.k_max.numel()],
             }
+            .into());
         }
-        scores.push(block_score);
+        mins.push(&summary.k_min);
+        maxs.push(&summary.k_max);
+    }
+
+    let bh = batch * n_kv;
+    let k_min_stacked = if num_blocks == 1 {
+        mins[0].clone()
+    } else {
+        coeus_ops::cat_on_device(&mins, 2)?
+    };
+    let k_max_stacked = if num_blocks == 1 {
+        maxs[0].clone()
+    } else {
+        coeus_ops::cat_on_device(&maxs, 2)?
+    };
+
+    let q_4d = q_group.reshape([bh, n_rep, 1, d_head]);
+    let kmin_4d = k_min_stacked.reshape([bh, 1, num_blocks, d_head]);
+    let kmax_4d = k_max_stacked.reshape([bh, 1, num_blocks, d_head]);
+    let prod_min = coeus_ops::mul(&q_4d, &kmin_4d, backend)?;
+    let prod_max = coeus_ops::mul(&q_4d, &kmax_4d, backend)?;
+    let corner_max = if std::mem::size_of::<T>() == 2 {
+        let stacked = coeus_ops::cat_on_device(&[&prod_min, &prod_max], 3)?;
+        // Note: cat along dim 3 yields `[bh, n_rep, num_blocks, 2*d_head]`;
+        // split via reshape to pair each coordinate before reducing!
+        let paired = stacked.reshape([bh, n_rep, num_blocks, 2, d_head]);
+        coeus_ops::max_axis(&paired, 3, backend)?.reshape([bh, n_rep, num_blocks, d_head])
+    } else {
+        coeus_ops::maximum(&prod_min, &prod_max, backend)?
+    };
+    // Sum over d_head -> [bh, n_rep, num_blocks, 1], then max over n_rep -> [bh, 1, num_blocks, 1].
+    let per_rep = coeus_ops::sum_axis(&corner_max, 3, backend)?;
+    let per_group = coeus_ops::max_axis(&per_rep, 1, backend)?;
+
+    // Single D2H readback of `[bh * num_blocks]` scalar scores per layer.
+    let host_scores = per_group.host_cow_on(backend)?;
+    let mut scores = vec![0.0_f64; num_blocks];
+    for g in 0..bh {
+        let off = g * num_blocks;
+        for b in 0..num_blocks {
+            scores[b] += coeus_core::NumericElement::to_f64(host_scores[off + b]);
+        }
     }
     Ok(scores)
 }

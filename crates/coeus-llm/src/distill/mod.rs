@@ -476,6 +476,12 @@ where
     let anchor_active = if cfg.anchor_kl_weight > 0.0 {
         match anchor_hidden {
             Some(a) => {
+                if a.shape() != shape {
+                    return Err(format!(
+                        "anchor_hidden shape {:?} mismatches hidden shape {shape:?}",
+                        a.shape()
+                    ));
+                }
                 let af = ensure_compact_contiguous_device(a, &backend)?.reshape([total_tokens, d]);
                 Some(
                     coeus_ops::embedding_on_device_unchecked(&af, &active_idx_tensor, &backend)

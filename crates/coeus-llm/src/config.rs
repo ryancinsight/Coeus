@@ -178,6 +178,10 @@ pub struct CausalLmConfig {
     /// Optional Quest block-sparse top-K sealed blocks retrieved per decode step.
     #[serde(default)]
     pub kv_sparse_top_k: Option<usize>,
+    /// Use StreamingLLM cache-relative RoPE (keys stored pre-RoPE and rotated
+    /// by active slot index) when `sliding_window` is active.
+    #[serde(default)]
+    pub cache_relative_rope: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -279,22 +283,23 @@ impl CausalLmConfig {
             sliding_window: None,
             num_sink_tokens: 0,
             kv_sparse_top_k: None,
+            cache_relative_rope: false,
         }
     }
 
     /// Resolve the [`KvCachePolicy`] implied by this configuration.
     ///
     /// Precedence:
-    /// 1. `kv_sparse_top_k = Some(k)` -> [`KvCachePolicy::BlockSparse`] (1 sink block, 1 recent block).
-    /// 2. `sliding_window = Some(w)` -> [`KvCachePolicy::SlidingWindow`] (`SinkRopeMode::Absolute`).
+    /// 1. `kv_sparse_top_k = Some(k)` -> [`KvCachePolicy::BlockSparse`] (0 sink blocks when `num_sink_tokens == 0`, 1 recent block).
+    /// 2. `sliding_window = Some(w)` -> [`KvCachePolicy::SlidingWindow`] (`cache_relative_rope` selects `CacheRelative` vs `Absolute`).
     /// 3. Otherwise -> [`KvCachePolicy::Full`].
     #[must_use]
     pub fn kv_cache_policy(&self) -> KvCachePolicy {
         if let Some(top_k) = self.kv_sparse_top_k {
-            let sink_blocks = if self.num_sink_tokens > 0 {
-                self.num_sink_tokens.div_ceil(coeus_nn::KV_BLOCK_SIZE)
+            let sink_blocks = if self.num_sink_tokens == 0 {
+                0
             } else {
-                1
+                self.num_sink_tokens.div_ceil(coeus_nn::KV_BLOCK_SIZE)
             };
             KvCachePolicy::BlockSparse {
                 top_k_blocks: top_k,
@@ -305,7 +310,11 @@ impl CausalLmConfig {
             KvCachePolicy::SlidingWindow {
                 window_size,
                 num_sink_tokens: self.num_sink_tokens,
-                rope_mode: SinkRopeMode::Absolute,
+                rope_mode: if self.cache_relative_rope {
+                    SinkRopeMode::CacheRelative
+                } else {
+                    SinkRopeMode::Absolute
+                },
             }
         } else {
             KvCachePolicy::Full
@@ -362,6 +371,24 @@ impl CausalLmConfig {
         if self.max_position_embeddings == 0 {
             return Err(ConfigError::Invalid(
                 "max_position_embeddings must be > 0".to_owned(),
+            ));
+        }
+        if self.sliding_window == Some(0) {
+            return Err(ConfigError::Invalid(
+                "sliding_window must be > 0 when specified".to_owned(),
+            ));
+        }
+        if self.sliding_window.is_some() && self.kv_sparse_top_k.is_some() {
+            return Err(ConfigError::Invalid(
+                "sliding_window and kv_sparse_top_k are mutually exclusive".to_owned(),
+            ));
+        }
+        if self.num_sink_tokens > 0
+            && self.sliding_window.is_none()
+            && self.kv_sparse_top_k.is_none()
+        {
+            return Err(ConfigError::Invalid(
+                "num_sink_tokens > 0 requires sliding_window or kv_sparse_top_k".to_owned(),
             ));
         }
         for (name, id) in [
@@ -466,6 +493,7 @@ impl CausalLmConfig {
             sliding_window: raw.sliding_window,
             num_sink_tokens: 0,
             kv_sparse_top_k: None,
+            cache_relative_rope: false,
         };
         cfg.validate()?;
         Ok(cfg)

@@ -27,8 +27,9 @@ enum GradState<T: Scalar, B: ComputeBackend + Default> {
     Lazy(Shape),
     /// Materialized gradient tensor holding accumulated gradients.
     Ready(Tensor<T, B>),
-    /// Released after its owning non-leaf node completed backward propagation.
-    Released,
+    /// Released after its owning non-leaf node completed backward propagation,
+    /// retaining `Shape` so retries / multi-backward safely re-materialize.
+    Released(Shape),
 }
 
 /// Zero-overhead gradient accumulation cell.
@@ -84,16 +85,23 @@ impl<T: Scalar, B: ComputeBackend + Default> GradBuffer<T, B> {
         }
     }
 
-    /// Immediately release any materialized gradient tensor held by this cell.
+    /// Immediately release any materialized gradient tensor held by this cell,
+    /// retaining its shape so a subsequent backward pass safely re-allocates.
     #[inline]
     pub fn release(&self) {
         // SAFETY: upheld by the serialized gradient-access invariant.
-        unsafe {
-            *self.0.get() = GradState::Released;
+        let state = unsafe { &mut *self.0.get() };
+        match state {
+            GradState::Ready(tensor) => {
+                let shape = tensor.shape_cloned();
+                *state = GradState::Released(shape);
+            }
+            GradState::Lazy(_) | GradState::Released(_) => {}
         }
     }
 
-    /// Materialize a zeroed tensor if this buffer is currently [`GradState::Lazy`].
+    /// Materialize a zeroed tensor if this buffer is currently
+    /// [`GradState::Lazy`] or [`GradState::Released`].
     ///
     /// # Errors
     ///
@@ -102,16 +110,19 @@ impl<T: Scalar, B: ComputeBackend + Default> GradBuffer<T, B> {
     pub fn ensure_allocated(&self, backend: &B) -> Result<(), B::Error> {
         // SAFETY: upheld by the serialized gradient-access invariant.
         let state = unsafe { &mut *self.0.get() };
-        if let GradState::Lazy(shape) = state {
-            let zeros = Tensor::zeros_on(shape.clone(), backend)?;
-            *state = GradState::Ready(zeros);
+        match state {
+            GradState::Lazy(shape) | GradState::Released(shape) => {
+                let zeros = Tensor::zeros_on(shape.clone(), backend)?;
+                *state = GradState::Ready(zeros);
+            }
+            GradState::Ready(_) => {}
         }
         Ok(())
     }
 
-    /// Assign `grad` directly on the first incoming write to a lazy buffer
-    /// (skipping zero-fill and `add_assign`), or accumulate in place when a
-    /// materialized gradient is already present.
+    /// Assign `grad` directly on the first incoming write to a lazy/released
+    /// buffer (skipping zero-fill and `add_assign`), or accumulate in place when
+    /// a materialized gradient is already present.
     ///
     /// # Errors
     ///
@@ -125,7 +136,7 @@ impl<T: Scalar, B: ComputeBackend + Default> GradBuffer<T, B> {
         let state = unsafe { &mut *self.0.get() };
         match state {
             GradState::Ready(existing) => coeus_ops::add_assign(existing, &grad, backend),
-            GradState::Lazy(_) | GradState::Released => {
+            GradState::Lazy(_) | GradState::Released(_) => {
                 *state = GradState::Ready(grad);
                 Ok(())
             }
@@ -138,7 +149,7 @@ impl<T: Scalar, B: ComputeBackend + Default> GradBuffer<T, B> {
         // SAFETY: upheld by the serialized gradient-access invariant.
         match unsafe { &*self.0.get() } {
             GradState::Ready(tensor) => Some(tensor),
-            GradState::Lazy(_) | GradState::Released => None,
+            GradState::Lazy(_) | GradState::Released(_) => None,
         }
     }
 
@@ -149,7 +160,7 @@ impl<T: Scalar, B: ComputeBackend + Default> GradBuffer<T, B> {
         // SAFETY: upheld by the serialized gradient-access invariant.
         match unsafe { &mut *self.0.get() } {
             GradState::Ready(tensor) => Some(tensor),
-            GradState::Lazy(_) | GradState::Released => None,
+            GradState::Lazy(_) | GradState::Released(_) => None,
         }
     }
 
@@ -195,7 +206,7 @@ impl<T: Scalar, B: ComputeBackend + Default> GradBuffer<T, B> {
         match unsafe { &*self.0.get() } {
             GradState::Ready(tensor) => Some(tensor.clone()),
             GradState::Lazy(shape) => Tensor::zeros_on(shape.clone(), &B::default()).ok(),
-            GradState::Released => None,
+            GradState::Released(_) => None,
         }
     }
 

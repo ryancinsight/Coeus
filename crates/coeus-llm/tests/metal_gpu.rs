@@ -2351,15 +2351,37 @@ fn metal_hybrid_3_to_1_forward_and_hidden_distill_smoke() {
     )
     .unwrap();
 
+    // Short `states` slice must return ShapeMismatch (no panic).
+    assert!(model
+        .forward_hidden_with_taps(&ids, 0, Some(&mut states[..2]), &[1, 3])
+        .is_err());
+
     let (hidden, taps) = model
         .forward_hidden_with_taps(&ids, 0, Some(&mut states), &[1, 3])
         .unwrap();
     assert_eq!(hidden.tensor.shape(), &[1, 12, 32]);
     assert_eq!(taps.len(), 2);
 
-    // Feed hybrid taps directly into hidden-state distillation loss and backpropagate.
-    let teacher_taps: Vec<Tensor<f32, MetalBackend>> =
-        taps.iter().map(|t| t.tensor.clone()).collect();
+    // 2nd decode step advances recurrent & KV states cleanly.
+    let next_id = Tensor::from_slice_on([1, 1], &[13_u32], &metal).unwrap();
+    let (h2, _) = model
+        .forward_hidden_with_taps(&next_id, 12, Some(&mut states), &[])
+        .unwrap();
+    assert_eq!(h2.tensor.shape(), &[1, 1, 32]);
+    assert!(h2.tensor.to_vec().unwrap().iter().all(|v| v.is_finite()));
+
+    // Non-self hidden-state distillation yields finite non-zero gradients.
+    let teacher_taps: Vec<Tensor<f32, MetalBackend>> = taps
+        .iter()
+        .enumerate()
+        .map(|(idx, t)| {
+            let mut vals = t.tensor.to_vec().unwrap();
+            for (k, v) in vals.iter_mut().enumerate() {
+                *v += ((idx + k) % 5) as f32 * 0.25 + 0.1;
+            }
+            Tensor::from_slice_on(t.tensor.shape_cloned(), &vals, &metal).unwrap()
+        })
+        .collect();
     let mask = vec![true; 12];
     let proj = HiddenDistillProjectors::<f32, MetalBackend>::new(2, 32, 32, 7).unwrap();
     let h_loss = compute_hidden_distill_loss(
@@ -2372,11 +2394,112 @@ fn metal_hybrid_3_to_1_forward_and_hidden_distill_smoke() {
     )
     .unwrap();
     let val = h_loss.tensor.to_vec().unwrap()[0];
-    assert!(
-        val.is_finite() && val.abs() < 1e-4,
-        "self-distill loss={val}"
-    );
+    assert!(val.is_finite() && val > 1e-4, "non-self distill loss={val}");
     h_loss.backward().unwrap();
+    let emb_grad = model.embed_tokens.weight.grad().unwrap().to_vec().unwrap();
+    assert!(emb_grad.iter().all(|v| v.is_finite()));
+    let max_grad = emb_grad.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
+    assert!(max_grad > 1e-6, "expected non-zero grad on hybrid model");
+
+    // Verify named_parameters / load_named_parameters round-trip.
+    let named = model.named_parameters();
+    let mut model2 = model.clone();
+    model2.load_named_parameters(&named).unwrap();
+}
+
+#[test]
+fn metal_causal_lm_cache_relative_rope_decodes_past_max_pos() {
+    let mut cfg = CausalLmConfig::tiny_scratch(64);
+    cfg.bos_token_id = None;
+    cfg.eos_token_id = None;
+    cfg.eos_token_ids.clear();
+    cfg.pad_token_id = None;
+    cfg.num_hidden_layers = 1;
+    cfg.hidden_size = 16;
+    cfg.intermediate_size = 32;
+    cfg.num_attention_heads = 4;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 4;
+    cfg.max_position_embeddings = 16;
+    cfg.sliding_window = Some(6);
+    cfg.num_sink_tokens = 2;
+    cfg.cache_relative_rope = true;
+    cfg.validate().unwrap();
+
+    let model = CausalLm::<f32, MetalBackend>::new(cfg, 811).unwrap();
+    let mut caches = model.new_kv_caches();
+    assert!(caches[0].is_cache_relative_rope());
+
+    let _no_grad = coeus_autograd::no_grad_guard();
+    // Run 28 tokens strictly past max_position_embeddings = 16 without ShapeMismatch.
+    for pos in 0..28usize {
+        let tok = (pos * 3 + 1) % 64;
+        let logits = model
+            .forward_logits_single_token(tok, pos, Some(&mut caches))
+            .unwrap();
+        assert!(logits
+            .tensor
+            .to_vec()
+            .unwrap()
+            .iter()
+            .all(|v| v.is_finite()));
+        assert_eq!(caches[0].total_seen(), pos + 1);
+        assert!(caches[0].seq_len() <= 8);
+    }
+}
+
+#[test]
+fn metal_gdn_chunk32_collinear_high_beta_matches_recurrent() {
+    use coeus_autograd::Var;
+    use coeus_nn::{GatedDeltaNet, RecurrentState};
+
+    let metal = MetalBackend::default();
+    let seq = 32usize;
+    let d_model = 8usize;
+    let n_heads = 2usize;
+    let d_k = 4usize;
+    let d_v = 4usize;
+    let mut gdn =
+        GatedDeltaNet::<f32, MetalBackend>::new(d_model, n_heads, d_k, d_v, 32, 1e-6, 91).unwrap();
+    let mut k_w = vec![0.0_f32; (n_heads * d_k) * d_model];
+    for h in 0..n_heads {
+        k_w[(h * d_k) * d_model] = 10.0;
+    }
+    gdn.k_proj.weight = Var::new(
+        Tensor::from_slice_on([n_heads * d_k, d_model], &k_w, &metal).unwrap(),
+        false,
+    )
+    .unwrap();
+    gdn.a_proj.weight =
+        Var::new(Tensor::zeros_on([n_heads, d_model], &metal).unwrap(), false).unwrap();
+    gdn.a_proj.bias =
+        Some(Var::new(Tensor::full_on([n_heads], -4.0_f32, &metal).unwrap(), false).unwrap());
+    gdn.b_proj.weight =
+        Var::new(Tensor::zeros_on([n_heads, d_model], &metal).unwrap(), false).unwrap();
+    gdn.b_proj.bias =
+        Some(Var::new(Tensor::full_on([n_heads], 4.6_f32, &metal).unwrap(), false).unwrap());
+    let mut x_data = vec![0.0_f32; seq * d_model];
+    for t in 0..seq {
+        x_data[t * d_model] = 1.0;
+        for d in 1..d_model {
+            x_data[t * d_model + d] = (((t * 11 + d * 7) % 17) as f32 - 8.0) * 0.05;
+        }
+    }
+    let x = Var::new(
+        Tensor::from_slice_on([1, seq, d_model], &x_data, &metal).unwrap(),
+        false,
+    )
+    .unwrap();
+    let mut sr = RecurrentState::new();
+    let mut sc = RecurrentState::new();
+    let y_rec = gdn.forward_recurrent(&x, Some(&mut sr)).unwrap();
+    let y_chk = gdn.forward_chunkwise(&x, Some(&mut sc)).unwrap();
+    assert_slice_close_f32(
+        &y_chk.tensor.to_vec().unwrap(),
+        &y_rec.tensor.to_vec().unwrap(),
+        1e-4,
+        "metal_gdn_c32_collinear_high_beta",
+    );
 }
 
 #[test]
