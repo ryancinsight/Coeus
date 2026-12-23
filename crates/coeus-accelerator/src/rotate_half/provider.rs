@@ -10,6 +10,9 @@ where
     /// Monomorphized elementwise operation bundle selected by this provider.
     type Operations: ElementwiseOps<Self::Device, T> + Default;
 
+    /// Whether [`Self::try_rope`] is implemented with a fused kernel.
+    const SUPPORTS_FUSED_ROPE: bool = false;
+
     /// Optional fused NeoX half-rotated RoPE hook returning a newly allocated
     /// compact output buffer.
     ///

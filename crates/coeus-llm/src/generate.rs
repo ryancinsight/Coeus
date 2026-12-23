@@ -49,7 +49,7 @@ pub struct GenerationConfig {
     pub temperature: f64,
     /// Optional top-K truncation (`0` disables).
     pub top_k: usize,
-    /// Optional nucleus (top-p) truncation in `(0.0, 1.0]`.
+    /// Optional nucleus (top-p) truncation in `[0.0, 1.0]` (`0.0` or `1.0` disables).
     pub top_p: f64,
     /// Optional min-p filter relative to the top token probability (`0.0` disables).
     pub min_p: f64,
@@ -118,6 +118,9 @@ fn validate_generation_config(cfg: &GenerationConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Execute `f` inside `backend.with_batch(...)`, preserving both closure and
+/// flush errors if both fail. Note that `with_batch` flushes the outermost
+/// batch on exit even after `f` returns an error.
 fn run_in_batch<B, R>(backend: &B, f: impl FnOnce() -> Result<R, String>) -> Result<R, String>
 where
     B: coeus_ops::BatchControlOps,
@@ -130,12 +133,13 @@ where
             Ok(None)
         }
     });
-    if let Some(err) = inner_err {
-        return Err(err);
+    match (inner_err, batch_res) {
+        (Some(err), Ok(_)) => Err(err),
+        (Some(err), Err(flush_err)) => Err(format!("{err} (batch flush also failed: {flush_err})")),
+        (None, Err(flush_err)) => Err(flush_err.to_string()),
+        (None, Ok(Some(value))) => Ok(value),
+        (None, Ok(None)) => Err("deferred batch exited without result or error".to_owned()),
     }
-    batch_res
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "deferred batch exited without result or error".to_owned())
 }
 
 enum StepOutput<T: coeus_core::Scalar, B: coeus_core::ComputeBackend> {
@@ -170,8 +174,10 @@ where
     // the CPU path it does not inspect non-winning logits for NaN/+Inf.
     // Falls back cleanly to CPU only when `try_argmax_last_dim_u32` returns `None`.
     if use_gpu_greedy
+        && vocab_size > 0
         && logits.is_contiguous()
         && logits.layout().offset() == 0
+        && logits.numel() == vocab_size
         && logits.storage().len() == vocab_size
     {
         if let Some(res) = backend.try_argmax_last_dim_u32(logits.storage(), 1, vocab_size) {
@@ -378,13 +384,18 @@ where
     };
     let mut candidates: Vec<(usize, f32)> = Vec::new();
 
-    // Validate prompt token IDs on the host so prefill can use zero-readback
-    // `gather_into_unchecked` inside the deferred command-encoder batch.
+    // Validate prompt token IDs on the host against both `config.vocab_size`
+    // and the actual embedding table row count so prefill can use
+    // zero-readback `gather_into_unchecked` safely.
+    let embed_rows = model.embed_tokens.weight.tensor.shape()[0];
+    let token_limit = v.min(embed_rows);
     let prompt_u32: Vec<u32> = prompt_ids
         .iter()
         .map(|&id| {
-            if id >= v {
-                return Err(format!("prompt token id {id} >= vocab_size {v}"));
+            if id >= token_limit {
+                return Err(format!(
+                    "prompt token id {id} >= embedding/vocab limit {token_limit}"
+                ));
             }
             u32::try_from(id).map_err(|_| format!("token id {id} overflows u32"))
         })
@@ -402,14 +413,26 @@ where
                 backend
                     .copy_to_host(&idx_buf, &mut out)
                     .map_err(|e| e.to_string())?;
-                Ok(out[0] as usize)
+                let tok = out[0] as usize;
+                if tok >= v {
+                    return Err(format!(
+                        "GPU argmax returned out-of-range token id {tok} >= vocab_size {v}"
+                    ));
+                }
+                Ok(tok)
             }
             StepOutput::Logits(logits) => {
                 if logit_buf.len() != v {
                     logit_buf.resize(v, 0.0);
                 }
                 let host_logits = logits.host_cow_on(&backend).map_err(|e| e.to_string())?;
-                copy_logits_to_f32(&host_logits[..v], logit_buf);
+                let slice = host_logits.get(..v).ok_or_else(|| {
+                    format!(
+                        "logits buffer length {} smaller than vocab_size {v}",
+                        host_logits.len()
+                    )
+                })?;
+                copy_logits_to_f32(slice, logit_buf);
                 sample_next_token_f32(logit_buf, seen, cfg, rng, candidates)
             }
         }

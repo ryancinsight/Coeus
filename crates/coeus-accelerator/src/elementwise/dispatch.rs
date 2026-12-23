@@ -153,7 +153,11 @@ macro_rules! impl_binary_comparison_dispatch {
                                 device, lhs, rhs, output,
                             )
                         }
-                        _ => unreachable!("handled by arithmetic binary dispatch"),
+                        _ => Err(hephaestus_core::HephaestusError::Unsupported {
+                            message: format!(
+                                "binary operation {operation:?} is not a comparison operator"
+                            ),
+                        }),
                     }
                 }
             }
@@ -654,6 +658,8 @@ where
         ) {
             return result;
         }
-        Err(unsupported_unary_operation(operation))
+        Err(hephaestus_core::HephaestusError::Unsupported {
+            message: format!("unary elementwise operation {operation:?} is not supported for F16"),
+        })
     }
 }

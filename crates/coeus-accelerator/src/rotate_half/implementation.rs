@@ -26,6 +26,10 @@ where
             .map_err(|source| P::Error::from(HephaestusBackendError::device("rotate_half", source)))
     }
 
+    fn supports_fused_rope(&self) -> bool {
+        P::SUPPORTS_FUSED_ROPE
+    }
+
     fn try_rope_storage(
         &self,
         x: &Self::DeviceBuffer<T>,

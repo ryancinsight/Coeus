@@ -421,9 +421,12 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
         let x_ok = x.is_contiguous() && x.layout().offset() == 0 && x.storage().len() == x.numel();
         let cos_ok = self.cos_half.is_contiguous()
             && self.cos_half.layout().offset() == 0
+            && self.cos_half.shape().len() == 2
+            && self.cos_half.shape()[1] == half
             && self.cos_half.storage().len() >= min_table;
         let sin_ok = self.sin_half.is_contiguous()
             && self.sin_half.layout().offset() == 0
+            && self.sin_half.shape() == self.cos_half.shape()
             && self.sin_half.storage().len() == self.cos_half.storage().len();
         if !(x_ok && cos_ok && sin_ok) {
             return Ok(None);
@@ -605,12 +608,14 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
     /// Forward pass applying RoPE using explicit per-token `positions` (for packed
     /// or non-contiguous sequences). `positions.len()` must equal `x.shape()[1]`.
     ///
-    /// Uploads only the `u32` position vector and gathers `cos`/`sin` rows on
-    /// device via [`Self::forward_with_positions_u32_device`].
+    /// Validates shapes and bounds on the host before uploading the `u32`
+    /// position vector and dispatching zero-readback
+    /// [`coeus_ops::embedding_on_device_unchecked`].
     ///
     /// # Errors
     ///
-    /// Returns [`ModuleError::ShapeMismatch`] if any position is out of range or
+    /// Returns [`ModuleError::InvalidRank`] if `x` has rank < 3, or
+    /// [`ModuleError::ShapeMismatch`] if any position is out of range or
     /// lengths disagree.
     pub fn forward_with_positions(
         &self,
@@ -622,32 +627,6 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
         B::Error: From<coeus_core::BackendError>,
         T: coeus_cpu::RealScalar,
     {
-        let mut pos_u32 = Vec::with_capacity(positions.len());
-        for &pos in positions {
-            if pos >= self.max_len {
-                return Err(ModuleError::ShapeMismatch {
-                    module: "RotaryEmbedding",
-                    parameter: "position index",
-                    expected: vec![self.max_len],
-                    actual: vec![pos],
-                });
-            }
-            let idx = u32::try_from(pos).map_err(|_| ModuleError::ShapeMismatch {
-                module: "RotaryEmbedding",
-                parameter: "position index fits in u32",
-                expected: vec![u32::MAX as usize],
-                actual: vec![pos],
-            })?;
-            pos_u32.push(idx);
-        }
-        let backend = B::default();
-        let pos_tensor = Tensor::from_slice_on([pos_u32.len()], &pos_u32, &backend)?;
-        // Positions were bounds-checked against `self.max_len` above.
-        let cos_gathered =
-            coeus_ops::embedding_on_device_unchecked(&self.cos, &pos_tensor, &backend)?;
-        let sin_gathered =
-            coeus_ops::embedding_on_device_unchecked(&self.sin, &pos_tensor, &backend)?;
-
         let shape = x.tensor.shape();
         let ndim = shape.len();
         if ndim < 3 {
@@ -667,14 +646,43 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
                 actual: vec![d_head],
             });
         }
-        if pos_u32.len() != seq_len {
+        if positions.len() != seq_len {
             return Err(ModuleError::ShapeMismatch {
                 module: "RotaryEmbedding",
                 parameter: "positions length",
                 expected: vec![seq_len],
-                actual: vec![pos_u32.len()],
+                actual: vec![positions.len()],
             });
         }
+        let pos_limit = self
+            .max_len
+            .min(self.cos.shape()[0])
+            .min(self.sin.shape()[0]);
+        let mut pos_u32 = Vec::with_capacity(positions.len());
+        for &pos in positions {
+            if pos >= pos_limit {
+                return Err(ModuleError::ShapeMismatch {
+                    module: "RotaryEmbedding",
+                    parameter: "position index",
+                    expected: vec![pos_limit],
+                    actual: vec![pos],
+                });
+            }
+            let idx = u32::try_from(pos).map_err(|_| ModuleError::ShapeMismatch {
+                module: "RotaryEmbedding",
+                parameter: "position index fits in u32",
+                expected: vec![u32::MAX as usize],
+                actual: vec![pos],
+            })?;
+            pos_u32.push(idx);
+        }
+        let backend = B::default();
+        let pos_tensor = Tensor::from_slice_on([pos_u32.len()], &pos_u32, &backend)?;
+        // Positions were bounds-checked against `min(max_len, cos.rows, sin.rows)` above.
+        let cos_gathered =
+            coeus_ops::embedding_on_device_unchecked(&self.cos, &pos_tensor, &backend)?;
+        let sin_gathered =
+            coeus_ops::embedding_on_device_unchecked(&self.sin, &pos_tensor, &backend)?;
 
         let mut broadcast_shape = vec![1; ndim];
         broadcast_shape[1] = seq_len;

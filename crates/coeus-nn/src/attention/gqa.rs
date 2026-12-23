@@ -323,7 +323,32 @@ where
     }
 }
 
-/// Explicit scaled dot-product attention (`matmul -> scale -> optional causal mask -> softmax -> matmul`).
+/// Build an upper-triangular causal additive mask `[1, seq_q, seq_k]` where
+/// query `qi` may attend to keys `0..=position_offset + qi`.
+fn build_causal_mask_var<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default>(
+    seq_q: usize,
+    seq_k: usize,
+    position_offset: usize,
+    backend: &B,
+) -> Result<Var<T, B>, ModuleError<B::Error>> {
+    let mut mask_vals = vec![T::ZERO; seq_q * seq_k];
+    let neg_inf = <T as FloatElement>::from_f64(f64::NEG_INFINITY);
+    for qi in 0..seq_q {
+        let max_key = position_offset.saturating_add(qi);
+        for ki in max_key.saturating_add(1)..seq_k {
+            mask_vals[qi * seq_k + ki] = neg_inf;
+        }
+    }
+    Ok(Var::new(
+        Tensor::from_slice_on([1, seq_q, seq_k], &mask_vals, backend)?,
+        false,
+    )?)
+}
+
+/// Explicit scaled dot-product attention (`scale(q) @ k^T -> optional causal mask -> softmax -> v`).
+///
+/// Pre-scales `q` before the matmul to prevent raw dot-product overflow in
+/// narrow floating-point formats (`F16`).
 fn explicit_sdp_attention<
     T: Float + FloatElement + coeus_cpu::RealScalar,
     B: coeus_ops::BackendOps<T> + Default,
@@ -334,25 +359,24 @@ fn explicit_sdp_attention<
     scale: T,
     causal: bool,
 ) -> Result<Var<T, B>, ModuleError<B::Error>> {
-    let k_t = coeus_autograd::permute(k_flat, &[0, 2, 1])?;
-    let scores = coeus_autograd::matmul(q_flat, &k_t)?;
     let backend = B::default();
     let scale_t = Var::new(Tensor::full_on([1], scale, &backend)?, false)?;
-    let mut scores = coeus_autograd::mul(&scores, &scale_t)?;
+    let q_scaled = coeus_autograd::mul(q_flat, &scale_t)?;
+    let k_t = coeus_autograd::permute(k_flat, &[0, 2, 1])?;
+    let mut scores = coeus_autograd::matmul(&q_scaled, &k_t)?;
     if causal {
         let seq_q = q_flat.tensor.shape()[1];
         let seq_k = k_flat.tensor.shape()[1];
-        let mut mask_vals = vec![T::ZERO; seq_q * seq_k];
-        let neg_inf = <T as FloatElement>::from_f64(f64::NEG_INFINITY);
-        for qi in 0..seq_q {
-            for ki in (qi + 1)..seq_k {
-                mask_vals[qi * seq_k + ki] = neg_inf;
-            }
+        if seq_k < seq_q {
+            return Err(ModuleError::ShapeMismatch {
+                module: "GroupedQueryAttention",
+                parameter: "causal attention seq_k >= seq_q",
+                expected: vec![seq_q],
+                actual: vec![seq_k],
+            });
         }
-        let mask_var = Var::new(
-            Tensor::from_slice_on([1, seq_q, seq_k], &mask_vals, &backend)?,
-            false,
-        )?;
+        let offset = seq_k - seq_q;
+        let mask_var = build_causal_mask_var(seq_q, seq_k, offset, &backend)?;
         scores = coeus_autograd::add(&scores, &mask_var)?;
     }
     let probs = coeus_autograd::softmax(&scores, 2)?;
@@ -382,7 +406,7 @@ fn reshape_contig_3<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
 }
 
 /// Pure on-device single-tier unmasked scaled dot-product attention for
-/// `seq_q == 1` decode (zero host synchronization, zero `repeat_kv`).
+/// `seq_q == 1` decode (pre-scales `q` to prevent `F16` dot-product overflow).
 fn unmasked_single_tier_attention<
     T: Float + FloatElement + coeus_cpu::RealScalar,
     B: coeus_ops::BackendOps<T> + Default,
@@ -394,14 +418,41 @@ fn unmasked_single_tier_attention<
     backend: &B,
 ) -> Result<Tensor<T, B>, B::Error> {
     let scale_t = Tensor::full_on([1], scale, backend)?;
+    let q_scaled = coeus_ops::mul(q, &scale_t, backend)?;
     let k_t = k.permute(&[0, 2, 1]);
-    let scores = coeus_ops::mul(&coeus_ops::matmul(q, &k_t, backend)?, &scale_t, backend)?;
+    let scores = coeus_ops::matmul(&q_scaled, &k_t, backend)?;
     let max_s = coeus_ops::max_axis(&scores, 2, backend)?;
     let shifted = coeus_ops::sub(&scores, &max_s, backend)?;
     let exp_s = coeus_ops::exp(&shifted, backend)?;
     let sum_s = coeus_ops::sum_axis(&exp_s, 2, backend)?;
     let probs = coeus_ops::div(&exp_s, &sum_s, backend)?;
     coeus_ops::matmul(&probs, v, backend)
+}
+
+/// Overflow-free on-device elementwise maximum for narrow floats (`F16`) where
+/// `a + relu(b - a)` overflows when `a = -35000, b = +35000`.
+///
+/// Computes `0.5 * a + 0.5 * b + |0.5 * b - 0.5 * a|`, which remains finite
+/// for every pair of finite `F16` values in `[-65504, +65504]`.
+fn overflow_safe_max_on_device<
+    T: Float + FloatElement + coeus_cpu::RealScalar,
+    B: coeus_ops::BackendOps<T> + Default,
+>(
+    a: &Tensor<T, B>,
+    b: &Tensor<T, B>,
+    backend: &B,
+) -> Result<Tensor<T, B>, B::Error> {
+    if std::mem::size_of::<T>() == 2 {
+        let half = Tensor::full_on([1], <T as FloatElement>::from_f64(0.5), backend)?;
+        let ha = coeus_ops::mul(a, &half, backend)?;
+        let hb = coeus_ops::mul(b, &half, backend)?;
+        let sum_h = coeus_ops::add(&ha, &hb, backend)?;
+        let diff_h = coeus_ops::sub(&hb, &ha, backend)?;
+        let abs_diff = coeus_ops::abs(&diff_h, backend)?;
+        coeus_ops::add(&sum_h, &abs_diff, backend)
+    } else {
+        coeus_ops::maximum(a, b, backend)
+    }
 }
 
 /// Pure on-device 2-segment online softmax attention merge for unmasked
@@ -418,7 +469,7 @@ fn two_segment_online_softmax_unmasked<
 ) -> Result<Tensor<T, B>, B::Error> {
     let m1 = coeus_ops::max_axis(s1, 2, backend)?;
     let m2 = coeus_ops::max_axis(s2, 2, backend)?;
-    let m_max = coeus_ops::maximum(&m1, &m2, backend)?;
+    let m_max = overflow_safe_max_on_device(&m1, &m2, backend)?;
     let p1 = coeus_ops::exp(&coeus_ops::sub(s1, &m_max, backend)?, backend)?;
     let p2 = coeus_ops::exp(&coeus_ops::sub(s2, &m_max, backend)?, backend)?;
     let l1 = coeus_ops::sum_axis(&p1, 2, backend)?;
@@ -533,7 +584,7 @@ impl<
         } else {
             (None, None)
         };
-        let scale = T::ONE / <T as FloatElement>::from_f64((d_head as f64).sqrt());
+        let scale = <T as FloatElement>::from_f64(1.0 / (d_head as f64).sqrt());
         Ok(Self {
             q_proj,
             k_proj,
@@ -574,7 +625,7 @@ impl<
                 heads: n_heads,
             });
         }
-        let scale = T::ONE / <T as FloatElement>::from_f64((d_head as f64).sqrt());
+        let scale = <T as FloatElement>::from_f64(1.0 / (d_head as f64).sqrt());
         Ok(Self {
             q_proj,
             k_proj,
@@ -776,7 +827,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 heads: n_heads,
             });
         }
-        let scale = T::ONE / <T as FloatElement>::from_f64((d_head as f64).sqrt());
+        let scale = <T as FloatElement>::from_f64(1.0 / (d_head as f64).sqrt());
         Ok(Self {
             q_proj,
             k_proj,
@@ -931,13 +982,14 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             k = kn.forward(&k)?;
         }
 
-        // For inference prefill (`seq_q > 1`), permute + compact into heads-first
-        // `[batch, heads, seq_q, d_head]` *before* RoPE so the fused RoPE kernel
-        // reads and writes contiguous heads-first storage directly (saving the
-        // post-RoPE permute). For single-token decode (`seq_q == 1`), contiguous
-        // `[B, 1, H, D]` already matches `[B, H, 1, D]`, so RoPE runs directly.
-        let (q_h, k_h) = if !grad_enabled && seq_q > 1 {
-            let backend = B::default();
+        // For inference prefill (`seq_q > 1`) on backends with fused RoPE,
+        // permute + compact into heads-first `[batch, heads, seq_q, d_head]`
+        // *before* RoPE so the fused RoPE kernel reads and writes contiguous
+        // heads-first storage directly (saving the post-RoPE permute).
+        // For single-token decode (`seq_q == 1`), contiguous `[B, 1, H, D]`
+        // already matches `[B, H, 1, D]`, so RoPE runs directly.
+        let backend = B::default();
+        let (q_h, k_h) = if !grad_enabled && seq_q > 1 && backend.supports_fused_rope() {
             let one = Tensor::full_on([1], T::ONE, &backend)?;
             let qp = coeus_ops::mul(&q.tensor.permute(&[0, 2, 1, 3]), &one, &backend)?;
             let kp = coeus_ops::mul(&k.tensor.permute(&[0, 2, 1, 3]), &one, &backend)?;
@@ -1010,18 +1062,11 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                         )?;
                         if !grad_enabled {
                             let scale_t = Tensor::full_on([1], self.scale, &backend)?;
+                            let q_scaled = coeus_ops::mul(&q_group.tensor, &scale_t, &backend)?;
                             let k1t = k1f.permute(&[0, 2, 1]);
                             let k2t = k2f.permute(&[0, 2, 1]);
-                            let s1 = coeus_ops::mul(
-                                &coeus_ops::matmul(&q_group.tensor, &k1t, &backend)?,
-                                &scale_t,
-                                &backend,
-                            )?;
-                            let s2 = coeus_ops::mul(
-                                &coeus_ops::matmul(&q_group.tensor, &k2t, &backend)?,
-                                &scale_t,
-                                &backend,
-                            )?;
+                            let s1 = coeus_ops::matmul(&q_scaled, &k1t, &backend)?;
+                            let s2 = coeus_ops::matmul(&q_scaled, &k2t, &backend)?;
                             let out = two_segment_online_softmax_unmasked(
                                 &s1, &v1f, &s2, &v2f, &backend,
                             )?;
@@ -1029,23 +1074,18 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                         } else {
                             let scale_t =
                                 Var::new(Tensor::full_on([1], self.scale, &backend)?, false)?;
+                            let q_scaled = coeus_autograd::mul(&q_group, &scale_t)?;
                             let k1v = Var::new(k1f, false)?;
                             let v1v = Var::new(v1f, false)?;
                             let k2v = Var::new(k2f, false)?;
                             let v2v = Var::new(v2f, false)?;
-                            let s1 = coeus_autograd::mul(
-                                &coeus_autograd::matmul(
-                                    &q_group,
-                                    &coeus_autograd::permute(&k1v, &[0, 2, 1])?,
-                                )?,
-                                &scale_t,
+                            let s1 = coeus_autograd::matmul(
+                                &q_scaled,
+                                &coeus_autograd::permute(&k1v, &[0, 2, 1])?,
                             )?;
-                            let s2 = coeus_autograd::mul(
-                                &coeus_autograd::matmul(
-                                    &q_group,
-                                    &coeus_autograd::permute(&k2v, &[0, 2, 1])?,
-                                )?,
-                                &scale_t,
+                            let s2 = coeus_autograd::matmul(
+                                &q_scaled,
+                                &coeus_autograd::permute(&k2v, &[0, 2, 1])?,
                             )?;
                             two_segment_online_softmax_attention(&s1, &v1v, &s2, &v2v, &backend)?
                         }
@@ -1142,30 +1182,18 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             dispatch_sdp(&q_flat, &k_flat, &v_flat, self.scale, true)?
         } else {
             // Multi-token chunked prefill with a non-zero cache offset:
-            // compute explicit masked attention so query i attends to keys 0..=position_offset+i.
-            let k_t = coeus_autograd::permute(&k_flat, &[0, 2, 1])?;
-            let scores = coeus_autograd::matmul(&q_flat, &k_t)?;
+            // pre-scale `q` before matmul (avoiding F16 dot-product overflow)
+            // and apply causal mask so query i attends to keys 0..=position_offset+i.
             let backend = B::default();
             let scale_t = Var::new(Tensor::full_on([1], self.scale, &backend)?, false)?;
-            let mut scores = coeus_autograd::mul(&scores, &scale_t)?;
+            let q_scaled = coeus_autograd::mul(&q_flat, &scale_t)?;
+            let k_t = coeus_autograd::permute(&k_flat, &[0, 2, 1])?;
+            let mut scores = coeus_autograd::matmul(&q_scaled, &k_t)?;
             let owned_mask;
             let mask_var = if let Some(m) = prebuilt_mask {
                 m
             } else {
-                let mut mask_vals = vec![T::ZERO; seq_q * seq_k];
-                let neg_inf = <T as FloatElement>::from_f64(f64::NEG_INFINITY);
-                for qi in 0..seq_q {
-                    let max_key = position_offset + qi;
-                    for ki in 0..seq_k {
-                        if ki > max_key {
-                            mask_vals[qi * seq_k + ki] = neg_inf;
-                        }
-                    }
-                }
-                owned_mask = Var::new(
-                    Tensor::from_slice_on([1, seq_q, seq_k], &mask_vals, &backend)?,
-                    false,
-                )?;
+                owned_mask = build_causal_mask_var(seq_q, seq_k, position_offset, &backend)?;
                 &owned_mask
             };
             scores = coeus_autograd::add(&scores, mask_var)?;
@@ -1611,5 +1639,83 @@ mod tests {
                 "2-tier grad-enabled grad[{i}]: got={a} want={b}"
             );
         }
+    }
+
+    #[test]
+    fn overflow_safe_max_and_two_segment_softmax_handle_extreme_f16() {
+        use coeus_core::NumericElement;
+        use eunomia::F16;
+
+        let backend = MoiraiBackend;
+        let neg = F16::from_f64(-35_000.0);
+        let pos = F16::from_f64(35_000.0);
+        let a = Tensor::from_slice_on([1, 1, 1], &[neg], &backend).unwrap();
+        let b = Tensor::from_slice_on([1, 1, 1], &[pos], &backend).unwrap();
+
+        let max_ab = overflow_safe_max_on_device(&a, &b, &backend).unwrap();
+        let max_ba = overflow_safe_max_on_device(&b, &a, &backend).unwrap();
+        let got_ab = max_ab.as_slice()[0].to_f64();
+        let got_ba = max_ba.as_slice()[0].to_f64();
+        assert!(got_ab.is_finite() && (got_ab - 35_000.0).abs() <= 32.0);
+        assert!(got_ba.is_finite() && (got_ba - 35_000.0).abs() <= 32.0);
+
+        let s1 = Tensor::from_slice_on([1, 1, 2], &[neg, neg], &backend).unwrap();
+        let v1 = Tensor::from_slice_on(
+            [1, 2, 2],
+            &[
+                F16::from_f64(9.0),
+                F16::from_f64(-9.0),
+                F16::from_f64(9.0),
+                F16::from_f64(-9.0),
+            ],
+            &backend,
+        )
+        .unwrap();
+        let s2 = Tensor::from_slice_on([1, 1, 2], &[pos, pos], &backend).unwrap();
+        let v2 = Tensor::from_slice_on(
+            [1, 2, 2],
+            &[
+                F16::from_f64(1.0),
+                F16::from_f64(3.0),
+                F16::from_f64(5.0),
+                F16::from_f64(7.0),
+            ],
+            &backend,
+        )
+        .unwrap();
+
+        let out = two_segment_online_softmax_unmasked(&s1, &v1, &s2, &v2, &backend).unwrap();
+        let vals = out.as_slice();
+        assert!(vals.iter().all(|v| v.to_f64().is_finite()));
+        assert!((vals[0].to_f64() - 3.0).abs() < 1e-1);
+        assert!((vals[1].to_f64() - 5.0).abs() < 1e-1);
+    }
+
+    #[test]
+    fn explicit_sdp_attention_rejects_seq_k_lt_seq_q_when_causal() {
+        let backend = MoiraiBackend;
+        let q = Var::new(
+            Tensor::from_slice_on([1, 3, 2], &[0.1_f32; 6], &backend).unwrap(),
+            false,
+        )
+        .unwrap();
+        let k = Var::new(
+            Tensor::from_slice_on([1, 2, 2], &[0.1_f32; 4], &backend).unwrap(),
+            false,
+        )
+        .unwrap();
+        let v = Var::new(
+            Tensor::from_slice_on([1, 2, 2], &[0.1_f32; 4], &backend).unwrap(),
+            false,
+        )
+        .unwrap();
+        let err = match explicit_sdp_attention(&q, &k, &v, 0.5_f32, true) {
+            Ok(_) => panic!("expected ShapeMismatch when seq_k < seq_q"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, ModuleError::ShapeMismatch { .. }),
+            "expected ShapeMismatch, got {err:?}"
+        );
     }
 }

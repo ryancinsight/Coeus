@@ -4,6 +4,7 @@
 use crate::{storage, HephaestusProvider};
 use coeus_core::Scalar;
 use hephaestus_core::{
+    validate_arg_reduce_shape, validate_rms_norm_shape, validate_rope_shape, validate_swiglu_shape,
     ArgReduceOps, ComputeDevice, DeviceBuffer, HephaestusError, RmsNormOps, RotaryEmbeddingOps,
     StridedView, SwiGluOps,
 };
@@ -59,15 +60,7 @@ where
             .ok_or_else(|| HephaestusError::InvalidConfiguration {
                 message: "rms_norm rows * hidden overflows usize".to_owned(),
             })?;
-    if x.len() != expected || weight.len() != hidden {
-        return Err(HephaestusError::InvalidConfiguration {
-            message: format!(
-                "rms_norm buffer length mismatch: rows={rows}, hidden={hidden}, x={}, weight={}",
-                x.len(),
-                weight.len()
-            ),
-        });
-    }
+    validate_rms_norm_shape(x.len(), weight.len(), expected, rows, hidden, eps)?;
     let device = P::try_device()?;
     if expected == 0 {
         return storage::alloc_pooled_zeroed::<P, T>(device, 0, MemoryTier::Device);
@@ -107,14 +100,17 @@ where
         .ok_or_else(|| HephaestusError::InvalidConfiguration {
             message: "rope dimensions overflow usize".to_owned(),
         })?;
-    if x.len() != expected {
-        return Err(HephaestusError::InvalidConfiguration {
-            message: format!(
-                "rope input buffer length {} does not match {expected}",
-                x.len()
-            ),
-        });
-    }
+    let _total_pairs = validate_rope_shape(
+        x.len(),
+        cos.len(),
+        sin.len(),
+        expected,
+        batch,
+        heads,
+        seq_len,
+        head_dim,
+        pos_offset,
+    )?;
     let device = P::try_device()?;
     if expected == 0 {
         return storage::alloc_pooled_zeroed::<P, T>(device, 0, MemoryTier::Device);
@@ -142,15 +138,7 @@ where
     P: SwiGluProvider<T>,
     T: Scalar,
 {
-    if gate.len() != len || up.len() != len {
-        return Err(HephaestusError::InvalidConfiguration {
-            message: format!(
-                "swiglu buffer length mismatch: len={len}, gate={}, up={}",
-                gate.len(),
-                up.len()
-            ),
-        });
-    }
+    validate_swiglu_shape(gate.len(), up.len(), len, len)?;
     let device = P::try_device()?;
     if len == 0 {
         return storage::alloc_pooled_zeroed::<P, T>(device, 0, MemoryTier::Device);
@@ -176,6 +164,7 @@ where
     P: ArgReduceProvider<T>,
     T: Scalar + PartialOrd,
 {
+    let _ = validate_arg_reduce_shape(1, [rows, cols], [rows, 1])?;
     let expected = rows
         .checked_mul(cols)
         .ok_or_else(|| HephaestusError::InvalidConfiguration {
@@ -189,11 +178,6 @@ where
             ),
         });
     }
-    let device = P::try_device()?;
-    if rows == 0 {
-        return storage::alloc_pooled_zeroed::<P, u32>(device, 0, MemoryTier::Device);
-    }
-    let out = storage::alloc_pooled_uninitialized::<P, u32>(device, rows, MemoryTier::Device)?;
     let in_layout = LetoLayout::c_contiguous([rows, cols]).map_err(|err| {
         HephaestusError::InvalidConfiguration {
             message: format!("invalid argmax input layout: {err}"),
@@ -204,6 +188,11 @@ where
             message: format!("invalid argmax output layout: {err}"),
         }
     })?;
+    let device = P::try_device()?;
+    if rows == 0 {
+        return storage::alloc_pooled_zeroed::<P, u32>(device, 0, MemoryTier::Device);
+    }
+    let out = storage::alloc_pooled_uninitialized::<P, u32>(device, rows, MemoryTier::Device)?;
     P::Operations::default().argmax_axis_into(
         device,
         StridedView::new(input, &in_layout),

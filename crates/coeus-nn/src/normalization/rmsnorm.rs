@@ -101,7 +101,11 @@ impl<
         let backend = B::default();
 
         // ── Fused inference fast path (computes in f32 internally on GPU) ──
-        if !coeus_autograd::is_grad_enabled() {
+        let eps_f32 = self.eps as f32;
+        if !coeus_autograd::is_grad_enabled()
+            && eps_f32.is_finite()
+            && (self.eps == 0.0 || eps_f32 > 0.0)
+        {
             let n = shape[..shape.len() - 1]
                 .iter()
                 .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
@@ -125,7 +129,7 @@ impl<
                     self.weight.tensor.storage(),
                     n,
                     d,
-                    self.eps as f32,
+                    eps_f32,
                 ) {
                     let out_buf = res.map_err(|source| validation::backend(MODULE, source))?;
                     let out_layout = coeus_core::Layout::new(shape);

@@ -11,8 +11,10 @@ mod backend;
 
 pub use backend::{
     metal_device_limits, metal_supports_f16, metal_supports_subgroups, HephaestusBackend,
-    MetalProvider, UnsupportedF16ConvOps, UnsupportedF16PoolOps, UnsupportedF16WindowOps,
+    MetalProvider,
 };
+#[doc(hidden)]
+pub use backend::{UnsupportedF16ConvOps, UnsupportedF16PoolOps, UnsupportedF16WindowOps};
 
 /// Convenient alias for the Metal-backed [`HephaestusBackend`].
 pub type MetalBackend = HephaestusBackend<MetalProvider>;

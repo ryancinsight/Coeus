@@ -8,7 +8,7 @@ use coeus_core::ComputeBackend;
 /// implementations, executing `f(self)` immediately.
 pub trait BatchControlOps: ComputeBackend {
     /// Execute `f` inside a deferred command-encoder batching scope and flush
-    /// when the outermost scope completes.
+    /// when the outermost scope completes (even if `f` returns an error).
     ///
     /// # Errors
     ///

@@ -392,6 +392,8 @@ fn decode_bytes_to_float_into<T: Float + FloatElement>(
             }
         }
         "BF16" => {
+            // Note: BF16 has a wider exponent range than F16; values with
+            // |w| > 65504.0 saturate/overflow to ±inf when converting to F16.
             for chunk in raw.chunks_exact(2) {
                 let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
                 let v = Bf16(bits).to_f64();

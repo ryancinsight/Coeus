@@ -351,6 +351,7 @@ impl RandomInitProvider<F16> for MetalProvider {
 
 impl RotateHalfProvider<f32> for MetalProvider {
     type Operations = MetalElementwiseOps;
+    const SUPPORTS_FUSED_ROPE: bool = true;
 
     fn try_rope(
         x: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
@@ -372,6 +373,7 @@ impl RotateHalfProvider<f32> for MetalProvider {
 
 impl RotateHalfProvider<F16> for MetalProvider {
     type Operations = MetalElementwiseOps;
+    const SUPPORTS_FUSED_ROPE: bool = true;
 
     fn try_rope(
         x: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,

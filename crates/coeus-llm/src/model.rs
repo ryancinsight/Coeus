@@ -472,7 +472,7 @@ impl<
         let q_flat = coeus_autograd::reshape(&q_h, [batch * attn.n_heads, seq_q, attn.d_head])?;
         let k_flat = coeus_autograd::reshape(&k_rep, [batch * attn.n_heads, seq_k, attn.d_head])?;
         let v_flat = coeus_autograd::reshape(&v_rep, [batch * attn.n_heads, seq_k, attn.d_head])?;
-        let scale = T::ONE / <T as FloatElement>::from_f64((attn.d_head as f64).sqrt());
+        let scale = <T as FloatElement>::from_f64(1.0 / (attn.d_head as f64).sqrt());
 
         if position_offset.checked_add(seq_q) != Some(seq_k) {
             return Err(ModuleError::ShapeMismatch {
@@ -483,22 +483,16 @@ impl<
             });
         }
 
-        let (attn_out, _) = if seq_q == 1 && seq_k >= 1 {
-            (
-                B::sdp_attention_dispatch(&q_flat, &k_flat, &v_flat, scale, false)?,
-                q_flat.tensor.clone(),
-            )
+        let attn_out = if seq_q == 1 && seq_k >= 1 {
+            B::sdp_attention_dispatch(&q_flat, &k_flat, &v_flat, scale, false)?
         } else if position_offset == 0 && seq_q == seq_k {
-            (
-                B::sdp_attention_dispatch(&q_flat, &k_flat, &v_flat, scale, true)?,
-                q_flat.tensor.clone(),
-            )
+            B::sdp_attention_dispatch(&q_flat, &k_flat, &v_flat, scale, true)?
         } else {
-            let k_t = coeus_autograd::permute(&k_flat, &[0, 2, 1])?;
-            let scores = coeus_autograd::matmul(&q_flat, &k_t)?;
             let backend = B::default();
             let scale_t = Var::new(Tensor::full_on([1], scale, &backend)?, false)?;
-            let mut scores = coeus_autograd::mul(&scores, &scale_t)?;
+            let q_scaled = coeus_autograd::mul(&q_flat, &scale_t)?;
+            let k_t = coeus_autograd::permute(&k_flat, &[0, 2, 1])?;
+            let mut scores = coeus_autograd::matmul(&q_scaled, &k_t)?;
             let owned_mask;
             let mask_var = if let Some(m) = prebuilt_mask {
                 m
@@ -521,8 +515,7 @@ impl<
             };
             scores = coeus_autograd::add(&scores, mask_var)?;
             let probs = coeus_autograd::softmax(&scores, 2)?;
-            let out = coeus_autograd::matmul(&probs, &v_flat)?;
-            (out, probs.tensor)
+            coeus_autograd::matmul(&probs, &v_flat)?
         };
         let merged_split =
             coeus_autograd::reshape(&attn_out, [batch, attn.n_heads, seq_q, attn.d_head])?;
@@ -1598,9 +1591,12 @@ impl<
 
     /// Zero-readback inference forward pass for host-validated `u32` token IDs.
     ///
-    /// Callers must guarantee every index in `input_ids` is `< config.vocab_size`.
-    /// Uses [`coeus_ops::embedding_on_device_unchecked`] so deferred command-encoder
-    /// batching never flushes mid-prefill for an index bounds check.
+    /// Callers must guarantee every index in `input_ids` is
+    /// `< config.vocab_size.min(embed_tokens.weight.shape()[0])`.
+    /// On GPU backends, [`coeus_ops::embedding_on_device_unchecked`] skips
+    /// device-to-host bounds readback; out-of-range indices are guarded/clamped
+    /// in the shader without UB, but must be prevented by the caller for
+    /// correct outputs.
     ///
     /// # Errors
     ///
