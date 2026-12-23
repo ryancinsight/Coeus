@@ -61,6 +61,25 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         raw.into_iter().map(|p| p.with_prefix(prefix)).collect()
     }
 
+    /// Collect mutable references to trainable [`Var`]s in canonical order.
+    pub fn push_trainable_vars_mut<'a>(&'a mut self, out: &mut Vec<&'a mut Var<T, B>>) {
+        match self {
+            Self::Base(l) => {
+                out.push(&mut l.weight);
+                if let Some(ref mut b) = l.bias {
+                    out.push(b);
+                }
+            }
+            Self::Lora(l) => {
+                out.push(&mut l.lora_a);
+                out.push(&mut l.lora_b);
+                if let Some(ref mut mag) = l.lora_magnitude {
+                    out.push(mag);
+                }
+            }
+        }
+    }
+
     /// Write updated trainable parameters back into this projection.
     pub fn load_parameters(&mut self, params: &[Var<T, B>]) {
         match self {
@@ -702,6 +721,60 @@ impl<
             );
             out.extend(self.mlp.named_parameters(&format!("{prefix}.mlp")));
             out
+        }
+    }
+
+    /// Push mutable references to trainable [`Var`]s in canonical order matching
+    /// [`Self::trainable_named_parameters`].
+    pub fn push_trainable_vars_mut<'a>(&'a mut self, out: &mut Vec<&'a mut Var<T, B>>) {
+        if self.has_lora() {
+            for l in [
+                &mut self.attn_q_lora,
+                &mut self.attn_k_lora,
+                &mut self.attn_v_lora,
+                &mut self.attn_o_lora,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                out.push(&mut l.lora_a);
+                out.push(&mut l.lora_b);
+                if let Some(ref mut mag) = l.lora_magnitude {
+                    out.push(mag);
+                }
+            }
+            for proj in [
+                &mut self.mlp.gate_proj,
+                &mut self.mlp.up_proj,
+                &mut self.mlp.down_proj,
+            ] {
+                if matches!(proj, MaybeLoraLinear::Lora(_)) {
+                    proj.push_trainable_vars_mut(out);
+                }
+            }
+        } else {
+            out.push(&mut self.input_layernorm.weight);
+            for lin in [
+                &mut self.self_attn.q_proj,
+                &mut self.self_attn.k_proj,
+                &mut self.self_attn.v_proj,
+                &mut self.self_attn.o_proj,
+            ] {
+                out.push(&mut lin.weight);
+                if let Some(ref mut b) = lin.bias {
+                    out.push(b);
+                }
+            }
+            if let Some(ref mut qn) = self.self_attn.q_norm {
+                out.push(&mut qn.weight);
+            }
+            if let Some(ref mut kn) = self.self_attn.k_norm {
+                out.push(&mut kn.weight);
+            }
+            out.push(&mut self.post_attention_layernorm.weight);
+            self.mlp.gate_proj.push_trainable_vars_mut(out);
+            self.mlp.up_proj.push_trainable_vars_mut(out);
+            self.mlp.down_proj.push_trainable_vars_mut(out);
         }
     }
 
@@ -1606,6 +1679,29 @@ impl<
             }
         }
         params
+    }
+
+    /// Collect mutable references to all trainable [`Var`]s in canonical order
+    /// matching [`Self::trainable_named_parameters`] for zero-COW optimizer steps
+    /// via `AdamW::step_external`.
+    pub fn trainable_vars_mut(&mut self) -> Vec<&mut Var<T, B>> {
+        let mut vars = Vec::new();
+        if !self.lora_active {
+            vars.push(&mut self.embed_tokens.weight);
+        }
+        for layer in &mut self.layers {
+            layer.push_trainable_vars_mut(&mut vars);
+        }
+        if !self.lora_active {
+            vars.push(&mut self.norm.weight);
+            if let Some(ref mut head) = self.lm_head {
+                vars.push(&mut head.weight);
+                if let Some(ref mut b) = head.bias {
+                    vars.push(b);
+                }
+            }
+        }
+        vars
     }
 
     /// Write optimizer-updated trainable parameters back into this model.

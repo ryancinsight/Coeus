@@ -192,8 +192,8 @@ pub struct StepMetrics {
     pub temperature: f64,
 }
 
-/// Gradient-accumulating distillation trainer using `AdamW` with norm/bias
-/// weight-decay exclusion and optional LoRA Anchor-KL regularization.
+/// Gradient-accumulating distillation trainer using `AdamW::step_external` with
+/// norm/bias/LoRA/DoRA weight-decay exclusion and optional LoRA Anchor-KL regularization.
 pub struct DistillationTrainer<
     T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar + 'static,
     B: coeus_ops::BackendOps<T>
@@ -206,8 +206,13 @@ pub struct DistillationTrainer<
         + Default
         + 'static,
 > {
-    /// Active optimizer owning parameter handles.
+    /// Active optimizer owning moment buffers and shared gradient handles.
+    ///
+    /// Duplicate parameter tensor `Arc`s are released at construction so
+    /// [`AdamW::step_external`] mutates `model` tensors in place with zero COW.
     pub optimizer: AdamW<T, B>,
+    /// Maps each optimizer slot index to its canonical index in `model.trainable_vars_mut()`.
+    opt_to_model: Vec<usize>,
     /// Warmup + cosine LR schedule.
     pub scheduler: WarmupCosine,
     /// Trainer hyperparameters.
@@ -243,10 +248,10 @@ impl<
             sched.validate()?;
         }
         let all_params = model.trainable_named_parameters();
-        let mut decay_params: Vec<Parameter<T, B>> = Vec::new();
-        let mut no_decay_params: Vec<Parameter<T, B>> = Vec::new();
+        let mut decay_params: Vec<(usize, Parameter<T, B>)> = Vec::new();
+        let mut no_decay_params: Vec<(usize, Parameter<T, B>)> = Vec::new();
 
-        for p in all_params {
+        for (model_idx, p) in all_params.into_iter().enumerate() {
             let is_no_decay = p.var.tensor.ndim() < 2
                 || p.name.split('.').any(|seg| {
                     matches!(
@@ -264,37 +269,56 @@ impl<
                     )
                 });
             if is_no_decay {
-                no_decay_params.push(p);
+                no_decay_params.push((model_idx, p));
             } else {
-                decay_params.push(p);
+                decay_params.push((model_idx, p));
             }
         }
 
         let lr_t = <T as FloatElement>::from_f64(config.learning_rate);
         let wd_t = <T as FloatElement>::from_f64(config.weight_decay);
+        let mut opt_to_model = Vec::with_capacity(decay_params.len() + no_decay_params.len());
         let mut groups = Vec::new();
         if !decay_params.is_empty() {
+            let mut params = Vec::with_capacity(decay_params.len());
+            for (idx, p) in decay_params {
+                opt_to_model.push(idx);
+                params.push(p);
+            }
             groups.push(AdamWParamGroup {
-                params: decay_params,
+                params,
                 lr: lr_t,
                 weight_decay: wd_t,
             });
         }
         if !no_decay_params.is_empty() {
+            let mut params = Vec::with_capacity(no_decay_params.len());
+            for (idx, p) in no_decay_params {
+                opt_to_model.push(idx);
+                params.push(p);
+            }
             groups.push(AdamWParamGroup {
-                params: no_decay_params,
+                params,
                 lr: lr_t,
                 weight_decay: T::ZERO,
             });
         }
 
-        let optimizer = AdamW::from_groups(
+        let mut optimizer = AdamW::from_groups(
             groups,
             <T as FloatElement>::from_f64(0.9),
             <T as FloatElement>::from_f64(0.95),
             <T as FloatElement>::from_f64(1e-8),
         )
         .map_err(|e| e.to_string())?;
+        // Release duplicate tensor Arcs inside optimizer.params (keeping shared
+        // grad buffers intact) so AdamW::step_external updates model tensors
+        // strictly in place with zero copy-on-write cloning.
+        let backend = B::default();
+        let placeholder = Tensor::zeros_on([1], &backend).map_err(|e| e.to_string())?;
+        for p in &mut optimizer.params {
+            p.var.tensor = placeholder.clone();
+        }
         let scheduler = WarmupCosine {
             warmup_steps: config.warmup_steps,
             t_max: config
@@ -306,6 +330,7 @@ impl<
 
         Ok(Self {
             optimizer,
+            opt_to_model,
             scheduler,
             config,
             step_count: 0,
@@ -455,31 +480,29 @@ impl<
             .map_err(|e| e.to_string())?;
         let grad_norm = <T as coeus_core::NumericElement>::to_f64(grad_norm_t);
 
-        self.optimizer.step().map_err(|e| e.to_string())?;
-
-        // Re-align optimizer params back into model order in O(P) by name.
-        let expected = model.trainable_named_parameters();
-        if expected.len() != self.optimizer.params.len() {
+        // Zero-COW in-place parameter update via AdamW::step_external in optimizer slot order.
+        let mut model_slots: Vec<Option<&mut coeus_autograd::Var<T, B>>> =
+            model.trainable_vars_mut().into_iter().map(Some).collect();
+        if model_slots.len() != self.opt_to_model.len() {
             return Err(format!(
                 "trainable parameter count mismatch: model={}, optimizer={}",
-                expected.len(),
-                self.optimizer.params.len()
+                model_slots.len(),
+                self.opt_to_model.len()
             ));
         }
-        let param_map: std::collections::HashMap<&str, &Parameter<T, B>> = self
-            .optimizer
-            .params
-            .iter()
-            .map(|p| (p.name.as_str(), p))
-            .collect();
-        let mut ordered = Vec::with_capacity(expected.len());
-        for exp in &expected {
-            let found = param_map
-                .get(exp.name.as_str())
-                .ok_or_else(|| format!("optimizer missing parameter '{}'", exp.name))?;
-            ordered.push((*found).clone());
+        let mut live_vars = Vec::with_capacity(self.opt_to_model.len());
+        for &model_idx in &self.opt_to_model {
+            let slot = model_slots
+                .get_mut(model_idx)
+                .ok_or_else(|| format!("model parameter index {model_idx} out of bounds"))?;
+            let var = slot
+                .take()
+                .ok_or_else(|| format!("duplicate model parameter index {model_idx}"))?;
+            live_vars.push(var);
         }
-        model.load_trainable_parameters(&ordered);
+        self.optimizer
+            .step_external(&mut live_vars)
+            .map_err(|e| e.to_string())?;
 
         self.step_count += 1;
         Ok(StepMetrics {
