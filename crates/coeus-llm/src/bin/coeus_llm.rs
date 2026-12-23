@@ -906,6 +906,9 @@ fn run_generate_on<B>(
     repetition_penalty: f64,
     template: ChatTemplate,
     dtype: DtypeKind,
+    sliding_window: Option<usize>,
+    sink_tokens: usize,
+    kv_sparse_top_k: Option<usize>,
     device_label: &str,
 ) -> Result<(), String>
 where
@@ -933,6 +936,15 @@ where
                     42,
                 )?,
             };
+            if sliding_window.is_some() {
+                model.config.sliding_window = sliding_window;
+            }
+            if sink_tokens > 0 {
+                model.config.num_sink_tokens = sink_tokens;
+            }
+            if kv_sparse_top_k.is_some() {
+                model.config.kv_sparse_top_k = kv_sparse_top_k;
+            }
             if let Some(ad_path) = adapter {
                 model.load_adapter_safetensors_with_grad(ad_path, false)?;
                 if merge_adapter {
@@ -964,7 +976,16 @@ where
                         .to_owned(),
                 );
             };
-            let model = CausalLm::<eunomia::F16, B>::from_safetensors_dir_inference(dir)?;
+            let mut model = CausalLm::<eunomia::F16, B>::from_safetensors_dir_inference(dir)?;
+            if sliding_window.is_some() {
+                model.config.sliding_window = sliding_window;
+            }
+            if sink_tokens > 0 {
+                model.config.num_sink_tokens = sink_tokens;
+            }
+            if kv_sparse_top_k.is_some() {
+                model.config.kv_sparse_top_k = kv_sparse_top_k;
+            }
             run_generate_with_model(
                 model,
                 &tokenizer,
@@ -1168,120 +1189,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|e| e.to_string()),
             Err(err) => Err(err),
         },
-        "generate" => {
-            let mut prompt = None;
-            let mut model_dir = None;
-            let mut scratch = false;
-            let mut adapter = None;
-            let mut no_merge_adapter = false;
-            let mut max_new_tokens = None;
-            let mut temperature = None;
-            let mut repetition_penalty = None;
-            let mut template = None;
-            let mut dtype = None;
-            let mut device = None;
-            let mut i = 2;
-            let mut show_help = false;
-            while i < args.len() {
-                let (flag, inline) = split_flag(args[i].as_str());
-                match flag {
-                    "--help" | "-h" => {
-                        show_help = true;
-                        break;
-                    }
-                    "--scratch" => {
-                        if inline.is_some() {
-                            return Err("--scratch does not take a value".into());
-                        }
-                        if scratch {
-                            return Err("duplicate --scratch flag".into());
-                        }
-                        scratch = true;
-                        i += 1;
-                    }
-                    "--prompt" => {
-                        set_once(
-                            &mut prompt,
-                            take_raw_value(&args, &mut i, flag, inline)?.to_owned(),
-                            flag,
-                        )?;
-                    }
-                    "--model-dir" => {
-                        set_once(
-                            &mut model_dir,
-                            PathBuf::from(take_flag_value(&args, &mut i, flag, inline)?),
-                            flag,
-                        )?;
-                    }
-                    "--adapter" => {
-                        set_once(
-                            &mut adapter,
-                            PathBuf::from(take_flag_value(&args, &mut i, flag, inline)?),
-                            flag,
-                        )?;
-                    }
-                    "--no-merge-adapter" => {
-                        if inline.is_some() {
-                            return Err("--no-merge-adapter does not take a value".into());
-                        }
-                        if no_merge_adapter {
-                            return Err("duplicate --no-merge-adapter flag".into());
-                        }
-                        no_merge_adapter = true;
-                        i += 1;
-                    }
-                    "--max-new-tokens" => {
-                        let raw = take_flag_value(&args, &mut i, flag, inline)?;
-                        let v: usize = raw
-                            .parse()
-                            .map_err(|_| format!("invalid --max-new-tokens integer '{raw}'"))?;
-                        set_once(&mut max_new_tokens, v, flag)?;
-                    }
-                    "--temperature" => {
-                        let raw = take_flag_value(&args, &mut i, flag, inline)?;
-                        set_once(&mut temperature, parse_nonneg_f64(raw, flag)?, flag)?;
-                    }
-                    "--repetition-penalty" => {
-                        let raw = take_flag_value(&args, &mut i, flag, inline)?;
-                        set_once(&mut repetition_penalty, parse_pos_f64(raw, flag)?, flag)?;
-                    }
-                    "--template" => {
-                        set_once(
-                            &mut template,
-                            parse_template_value(take_flag_value(&args, &mut i, flag, inline)?)?,
-                            flag,
-                        )?;
-                    }
-                    "--dtype" => {
-                        set_once(
-                            &mut dtype,
-                            parse_dtype_value(take_flag_value(&args, &mut i, flag, inline)?)?,
-                            flag,
-                        )?;
-                    }
-                    "--device" => {
-                        set_once(
-                            &mut device,
-                            parse_device_value(take_flag_value(&args, &mut i, flag, inline)?)?,
-                            flag,
-                        )?;
-                    }
-                    other => return Err(format!("unknown generate flag '{other}'").into()),
-                }
-            }
-            if show_help {
-                write_line("usage: coeus-llm generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--template plain|chatml|llama3] [--dtype f32|f16] [--device cpu|metal]")
-                    .map_err(|e| e.to_string())
-            } else if model_dir.is_some() && scratch {
-                Err("cannot specify both --model-dir and --scratch".to_owned())
-            } else if model_dir.is_none() && !scratch {
-                Err("generate requires either --model-dir <dir> or --scratch".to_owned())
-            } else {
-                let prompt = prompt.ok_or("missing required --prompt <text>")?;
-                let dev = device.unwrap_or(DeviceKind::Cpu);
-                let dt = dtype.unwrap_or(DtypeKind::F32);
+        "generate" => match parse_generate_args(&args[2..]) {
+            Ok(None) => write_line("usage: coeus-llm generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--template plain|chatml|llama3] [--dtype f32|f16] [--device cpu|metal]")
+                .map_err(|e| e.to_string()),
+            Ok(Some(g)) => {
                 #[cfg(feature = "metal")]
-                if dev == DeviceKind::Metal && dt == DtypeKind::F16 {
+                if g.device == DeviceKind::Metal && g.dtype == DtypeKind::F16 {
                     match coeus_metal::metal_supports_f16() {
                         Ok(true) => {}
                         Ok(false) => {
@@ -1296,24 +1209,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                let temp = temperature.unwrap_or(0.0);
                 // Default to 1.0 for greedy decoding so the zero-readback GPU argmax fast path runs.
-                let rep_pen = repetition_penalty.unwrap_or(if temp <= 1e-6 { 1.0 } else { 1.05 });
+                let rep_pen = g
+                    .repetition_penalty
+                    .unwrap_or(if g.temperature <= 1e-6 { 1.0 } else { 1.05 });
                 dispatch_device!(
-                    dev,
+                    g.device,
                     run_generate_on,
-                    &prompt,
-                    model_dir.as_deref(),
-                    adapter.as_deref(),
-                    !no_merge_adapter,
-                    max_new_tokens.unwrap_or(32),
-                    temp,
+                    &g.prompt,
+                    g.model_dir.as_deref(),
+                    g.adapter.as_deref(),
+                    !g.no_merge_adapter,
+                    g.max_new_tokens,
+                    g.temperature,
                     rep_pen,
-                    template.unwrap_or(ChatTemplate::Plain),
-                    dt,
+                    g.template,
+                    g.dtype,
+                    g.sliding_window,
+                    g.sink_tokens,
+                    g.kv_sparse_top_k,
                 )
             }
-        }
+            Err(err) => Err(err),
+        },
         "distill-scratch-demo" => match parse_device_flag(&args[2..]) {
             Ok(Some(device)) => run_scratch_demo(device),
             Ok(None) => write_line("usage: coeus-llm distill-scratch-demo [--device cpu|metal]")
@@ -1321,7 +1239,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => Err(err),
         },
         "help" | "--help" | "-h" => write_line(
-            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--template plain|chatml|llama3] [--dtype f32|f16] [--device cpu|metal]",
+            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--template plain|chatml|llama3] [--dtype f32|f16] [--device cpu|metal]",
         )
         .map_err(|e| e.to_string()),
         other => Err(format!(
@@ -1333,4 +1251,211 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct GenerateArgs {
+    prompt: String,
+    model_dir: Option<PathBuf>,
+    adapter: Option<PathBuf>,
+    no_merge_adapter: bool,
+    max_new_tokens: usize,
+    temperature: f64,
+    repetition_penalty: Option<f64>,
+    sliding_window: Option<usize>,
+    sink_tokens: usize,
+    kv_sparse_top_k: Option<usize>,
+    template: ChatTemplate,
+    dtype: DtypeKind,
+    device: DeviceKind,
+}
+
+fn parse_generate_args(args: &[String]) -> Result<Option<GenerateArgs>, String> {
+    let mut prompt = None;
+    let mut model_dir = None;
+    let mut scratch = false;
+    let mut adapter = None;
+    let mut no_merge_adapter = false;
+    let mut max_new_tokens = None;
+    let mut temperature = None;
+    let mut repetition_penalty = None;
+    let mut sliding_window = None;
+    let mut sink_tokens = None;
+    let mut kv_sparse_top_k = None;
+    let mut template = None;
+    let mut dtype = None;
+    let mut device = None;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(args[i].as_str());
+        match flag {
+            "--help" | "-h" => return Ok(None),
+            "--scratch" => {
+                if inline.is_some() {
+                    return Err("--scratch does not take a value".into());
+                }
+                if scratch {
+                    return Err("duplicate --scratch flag".into());
+                }
+                scratch = true;
+                i += 1;
+            }
+            "--prompt" => {
+                set_once(
+                    &mut prompt,
+                    take_raw_value(args, &mut i, flag, inline)?.to_owned(),
+                    flag,
+                )?;
+            }
+            "--model-dir" => {
+                set_once(
+                    &mut model_dir,
+                    PathBuf::from(take_flag_value(args, &mut i, flag, inline)?),
+                    flag,
+                )?;
+            }
+            "--adapter" => {
+                set_once(
+                    &mut adapter,
+                    PathBuf::from(take_flag_value(args, &mut i, flag, inline)?),
+                    flag,
+                )?;
+            }
+            "--no-merge-adapter" => {
+                if inline.is_some() {
+                    return Err("--no-merge-adapter does not take a value".into());
+                }
+                if no_merge_adapter {
+                    return Err("duplicate --no-merge-adapter flag".into());
+                }
+                no_merge_adapter = true;
+                i += 1;
+            }
+            "--max-new-tokens" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                let v: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --max-new-tokens integer '{raw}'"))?;
+                set_once(&mut max_new_tokens, v, flag)?;
+            }
+            "--temperature" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut temperature, parse_nonneg_f64(raw, flag)?, flag)?;
+            }
+            "--repetition-penalty" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut repetition_penalty, parse_pos_f64(raw, flag)?, flag)?;
+            }
+            "--sliding-window" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                let v: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --sliding-window integer '{raw}'"))?;
+                set_once(&mut sliding_window, v, flag)?;
+            }
+            "--sink-tokens" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                let v: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --sink-tokens integer '{raw}'"))?;
+                set_once(&mut sink_tokens, v, flag)?;
+            }
+            "--kv-sparse-top-k" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                let v: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --kv-sparse-top-k integer '{raw}'"))?;
+                set_once(&mut kv_sparse_top_k, v, flag)?;
+            }
+            "--template" => {
+                set_once(
+                    &mut template,
+                    parse_template_value(take_flag_value(args, &mut i, flag, inline)?)?,
+                    flag,
+                )?;
+            }
+            "--dtype" => {
+                set_once(
+                    &mut dtype,
+                    parse_dtype_value(take_flag_value(args, &mut i, flag, inline)?)?,
+                    flag,
+                )?;
+            }
+            "--device" => {
+                set_once(
+                    &mut device,
+                    parse_device_value(take_flag_value(args, &mut i, flag, inline)?)?,
+                    flag,
+                )?;
+            }
+            other => return Err(format!("unknown generate flag '{other}'")),
+        }
+    }
+    if model_dir.is_some() && scratch {
+        return Err("cannot specify both --model-dir and --scratch".to_owned());
+    }
+    if model_dir.is_none() && !scratch {
+        return Err("generate requires either --model-dir <dir> or --scratch".to_owned());
+    }
+    let prompt = prompt.ok_or("missing required --prompt <text>")?;
+    Ok(Some(GenerateArgs {
+        prompt,
+        model_dir,
+        adapter,
+        no_merge_adapter,
+        max_new_tokens: max_new_tokens.unwrap_or(32),
+        temperature: temperature.unwrap_or(0.0),
+        repetition_penalty,
+        sliding_window,
+        sink_tokens: sink_tokens.unwrap_or(0),
+        kv_sparse_top_k,
+        template: template.unwrap_or(ChatTemplate::Plain),
+        dtype: dtype.unwrap_or(DtypeKind::F32),
+        device: device.unwrap_or(DeviceKind::Cpu),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_generate_args_accepts_subquadratic_kv_flags() {
+        let raw: Vec<String> = [
+            "--scratch",
+            "--prompt",
+            "hello",
+            "--sliding-window",
+            "256",
+            "--sink-tokens",
+            "4",
+            "--kv-sparse-top-k",
+            "8",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let parsed = parse_generate_args(&raw)
+            .expect("valid flags must parse")
+            .expect("not help");
+        assert_eq!(parsed.prompt, "hello");
+        assert_eq!(parsed.sliding_window, Some(256));
+        assert_eq!(parsed.sink_tokens, 4);
+        assert_eq!(parsed.kv_sparse_top_k, Some(8));
+    }
+
+    #[test]
+    fn parse_generate_args_rejects_invalid_subquadratic_kv_flags() {
+        let bad: Vec<String> = ["--scratch", "--prompt", "hi", "--sliding-window", "abc"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(parse_generate_args(&bad).is_err());
+
+        let bad_k: Vec<String> = ["--scratch", "--prompt", "hi", "--kv-sparse-top-k", "-1"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(parse_generate_args(&bad_k).is_err());
+    }
 }

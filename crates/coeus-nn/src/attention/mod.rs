@@ -2,16 +2,25 @@
 
 /// Grouped-query attention layer and incremental KV cache.
 pub mod gqa;
+/// True O(N) linear-time sequence mixing layers (GLA, GatedDeltaNet).
+pub mod linear;
 /// Attention mask types (causal, null).
 pub mod mask;
 /// Multi-head attention layer.
 pub mod mha;
 /// Scaled dot-product attention layer.
 pub mod sdp;
+/// Blocked KV-cache policies, Quest block summaries, and sparse selection helpers.
+pub mod sparse;
 mod validation;
 
 // Re-export from coeus_autograd (the single authoritative source)
 pub use coeus_autograd::{AttentionMask, CausalMask, NullMask};
-pub use gqa::{GroupedQueryAttention, KvCache, SdpAttentionDispatch};
+pub use gqa::{GroupedQueryAttention, KvCache, SdpAttentionDispatch, KV_BLOCK_SIZE};
+pub use linear::{GatedDeltaNet, GatedLinearAttention, RecurrentState, LINEAR_ATTN_CHUNK_SIZE};
 pub use mha::{multi_head_attention_cross, MhaProjectionParams, MultiHeadAttention};
 pub use sdp::ScaledDotProductAttention;
+pub use sparse::{
+    quest_upper_bound_dot, score_blocks_quest_host, select_top_k_blocks, BlockSummary, KvBlock,
+    KvCachePolicy, SinkRopeMode,
+};

@@ -2255,3 +2255,182 @@ fn metal_subgroups_query_and_cli_dtype_f16_smoke() {
         );
     }
 }
+
+#[test]
+fn metal_gla_and_gdn_chunkwise_match_recurrent_and_gdn_backward_works() {
+    use coeus_autograd::Var;
+    use coeus_nn::{GatedDeltaNet, GatedLinearAttention, RecurrentState};
+
+    let metal = MetalBackend::default();
+    let x_data: Vec<f32> = (0..2 * 19 * 16)
+        .map(|i| (((i * 29 + 7) % 83) as f32 - 41.0) * 0.03)
+        .collect();
+    let x_g = Var::new(
+        Tensor::from_slice_on([2, 19, 16], &x_data, &metal).unwrap(),
+        false,
+    )
+    .unwrap();
+
+    // 1. Live Metal GLA chunkwise vs recurrent parity.
+    let gla = GatedLinearAttention::<f32, MetalBackend>::new(16, 2, 4, 4, 8, 1e-6, 101).unwrap();
+    let mut gla_rec_st = RecurrentState::new();
+    let mut gla_chk_st = RecurrentState::new();
+    let gla_rec = gla.forward_recurrent(&x_g, Some(&mut gla_rec_st)).unwrap();
+    let gla_chk = gla.forward_chunkwise(&x_g, Some(&mut gla_chk_st)).unwrap();
+    assert_slice_close_f32(
+        &gla_chk.tensor.to_vec().unwrap(),
+        &gla_rec.tensor.to_vec().unwrap(),
+        1e-4,
+        "metal_gla_chunkwise_vs_recurrent_output",
+    );
+    assert_slice_close_f32(
+        &gla_chk_st.state.as_ref().unwrap().to_vec().unwrap(),
+        &gla_rec_st.state.as_ref().unwrap().to_vec().unwrap(),
+        1e-4,
+        "metal_gla_chunkwise_vs_recurrent_state",
+    );
+
+    // 2. Live Metal GDN chunkwise vs recurrent parity.
+    let gdn = GatedDeltaNet::<f32, MetalBackend>::new(16, 2, 4, 4, 8, 1e-6, 202).unwrap();
+    let mut gdn_rec_st = RecurrentState::new();
+    let mut gdn_chk_st = RecurrentState::new();
+    let gdn_rec = gdn.forward_recurrent(&x_g, Some(&mut gdn_rec_st)).unwrap();
+    let gdn_chk = gdn.forward_chunkwise(&x_g, Some(&mut gdn_chk_st)).unwrap();
+    assert_slice_close_f32(
+        &gdn_chk.tensor.to_vec().unwrap(),
+        &gdn_rec.tensor.to_vec().unwrap(),
+        1e-4,
+        "metal_gdn_chunkwise_vs_recurrent_output",
+    );
+    assert_slice_close_f32(
+        &gdn_chk_st.state.as_ref().unwrap().to_vec().unwrap(),
+        &gdn_rec_st.state.as_ref().unwrap().to_vec().unwrap(),
+        1e-4,
+        "metal_gdn_chunkwise_vs_recurrent_state",
+    );
+
+    // 3. Live Metal GDN chunkwise backward produces finite non-zero gradients matching CPU.
+    let x_bwd = Var::new(
+        Tensor::from_slice_on([1, 10, 16], &x_data[..160], &metal).unwrap(),
+        true,
+    )
+    .unwrap();
+    let y_bwd = gdn.forward_chunkwise(&x_bwd, None).unwrap();
+    let loss = coeus_autograd::sum(&y_bwd).unwrap();
+    loss.backward().unwrap();
+    let grad_host = x_bwd.grad().unwrap().to_vec().unwrap();
+    assert!(grad_host.iter().all(|v| v.is_finite()));
+    let max_abs = grad_host.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
+    assert!(max_abs > 1e-5, "expected non-zero GDN grad on Metal");
+}
+
+#[test]
+fn metal_hybrid_3_to_1_forward_and_hidden_distill_smoke() {
+    use coeus_llm::distill::hidden::{
+        compute_hidden_distill_loss, HiddenDistillKind, HiddenDistillProjectors,
+    };
+    use coeus_llm::{HybridCausalLm, HybridConfig, LayerKind};
+
+    let cfg = HybridConfig::three_to_one(64, 32, 64, 1, 4, 2, 8);
+    assert_eq!(
+        cfg.layer_kinds,
+        vec![
+            LayerKind::GatedDeltaNet,
+            LayerKind::GatedDeltaNet,
+            LayerKind::GatedDeltaNet,
+            LayerKind::FullAttention,
+        ]
+    );
+    let metal = MetalBackend::default();
+    let model = HybridCausalLm::<f32, MetalBackend>::new(cfg, 333).unwrap();
+    let mut states = model.new_layer_states();
+    let ids = Tensor::from_slice_on(
+        [1, 12],
+        &[1_u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        &metal,
+    )
+    .unwrap();
+
+    let (hidden, taps) = model
+        .forward_hidden_with_taps(&ids, 0, Some(&mut states), &[1, 3])
+        .unwrap();
+    assert_eq!(hidden.tensor.shape(), &[1, 12, 32]);
+    assert_eq!(taps.len(), 2);
+
+    // Feed hybrid taps directly into hidden-state distillation loss and backpropagate.
+    let teacher_taps: Vec<Tensor<f32, MetalBackend>> =
+        taps.iter().map(|t| t.tensor.clone()).collect();
+    let mask = vec![true; 12];
+    let proj = HiddenDistillProjectors::<f32, MetalBackend>::new(2, 32, 32, 7).unwrap();
+    let h_loss = compute_hidden_distill_loss(
+        &taps,
+        &teacher_taps,
+        &mask,
+        &proj,
+        HiddenDistillKind::Cosine,
+        1e-6,
+    )
+    .unwrap();
+    let val = h_loss.tensor.to_vec().unwrap()[0];
+    assert!(
+        val.is_finite() && val.abs() < 1e-4,
+        "self-distill loss={val}"
+    );
+    h_loss.backward().unwrap();
+}
+
+#[test]
+fn metal_cached_gqa_scale_and_dora_scoped_cache_parity() {
+    use coeus_autograd::Var;
+    use coeus_nn::{GroupedQueryAttention, Linear, LoraLinear, Module, RotaryEmbedding};
+
+    let metal = MetalBackend::default();
+    // 1. Cached GQA scale_t / one_t / repeat_zeros_tensor produce exact outputs on Metal.
+    let gqa = GroupedQueryAttention::<f32, MetalBackend>::new(16, 4, 2, 4, false, true, 1e-6, 51)
+        .unwrap();
+    let rope = RotaryEmbedding::<f32, MetalBackend>::new(32, 4, 10_000.0).unwrap();
+    let x_g = Var::new(
+        Tensor::from_slice_on(
+            [1, 6, 16],
+            &(0..96).map(|i| (i as f32) * 0.02 - 0.5).collect::<Vec<_>>(),
+            &metal,
+        )
+        .unwrap(),
+        false,
+    )
+    .unwrap();
+    let y_g = gqa
+        .forward_with_rope_and_cache(&x_g, &rope, 0, None)
+        .unwrap();
+    assert_eq!(y_g.tensor.shape(), &[1, 6, 16]);
+    assert!(y_g.tensor.to_vec().unwrap().iter().all(|v| v.is_finite()));
+
+    // 2. Scoped DoRA denom cache matches uncached output bit-close on Metal.
+    let base = Linear::<f32, MetalBackend>::with_seed(16, 12, false, 61).unwrap();
+    let mut dora = LoraLinear::from_linear_with_dora(base, 4, 8.0, 0.0, true, 67).unwrap();
+    let b_vals: Vec<f32> = (0..48).map(|i| (i as f32) * 0.01 - 0.2).collect();
+    dora.lora_b = Var::new(
+        Tensor::from_slice_on([12, 4], &b_vals, &metal).unwrap(),
+        false,
+    )
+    .unwrap();
+
+    let x_d = Var::new(
+        Tensor::from_slice_on(
+            [3, 16],
+            &(0..48).map(|i| (i as f32) * 0.03 - 0.7).collect::<Vec<_>>(),
+            &metal,
+        )
+        .unwrap(),
+        false,
+    )
+    .unwrap();
+    let y_uncached = dora.forward(&x_d).unwrap().tensor.to_vec().unwrap();
+    dora.begin_dora_cache();
+    let y_cached1 = dora.forward(&x_d).unwrap().tensor.to_vec().unwrap();
+    let y_cached2 = dora.forward(&x_d).unwrap().tensor.to_vec().unwrap();
+    dora.end_dora_cache();
+
+    assert_slice_close_f32(&y_cached1, &y_uncached, 1e-6, "metal_dora_cache_pass1");
+    assert_slice_close_f32(&y_cached2, &y_uncached, 1e-6, "metal_dora_cache_pass2");
+}

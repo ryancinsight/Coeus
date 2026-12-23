@@ -15,6 +15,8 @@ pub mod continual;
 pub mod distill;
 /// KV-cached autoregressive text generation and sampling.
 pub mod generate;
+/// Hybrid causal language models combining GatedDeltaNet and GQA layers.
+pub mod hybrid;
 /// Decoder-only causal language model (`Llama`, `Qwen2.5`, `Qwen3`).
 pub mod model;
 /// Reusable continual distillation pipelines, checkpointing, and lineage manifests.
@@ -24,6 +26,9 @@ pub mod tokenizer;
 
 pub use config::{CausalLmConfig, ConfigError, ModelFamily};
 pub use generate::{generate, generate_with_metrics, GenerationConfig, GenerationOutput};
+pub use hybrid::{
+    HybridCausalLm, HybridConfig, HybridLayer, HybridLayerState, HybridMixer, LayerKind,
+};
 pub use model::{CausalLm, DecoderBlock, MaybeLoraLinear, SwiGluMlp};
 pub use tokenizer::{
     BpeTokenizer, ByteTokenizer, ChatRole, ChatTemplate, ChatTurn, EncodedConversation, Tokenizer,

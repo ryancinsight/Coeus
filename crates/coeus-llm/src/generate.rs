@@ -484,8 +484,8 @@ where
     let decode_start = Instant::now();
     let mut decode_tokens = 0usize;
     for _ in 1..cfg.max_new_tokens {
-        let pos = caches[0].seq_len();
-        if pos >= model.config.max_position_embeddings {
+        let pos = caches[0].total_seen();
+        if !caches[0].is_cache_relative_rope() && pos >= model.config.max_position_embeddings {
             break;
         }
         let step_out = run_in_batch(&backend, || {

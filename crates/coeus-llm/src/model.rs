@@ -1458,10 +1458,13 @@ impl<
         Ok(())
     }
 
-    /// Create a fresh vector of empty per-layer KV caches.
+    /// Create a fresh vector of empty per-layer KV caches honoring `config.kv_cache_policy()`.
     #[must_use]
     pub fn new_kv_caches(&self) -> Vec<KvCache<T, B>> {
-        (0..self.layers.len()).map(|_| KvCache::new()).collect()
+        let policy = self.config.kv_cache_policy();
+        (0..self.layers.len())
+            .map(|_| KvCache::with_policy(policy))
+            .collect()
     }
 
     fn build_rope_window(
