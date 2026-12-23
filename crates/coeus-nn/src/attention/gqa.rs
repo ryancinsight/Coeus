@@ -930,7 +930,11 @@ fn reshape_contig_3<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
 }
 
 /// Pure on-device single-tier unmasked scaled dot-product attention for
-/// `seq_q == 1` decode (pre-scales `q` to prevent `F16` dot-product overflow).
+/// `seq_q == 1` decode.
+///
+/// Prefers the provider's fused Split-K [`coeus_ops::ElementwiseOps::try_flash_decode_storage`]
+/// kernel when `q`, `k`, and `v` are compact zero-offset buffers, falling back
+/// to the pre-scaled unfused composition (preventing `F16` dot-product overflow).
 fn unmasked_single_tier_attention<
     T: Float + FloatElement + coeus_cpu::RealScalar,
     B: coeus_ops::BackendOps<T> + Default,
@@ -939,8 +943,36 @@ fn unmasked_single_tier_attention<
     k: &Tensor<T, B>,
     v: &Tensor<T, B>,
     scale_t: &Tensor<T, B>,
+    dims: [usize; 4],
     backend: &B,
 ) -> Result<Tensor<T, B>, B::Error> {
+    use coeus_core::Storage;
+    let [batch, n_q, n_kv, d_head] = dims;
+    let seq_k = k.shape()[1];
+    let q_compact = q.is_contiguous() && q.layout().offset() == 0 && q.storage().len() == q.numel();
+    let k_compact = k.is_contiguous() && k.layout().offset() == 0 && k.storage().len() == k.numel();
+    let v_compact = v.is_contiguous() && v.layout().offset() == 0 && v.storage().len() == v.numel();
+    let scale_f32 = (1.0_f64 / (d_head as f64).sqrt()) as f32;
+    if q_compact && k_compact && v_compact && seq_k > 0 && d_head > 0 && scale_f32.is_finite() {
+        let params = coeus_ops::FlashDecodeParams {
+            batch,
+            n_q,
+            n_kv,
+            d_head,
+            kv_stride: seq_k,
+            kv_len: seq_k,
+            scale: scale_f32,
+            window_size: None,
+            num_sink_tokens: 0,
+        };
+        if let Some(res) =
+            backend.try_flash_decode_storage(q.storage(), k.storage(), v.storage(), params)
+        {
+            let out_buf = res?;
+            let out_layout = coeus_core::Layout::new(q.shape_cloned());
+            return Ok(Tensor::from_raw_parts(out_buf, out_layout));
+        }
+    }
     let q_scaled = coeus_ops::mul(q, scale_t, backend)?;
     let k_t = k.permute(&[0, 2, 1]);
     let scores = coeus_ops::matmul(&q_scaled, &k_t, backend)?;
@@ -1675,6 +1707,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                                 &k_flat,
                                 &v_flat,
                                 &self.scale_t,
+                                [batch, self.n_heads, self.n_kv_heads, self.d_head],
                                 &backend,
                             )?;
                             Var::new(out, false)?
@@ -1722,6 +1755,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                                 &k_flat,
                                 &v_flat,
                                 &self.scale_t,
+                                [batch, self.n_heads, self.n_kv_heads, self.d_head],
                                 &backend,
                             )?;
                             Var::new(out, false)?
@@ -1821,6 +1855,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                                         &k_flat,
                                         &v_flat,
                                         &self.scale_t,
+                                        [batch, self.n_heads, self.n_kv_heads, self.d_head],
                                         &backend,
                                     )?;
                                     Var::new(out, false)?

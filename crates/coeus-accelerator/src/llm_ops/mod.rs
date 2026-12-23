@@ -5,8 +5,8 @@ use crate::{storage, HephaestusProvider};
 use coeus_core::Scalar;
 use hephaestus_core::{
     validate_arg_reduce_shape, validate_rms_norm_shape, validate_rope_shape, validate_swiglu_shape,
-    ArgReduceOps, ComputeDevice, DeviceBuffer, HephaestusError, RmsNormOps, RotaryEmbeddingOps,
-    StridedView, SwiGluOps,
+    ArgReduceOps, ComputeDevice, DeviceBuffer, FlashAttentionDecodeOps, FlashDecodeConfig,
+    HephaestusError, RmsNormOps, RotaryEmbeddingOps, StridedView, SwiGluOps,
 };
 use leto::Layout as LetoLayout;
 use themis::MemoryTier;
@@ -35,6 +35,12 @@ pub trait SwiGluProvider<T: Scalar>: HephaestusProvider {
 pub trait ArgReduceProvider<T: Scalar + PartialOrd>: HephaestusProvider {
     /// Monomorphized Hephaestus [`ArgReduceOps`] marker selected by this provider.
     type Operations: ArgReduceOps<Self::Device, T> + Default;
+}
+
+/// Provider-owned fused single-token Split-K flash attention decode kernel marker.
+pub trait FlashDecodeProvider<T: Scalar>: HephaestusProvider {
+    /// Monomorphized Hephaestus [`FlashAttentionDecodeOps`] marker selected by this provider.
+    type Operations: FlashAttentionDecodeOps<Self::Device, T> + Default;
 }
 
 /// Dispatch fused RMS normalization over compact zero-offset buffers,
@@ -67,6 +73,156 @@ where
     }
     let out = storage::alloc_pooled_uninitialized::<P, T>(device, expected, MemoryTier::Device)?;
     P::Operations::default().rms_norm_into(device, x, weight, &out, rows, hidden, eps)?;
+    Ok(out)
+}
+
+/// Dispatch fused RMS normalization over a contiguous `[rows, hidden]` slice
+/// beginning at element offset `x_offset` inside `x`, allocating the output
+/// from the provider's device buffer pool.
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus error on out-of-bounds offset, shape mismatch,
+/// overflow, invalid `eps`, allocation failure, or dispatch failure.
+pub fn rms_norm_offset<P, T>(
+    x: &DeviceBuf<P, T>,
+    x_offset: usize,
+    weight: &DeviceBuf<P, T>,
+    rows: usize,
+    hidden: usize,
+    eps: f32,
+) -> hephaestus_core::Result<DeviceBuf<P, T>>
+where
+    P: RmsNormProvider<T>,
+    T: Scalar,
+{
+    let expected =
+        rows.checked_mul(hidden)
+            .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                message: "rms_norm_offset rows * hidden overflows usize".to_owned(),
+            })?;
+    let end =
+        x_offset
+            .checked_add(expected)
+            .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                message: "rms_norm_offset x_offset + rows * hidden overflows usize".to_owned(),
+            })?;
+    if end > x.len() {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "rms_norm_offset slice [{x_offset}..{end}) exceeds buffer length {}",
+                x.len()
+            ),
+        });
+    }
+    validate_rms_norm_shape(expected, weight.len(), expected, rows, hidden, eps)?;
+    let device = P::try_device()?;
+    if expected == 0 {
+        return storage::alloc_pooled_zeroed::<P, T>(device, 0, MemoryTier::Device);
+    }
+    let out = storage::alloc_pooled_uninitialized::<P, T>(device, expected, MemoryTier::Device)?;
+    P::Operations::default()
+        .rms_norm_offset_into(device, x, x_offset, weight, &out, rows, hidden, eps)?;
+    Ok(out)
+}
+
+/// Dispatch fused single-token Split-K flash attention decode over compact
+/// zero-offset `q`, `k`, and `v` buffers, allocating the output from the
+/// provider's device buffer pool.
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus error on shape mismatch, overflow, allocation
+/// failure, or dispatch failure.
+pub fn flash_decode<P, T>(
+    q: &DeviceBuf<P, T>,
+    k: &DeviceBuf<P, T>,
+    v: &DeviceBuf<P, T>,
+    cfg: FlashDecodeConfig,
+) -> hephaestus_core::Result<DeviceBuf<P, T>>
+where
+    P: FlashDecodeProvider<T>,
+    T: Scalar,
+{
+    let q_len = cfg
+        .batch
+        .checked_mul(cfg.n_q)
+        .and_then(|val| val.checked_mul(cfg.d_head))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "flash_decode q dimensions overflow usize".to_owned(),
+        })?;
+    if q.len() != q_len {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode q buffer length {} does not match {q_len}",
+                q.len()
+            ),
+        });
+    }
+    let device = P::try_device()?;
+    if q_len == 0 {
+        return storage::alloc_pooled_zeroed::<P, T>(device, 0, MemoryTier::Device);
+    }
+    let out = storage::alloc_pooled_uninitialized::<P, T>(device, q_len, MemoryTier::Device)?;
+    P::Operations::default().flash_decode_into(device, q, k, v, &out, cfg)?;
+    Ok(out)
+}
+
+/// Dispatch fused paged/block-sparse single-token Split-K flash attention
+/// decode over uniform-size KV blocks and selected `u32` block indices,
+/// allocating the output from the provider's device buffer pool.
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus error on shape mismatch, overflow, allocation
+/// failure, or dispatch failure.
+#[allow(clippy::too_many_arguments)]
+pub fn flash_decode_paged<P, T>(
+    q: &DeviceBuf<P, T>,
+    k_blocks: &DeviceBuf<P, T>,
+    v_blocks: &DeviceBuf<P, T>,
+    block_indices: &DeviceBuf<P, u32>,
+    cfg: FlashDecodeConfig,
+    blocks_per_head: usize,
+    block_size: usize,
+    total_valid_tokens: usize,
+) -> hephaestus_core::Result<DeviceBuf<P, T>>
+where
+    P: FlashDecodeProvider<T>,
+    T: Scalar,
+{
+    let q_len = cfg
+        .batch
+        .checked_mul(cfg.n_q)
+        .and_then(|val| val.checked_mul(cfg.d_head))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "flash_decode_paged q dimensions overflow usize".to_owned(),
+        })?;
+    if q.len() != q_len {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_paged q buffer length {} does not match {q_len}",
+                q.len()
+            ),
+        });
+    }
+    let device = P::try_device()?;
+    if q_len == 0 {
+        return storage::alloc_pooled_zeroed::<P, T>(device, 0, MemoryTier::Device);
+    }
+    let out = storage::alloc_pooled_uninitialized::<P, T>(device, q_len, MemoryTier::Device)?;
+    P::Operations::default().flash_decode_paged_into(
+        device,
+        q,
+        k_blocks,
+        v_blocks,
+        block_indices,
+        &out,
+        cfg,
+        blocks_per_head,
+        block_size,
+        total_valid_tokens,
+    )?;
     Ok(out)
 }
 

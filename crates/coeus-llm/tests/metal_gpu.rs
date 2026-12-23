@@ -2557,3 +2557,516 @@ fn metal_cached_gqa_scale_and_dora_scoped_cache_parity() {
     assert_slice_close_f32(&y_cached1, &y_uncached, 1e-6, "metal_dora_cache_pass1");
     assert_slice_close_f32(&y_cached2, &y_uncached, 1e-6, "metal_dora_cache_pass2");
 }
+
+#[test]
+fn metal_flash_decode_parity_f32_and_f16() {
+    use coeus_autograd::Var;
+    use coeus_nn::{GroupedQueryAttention, KvCache, KvCachePolicy, RotaryEmbedding, SinkRopeMode};
+    use coeus_ops::{ElementwiseOps, FlashDecodeParams};
+    use eunomia::F16;
+
+    let _no_grad = coeus_autograd::no_grad_guard();
+    let cpu = MoiraiBackend::new();
+    let metal = MetalBackend::default();
+    let has_f16 = metal_supports_f16().unwrap();
+
+    let batch = 1usize;
+    let d_model = 16usize;
+    let n_heads = 4usize;
+    let n_kv = 2usize;
+    let d_head = 4usize;
+
+    let gqa_cpu = GroupedQueryAttention::<f32, MoiraiBackend>::new(
+        d_model, n_heads, n_kv, d_head, false, true, 1e-6, 131,
+    )
+    .unwrap();
+    let gqa_gpu = GroupedQueryAttention::<f32, MetalBackend>::new(
+        d_model, n_heads, n_kv, d_head, false, true, 1e-6, 131,
+    )
+    .unwrap();
+    let rope_cpu = RotaryEmbedding::<f32, MoiraiBackend>::new(1024, d_head, 10_000.0).unwrap();
+    let rope_gpu = RotaryEmbedding::<f32, MetalBackend>::new(1024, d_head, 10_000.0).unwrap();
+
+    // Verify exact parity for both Full and SlidingWindow+Sink across seq_k = 17, 64, 600.
+    for (policy, tag) in [
+        (KvCachePolicy::Full, "full"),
+        (
+            KvCachePolicy::SlidingWindow {
+                window_size: 512,
+                num_sink_tokens: 4,
+                rope_mode: SinkRopeMode::Absolute,
+            },
+            "swa_sink",
+        ),
+    ] {
+        for &seq_k in &[17usize, 64, 600] {
+            let prompt_len = seq_k - 1;
+            let prompt_data: Vec<f32> = (0..(batch * prompt_len * d_model))
+                .map(|i| (((i * 17 + 3) % 41) as f32 - 20.0) * 0.025)
+                .collect();
+            let tok_data: Vec<f32> = (0..(batch * d_model))
+                .map(|i| (((i * 13 + seq_k) % 29) as f32 - 14.0) * 0.03)
+                .collect();
+
+            let x_p_cpu = Var::new(
+                Tensor::from_slice_on([batch, prompt_len, d_model], &prompt_data, &cpu).unwrap(),
+                false,
+            )
+            .unwrap();
+            let x_p_gpu = Var::new(
+                Tensor::from_slice_on([batch, prompt_len, d_model], &prompt_data, &metal).unwrap(),
+                false,
+            )
+            .unwrap();
+            let x_t_cpu = Var::new(
+                Tensor::from_slice_on([batch, 1, d_model], &tok_data, &cpu).unwrap(),
+                false,
+            )
+            .unwrap();
+            let x_t_gpu = Var::new(
+                Tensor::from_slice_on([batch, 1, d_model], &tok_data, &metal).unwrap(),
+                false,
+            )
+            .unwrap();
+
+            let mut cache_cpu = KvCache::with_policy(policy);
+            let mut cache_gpu = KvCache::with_policy(policy);
+            let _ = gqa_cpu
+                .forward_with_rope_and_cache(&x_p_cpu, &rope_cpu, 0, Some(&mut cache_cpu))
+                .unwrap();
+            let _ = gqa_gpu
+                .forward_with_rope_and_cache(&x_p_gpu, &rope_gpu, 0, Some(&mut cache_gpu))
+                .unwrap();
+
+            let y_cpu = gqa_cpu
+                .forward_with_rope_and_cache(&x_t_cpu, &rope_cpu, prompt_len, Some(&mut cache_cpu))
+                .unwrap();
+            let y_gpu = gqa_gpu
+                .forward_with_rope_and_cache(&x_t_gpu, &rope_gpu, prompt_len, Some(&mut cache_gpu))
+                .unwrap();
+            assert_slice_close_f32(
+                &y_gpu.tensor.to_vec().unwrap(),
+                y_cpu.tensor.as_slice(),
+                2e-4,
+                &format!("metal_flash_decode_f32_{tag}_k{seq_k}"),
+            );
+        }
+    }
+
+    // Direct `try_flash_decode_storage` check with explicit SlidingWindow + Sink masking.
+    let kv_len = 64usize;
+    let window_size = 16usize;
+    let num_sink = 4usize;
+    let q_data: Vec<f32> = (0..(batch * n_heads * d_head))
+        .map(|i| (((i * 7 + 5) % 19) as f32 - 9.0) * 0.1)
+        .collect();
+    let k_data: Vec<f32> = (0..(batch * n_kv * kv_len * d_head))
+        .map(|i| (((i * 11 + 2) % 31) as f32 - 15.0) * 0.08)
+        .collect();
+    let v_data: Vec<f32> = (0..(batch * n_kv * kv_len * d_head))
+        .map(|i| (((i * 5 + 1) % 23) as f32 - 11.0) * 0.09)
+        .collect();
+    let scale = (1.0_f64 / (d_head as f64).sqrt()) as f32;
+
+    let mut ref_out = vec![0.0_f32; q_data.len()];
+    let n_rep = n_heads / n_kv;
+    let recent_start = kv_len.saturating_sub(window_size);
+    for h_q in 0..n_heads {
+        let h_kv = h_q / n_rep;
+        let q_off = h_q * d_head;
+        let mut max_s = f32::NEG_INFINITY;
+        let mut scores = Vec::with_capacity(num_sink + window_size);
+        let mut vals = Vec::with_capacity(num_sink + window_size);
+        for t in 0..kv_len {
+            if t >= num_sink && t < recent_start {
+                continue;
+            }
+            let kv_off = (h_kv * kv_len + t) * d_head;
+            let mut dot = 0.0_f32;
+            for d in 0..d_head {
+                dot += q_data[q_off + d] * k_data[kv_off + d];
+            }
+            let s = dot * scale;
+            if s > max_s {
+                max_s = s;
+            }
+            scores.push(s);
+            vals.push(kv_off);
+        }
+        let mut denom = 0.0_f32;
+        for &s in &scores {
+            denom += (s - max_s).exp();
+        }
+        for d in 0..d_head {
+            let mut acc = 0.0_f32;
+            for (&s, &kv_off) in scores.iter().zip(vals.iter()) {
+                acc += ((s - max_s).exp() / denom) * v_data[kv_off + d];
+            }
+            ref_out[q_off + d] = acc;
+        }
+    }
+
+    let q_gpu = Tensor::from_slice_on([batch, n_heads, 1, d_head], &q_data, &metal).unwrap();
+    let k_gpu = Tensor::from_slice_on([batch, n_kv, kv_len, d_head], &k_data, &metal).unwrap();
+    let v_gpu = Tensor::from_slice_on([batch, n_kv, kv_len, d_head], &v_data, &metal).unwrap();
+    let params = FlashDecodeParams {
+        batch,
+        n_q: n_heads,
+        n_kv,
+        d_head,
+        kv_stride: kv_len,
+        kv_len,
+        scale,
+        window_size: Some(window_size),
+        num_sink_tokens: num_sink,
+    };
+    let out_buf = metal
+        .try_flash_decode_storage(q_gpu.storage(), k_gpu.storage(), v_gpu.storage(), params)
+        .expect("MetalBackend must expose fused flash_decode_into")
+        .unwrap();
+    let out_t = Tensor::<f32, MetalBackend>::from_raw_parts(
+        out_buf,
+        coeus_core::Layout::new([batch, n_heads, 1, d_head].into()),
+    );
+    assert_slice_close_f32(
+        &out_t.to_vec().unwrap(),
+        &ref_out,
+        1e-4,
+        "metal_flash_decode_direct_swa_sink_f32",
+    );
+
+    if has_f16 {
+        let q_f16: Vec<F16> = q_data
+            .iter()
+            .map(|&v| F16::from_f64(f64::from(v)))
+            .collect();
+        let k_f16: Vec<F16> = k_data
+            .iter()
+            .map(|&v| F16::from_f64(f64::from(v)))
+            .collect();
+        let v_f16: Vec<F16> = v_data
+            .iter()
+            .map(|&v| F16::from_f64(f64::from(v)))
+            .collect();
+        let q_g16 = Tensor::from_slice_on([batch, n_heads, 1, d_head], &q_f16, &metal).unwrap();
+        let k_g16 = Tensor::from_slice_on([batch, n_kv, kv_len, d_head], &k_f16, &metal).unwrap();
+        let v_g16 = Tensor::from_slice_on([batch, n_kv, kv_len, d_head], &v_f16, &metal).unwrap();
+        let out_b16 = metal
+            .try_flash_decode_storage(q_g16.storage(), k_g16.storage(), v_g16.storage(), params)
+            .expect("MetalBackend must expose fused F16 flash_decode_into")
+            .unwrap();
+        let out_t16 = Tensor::<F16, MetalBackend>::from_raw_parts(
+            out_b16,
+            coeus_core::Layout::new([batch, n_heads, 1, d_head].into()),
+        );
+        let got_f32: Vec<f32> = out_t16
+            .to_vec()
+            .unwrap()
+            .into_iter()
+            .map(|v| v.to_f64() as f32)
+            .collect();
+        assert_slice_close_f32(
+            &got_f32,
+            &ref_out,
+            1e-2,
+            "metal_flash_decode_direct_swa_sink_f16",
+        );
+
+        let gqa_f16 = GroupedQueryAttention::<F16, MetalBackend>::from_parts_general(
+            coeus_nn::Linear {
+                weight: Var::new(
+                    Tensor::from_slice_on(
+                        [n_heads * d_head, d_model],
+                        &gqa_gpu
+                            .q_proj
+                            .weight
+                            .tensor
+                            .to_vec()
+                            .unwrap()
+                            .into_iter()
+                            .map(|v| F16::from_f64(f64::from(v)))
+                            .collect::<Vec<_>>(),
+                        &metal,
+                    )
+                    .unwrap(),
+                    false,
+                )
+                .unwrap(),
+                bias: None,
+            },
+            coeus_nn::Linear {
+                weight: Var::new(
+                    Tensor::from_slice_on(
+                        [n_kv * d_head, d_model],
+                        &gqa_gpu
+                            .k_proj
+                            .weight
+                            .tensor
+                            .to_vec()
+                            .unwrap()
+                            .into_iter()
+                            .map(|v| F16::from_f64(f64::from(v)))
+                            .collect::<Vec<_>>(),
+                        &metal,
+                    )
+                    .unwrap(),
+                    false,
+                )
+                .unwrap(),
+                bias: None,
+            },
+            coeus_nn::Linear {
+                weight: Var::new(
+                    Tensor::from_slice_on(
+                        [n_kv * d_head, d_model],
+                        &gqa_gpu
+                            .v_proj
+                            .weight
+                            .tensor
+                            .to_vec()
+                            .unwrap()
+                            .into_iter()
+                            .map(|v| F16::from_f64(f64::from(v)))
+                            .collect::<Vec<_>>(),
+                        &metal,
+                    )
+                    .unwrap(),
+                    false,
+                )
+                .unwrap(),
+                bias: None,
+            },
+            coeus_nn::Linear {
+                weight: Var::new(
+                    Tensor::from_slice_on(
+                        [d_model, n_heads * d_head],
+                        &gqa_gpu
+                            .o_proj
+                            .weight
+                            .tensor
+                            .to_vec()
+                            .unwrap()
+                            .into_iter()
+                            .map(|v| F16::from_f64(f64::from(v)))
+                            .collect::<Vec<_>>(),
+                        &metal,
+                    )
+                    .unwrap(),
+                    false,
+                )
+                .unwrap(),
+                bias: None,
+            },
+            None,
+            None,
+            d_model,
+            n_heads,
+            n_kv,
+            d_head,
+        )
+        .unwrap();
+        let gqa_cpu_no_qk = GroupedQueryAttention::<f32, MoiraiBackend>::from_parts_general(
+            coeus_nn::Linear {
+                weight: gqa_cpu.q_proj.weight.clone(),
+                bias: None,
+            },
+            coeus_nn::Linear {
+                weight: gqa_cpu.k_proj.weight.clone(),
+                bias: None,
+            },
+            coeus_nn::Linear {
+                weight: gqa_cpu.v_proj.weight.clone(),
+                bias: None,
+            },
+            coeus_nn::Linear {
+                weight: gqa_cpu.o_proj.weight.clone(),
+                bias: None,
+            },
+            None,
+            None,
+            d_model,
+            n_heads,
+            n_kv,
+            d_head,
+        )
+        .unwrap();
+        let rope_f16 = RotaryEmbedding::<F16, MetalBackend>::new(1024, d_head, 10_000.0).unwrap();
+        for &seq_k in &[17usize, 64, 600] {
+            let prompt_len = seq_k - 1;
+            let prompt_data: Vec<f32> = (0..(batch * prompt_len * d_model))
+                .map(|i| (((i * 19 + 7) % 37) as f32 - 18.0) * 0.02)
+                .collect();
+            let tok_data: Vec<f32> = (0..(batch * d_model))
+                .map(|i| (((i * 11 + seq_k) % 29) as f32 - 14.0) * 0.025)
+                .collect();
+            let xp_f16: Vec<F16> = prompt_data
+                .iter()
+                .map(|&v| F16::from_f64(f64::from(v)))
+                .collect();
+            let xt_f16: Vec<F16> = tok_data
+                .iter()
+                .map(|&v| F16::from_f64(f64::from(v)))
+                .collect();
+
+            let mut cc = KvCache::with_policy(KvCachePolicy::Full);
+            let mut cg = KvCache::with_policy(KvCachePolicy::Full);
+            let _ = gqa_cpu_no_qk
+                .forward_with_rope_cache_and_mask_dispatched(
+                    &Var::new(
+                        Tensor::from_slice_on([batch, prompt_len, d_model], &prompt_data, &cpu)
+                            .unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    &rope_cpu,
+                    0,
+                    Some(&mut cc),
+                    None,
+                )
+                .unwrap();
+            let _ = gqa_f16
+                .forward_with_rope_cache_and_mask_dispatched(
+                    &Var::new(
+                        Tensor::from_slice_on([batch, prompt_len, d_model], &xp_f16, &metal)
+                            .unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    &rope_f16,
+                    0,
+                    Some(&mut cg),
+                    None,
+                )
+                .unwrap();
+            let yc = gqa_cpu_no_qk
+                .forward_with_rope_cache_and_mask_dispatched(
+                    &Var::new(
+                        Tensor::from_slice_on([batch, 1, d_model], &tok_data, &cpu).unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    &rope_cpu,
+                    prompt_len,
+                    Some(&mut cc),
+                    None,
+                )
+                .unwrap();
+            let yg = gqa_f16
+                .forward_with_rope_cache_and_mask_dispatched(
+                    &Var::new(
+                        Tensor::from_slice_on([batch, 1, d_model], &xt_f16, &metal).unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    &rope_f16,
+                    prompt_len,
+                    Some(&mut cg),
+                    None,
+                )
+                .unwrap();
+            let yg_f32: Vec<f32> = yg
+                .tensor
+                .to_vec()
+                .unwrap()
+                .into_iter()
+                .map(|v| v.to_f64() as f32)
+                .collect();
+            assert_slice_close_f32(
+                &yg_f32,
+                yc.tensor.as_slice(),
+                2e-2,
+                &format!("metal_flash_decode_gqa_f16_k{seq_k}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn metal_layer0_rms_norm_offset_fast_path() {
+    use coeus_autograd::Var;
+    use coeus_nn::{Module, RMSNorm};
+
+    let _no_grad = coeus_autograd::no_grad_guard();
+    let cpu = MoiraiBackend::new();
+    let metal = MetalBackend::default();
+
+    let rows = 8usize;
+    let hidden = 16usize;
+    let table_data: Vec<f32> = (0..(rows * hidden))
+        .map(|i| (((i * 23 + 7) % 53) as f32 - 26.0) * 0.05)
+        .collect();
+    let w_data: Vec<f32> = (0..hidden).map(|i| 0.5 + (i as f32) * 0.07).collect();
+
+    let table_cpu = Tensor::from_slice_on([rows, hidden], &table_data, &cpu).unwrap();
+    let table_gpu = Tensor::from_slice_on([rows, hidden], &table_data, &metal).unwrap();
+    // Contiguous non-zero-offset slice mirroring Layer 0 `embed_tokens.weight` row lookup.
+    let slice_cpu = table_cpu.slice(&[(3, 5), (0, hidden)]);
+    let slice_gpu = table_gpu.slice(&[(3, 5), (0, hidden)]);
+    assert!(slice_gpu.is_contiguous());
+    assert_eq!(slice_gpu.layout().offset(), 3 * hidden);
+
+    let norm_cpu = RMSNorm::<f32, MoiraiBackend>::from_parts(
+        Var::new(
+            Tensor::from_slice_on([hidden], &w_data, &cpu).unwrap(),
+            false,
+        )
+        .unwrap(),
+        1e-5,
+    )
+    .unwrap();
+    let norm_gpu = RMSNorm::<f32, MetalBackend>::from_parts(
+        Var::new(
+            Tensor::from_slice_on([hidden], &w_data, &metal).unwrap(),
+            false,
+        )
+        .unwrap(),
+        1e-5,
+    )
+    .unwrap();
+
+    let y_cpu = norm_cpu
+        .forward(&Var::new(slice_cpu, false).unwrap())
+        .unwrap();
+    let y_gpu = norm_gpu
+        .forward(&Var::new(slice_gpu, false).unwrap())
+        .unwrap();
+    assert_slice_close_f32(
+        &y_gpu.tensor.to_vec().unwrap(),
+        y_cpu.tensor.as_slice(),
+        1e-5,
+        "metal_rms_norm_offset_layer0",
+    );
+}
+
+#[test]
+fn metal_clear_buffer_zero_in_batch_and_slab_pool_stats() {
+    use coeus_core::ComputeBackend;
+    use coeus_metal::metal_storage_pool_stats;
+    use coeus_ops::BatchControlOps;
+
+    let metal = MetalBackend::default();
+    let before = metal_storage_pool_stats().unwrap();
+
+    let mut dirty = Tensor::from_slice_on([4096], &vec![3.5_f32; 4096], &metal).unwrap();
+    metal
+        .with_batch(|b| {
+            b.fill_zero(dirty.storage_mut()?)?;
+            Ok(())
+        })
+        .unwrap();
+    let cleared = dirty.to_vec().unwrap();
+    assert!(
+        cleared.iter().all(|&v| v == 0.0),
+        "clear_buffer_zero inside with_batch must zero all elements"
+    );
+
+    // Drop and re-allocate a similar-sized tensor to confirm slab pool activity.
+    drop(dirty);
+    let reused = Tensor::<f32, MetalBackend>::zeros_on([4096], &metal).unwrap();
+    let after = metal_storage_pool_stats().unwrap();
+    drop(reused);
+    assert!(
+        after.hits + after.misses > before.hits + before.misses,
+        "expected Metal slab pool counters to advance: before={before:?}, after={after:?}"
+    );
+}

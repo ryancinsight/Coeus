@@ -481,6 +481,21 @@ where
     P: HephaestusProvider,
     T: eunomia::Pod,
 {
+    if P::USES_SLAB_POOL && len > 0 && tier == MemoryTier::Device {
+        if let Some(res) = P::alloc_slab_uninitialized::<T>(device, len) {
+            return match res {
+                Ok(buf) => Ok(buf),
+                Err(HephaestusError::AllocationFailed { .. }) => {
+                    POOL_OOM_DRAINS.fetch_add(1, Ordering::Relaxed);
+                    P::drain_slab_pool(device);
+                    P::alloc_slab_uninitialized::<T>(device, len).unwrap_or_else(|| {
+                        device.alloc_uninitialized_with_hint(len, PlacementHint::Tier(tier))
+                    })
+                }
+                Err(err) => Err(err),
+            };
+        }
+    }
     if P::POOL_BUFFERS && len > 0 {
         if let Some(pooled) = try_pop_buffer::<P, T>(len, tier) {
             return Ok(pooled);
@@ -509,7 +524,27 @@ where
     P: HephaestusProvider,
     T: Scalar,
 {
-    if P::POOL_BUFFERS && P::SUPPORTS_FILL_ZERO && len > 0 {
+    if P::USES_SLAB_POOL && P::SUPPORTS_FILL_ZERO && len > 0 && tier == MemoryTier::Device {
+        if let Some(res) = P::alloc_slab_uninitialized::<T>(device, len) {
+            let mut buf = match res {
+                Ok(buf) => buf,
+                Err(HephaestusError::AllocationFailed { .. }) => {
+                    POOL_OOM_DRAINS.fetch_add(1, Ordering::Relaxed);
+                    P::drain_slab_pool(device);
+                    P::alloc_slab_uninitialized::<T>(device, len).unwrap_or_else(|| {
+                        device.alloc_uninitialized_with_hint(len, PlacementHint::Tier(tier))
+                    })?
+                }
+                Err(err) => return Err(err),
+            };
+            if let Some(clear_res) = P::fill_zero_buffer::<T>(device, &mut buf) {
+                clear_res?;
+                return Ok(buf);
+            }
+            P::recycle_slab_buffer::<T>(device, buf);
+        }
+    }
+    if P::POOL_BUFFERS && !P::USES_SLAB_POOL && P::SUPPORTS_FILL_ZERO && len > 0 {
         if let Some(mut pooled) = try_pop_buffer::<P, T>(len, tier) {
             if let Some(res) = P::fill_zero_buffer::<T>(device, &mut pooled) {
                 res?;
@@ -520,6 +555,11 @@ where
     }
     match device.alloc_zeroed_with_hint(len, PlacementHint::Tier(tier)) {
         Ok(buf) => Ok(buf),
+        Err(HephaestusError::AllocationFailed { .. }) if P::USES_SLAB_POOL => {
+            POOL_OOM_DRAINS.fetch_add(1, Ordering::Relaxed);
+            P::drain_slab_pool(device);
+            device.alloc_zeroed_with_hint(len, PlacementHint::Tier(tier))
+        }
         Err(HephaestusError::AllocationFailed { .. }) if P::POOL_BUFFERS => {
             POOL_OOM_DRAINS.fetch_add(1, Ordering::Relaxed);
             drain_buffer_pool_for::<P>();
@@ -588,7 +628,16 @@ where
 {
     fn drop(&mut self) {
         if let Some(buffer) = self.buffer.take() {
-            if P::POOL_BUFFERS && buffer.len() > 0 {
+            if buffer.len() == 0 {
+                return;
+            }
+            if P::USES_SLAB_POOL && buffer.tier() == MemoryTier::Device {
+                if let Ok(device) = P::try_device() {
+                    P::recycle_slab_buffer::<T>(device, buffer);
+                    return;
+                }
+            }
+            if P::POOL_BUFFERS && !P::USES_SLAB_POOL {
                 return_buffer_to_pool::<P, T>(buffer);
             }
         }

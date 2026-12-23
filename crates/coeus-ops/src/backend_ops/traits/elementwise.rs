@@ -9,6 +9,29 @@ use coeus_core::{ComputeBackend, Float, Layout, Scalar, Storage, StorageMut};
 
 use super::super::ops::{BinaryOp, UnaryOp};
 
+/// Backend-neutral parameters for fused single-token Split-K flash attention decode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlashDecodeParams {
+    /// Batch size.
+    pub batch: usize,
+    /// Number of query attention heads.
+    pub n_q: usize,
+    /// Number of key/value attention heads.
+    pub n_kv: usize,
+    /// Per-head embedding dimension.
+    pub d_head: usize,
+    /// Physical sequence stride of the K/V buffers (in tokens).
+    pub kv_stride: usize,
+    /// Number of active/logical key/value tokens to attend over.
+    pub kv_len: usize,
+    /// Attention score scale factor (`1 / sqrt(d_head)`).
+    pub scale: f32,
+    /// Optional sliding-window size (recent tokens retained after sinks).
+    pub window_size: Option<usize>,
+    /// Number of leading sink tokens pinned when `window_size` is set.
+    pub num_sink_tokens: usize,
+}
+
 /// Element-wise binary and unary operations.
 ///
 /// This sub-trait is one of the concerns that compose
@@ -159,6 +182,23 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
         None
     }
 
+    /// Optional fused RMS normalization over a contiguous `[rows, hidden]` slice
+    /// beginning at element offset `x_offset` inside `x`, with compact zero-offset
+    /// `[hidden]` `weight`, computing in `f32` internally on GPU backends.
+    ///
+    /// Returning `None` directs callers to use the standard unfused composition.
+    fn try_rms_norm_offset_storage(
+        &self,
+        _x: &Self::DeviceBuffer<T>,
+        _x_offset: usize,
+        _weight: &Self::DeviceBuffer<T>,
+        _rows: usize,
+        _hidden: usize,
+        _eps: f32,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        None
+    }
+
     /// Optional fused SwiGLU (`silu(gate) * up`) over compact zero-offset buffers
     /// of length `len`, computing in `f32` internally on GPU backends.
     ///
@@ -168,6 +208,38 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
         _gate: &Self::DeviceBuffer<T>,
         _up: &Self::DeviceBuffer<T>,
         _len: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        None
+    }
+
+    /// Optional fused single-token Split-K flash attention decode over compact
+    /// zero-offset `q`, `k`, and `v` buffers.
+    ///
+    /// Returning `None` directs callers to use the standard unfused composition.
+    fn try_flash_decode_storage(
+        &self,
+        _q: &Self::DeviceBuffer<T>,
+        _k: &Self::DeviceBuffer<T>,
+        _v: &Self::DeviceBuffer<T>,
+        _params: FlashDecodeParams,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        None
+    }
+
+    /// Optional fused paged/block-sparse single-token Split-K flash attention
+    /// decode over stacked uniform-size KV blocks and selected `u32` block indices.
+    ///
+    /// Returning `None` directs callers to use the standard unfused composition.
+    fn try_flash_decode_paged_storage(
+        &self,
+        _q: &Self::DeviceBuffer<T>,
+        _k_blocks: &Self::DeviceBuffer<T>,
+        _v_blocks: &Self::DeviceBuffer<T>,
+        _block_indices: &Self::DeviceBuffer<u32>,
+        _params: FlashDecodeParams,
+        _blocks_per_head: usize,
+        _block_size: usize,
+        _total_valid_tokens: usize,
     ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
         None
     }

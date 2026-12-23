@@ -117,8 +117,9 @@ impl<
                         &shape,
                     )
                 })?;
+            let x_offset = input.tensor.layout().offset();
             let x_compact = input.tensor.is_contiguous()
-                && input.tensor.layout().offset() == 0
+                && x_offset == 0
                 && input.tensor.storage().len() == input.tensor.numel();
             let w_compact = self.weight.tensor.is_contiguous()
                 && self.weight.tensor.layout().offset() == 0
@@ -126,6 +127,26 @@ impl<
             if x_compact && w_compact {
                 if let Some(res) = backend.try_rms_norm_storage(
                     input.tensor.storage(),
+                    self.weight.tensor.storage(),
+                    n,
+                    d,
+                    eps_f32,
+                ) {
+                    let out_buf = res.map_err(|source| validation::backend(MODULE, source))?;
+                    let out_layout = coeus_core::Layout::new(shape);
+                    let out_tensor = Tensor::from_raw_parts(out_buf, out_layout);
+                    return Ok(Var::new(out_tensor, false)?);
+                }
+            } else if input.tensor.is_contiguous()
+                && w_compact
+                && x_offset > 0
+                && x_offset
+                    .checked_add(input.tensor.numel())
+                    .is_some_and(|end| end <= input.tensor.storage().len())
+            {
+                if let Some(res) = backend.try_rms_norm_offset_storage(
+                    input.tensor.storage(),
+                    x_offset,
                     self.weight.tensor.storage(),
                     n,
                     d,

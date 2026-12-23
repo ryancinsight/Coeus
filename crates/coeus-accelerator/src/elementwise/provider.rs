@@ -69,6 +69,22 @@ where
         None
     }
 
+    /// Optional fused RMS normalization hook over a contiguous `[rows, hidden]`
+    /// slice starting at element offset `x_offset` inside `x`, returning a newly
+    /// allocated compact output buffer.
+    ///
+    /// Returning `None` directs callers to fall back to the unfused composition.
+    fn try_rms_norm_offset(
+        _x: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _x_offset: usize,
+        _weight: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _rows: usize,
+        _hidden: usize,
+        _eps: f32,
+    ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<T>>> {
+        None
+    }
+
     /// Optional fused SwiGLU hook returning a newly allocated compact output
     /// buffer.
     ///
@@ -77,6 +93,37 @@ where
         _gate: &<Self::Device as ComputeDevice>::Buffer<T>,
         _up: &<Self::Device as ComputeDevice>::Buffer<T>,
         _len: usize,
+    ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<T>>> {
+        None
+    }
+
+    /// Optional fused single-token Split-K flash attention decode hook
+    /// returning a newly allocated compact output buffer.
+    ///
+    /// Returning `None` directs callers to fall back to the unfused composition.
+    fn try_flash_decode(
+        _q: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _k: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _v: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _cfg: hephaestus_core::FlashDecodeConfig,
+    ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<T>>> {
+        None
+    }
+
+    /// Optional fused paged/block-sparse single-token Split-K flash attention
+    /// decode hook returning a newly allocated compact output buffer.
+    ///
+    /// Returning `None` directs callers to fall back to the unfused composition.
+    #[allow(clippy::too_many_arguments)]
+    fn try_flash_decode_paged(
+        _q: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _k_blocks: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _v_blocks: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _block_indices: &<Self::Device as ComputeDevice>::Buffer<u32>,
+        _cfg: hephaestus_core::FlashDecodeConfig,
+        _blocks_per_head: usize,
+        _block_size: usize,
+        _total_valid_tokens: usize,
     ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<T>>> {
         None
     }

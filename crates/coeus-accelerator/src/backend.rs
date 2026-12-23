@@ -47,6 +47,38 @@ pub unsafe trait HephaestusProvider: Send + Sync + Clone + Copy + Default + 'sta
     /// hit metrics.
     const SUPPORTS_FILL_ZERO: bool = false;
 
+    /// Whether this provider manages variable-length allocations via its own
+    /// size-class slab pool ([`Self::alloc_slab_uninitialized`] and
+    /// [`Self::recycle_slab_buffer`]), bypassing Coeus's exact-length pool to
+    /// avoid double-pooling.
+    const USES_SLAB_POOL: bool = false;
+
+    /// Allocate an uninitialized buffer from the provider's slab pool when
+    /// [`Self::USES_SLAB_POOL`] is `true`.
+    ///
+    /// Returning `None` falls back to standard device allocation.
+    #[inline]
+    fn alloc_slab_uninitialized<T: eunomia::Pod>(
+        _device: &Self::Device,
+        _len: usize,
+    ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<T>>> {
+        None
+    }
+
+    /// Return a uniquely owned buffer to the provider's slab pool when
+    /// [`Self::USES_SLAB_POOL`] is `true`.
+    #[inline]
+    fn recycle_slab_buffer<T: eunomia::Pod>(
+        _device: &Self::Device,
+        _buffer: <Self::Device as ComputeDevice>::Buffer<T>,
+    ) {
+    }
+
+    /// Drain all idle buffers held in the provider's slab pool (used during OOM
+    /// recovery).
+    #[inline]
+    fn drain_slab_pool(_device: &Self::Device) {}
+
     /// Clear `buffer` to zero bytes directly on the provider device when
     /// supported.
     ///

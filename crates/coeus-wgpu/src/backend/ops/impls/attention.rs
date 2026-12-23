@@ -11,6 +11,34 @@ unsafe impl HephaestusProvider for WgpuBackend {
 
     const NAME: &'static str = "wgpu";
     const POOL_BUFFERS: bool = true;
+    const SUPPORTS_FILL_ZERO: bool = true;
+    const USES_SLAB_POOL: bool = true;
+
+    fn fill_zero_buffer<T: coeus_core::Scalar>(
+        device: &Self::Device,
+        buffer: &mut <Self::Device as hephaestus_core::ComputeDevice>::Buffer<T>,
+    ) -> Option<hephaestus_core::Result<()>> {
+        Some(device.clear_buffer_zero(buffer))
+    }
+
+    fn alloc_slab_uninitialized<T: coeus_accelerator::Pod>(
+        device: &Self::Device,
+        len: usize,
+    ) -> Option<hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<T>>>
+    {
+        Some(device.allocate_uninitialized_slab(len))
+    }
+
+    fn recycle_slab_buffer<T: coeus_accelerator::Pod>(
+        device: &Self::Device,
+        buffer: <Self::Device as hephaestus_core::ComputeDevice>::Buffer<T>,
+    ) {
+        device.recycle_storage_buffer(buffer);
+    }
+
+    fn drain_slab_pool(device: &Self::Device) {
+        device.drain_storage_pool();
+    }
 
     fn try_device() -> hephaestus_core::Result<&'static Self::Device> {
         try_get_wgpu_context().map(|context| &context.hephaestus_device)

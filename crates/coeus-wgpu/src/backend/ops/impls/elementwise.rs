@@ -2,21 +2,63 @@
 
 use crate::backend::{WgpuBackend, WgpuScalar};
 use coeus_accelerator::{
-    ActivationUnaryOperations, ArithmeticUnaryOperations, ElementwiseProvider, HephaestusBackend,
+    fused_flash_decode, fused_flash_decode_paged, ActivationUnaryOperations,
+    ArithmeticUnaryOperations, ElementwiseProvider, FlashDecodeProvider, HephaestusBackend,
     ParameterizedElementwiseProvider, ScalarPowerProvider,
 };
 use coeus_core::Layout;
 use hephaestus_core::DialectScalar;
-use hephaestus_wgpu::{WgpuElementwiseOps, WgpuParameterizedUnaryOps, Wgsl};
+use hephaestus_wgpu::{
+    WgpuElementwiseOps, WgpuFlashAttentionDecodeOps, WgpuParameterizedUnaryOps, Wgsl,
+};
 
 impl ParameterizedElementwiseProvider for WgpuBackend {
     type Operations = WgpuParameterizedUnaryOps;
+}
+
+impl FlashDecodeProvider<f32> for WgpuBackend {
+    type Operations = WgpuFlashAttentionDecodeOps;
 }
 
 // SAFETY: Provider kernels overwrite every logical output on success without reading prior contents.
 unsafe impl ElementwiseProvider<f32> for WgpuBackend {
     type Operations = WgpuElementwiseOps;
     type UnaryOperations = ActivationUnaryOperations;
+
+    fn try_flash_decode(
+        q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        k: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        v: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        cfg: hephaestus_core::FlashDecodeConfig,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_flash_decode::<Self, f32>(q, k, v, cfg))
+    }
+
+    fn try_flash_decode_paged(
+        q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        k_blocks: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        v_blocks: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        block_indices: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        cfg: hephaestus_core::FlashDecodeConfig,
+        blocks_per_head: usize,
+        block_size: usize,
+        total_valid_tokens: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_flash_decode_paged::<Self, f32>(
+            q,
+            k_blocks,
+            v_blocks,
+            block_indices,
+            cfg,
+            blocks_per_head,
+            block_size,
+            total_valid_tokens,
+        ))
+    }
 }
 
 // SAFETY: Provider kernels overwrite every logical output on success without reading prior contents.
@@ -79,6 +121,55 @@ where
             input_layout,
             output,
             output_layout,
+        )
+    }
+
+    #[inline]
+    fn try_rms_norm_offset_storage(
+        &self,
+        x: &Self::DeviceBuffer<T>,
+        x_offset: usize,
+        weight: &Self::DeviceBuffer<T>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        HephaestusBackend::<WgpuBackend>::new()
+            .try_rms_norm_offset_storage(x, x_offset, weight, rows, hidden, eps)
+    }
+
+    #[inline]
+    fn try_flash_decode_storage(
+        &self,
+        q: &Self::DeviceBuffer<T>,
+        k: &Self::DeviceBuffer<T>,
+        v: &Self::DeviceBuffer<T>,
+        params: coeus_ops::FlashDecodeParams,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        HephaestusBackend::<WgpuBackend>::new().try_flash_decode_storage(q, k, v, params)
+    }
+
+    #[inline]
+    fn try_flash_decode_paged_storage(
+        &self,
+        q: &Self::DeviceBuffer<T>,
+        k_blocks: &Self::DeviceBuffer<T>,
+        v_blocks: &Self::DeviceBuffer<T>,
+        block_indices: &Self::DeviceBuffer<u32>,
+        params: coeus_ops::FlashDecodeParams,
+        blocks_per_head: usize,
+        block_size: usize,
+        total_valid_tokens: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        HephaestusBackend::<WgpuBackend>::new().try_flash_decode_paged_storage(
+            q,
+            k_blocks,
+            v_blocks,
+            block_indices,
+            params,
+            blocks_per_head,
+            block_size,
+            total_valid_tokens,
         )
     }
 }
