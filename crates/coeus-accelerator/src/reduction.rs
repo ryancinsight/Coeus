@@ -580,29 +580,28 @@ where
             return Ok(());
         }
 
-        let mk_layout = |shape: [usize; 2],
-                         strides: [usize; 2],
-                         offset: usize|
-         -> Result<LetoLayout<2>, P::Error> {
-            let s0 = isize::try_from(strides[0]).map_err(|_| {
-                layout_error::<P>(BackendError::Overflow {
-                    operation,
-                    reason: "layout stride exceeds isize range",
-                })
-            })?;
-            let s1 = isize::try_from(strides[1]).map_err(|_| {
-                layout_error::<P>(BackendError::Overflow {
-                    operation,
-                    reason: "layout stride exceeds isize range",
-                })
-            })?;
-            LetoLayout::try_new(shape, [s0, s1], offset).map_err(|_| {
+        fn mk_layout<P: HephaestusProvider, const N: usize>(
+            operation: &'static str,
+            shape: [usize; N],
+            strides: [usize; N],
+            offset: usize,
+        ) -> Result<LetoLayout<N>, P::Error> {
+            let mut signed = [0isize; N];
+            for (dst, &src) in signed.iter_mut().zip(strides.iter()) {
+                *dst = isize::try_from(src).map_err(|_| {
+                    layout_error::<P>(BackendError::Overflow {
+                        operation,
+                        reason: "layout stride exceeds isize range",
+                    })
+                })?;
+            }
+            LetoLayout::try_new(shape, signed, offset).map_err(|_| {
                 layout_error::<P>(BackendError::Overflow {
                     operation,
                     reason: "folded reduction layout violates leto invariant",
                 })
             })
-        };
+        }
 
         // Pre-validate all folded slice strides and max offsets before mutating `c`.
         let a_slice_stride = r.checked_mul(inner).ok_or_else(|| {
@@ -658,8 +657,8 @@ where
         c.make_unique()?;
 
         if inner == 1 {
-            let in_layout = mk_layout([outer, r], [r, 1], a_layout.offset())?;
-            let out_layout = mk_layout([outer, 1], [1, 1], c_layout.offset())?;
+            let in_layout = mk_layout::<P, 2>(operation, [outer, r], [r, 1], a_layout.offset())?;
+            let out_layout = mk_layout::<P, 2>(operation, [outer, 1], [1, 1], c_layout.offset())?;
             return run_rank2(
                 device,
                 RankedOperand {
@@ -676,8 +675,10 @@ where
         }
 
         if outer == 1 {
-            let in_layout = mk_layout([r, inner], [inner, 1], a_layout.offset())?;
-            let out_layout = mk_layout([1, inner], [inner, 1], c_layout.offset())?;
+            let in_layout =
+                mk_layout::<P, 2>(operation, [r, inner], [inner, 1], a_layout.offset())?;
+            let out_layout =
+                mk_layout::<P, 2>(operation, [1, inner], [inner, 1], c_layout.offset())?;
             return run_rank2(
                 device,
                 RankedOperand {
@@ -693,42 +694,18 @@ where
             .map_err(|source| P::Error::from(HephaestusBackendError::device(operation, source)));
         }
 
-        let mk_layout3 = |shape: [usize; 3],
-                          strides: [usize; 3],
-                          offset: usize|
-         -> Result<LetoLayout<3>, P::Error> {
-            let s0 = isize::try_from(strides[0]).map_err(|_| {
-                layout_error::<P>(BackendError::Overflow {
-                    operation,
-                    reason: "layout stride exceeds isize range",
-                })
-            })?;
-            let s1 = isize::try_from(strides[1]).map_err(|_| {
-                layout_error::<P>(BackendError::Overflow {
-                    operation,
-                    reason: "layout stride exceeds isize range",
-                })
-            })?;
-            let s2 = isize::try_from(strides[2]).map_err(|_| {
-                layout_error::<P>(BackendError::Overflow {
-                    operation,
-                    reason: "layout stride exceeds isize range",
-                })
-            })?;
-            LetoLayout::try_new(shape, [s0, s1, s2], offset).map_err(|_| {
-                layout_error::<P>(BackendError::Overflow {
-                    operation,
-                    reason: "folded reduction layout violates leto invariant",
-                })
-            })
-        };
-
-        let in_layout3 = mk_layout3(
+        let in_layout3 = mk_layout::<P, 3>(
+            operation,
             [outer, r, inner],
             [a_slice_stride, inner, 1],
             a_layout.offset(),
         )?;
-        let out_layout3 = mk_layout3([outer, 1, inner], [inner, inner, 1], c_layout.offset())?;
+        let out_layout3 = mk_layout::<P, 3>(
+            operation,
+            [outer, 1, inner],
+            [inner, inner, 1],
+            c_layout.offset(),
+        )?;
         run_rank3(
             device,
             RankedOperand {
