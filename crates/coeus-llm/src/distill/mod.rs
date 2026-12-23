@@ -1,6 +1,10 @@
 //! Hybrid knowledge-distillation losses, chunked LM-head projection, offline
 //! top-K teacher logit cache, sequence packing, and training loop.
 
+/// Intermediate hidden-state distillation (alignment, projectors, cosine/normalized-MSE loss).
+pub mod hidden;
+/// Temperature and divergence annealing schedules.
+pub mod schedule;
 /// Offline top-K teacher logit caching and JSONL shard reader/writer.
 pub mod teacher_cache;
 /// Sequence packer and gradient-accumulating distillation trainer.
@@ -12,11 +16,17 @@ use coeus_autograd::{
     no_grad_guard, DivergenceKind, Var,
 };
 use coeus_core::{FloatElement, NumericElement, Storage};
+use coeus_nn::{Module, RMSNorm};
 use coeus_tensor::Tensor;
 
+pub use hidden::{
+    compute_hidden_distill_loss, HiddenDistillKind, HiddenDistillProjectors, LayerAlignment,
+};
+pub use schedule::{DivergenceSchedule, TemperatureSchedule};
 pub use teacher_cache::{
-    extract_teacher_topk_logits, extract_teacher_topk_logits_chunked, TeacherExampleRecord,
-    TeacherShardReader, TeacherShardWriter,
+    extract_teacher_topk_logits, extract_teacher_topk_logits_chunked,
+    extract_teacher_topk_logits_chunked_with_lskd, TeacherExampleRecord, TeacherShardReader,
+    TeacherShardWriter,
 };
 pub use trainer::{
     DistillationTrainer, SequencePacker, StepMetrics, TrainerConfig, TrainingSample,
@@ -42,6 +52,11 @@ pub struct HybridDistillationConfig {
     pub divergence: DivergenceKind,
     /// Maximum tokens projected through the LM head per chunk to bound peak VRAM.
     pub chunk_tokens: usize,
+    /// Enable Logit-Standardized Knowledge Distillation (LSKD): z-score each row
+    /// `(z - mean) / sqrt(var + logit_std_eps)` before temperature softmax in KD loss.
+    pub logit_standardize: bool,
+    /// Numerical stability epsilon added to per-row logit variance during LSKD.
+    pub logit_std_eps: f64,
 }
 
 impl Default for HybridDistillationConfig {
@@ -53,8 +68,43 @@ impl Default for HybridDistillationConfig {
             temperature: 2.0,
             divergence: DivergenceKind::ReverseKl,
             chunk_tokens: 128,
+            logit_standardize: false,
+            logit_std_eps: 1e-6,
         }
     }
+}
+
+/// Per-row z-score standardize `[N, V]` logits `(z - mean) / sqrt(var + eps)`
+/// using device-resident autograd ops (identical on CPU and Metal).
+///
+/// # Errors
+///
+/// Returns an error string if `logits` is not rank-2, `eps` is invalid, or backend ops fail.
+pub fn standardize_logits_rows<T, B>(logits: &Var<T, B>, eps: f64) -> Result<Var<T, B>, String>
+where
+    T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar,
+    B: coeus_ops::BackendOps<T> + Default,
+{
+    let shape = logits.tensor.shape();
+    if shape.len() != 2 {
+        return Err(format!(
+            "standardize_logits_rows expects rank-2 [N, V] logits, got shape {shape:?}"
+        ));
+    }
+    if !eps.is_finite() || eps <= 0.0 {
+        return Err(format!("logit_std_eps must be finite and > 0, got {eps}"));
+    }
+    let v = shape[1];
+    let backend = B::default();
+    let mean = coeus_autograd::mean_axis(logits, 1).map_err(|e| e.to_string())?;
+    let centered = coeus_autograd::sub(logits, &mean).map_err(|e| e.to_string())?;
+    let mut unit_norm = RMSNorm::<T, B>::new(v, eps).map_err(|e| e.to_string())?;
+    unit_norm.weight = Var::new(
+        Tensor::ones_on([v], &backend).map_err(|e| e.to_string())?,
+        false,
+    )
+    .map_err(|e| e.to_string())?;
+    unit_norm.forward(&centered).map_err(|e| e.to_string())
 }
 
 /// Optional teacher supervision attached to a flattened `[N, ...]` token batch.
@@ -235,21 +285,35 @@ where
     }
 
     if cfg.kd_weight > 0.0 {
+        let s_kd = if cfg.logit_standardize {
+            standardize_logits_rows(student_logits, cfg.logit_std_eps)?
+        } else {
+            student_logits.clone()
+        };
         let kd_opt = match teacher {
             TeacherSupervision::None => None,
-            TeacherSupervision::Dense(t_logits) => Some(
-                distillation_kl_loss_dense(
-                    student_logits,
-                    t_logits,
-                    cfg.temperature,
-                    cfg.divergence,
-                    Some(assistant_mask),
+            TeacherSupervision::Dense(t_logits) => {
+                let t_eff = if cfg.logit_standardize {
+                    let _g = no_grad_guard();
+                    let tv = Var::new(t_logits.clone(), false).map_err(|e| e.to_string())?;
+                    standardize_logits_rows(&tv, cfg.logit_std_eps)?.tensor
+                } else {
+                    t_logits.clone()
+                };
+                Some(
+                    distillation_kl_loss_dense(
+                        &s_kd,
+                        &t_eff,
+                        cfg.temperature,
+                        cfg.divergence,
+                        Some(assistant_mask),
+                    )
+                    .map_err(|e| e.to_string())?,
                 )
-                .map_err(|e| e.to_string())?,
-            ),
+            }
             TeacherSupervision::SparseTopK { ids, logprobs, k } => Some(
                 distillation_kl_loss_sparse_topk(
-                    student_logits,
+                    &s_kd,
                     ids,
                     logprobs,
                     k,
@@ -473,8 +537,13 @@ where
         if cfg.kd_weight > 0.0 {
             if let Some((ref ids, ref lps, k)) = active_teacher {
                 let z_kd = Var::new(logits_val.clone(), track_grad).map_err(|e| e.to_string())?;
+                let z_kd_eff = if cfg.logit_standardize {
+                    standardize_logits_rows(&z_kd, cfg.logit_std_eps)?
+                } else {
+                    z_kd.clone()
+                };
                 let kd = distillation_kl_loss_sparse_topk(
-                    &z_kd,
+                    &z_kd_eff,
                     &ids[start * k..end * k],
                     &lps[start * k..end * k],
                     k,

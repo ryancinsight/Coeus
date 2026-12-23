@@ -10,9 +10,9 @@ use coeus_llm::continual::{
     PromotionGate, ReplayBuffer,
 };
 use coeus_llm::distill::{
-    extract_teacher_topk_logits, extract_teacher_topk_logits_chunked, DistillationTrainer,
-    HybridDistillationConfig, TeacherExampleRecord, TeacherShardReader, TeacherShardWriter,
-    TrainerConfig, TrainingSample,
+    extract_teacher_topk_logits, extract_teacher_topk_logits_chunked_with_lskd,
+    DistillationTrainer, DivergenceSchedule, HybridDistillationConfig, TeacherExampleRecord,
+    TeacherShardReader, TeacherShardWriter, TrainerConfig, TrainingSample,
 };
 use coeus_llm::pipeline::{
     load_tokenizer, run_continual_distillation_cycle, split_train_and_benchmark, ContinualRunConfig,
@@ -158,6 +158,8 @@ where
         teacher_top_ids: Some(top_ids),
         teacher_top_logprobs: Some(top_lps),
         top_k: 16,
+        teacher_temperature: Some(2.0),
+        teacher_logit_standardized: Some(false),
     };
 
     let mut trainer = DistillationTrainer::new(
@@ -174,6 +176,7 @@ where
                 temperature: 2.0,
                 divergence: DivergenceKind::ForwardKl,
                 chunk_tokens: 64,
+                ..HybridDistillationConfig::default()
             },
             ..TrainerConfig::default()
         },
@@ -392,6 +395,7 @@ fn run_cache_teacher_on<B>(
     chunk_tokens: usize,
     max_seq_len: Option<usize>,
     template: ChatTemplate,
+    lskd: bool,
     device_label: &str,
 ) -> Result<(), String>
 where
@@ -422,12 +426,14 @@ where
         if !enc.assistant_mask[..take].iter().any(|&m| m) {
             continue;
         }
-        let (top_ids, top_lps) = extract_teacher_topk_logits_chunked(
+        let (top_ids, top_lps) = extract_teacher_topk_logits_chunked_with_lskd(
             &teacher,
             &enc.input_ids[..take],
             top_k,
             temperature,
             chunk_tokens,
+            lskd,
+            1e-6,
         )?;
         let inp_u32: Vec<u32> = enc.input_ids[..take]
             .iter()
@@ -447,13 +453,14 @@ where
                 top_k,
                 top_k_ids: top_ids,
                 top_k_logprobs: top_lps,
+                logit_standardized: lskd,
             })
             .map_err(|e| e.to_string())?;
         written += 1;
     }
     writer.finish().map_err(|e| e.to_string())?;
     write_line(&format!(
-        "Cached {written} teacher examples (device={device_label}, top_k={top_k}, temp={temperature}) -> {}",
+        "Cached {written} teacher examples (device={device_label}, top_k={top_k}, temp={temperature}, lskd={lskd}) -> {}",
         output.display()
     ))
     .map_err(|e| e.to_string())
@@ -471,6 +478,9 @@ struct DistillArgs {
     max_seq_len: Option<usize>,
     chunk_tokens: usize,
     gradient_checkpointing: bool,
+    use_dora: bool,
+    use_lskd: bool,
+    jsd_anneal: bool,
     lr: f64,
     rank: usize,
     anchor_kl: f64,
@@ -492,6 +502,9 @@ fn parse_distill_args(args: &[String]) -> Result<Option<DistillArgs>, String> {
     let mut max_seq_len = None;
     let mut chunk_tokens = None;
     let mut gradient_checkpointing = false;
+    let mut use_dora = false;
+    let mut use_lskd = false;
+    let mut jsd_anneal = false;
     let mut lr = None;
     let mut rank = None;
     let mut anchor_kl = None;
@@ -522,6 +535,36 @@ fn parse_distill_args(args: &[String]) -> Result<Option<DistillArgs>, String> {
                     return Err("duplicate --gradient-checkpointing flag".to_owned());
                 }
                 gradient_checkpointing = true;
+                i += 1;
+            }
+            "--dora" => {
+                if inline.is_some() {
+                    return Err("--dora does not take a value".to_owned());
+                }
+                if use_dora {
+                    return Err("duplicate --dora flag".to_owned());
+                }
+                use_dora = true;
+                i += 1;
+            }
+            "--lskd" => {
+                if inline.is_some() {
+                    return Err("--lskd does not take a value".to_owned());
+                }
+                if use_lskd {
+                    return Err("duplicate --lskd flag".to_owned());
+                }
+                use_lskd = true;
+                i += 1;
+            }
+            "--jsd-anneal" => {
+                if inline.is_some() {
+                    return Err("--jsd-anneal does not take a value".to_owned());
+                }
+                if jsd_anneal {
+                    return Err("duplicate --jsd-anneal flag".to_owned());
+                }
+                jsd_anneal = true;
                 i += 1;
             }
             "--output-dir" => {
@@ -636,6 +679,9 @@ fn parse_distill_args(args: &[String]) -> Result<Option<DistillArgs>, String> {
         max_seq_len,
         chunk_tokens: chunk_tokens.unwrap_or(128),
         gradient_checkpointing,
+        use_dora,
+        use_lskd,
+        jsd_anneal,
         lr: lr.unwrap_or(2e-4),
         rank: rank.unwrap_or(8),
         anchor_kl: anchor_kl.unwrap_or(0.05),
@@ -695,6 +741,7 @@ where
             rank: args.rank,
             alpha: (args.rank as f64) * 2.0,
             dropout: 0.0,
+            use_dora: args.use_dora,
             ..LoraConfig::default()
         }),
         trainer: TrainerConfig {
@@ -707,8 +754,15 @@ where
                 kd_weight: if has_teacher { 0.6 } else { 0.0 },
                 anchor_kl_weight: args.anchor_kl,
                 chunk_tokens: args.chunk_tokens,
+                logit_standardize: args.use_lskd,
                 ..HybridDistillationConfig::default()
             },
+            divergence_schedule: args
+                .jsd_anneal
+                .then_some(DivergenceSchedule::JsdBetaCosine {
+                    start_beta: 0.9,
+                    end_beta: 0.1,
+                }),
             ..TrainerConfig::default()
         },
         gate: PromotionGate::default(),
@@ -905,6 +959,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut chunk_tokens = None;
             let mut max_seq_len = None;
             let mut template = None;
+            let mut lskd = false;
             let mut device = None;
             let mut i = 2;
             let mut show_help = false;
@@ -959,6 +1014,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             flag,
                         )?;
                     }
+                    "--lskd" => {
+                        if inline.is_some() {
+                            return Err("--lskd does not take a value".into());
+                        }
+                        if lskd {
+                            return Err("duplicate --lskd flag".into());
+                        }
+                        lskd = true;
+                        i += 1;
+                    }
                     "--device" => {
                         set_once(
                             &mut device,
@@ -970,7 +1035,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             if show_help {
-                write_line("usage: coeus-llm cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--device cpu|metal]")
+                write_line("usage: coeus-llm cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]")
                     .map_err(|e| e.to_string())
             } else {
                 let model_dir = model_dir.ok_or("missing required --model-dir <dir>")?;
@@ -987,12 +1052,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     chunk_tokens.unwrap_or(128),
                     max_seq_len,
                     template.unwrap_or(ChatTemplate::Plain),
+                    lskd,
                 )
             }
         }
         "distill" => match parse_distill_args(&args[2..]) {
             Ok(Some(d_args)) => dispatch_device!(d_args.device, run_distill_on, &d_args),
-            Ok(None) => write_line("usage: coeus-llm distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]")
+            Ok(None) => write_line("usage: coeus-llm distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]")
                 .map_err(|e| e.to_string()),
             Err(err) => Err(err),
         },
@@ -1004,6 +1070,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut max_new_tokens = None;
             let mut temperature = None;
             let mut template = None;
+            let mut lskd = false;
             let mut device = None;
             let mut i = 2;
             let mut show_help = false;
@@ -1063,6 +1130,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             flag,
                         )?;
                     }
+                    "--lskd" => {
+                        if inline.is_some() {
+                            return Err("--lskd does not take a value".into());
+                        }
+                        if lskd {
+                            return Err("duplicate --lskd flag".into());
+                        }
+                        lskd = true;
+                        i += 1;
+                    }
                     "--device" => {
                         set_once(
                             &mut device,
@@ -1101,7 +1178,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => Err(err),
         },
         "help" | "--help" | "-h" => write_line(
-            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--max-new-tokens 32] [--temperature 0.0] [--template plain|chatml|llama3] [--device cpu|metal]",
+            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--max-new-tokens 32] [--temperature 0.0] [--template plain|chatml|llama3] [--device cpu|metal]",
         )
         .map_err(|e| e.to_string()),
         other => Err(format!(

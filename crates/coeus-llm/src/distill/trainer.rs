@@ -1,7 +1,10 @@
 //! Sequence packing and gradient-accumulating distillation trainer with
 //! LoRA Anchor-KL anti-forgetting regularization.
 
-use crate::distill::{chunked_lm_head_distill_loss_and_grad, HybridDistillationConfig};
+use crate::distill::{
+    chunked_lm_head_distill_loss_and_grad, DivergenceSchedule, HybridDistillationConfig,
+    TemperatureSchedule,
+};
 use crate::model::CausalLm;
 use crate::tokenizer::EncodedConversation;
 use coeus_autograd::{no_grad_guard, Parameter};
@@ -24,6 +27,10 @@ pub struct TrainingSample {
     pub teacher_top_logprobs: Option<Vec<f32>>,
     /// Top-K width when teacher logits are attached.
     pub top_k: usize,
+    /// Optional temperature recorded when sparse teacher logits were cached.
+    pub teacher_temperature: Option<f64>,
+    /// Optional flag indicating whether sparse teacher logits were z-score standardized (LSKD).
+    pub teacher_logit_standardized: Option<bool>,
 }
 
 impl TrainingSample {
@@ -37,6 +44,8 @@ impl TrainingSample {
             teacher_top_ids: None,
             teacher_top_logprobs: None,
             top_k: 0,
+            teacher_temperature: None,
+            teacher_logit_standardized: None,
         }
     }
 }
@@ -104,6 +113,8 @@ impl SequencePacker {
                         teacher_top_ids: t_ids,
                         teacher_top_logprobs: t_lps,
                         top_k: k,
+                        teacher_temperature: sample.teacher_temperature,
+                        teacher_logit_standardized: sample.teacher_logit_standardized,
                     });
                 } else {
                     packed.push(TrainingSample {
@@ -113,6 +124,8 @@ impl SequencePacker {
                         teacher_top_ids: None,
                         teacher_top_logprobs: None,
                         top_k: 0,
+                        teacher_temperature: None,
+                        teacher_logit_standardized: None,
                     });
                 }
                 offset = end;
@@ -141,6 +154,10 @@ pub struct TrainerConfig {
     pub grad_accum_steps: usize,
     /// Hybrid distillation loss configuration.
     pub loss: HybridDistillationConfig,
+    /// Optional softmax temperature annealing schedule overriding `loss.temperature`.
+    pub temperature_schedule: Option<TemperatureSchedule>,
+    /// Optional divergence annealing schedule overriding `loss.divergence`.
+    pub divergence_schedule: Option<DivergenceSchedule>,
 }
 
 impl Default for TrainerConfig {
@@ -154,6 +171,8 @@ impl Default for TrainerConfig {
             total_steps: 100,
             grad_accum_steps: 1,
             loss: HybridDistillationConfig::default(),
+            temperature_schedule: None,
+            divergence_schedule: None,
         }
     }
 }
@@ -169,6 +188,8 @@ pub struct StepMetrics {
     pub grad_norm: f64,
     /// Applied learning rate for this step.
     pub learning_rate: f64,
+    /// Active softmax temperature used for KD loss on this step.
+    pub temperature: f64,
 }
 
 /// Gradient-accumulating distillation trainer using `AdamW` with norm/bias
@@ -215,6 +236,12 @@ impl<
     ///
     /// Returns an error string if optimizer allocation fails.
     pub fn new(model: &CausalLm<T, B>, config: TrainerConfig) -> Result<Self, String> {
+        if let Some(ref sched) = config.temperature_schedule {
+            sched.validate()?;
+        }
+        if let Some(ref sched) = config.divergence_schedule {
+            sched.validate()?;
+        }
         let all_params = model.trainable_named_parameters();
         let mut decay_params: Vec<Parameter<T, B>> = Vec::new();
         let mut no_decay_params: Vec<Parameter<T, B>> = Vec::new();
@@ -233,6 +260,7 @@ impl<
                             | "embed_tokens"
                             | "lora_a"
                             | "lora_b"
+                            | "lora_magnitude"
                     )
                 });
             if is_no_decay {
@@ -308,9 +336,25 @@ impl<
             );
         }
         // Use 1-based step index so step 1 starts with non-zero warmup LR.
-        let lr_f64 = self
-            .scheduler
-            .lr(self.config.learning_rate, self.step_count.saturating_add(1));
+        let next_step = self.step_count.saturating_add(1);
+        let lr_f64 = self.scheduler.lr(self.config.learning_rate, next_step);
+        let active_temp = self
+            .config
+            .temperature_schedule
+            .map_or(self.config.loss.temperature, |sched| {
+                sched.at(next_step, self.config.total_steps)
+            });
+        let active_div = self
+            .config
+            .divergence_schedule
+            .map_or(self.config.loss.divergence, |sched| {
+                sched.at(next_step, self.config.total_steps)
+            });
+        let step_loss_cfg = HybridDistillationConfig {
+            temperature: active_temp,
+            divergence: active_div,
+            ..self.config.loss.clone()
+        };
         self.optimizer.set_lr(<T as FloatElement>::from_f64(lr_f64));
         self.optimizer.zero_grad().map_err(|e| e.to_string())?;
 
@@ -322,6 +366,23 @@ impl<
         for sample in micro_batches {
             if sample.input_ids.is_empty() || !sample.assistant_mask.iter().any(|&m| m) {
                 continue;
+            }
+            if step_loss_cfg.kd_weight > 0.0 && sample.top_k > 0 {
+                if let Some(rec_lskd) = sample.teacher_logit_standardized {
+                    if rec_lskd != step_loss_cfg.logit_standardize {
+                        return Err(format!(
+                            "teacher cache logit_standardized ({rec_lskd}) does not match loss.logit_standardize ({})",
+                            step_loss_cfg.logit_standardize
+                        ));
+                    }
+                }
+                if let Some(rec_temp) = sample.teacher_temperature {
+                    if (rec_temp - active_temp).abs() > 1e-6 {
+                        return Err(format!(
+                            "teacher cache temperature ({rec_temp}) does not match active KD temperature ({active_temp})"
+                        ));
+                    }
+                }
             }
             if sample.input_ids.len() > max_pos {
                 return Err(format!(
@@ -377,7 +438,7 @@ impl<
                 &sample.assistant_mask,
                 teacher_arg,
                 anchor_hidden.as_ref(),
-                &self.config.loss,
+                &step_loss_cfg,
                 inv_accum,
             )?;
             total_loss += sample_loss * inv_accum;
@@ -426,6 +487,7 @@ impl<
             loss: total_loss,
             grad_norm,
             learning_rate: lr_f64,
+            temperature: active_temp,
         })
     }
 }

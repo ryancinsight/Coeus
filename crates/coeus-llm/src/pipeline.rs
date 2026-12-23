@@ -304,6 +304,8 @@ fn sample_from_teacher_record(rec: &TeacherExampleRecord) -> TrainingSample {
             None
         },
         top_k: rec.top_k,
+        teacher_temperature: (rec.top_k > 0).then_some(rec.temperature),
+        teacher_logit_standardized: (rec.top_k > 0).then_some(rec.logit_standardized),
     }
 }
 
@@ -379,6 +381,36 @@ where
                 .filter(|r| seen_example_ids.insert(r.example_id.as_str()))
                 .map(sample_from_teacher_record)
                 .collect();
+            if cfg.trainer.loss.kd_weight > 0.0 {
+                for s in &raw {
+                    if s.top_k > 0 {
+                        if let Some(rec_lskd) = s.teacher_logit_standardized {
+                            if rec_lskd != cfg.trainer.loss.logit_standardize {
+                                return Err(format!(
+                                    "teacher cache logit_standardized ({rec_lskd}) does not match trainer loss.logit_standardize ({})",
+                                    cfg.trainer.loss.logit_standardize
+                                ));
+                            }
+                        }
+                        if let Some(ref sched) = cfg.trainer.temperature_schedule {
+                            if !sched.is_constant() {
+                                return Err(
+                                    "cannot anneal temperature against fixed-temperature offline .ckd teacher shards"
+                                        .to_owned(),
+                                );
+                            }
+                            if let Some(rec_temp) = s.teacher_temperature {
+                                let sched_temp = sched.at(1, cfg.steps.max(1));
+                                if (rec_temp - sched_temp).abs() > 1e-6 {
+                                    return Err(format!(
+                                        "teacher cache temperature ({rec_temp}) does not match temperature schedule ({sched_temp})"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let mut packed = packer.pack(&raw);
             packed.retain(|s| !s.input_ids.is_empty() && s.assistant_mask.iter().any(|&m| m));
             if packed.is_empty() {
