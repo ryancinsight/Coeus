@@ -40,6 +40,24 @@ pub trait AxisReductionDispatch<D: ComputeDevice, T: eunomia::Pod> {
         axis: usize,
         output: RankedOperand<'_, D::Buffer<T>, 2>,
     ) -> hephaestus_core::Result<()>;
+
+    /// Execute one Coeus rank-3 reduction operation.
+    fn reduce3(
+        device: &D,
+        operation: ClosedReduction,
+        input: RankedOperand<'_, D::Buffer<T>, 3>,
+        axis: usize,
+        output: RankedOperand<'_, D::Buffer<T>, 3>,
+    ) -> hephaestus_core::Result<()>;
+
+    /// Execute the float-only rank-3 mean reduction; the caller holds the
+    /// `FloatElement` bound, so the kernel never sees integer division.
+    fn mean3(
+        device: &D,
+        input: RankedOperand<'_, D::Buffer<T>, 3>,
+        axis: usize,
+        output: RankedOperand<'_, D::Buffer<T>, 3>,
+    ) -> hephaestus_core::Result<()>;
 }
 
 impl<D, T, R> AxisReductionDispatch<D, T> for R
@@ -93,6 +111,40 @@ where
         let input = StridedView::new(input.buffer, input.layout);
         let output = StridedView::new(output.buffer, output.layout);
         operations.mean_axis_into(device, input, axis, output)
+    }
+
+    fn reduce3(
+        device: &D,
+        operation: ClosedReduction,
+        input: RankedOperand<'_, D::Buffer<T>, 3>,
+        axis: usize,
+        output: RankedOperand<'_, D::Buffer<T>, 3>,
+    ) -> hephaestus_core::Result<()> {
+        let operations = R::default();
+        let input = StridedView::new(input.buffer, input.layout);
+        let output = StridedView::new(output.buffer, output.layout);
+        match operation {
+            ClosedReduction::Sum => {
+                operations.reduce_axis3_into::<SumOp>(device, input, axis, output)
+            }
+            ClosedReduction::Prod => {
+                operations.reduce_axis3_into::<hephaestus_core::ProdOp>(device, input, axis, output)
+            }
+            ClosedReduction::Min => operations.min_axis3_into(device, input, axis, output),
+            ClosedReduction::Max => operations.max_axis3_into(device, input, axis, output),
+        }
+    }
+
+    fn mean3(
+        device: &D,
+        input: RankedOperand<'_, D::Buffer<T>, 3>,
+        axis: usize,
+        output: RankedOperand<'_, D::Buffer<T>, 3>,
+    ) -> hephaestus_core::Result<()> {
+        let operations = R::default();
+        let input = StridedView::new(input.buffer, input.layout);
+        let output = StridedView::new(output.buffer, output.layout);
+        operations.mean_axis3_into(device, input, axis, output)
     }
 }
 
@@ -159,14 +211,15 @@ pub struct RankedOperand<'a, B, const N: usize> {
     pub layout: &'a LetoLayout<N>,
 }
 
-/// Provider implementation of scalar-specific rank-2 reduction and scan
+/// Provider implementation of scalar-specific rank-2/rank-3 reduction and scan
 /// kernels.
 ///
 /// # Safety
 ///
-/// When `reduce`, `mean`, or `scan` returns `Ok(())`, it must initialize
-/// every logical output element and must not read its prior contents. An
-/// error may leave a partially written output; callers must discard it.
+/// When `reduce`, `mean`, `reduce3`, `mean3`, or `scan` returns `Ok(())`, it
+/// must initialize every logical output element and must not read its prior
+/// contents. An error may leave a partially written output; callers must
+/// discard it.
 pub unsafe trait ReductionProvider<T>: HephaestusProvider
 where
     T: Scalar + leto_ops::Scalar,
@@ -201,6 +254,30 @@ where
         output: RankedOperand<'_, <Self::Device as ComputeDevice>::Buffer<T>, 2>,
     ) -> hephaestus_core::Result<()> {
         Self::AxisOperations::mean(device, input, axis, output)
+    }
+
+    /// Reduce a rank-3 strided input into a keep-dimension output.
+    fn reduce3(
+        device: &Self::Device,
+        op: ClosedReduction,
+        input: RankedOperand<'_, <Self::Device as ComputeDevice>::Buffer<T>, 3>,
+        axis: usize,
+        output: RankedOperand<'_, <Self::Device as ComputeDevice>::Buffer<T>, 3>,
+    ) -> hephaestus_core::Result<()> {
+        Self::AxisOperations::reduce3(device, op, input, axis, output)
+    }
+
+    /// Mean-reduce a rank-3 strided input into a keep-dimension output.
+    ///
+    /// The caller holds the `FloatElement` bound; this seam never sees
+    /// integer element types.
+    fn mean3(
+        device: &Self::Device,
+        input: RankedOperand<'_, <Self::Device as ComputeDevice>::Buffer<T>, 3>,
+        axis: usize,
+        output: RankedOperand<'_, <Self::Device as ComputeDevice>::Buffer<T>, 3>,
+    ) -> hephaestus_core::Result<()> {
+        Self::AxisOperations::mean3(device, input, axis, output)
     }
 
     /// Execute an inclusive prefix or suffix scan over a rank-2 strided input.
@@ -255,6 +332,7 @@ where
             c,
             c_layout,
             |d, inp, ax, out| P::reduce(d, op, inp, ax, out),
+            |d, inp, ax, out| P::reduce3(d, op, inp, ax, out),
         )
     }
 
@@ -269,7 +347,16 @@ where
     where
         T: FloatElement,
     {
-        self.dispatch_axis_reduction("reduce_mean", a, a_layout, axis, c, c_layout, P::mean)
+        self.dispatch_axis_reduction(
+            "reduce_mean",
+            a,
+            a_layout,
+            axis,
+            c,
+            c_layout,
+            P::mean,
+            P::mean3,
+        )
     }
 
     fn reduce_prod(
@@ -375,7 +462,7 @@ where
         clippy::too_many_arguments,
         reason = "shared axis-reduction dispatcher preserves the ReductionOps contract"
     )]
-    fn dispatch_axis_reduction<T, F>(
+    fn dispatch_axis_reduction<T, F2, F3>(
         &self,
         operation: &'static str,
         a: &HephaestusStorage<P, T>,
@@ -383,16 +470,23 @@ where
         axis: usize,
         c: &mut HephaestusStorage<P, T>,
         c_layout: &Layout,
-        mut run_rank2: F,
+        mut run_rank2: F2,
+        mut run_rank3: F3,
     ) -> Result<(), P::Error>
     where
         P: ReductionProvider<T>,
         T: Scalar + leto_ops::Scalar,
-        F: FnMut(
+        F2: FnMut(
             &P::Device,
             RankedOperand<'_, <P::Device as ComputeDevice>::Buffer<T>, 2>,
             usize,
             RankedOperand<'_, <P::Device as ComputeDevice>::Buffer<T>, 2>,
+        ) -> hephaestus_core::Result<()>,
+        F3: FnMut(
+            &P::Device,
+            RankedOperand<'_, <P::Device as ComputeDevice>::Buffer<T>, 3>,
+            usize,
+            RankedOperand<'_, <P::Device as ComputeDevice>::Buffer<T>, 3>,
         ) -> hephaestus_core::Result<()>,
     {
         use coeus_core::BackendError;
@@ -599,48 +693,55 @@ where
             .map_err(|source| P::Error::from(HephaestusBackendError::device(operation, source)));
         }
 
-        for o in 0..outer {
-            let in_delta = o.checked_mul(a_slice_stride).ok_or_else(|| {
+        let mk_layout3 = |shape: [usize; 3],
+                          strides: [usize; 3],
+                          offset: usize|
+         -> Result<LetoLayout<3>, P::Error> {
+            let s0 = isize::try_from(strides[0]).map_err(|_| {
                 layout_error::<P>(BackendError::Overflow {
                     operation,
-                    reason: "folded reduction input offset exceeds usize",
+                    reason: "layout stride exceeds isize range",
                 })
             })?;
-            let in_off = a_layout.offset().checked_add(in_delta).ok_or_else(|| {
+            let s1 = isize::try_from(strides[1]).map_err(|_| {
                 layout_error::<P>(BackendError::Overflow {
                     operation,
-                    reason: "folded reduction input offset exceeds usize",
+                    reason: "layout stride exceeds isize range",
                 })
             })?;
-            let out_delta = o.checked_mul(inner).ok_or_else(|| {
+            let s2 = isize::try_from(strides[2]).map_err(|_| {
                 layout_error::<P>(BackendError::Overflow {
                     operation,
-                    reason: "folded reduction output offset exceeds usize",
+                    reason: "layout stride exceeds isize range",
                 })
             })?;
-            let out_off = c_layout.offset().checked_add(out_delta).ok_or_else(|| {
+            LetoLayout::try_new(shape, [s0, s1, s2], offset).map_err(|_| {
                 layout_error::<P>(BackendError::Overflow {
                     operation,
-                    reason: "folded reduction output offset exceeds usize",
+                    reason: "folded reduction layout violates leto invariant",
                 })
-            })?;
-            let in_layout = mk_layout([r, inner], [inner, 1], in_off)?;
-            let out_layout = mk_layout([1, inner], [inner, 1], out_off)?;
-            run_rank2(
-                device,
-                RankedOperand {
-                    buffer: a.buffer(),
-                    layout: &in_layout,
-                },
-                0,
-                RankedOperand {
-                    buffer: c.buffer(),
-                    layout: &out_layout,
-                },
-            )
-            .map_err(|source| P::Error::from(HephaestusBackendError::device(operation, source)))?;
-        }
-        Ok(())
+            })
+        };
+
+        let in_layout3 = mk_layout3(
+            [outer, r, inner],
+            [a_slice_stride, inner, 1],
+            a_layout.offset(),
+        )?;
+        let out_layout3 = mk_layout3([outer, 1, inner], [inner, inner, 1], c_layout.offset())?;
+        run_rank3(
+            device,
+            RankedOperand {
+                buffer: a.buffer(),
+                layout: &in_layout3,
+            },
+            1,
+            RankedOperand {
+                buffer: c.buffer(),
+                layout: &out_layout3,
+            },
+        )
+        .map_err(|source| P::Error::from(HephaestusBackendError::device(operation, source)))
     }
 
     fn scan<T>(&self, request: ScanRequest<'_, P, T>) -> Result<(), P::Error>
