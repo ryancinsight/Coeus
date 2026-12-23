@@ -897,16 +897,18 @@ fn two_segment_online_softmax_attention<
     let m1 = coeus_ops::max_axis(&s1.tensor, 2, backend)?;
     let m2 = coeus_ops::max_axis(&s2.tensor, 2, backend)?;
     let rows = m1.shape()[0];
+    let cols = m1.shape()[1];
+    let total = rows * cols;
     let m1_h = m1.host_cow_on(backend)?;
     let m2_h = m2.host_cow_on(backend)?;
 
-    let mut m1_safe = Vec::with_capacity(rows);
-    let mut m2_safe = Vec::with_capacity(rows);
-    let mut w1_vals = Vec::with_capacity(rows);
-    let mut w2_vals = Vec::with_capacity(rows);
+    let mut m1_safe = Vec::with_capacity(total);
+    let mut m2_safe = Vec::with_capacity(total);
+    let mut w1_vals = Vec::with_capacity(total);
+    let mut w2_vals = Vec::with_capacity(total);
     let mut any_zero_denom = false;
 
-    for i in 0..rows {
+    for i in 0..total {
         let a = coeus_core::NumericElement::to_f64(m1_h[i]);
         let b = coeus_core::NumericElement::to_f64(m2_h[i]);
         let a_ok = a != f64::NEG_INFINITY && !a.is_nan();
@@ -942,19 +944,19 @@ fn two_segment_online_softmax_attention<
     }
 
     let m1_var = Var::new(
-        Tensor::from_slice_on([rows, 1, 1], &m1_safe, backend)?,
+        Tensor::from_slice_on([rows, cols, 1], &m1_safe, backend)?,
         false,
     )?;
     let m2_var = Var::new(
-        Tensor::from_slice_on([rows, 1, 1], &m2_safe, backend)?,
+        Tensor::from_slice_on([rows, cols, 1], &m2_safe, backend)?,
         false,
     )?;
     let w1_var = Var::new(
-        Tensor::from_slice_on([rows, 1, 1], &w1_vals, backend)?,
+        Tensor::from_slice_on([rows, cols, 1], &w1_vals, backend)?,
         false,
     )?;
     let w2_var = Var::new(
-        Tensor::from_slice_on([rows, 1, 1], &w2_vals, backend)?,
+        Tensor::from_slice_on([rows, cols, 1], &w2_vals, backend)?,
         false,
     )?;
 
@@ -985,7 +987,7 @@ fn two_segment_online_softmax_attention<
             })
             .collect();
         let eps_var = Var::new(
-            Tensor::from_slice_on([rows, 1, 1], &eps_fix, backend)?,
+            Tensor::from_slice_on([rows, cols, 1], &eps_fix, backend)?,
             false,
         )?;
         denom = coeus_autograd::add(&denom, &eps_var)?;
@@ -1140,6 +1142,168 @@ mod tests {
             assert!(
                 saw_1tier && saw_2tier,
                 "expected both 1-tier and 2-tier paths to run"
+            );
+        }
+    }
+
+    #[test]
+    fn grad_enabled_gqa_2tier_online_softmax_matches_reference_for_n_rep_gt_1() {
+        let backend = MoiraiBackend;
+        let d_model = 24usize;
+        let n_heads = 6usize;
+        let n_kv_heads = 2usize;
+        let n_rep = n_heads / n_kv_heads;
+        let d_head = 4usize;
+        let batch = 2usize;
+        let prefix_len = 69usize; // 64 committed + 5 hot tail => 2-tier populated.
+        let total_len = prefix_len + 1; // seq_k = 70
+        let gqa = GroupedQueryAttention::<f32, MoiraiBackend>::new(
+            d_model, n_heads, n_kv_heads, d_head, false, true, 1e-6, 123,
+        )
+        .unwrap();
+        let rope = RotaryEmbedding::<f32, MoiraiBackend>::new(80, d_head, 10_000.0).unwrap();
+
+        let x_prefix_data: Vec<f32> = (0..batch * prefix_len * d_model)
+            .map(|i| (((i * 19 + 7) % 101) as f32 - 50.0) * 0.03)
+            .collect();
+        let x_t_data: Vec<f32> = (0..batch * d_model)
+            .map(|i| (((i * 31 + 5) % 97) as f32 - 48.0) * 0.04)
+            .collect();
+        let u_data: Vec<f32> = (0..batch * d_model)
+            .map(|i| (((i * 13 + 3) % 43) as f32 - 21.0) * 0.05)
+            .collect();
+        let u_var = Var::new(
+            Tensor::from_slice_on([batch, 1, d_model], &u_data, &backend).unwrap(),
+            false,
+        )
+        .unwrap();
+
+        // Populate 2-tier KV cache under no_grad: 64 committed + 5 hot tail.
+        let mut cache = KvCache::new();
+        {
+            let _guard = coeus_autograd::no_grad_guard();
+            let x_all =
+                Tensor::from_slice_on([batch, prefix_len, d_model], &x_prefix_data, &backend)
+                    .unwrap();
+            let x_commit = Var::new(
+                x_all
+                    .slice(&[(0, batch), (0, KV_BLOCK_SIZE), (0, d_model)])
+                    .to_contiguous_on(&backend)
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
+            let _ = gqa
+                .forward_with_rope_and_cache(&x_commit, &rope, 0, Some(&mut cache))
+                .unwrap();
+            let x_tail = Var::new(
+                x_all
+                    .slice(&[(0, batch), (KV_BLOCK_SIZE, prefix_len), (0, d_model)])
+                    .to_contiguous_on(&backend)
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
+            let _ = gqa
+                .forward_with_rope_and_cache(&x_tail, &rope, KV_BLOCK_SIZE, Some(&mut cache))
+                .unwrap();
+        }
+        assert!(
+            cache.k.is_some() && cache.tail_k.is_some() && cache.seq_len() == prefix_len,
+            "expected populated 2-tier cache of length {prefix_len}"
+        );
+
+        // Save detached committed+tail tensors for the single-tier reference.
+        let (k_past_full, v_past_full) = cache.materialize().unwrap();
+
+        // 1. Grad-enabled 2-tier GQA decode step (n_rep = 3 > 1).
+        let x_t = Var::new(
+            Tensor::from_slice_on([batch, 1, d_model], &x_t_data, &backend).unwrap(),
+            true,
+        )
+        .unwrap();
+        let out_2tier = gqa
+            .forward_with_rope_and_cache(&x_t, &rope, prefix_len, Some(&mut cache))
+            .unwrap();
+        let loss_2tier =
+            coeus_autograd::sum(&coeus_autograd::mul(&out_2tier, &u_var).unwrap()).unwrap();
+        loss_2tier.backward().unwrap();
+        let grad_2tier = x_t.grad().unwrap();
+
+        // 2. Unchunked single-tier reference with identical detached history & live x_t.
+        let x_ref = Var::new(
+            Tensor::from_slice_on([batch, 1, d_model], &x_t_data, &backend).unwrap(),
+            true,
+        )
+        .unwrap();
+        let q = coeus_autograd::reshape(
+            &gqa.q_proj.forward(&x_ref).unwrap(),
+            [batch, 1, n_heads, d_head],
+        )
+        .unwrap();
+        let k = coeus_autograd::reshape(
+            &gqa.k_proj.forward(&x_ref).unwrap(),
+            [batch, 1, n_kv_heads, d_head],
+        )
+        .unwrap();
+        let v = coeus_autograd::reshape(
+            &gqa.v_proj.forward(&x_ref).unwrap(),
+            [batch, 1, n_kv_heads, d_head],
+        )
+        .unwrap();
+        let q = gqa.q_norm.as_ref().unwrap().forward(&q).unwrap();
+        let k = gqa.k_norm.as_ref().unwrap().forward(&k).unwrap();
+        let q = rope.forward_with_offset(&q, prefix_len).unwrap();
+        let k = rope.forward_with_offset(&k, prefix_len).unwrap();
+        let q_h = coeus_autograd::permute(&q, &[0, 2, 1, 3]).unwrap();
+        let k_h = coeus_autograd::permute(&k, &[0, 2, 1, 3]).unwrap();
+        let v_h = coeus_autograd::permute(&v, &[0, 2, 1, 3]).unwrap();
+        let k_full = Var::new(concat_dim2(&k_past_full, &k_h.tensor).unwrap(), false).unwrap();
+        let v_full = Var::new(concat_dim2(&v_past_full, &v_h.tensor).unwrap(), false).unwrap();
+        let k_rep = repeat_kv_tracked(&k_full, n_rep).unwrap();
+        let v_rep = repeat_kv_tracked(&v_full, n_rep).unwrap();
+        let q_flat = coeus_autograd::reshape(&q_h, [batch * n_heads, 1, d_head]).unwrap();
+        let k_flat = coeus_autograd::reshape(&k_rep, [batch * n_heads, total_len, d_head]).unwrap();
+        let v_flat = coeus_autograd::reshape(&v_rep, [batch * n_heads, total_len, d_head]).unwrap();
+        let (attn_ref, _) = coeus_autograd::sdp_attention::<f32, MoiraiBackend, NullMask>(
+            &q_flat, &k_flat, &v_flat, None, gqa.scale,
+        )
+        .unwrap();
+        let merged_split = coeus_autograd::reshape(&attn_ref, [batch, n_heads, 1, d_head]).unwrap();
+        let merged_perm = coeus_autograd::permute(&merged_split, &[0, 2, 1, 3]).unwrap();
+        let merged = coeus_autograd::reshape(&merged_perm, [batch, 1, n_heads * d_head]).unwrap();
+        let out_ref = gqa.o_proj.forward(&merged).unwrap();
+        let loss_ref =
+            coeus_autograd::sum(&coeus_autograd::mul(&out_ref, &u_var).unwrap()).unwrap();
+        loss_ref.backward().unwrap();
+        let grad_ref = x_ref.grad().unwrap();
+
+        for (i, (&a, &b)) in out_2tier
+            .tensor
+            .as_slice()
+            .iter()
+            .zip(out_ref.tensor.as_slice().iter())
+            .enumerate()
+        {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "2-tier grad-enabled forward[{i}]: got={a} want={b}"
+            );
+        }
+        let max_abs_grad: f32 = grad_ref
+            .as_slice()
+            .iter()
+            .fold(0.0, |acc, &v| acc.max(v.abs()));
+        assert!(max_abs_grad > 1e-4, "expected non-trivial reference grad");
+        for (i, (&a, &b)) in grad_2tier
+            .as_slice()
+            .iter()
+            .zip(grad_ref.as_slice().iter())
+            .enumerate()
+        {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "2-tier grad-enabled grad[{i}]: got={a} want={b}"
             );
         }
     }

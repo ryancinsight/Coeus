@@ -371,7 +371,7 @@ where
         seen_tokens.insert(next_tok);
     }
     let decode_ms = decode_start.elapsed().as_secs_f64() * 1e3;
-    let tok_per_sec = if decode_ms > 0.0 {
+    let tok_per_sec = if decode_tokens > 0 && decode_ms > 0.0 {
         (decode_tokens as f64) / (decode_ms * 1e-3)
     } else {
         0.0

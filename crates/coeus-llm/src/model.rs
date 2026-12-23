@@ -1971,6 +1971,9 @@ impl<
                 target_modules,
                 use_dora,
             };
+            // Note: `inject_lora` briefly allocates small adapter GradBuffers before
+            // `load_trainable_safetensors_with_grad(path, requires_grad)` immediately
+            // replaces them (dropped before merge/inference when `requires_grad == false`).
             self.inject_lora(&cfg, 0)?;
         }
         self.load_trainable_safetensors_with_grad(path, requires_grad)
