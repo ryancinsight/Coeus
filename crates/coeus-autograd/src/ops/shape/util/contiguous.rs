@@ -1,7 +1,7 @@
 use crate::grad_buffer::GradBuffer;
 use crate::node::BackwardNode;
 use crate::var::Var;
-use coeus_core::Scalar;
+use coeus_core::{Scalar, Storage};
 use coeus_tensor::Tensor;
 use std::sync::Arc;
 
@@ -50,7 +50,17 @@ pub fn contiguous<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
         return Ok(x.clone());
     }
     let backend = B::default();
-    let out_tensor = x.tensor.to_contiguous()?;
+    let out_tensor = if x.tensor.storage().try_as_slice().is_none()
+        && (1..=8).contains(&x.tensor.ndim())
+        && !x.tensor.shape().contains(&0)
+    {
+        // Materialize non-contiguous device views on-GPU via unit-broadcast
+        // multiply instead of host-roundtripping through `to_contiguous`.
+        let one = Tensor::full_on([1], T::ONE, &backend)?;
+        coeus_ops::mul(&x.tensor, &one, &backend)?
+    } else {
+        x.tensor.to_contiguous_on(&backend)?
+    };
 
     let requires_grad = crate::grad_mode::should_track_var(x);
     if !requires_grad {

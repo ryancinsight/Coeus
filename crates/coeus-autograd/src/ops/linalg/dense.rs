@@ -4,7 +4,7 @@ use crate::grad_buffer::GradBuffer;
 use crate::ops::activation::{unary_op, UnaryAutogradOp};
 use crate::ops::arithmetic::{binary_op, BinaryAutogradOp};
 use crate::var::Var;
-use coeus_core::{Scalar, Shape};
+use coeus_core::{Scalar, Shape, Storage};
 use coeus_tensor::Tensor;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -17,10 +17,11 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> BinaryAutogradOp<T, B> fo
 
     #[inline(always)]
     fn forward(a: &Tensor<T, B>, b: &Tensor<T, B>, backend: &B) -> Result<Tensor<T, B>, B::Error> {
-        // Keep the contiguous contraction order for tracked views. The
-        // provider's dense and strided kernels can round differently.
-        let a = contiguous_operand(a, backend)?;
-        let b = contiguous_operand(b, backend)?;
+        // Keep the contiguous contraction order on CPU and for rank > 2
+        // strided operands. Device-resident 2-D views pass straight through
+        // to the provider's strided GEMM without a host roundtrip.
+        let a = matmul_operand(a, backend)?;
+        let b = matmul_operand(b, backend)?;
         coeus_ops::matmul(&a, &b, backend)
     }
 
@@ -44,13 +45,15 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> BinaryAutogradOp<T, B> fo
             );
             // ∂/∂A: grad_C @ B^T — [batch,m,n] × [batch,n,k] → [batch,m,k]
             if let Some(Some(ref g)) = input_grads.first() {
-                let b_t = b.t_nd().to_contiguous_on(backend)?;
+                let b_t_view = b.t_nd();
+                let b_t = contiguous_operand(&b_t_view, backend)?;
                 let gl = g.write();
                 coeus_ops::matmul_accumulate(grad_out, &b_t, gl, backend)?;
             }
             // ∂/∂B: A^T @ grad_C — [batch,k,m] × [batch,m,n] → [batch,k,n]
             if let Some(Some(ref g)) = input_grads.get(1) {
-                let a_t = a.t_nd().to_contiguous_on(backend)?;
+                let a_t_view = a.t_nd();
+                let a_t = contiguous_operand(&a_t_view, backend)?;
                 let gl = g.write();
                 coeus_ops::matmul_accumulate(&a_t, grad_out, gl, backend)?;
             }
@@ -89,12 +92,31 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> BinaryAutogradOp<T, B> fo
     }
 }
 
-fn contiguous_operand<'a, T: Scalar, B: coeus_core::ComputeBackend + Default>(
+fn matmul_operand<'a, T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
+    tensor: &'a Tensor<T, B>,
+    backend: &B,
+) -> Result<Cow<'a, Tensor<T, B>>, B::Error> {
+    if tensor.is_contiguous() || (tensor.ndim() == 2 && tensor.storage().try_as_slice().is_none()) {
+        Ok(Cow::Borrowed(tensor))
+    } else {
+        contiguous_operand(tensor, backend)
+    }
+}
+
+fn contiguous_operand<'a, T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
     tensor: &'a Tensor<T, B>,
     backend: &B,
 ) -> Result<Cow<'a, Tensor<T, B>>, B::Error> {
     if tensor.is_contiguous() {
         Ok(Cow::Borrowed(tensor))
+    } else if tensor.storage().try_as_slice().is_none()
+        && (1..=8).contains(&tensor.ndim())
+        && !tensor.shape().contains(&0)
+    {
+        // Materialize non-contiguous device views on-device via unit-broadcast
+        // multiply instead of `to_contiguous_on` (which round-trips via host).
+        let one = Tensor::full_on([1], T::ONE, backend)?;
+        Ok(Cow::Owned(coeus_ops::mul(tensor, &one, backend)?))
     } else {
         Ok(Cow::Owned(tensor.to_contiguous_on(backend)?))
     }
@@ -102,7 +124,7 @@ fn contiguous_operand<'a, T: Scalar, B: coeus_core::ComputeBackend + Default>(
 
 // The shared RHS gradient folds all rows into one matrix product. Compact
 // views before combining their batch and row axes so reshape sees one span.
-fn flatten_batch_rows<T: Scalar, B: coeus_core::ComputeBackend + Default>(
+fn flatten_batch_rows<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
     tensor: &Tensor<T, B>,
     shape: [usize; 2],
     backend: &B,
