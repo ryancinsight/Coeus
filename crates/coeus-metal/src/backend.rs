@@ -5,7 +5,8 @@ mod unsupported_f16;
 
 pub use coeus_accelerator::HephaestusBackend;
 pub use provider::{
-    drain_metal_storage_pool, metal_device_limits, metal_storage_pool_stats, metal_supports_f16,
-    metal_supports_subgroups, MetalProvider,
+    clear_metal_bind_group_cache, drain_metal_storage_pool, metal_bind_group_cache_stats,
+    metal_device_limits, metal_storage_pool_stats, metal_supports_f16, metal_supports_subgroups,
+    MetalProvider,
 };
 pub use unsupported_f16::{UnsupportedF16ConvOps, UnsupportedF16PoolOps, UnsupportedF16WindowOps};

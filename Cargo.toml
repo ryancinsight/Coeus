@@ -22,7 +22,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.24.0"
+version = "0.25.0"
 edition = "2021"
 rust-version = "1.95"
 authors = ["Ryan Clanton <ryanclanton@outlook.com>"]
@@ -65,11 +65,11 @@ rkyv       = { version = "0.8.18", features = ["bytecheck", "std"] }
 serde      = { version = "1", features = ["derive"] }
 serde_json = "1"
 # All four accelerator adapters share the published hephaestus-core device traits.
-hephaestus-wgpu = { version = "0.40.1" }
-hephaestus-core = { version = "0.42.0" }
-hephaestus-cuda = { version = "0.40.0", default-features = false }
-hephaestus-rocm = { version = "0.40.0" }
-hephaestus-metal = { version = "0.40.0" }
+hephaestus-wgpu = { version = "0.41.0" }
+hephaestus-core = { version = "0.43.0" }
+hephaestus-cuda = { version = "0.41.0", default-features = false }
+hephaestus-rocm = { version = "0.41.0" }
+hephaestus-metal = { version = "0.41.0" }
 themis = { package = "themis-topology", version = "0.11.6" }
 
 # ── Error ──
@@ -84,16 +84,16 @@ pyo3 = { version = "0.30.1" }
 
 # ── Local ──
 coeus-core     = { version = "0.16.1", path = "crates/coeus-core" }
-coeus-tensor   = { version = "0.24.0", path = "crates/coeus-tensor" }
-coeus-ops      = { version = "0.24.0", path = "crates/coeus-ops", default-features = false }
-coeus-accelerator = { version = "0.24.0", path = "crates/coeus-accelerator" }
-coeus-autograd = { version = "0.24.0", path = "crates/coeus-autograd", default-features = false }
-coeus-nn       = { version = "0.24.0", path = "crates/coeus-nn", default-features = false }
-coeus-optim    = { version = "0.24.0", path = "crates/coeus-optim", default-features = false }
+coeus-tensor   = { version = "0.25.0", path = "crates/coeus-tensor" }
+coeus-ops      = { version = "0.25.0", path = "crates/coeus-ops", default-features = false }
+coeus-accelerator = { version = "0.25.0", path = "crates/coeus-accelerator" }
+coeus-autograd = { version = "0.25.0", path = "crates/coeus-autograd", default-features = false }
+coeus-nn       = { version = "0.25.0", path = "crates/coeus-nn", default-features = false }
+coeus-optim    = { version = "0.25.0", path = "crates/coeus-optim", default-features = false }
 coeus-sparse   = { version = "0.16.1", path = "crates/coeus-sparse" }
-coeus-dist     = { version = "0.24.0", path = "crates/coeus-dist", default-features = false }
-coeus-fft      = { version = "0.24.0", path = "crates/coeus-fft" }
-coeus-llm      = { version = "0.24.0", path = "crates/coeus-llm" }
+coeus-dist     = { version = "0.25.0", path = "crates/coeus-dist", default-features = false }
+coeus-fft      = { version = "0.25.0", path = "crates/coeus-fft" }
+coeus-llm      = { version = "0.25.0", path = "crates/coeus-llm" }
 
 [profile.bench]
 codegen-units = 1

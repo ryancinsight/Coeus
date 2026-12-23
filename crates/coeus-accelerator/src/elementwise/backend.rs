@@ -596,6 +596,110 @@ where
             })
         })
     }
+
+    fn try_flash_decode_two_tier_storage(
+        &self,
+        q: &Self::DeviceBuffer<T>,
+        k1: &Self::DeviceBuffer<T>,
+        v1: &Self::DeviceBuffer<T>,
+        k2: &Self::DeviceBuffer<T>,
+        v2: &Self::DeviceBuffer<T>,
+        params: coeus_ops::FlashDecodeParams,
+        kv2_stride: usize,
+        kv2_len: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        let cfg = hephaestus_core::FlashDecodeConfig {
+            batch: params.batch,
+            n_q: params.n_q,
+            n_kv: params.n_kv,
+            d_head: params.d_head,
+            kv_stride: params.kv_stride,
+            kv_len: params.kv_len,
+            scale: params.scale,
+            window_size: params.window_size,
+            num_sink_tokens: params.num_sink_tokens,
+        };
+        P::try_flash_decode_two_tier(
+            q.buffer(),
+            k1.buffer(),
+            v1.buffer(),
+            k2.buffer(),
+            v2.buffer(),
+            cfg,
+            kv2_stride,
+            kv2_len,
+        )
+        .map(|res| {
+            res.map(|buffer| {
+                // SAFETY: `flash_decode_two_tier_into` initializes all
+                // `batch * n_q * d_head` output elements (or allocates zeroed
+                // length 0).
+                unsafe { HephaestusStorage::from_buffer(buffer) }
+            })
+            .map_err(|source| {
+                P::Error::from(HephaestusBackendError::device(
+                    "flash_decode_two_tier",
+                    source,
+                ))
+            })
+        })
+    }
+
+    fn try_flash_decode_paged_two_tier_storage(
+        &self,
+        q: &Self::DeviceBuffer<T>,
+        k_blocks: &Self::DeviceBuffer<T>,
+        v_blocks: &Self::DeviceBuffer<T>,
+        block_indices: &Self::DeviceBuffer<u32>,
+        k_tail: &Self::DeviceBuffer<T>,
+        v_tail: &Self::DeviceBuffer<T>,
+        params: coeus_ops::FlashDecodeParams,
+        blocks_per_head: usize,
+        block_size: usize,
+        total_paged_tokens: usize,
+        tail_stride: usize,
+        tail_len: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        let cfg = hephaestus_core::FlashDecodeConfig {
+            batch: params.batch,
+            n_q: params.n_q,
+            n_kv: params.n_kv,
+            d_head: params.d_head,
+            kv_stride: params.kv_stride,
+            kv_len: params.kv_len,
+            scale: params.scale,
+            window_size: params.window_size,
+            num_sink_tokens: params.num_sink_tokens,
+        };
+        P::try_flash_decode_paged_two_tier(
+            q.buffer(),
+            k_blocks.buffer(),
+            v_blocks.buffer(),
+            block_indices.buffer(),
+            k_tail.buffer(),
+            v_tail.buffer(),
+            cfg,
+            blocks_per_head,
+            block_size,
+            total_paged_tokens,
+            tail_stride,
+            tail_len,
+        )
+        .map(|res| {
+            res.map(|buffer| {
+                // SAFETY: `flash_decode_paged_two_tier_into` initializes all
+                // `batch * n_q * d_head` output elements (or allocates zeroed
+                // length 0).
+                unsafe { HephaestusStorage::from_buffer(buffer) }
+            })
+            .map_err(|source| {
+                P::Error::from(HephaestusBackendError::device(
+                    "flash_decode_paged_two_tier",
+                    source,
+                ))
+            })
+        })
+    }
 }
 
 #[cfg(test)]

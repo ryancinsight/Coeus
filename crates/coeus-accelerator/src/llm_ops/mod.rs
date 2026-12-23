@@ -5,6 +5,7 @@ use crate::{storage, HephaestusProvider};
 use coeus_core::Scalar;
 use hephaestus_core::{
     validate_arg_reduce_shape, validate_flash_decode_config, validate_flash_decode_paged_config,
+    validate_flash_decode_paged_two_tier_config, validate_flash_decode_two_tier_config,
     validate_rms_norm_shape, validate_rope_shape, validate_swiglu_shape, ArgReduceOps,
     ComputeDevice, DeviceBuffer, FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError,
     RmsNormOps, RotaryEmbeddingOps, StridedView, SwiGluOps,
@@ -225,6 +226,147 @@ where
         blocks_per_head,
         block_size,
         total_valid_tokens,
+    )?;
+    Ok(out)
+}
+
+/// Dispatch fused two-tier single-token Split-K flash attention decode over
+/// compact zero-offset Tier 1 (`k1`, `v1`, layout `[B, n_kv, kv_stride, d_head]`
+/// with valid prefix `[0..kv_len)`, supporting padded `kv_len <= kv_stride`)
+/// followed by contiguous Tier 2 (`k2`, `v2`, layout `[B, n_kv, kv2_stride, d_head]`,
+/// valid prefix `kv2_len`), allocating the output from the provider's device
+/// buffer pool.
+///
+/// `cfg.window_size` and `cfg.num_sink_tokens` are evaluated over the unified
+/// logical timeline `[0..cfg.kv_len + kv2_len)`.
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus error on shape mismatch, overflow, allocation
+/// failure, or dispatch failure.
+#[allow(clippy::too_many_arguments)]
+pub fn flash_decode_two_tier<P, T>(
+    q: &DeviceBuf<P, T>,
+    k1: &DeviceBuf<P, T>,
+    v1: &DeviceBuf<P, T>,
+    k2: &DeviceBuf<P, T>,
+    v2: &DeviceBuf<P, T>,
+    cfg: FlashDecodeConfig,
+    kv2_stride: usize,
+    kv2_len: usize,
+) -> hephaestus_core::Result<DeviceBuf<P, T>>
+where
+    P: FlashDecodeProvider<T>,
+    T: Scalar,
+{
+    let q_len = cfg
+        .batch
+        .checked_mul(cfg.n_q)
+        .and_then(|val| val.checked_mul(cfg.d_head))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "flash_decode_two_tier q dimensions overflow usize".to_owned(),
+        })?;
+    validate_flash_decode_two_tier_config(
+        q.len(),
+        k1.len(),
+        v1.len(),
+        k2.len(),
+        v2.len(),
+        q_len,
+        cfg,
+        kv2_stride,
+        kv2_len,
+    )?;
+    let device = P::try_device()?;
+    if q_len == 0 {
+        return storage::alloc_pooled_zeroed::<P, T>(device, 0, MemoryTier::Device);
+    }
+    let out = storage::alloc_pooled_uninitialized::<P, T>(device, q_len, MemoryTier::Device)?;
+    P::Operations::default()
+        .flash_decode_two_tier_into(device, q, k1, v1, k2, v2, &out, cfg, kv2_stride, kv2_len)?;
+    Ok(out)
+}
+
+/// Dispatch fused paged-plus-tail single-token Split-K flash attention decode
+/// over uniform-size Tier 1 KV blocks (`k_blocks`, `v_blocks`, `block_indices`)
+/// followed by a contiguous Tier 2 tail (`k_tail`, `v_tail`), allocating the
+/// output from the provider's device buffer pool.
+///
+/// `cfg.kv_len` is ignored in favor of `total_paged_tokens`, and
+/// `cfg.window_size` / `cfg.num_sink_tokens` are evaluated over the unified
+/// logical timeline `[0..total_paged_tokens + tail_len)`.
+///
+/// # Preconditions
+///
+/// Every physical block ID stored in `block_indices` must be strictly less than
+/// `cfg.kv_stride / block_size` (out-of-range block IDs are not inspected on
+/// the host to avoid device-to-host synchronization).
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus error on shape mismatch, overflow, allocation
+/// failure, or dispatch failure.
+#[allow(clippy::too_many_arguments)]
+pub fn flash_decode_paged_two_tier<P, T>(
+    q: &DeviceBuf<P, T>,
+    k_blocks: &DeviceBuf<P, T>,
+    v_blocks: &DeviceBuf<P, T>,
+    block_indices: &DeviceBuf<P, u32>,
+    k_tail: &DeviceBuf<P, T>,
+    v_tail: &DeviceBuf<P, T>,
+    cfg: FlashDecodeConfig,
+    blocks_per_head: usize,
+    block_size: usize,
+    total_paged_tokens: usize,
+    tail_stride: usize,
+    tail_len: usize,
+) -> hephaestus_core::Result<DeviceBuf<P, T>>
+where
+    P: FlashDecodeProvider<T>,
+    T: Scalar,
+{
+    let q_len = cfg
+        .batch
+        .checked_mul(cfg.n_q)
+        .and_then(|val| val.checked_mul(cfg.d_head))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "flash_decode_paged_two_tier q dimensions overflow usize".to_owned(),
+        })?;
+    validate_flash_decode_paged_two_tier_config(
+        q.len(),
+        k_blocks.len(),
+        v_blocks.len(),
+        block_indices.len(),
+        k_tail.len(),
+        v_tail.len(),
+        q_len,
+        cfg,
+        blocks_per_head,
+        block_size,
+        total_paged_tokens,
+        tail_stride,
+        tail_len,
+    )?;
+    let device = P::try_device()?;
+    if q_len == 0 {
+        return storage::alloc_pooled_zeroed::<P, T>(device, 0, MemoryTier::Device);
+    }
+    let out = storage::alloc_pooled_uninitialized::<P, T>(device, q_len, MemoryTier::Device)?;
+    P::Operations::default().flash_decode_paged_two_tier_into(
+        device,
+        q,
+        k_blocks,
+        v_blocks,
+        block_indices,
+        k_tail,
+        v_tail,
+        &out,
+        cfg,
+        blocks_per_head,
+        block_size,
+        total_paged_tokens,
+        tail_stride,
+        tail_len,
     )?;
     Ok(out)
 }

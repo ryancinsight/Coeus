@@ -64,7 +64,9 @@ pub use fused_reduction::fused_selector;
 pub use fusion::{dispatch_fused, dispatch_fused_reduce, FusionBackend};
 pub use llm_ops::{
     argmax_last_dim_u32, flash_decode as fused_flash_decode,
-    flash_decode_paged as fused_flash_decode_paged, rms_norm as fused_rms_norm,
+    flash_decode_paged as fused_flash_decode_paged,
+    flash_decode_paged_two_tier as fused_flash_decode_paged_two_tier,
+    flash_decode_two_tier as fused_flash_decode_two_tier, rms_norm as fused_rms_norm,
     rms_norm_offset as fused_rms_norm_offset, rope as fused_rope, swiglu as fused_swiglu,
     ArgReduceProvider, FlashDecodeProvider, RmsNormProvider, RotaryEmbeddingProvider,
     SwiGluProvider,

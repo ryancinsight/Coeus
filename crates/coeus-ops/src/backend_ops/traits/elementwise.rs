@@ -247,6 +247,66 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
     ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
         None
     }
+
+    /// Optional fused two-tier single-token Split-K flash attention decode over
+    /// compact zero-offset Tier 1 (`k1`, `v1`, layout `[B, n_kv, kv_stride, d_head]`
+    /// with valid prefix `[0..kv_len)`, supporting padded `kv_len <= kv_stride`)
+    /// followed by contiguous Tier 2 (`k2`, `v2`, layout `[B, n_kv, kv2_stride, d_head]`,
+    /// valid prefix `kv2_len`).
+    ///
+    /// `params.window_size` and `params.num_sink_tokens` are evaluated over the
+    /// unified logical timeline `[0..params.kv_len + kv2_len)`.
+    ///
+    /// Returning `None` directs callers to use the standard unfused composition.
+    #[allow(clippy::too_many_arguments)]
+    fn try_flash_decode_two_tier_storage(
+        &self,
+        _q: &Self::DeviceBuffer<T>,
+        _k1: &Self::DeviceBuffer<T>,
+        _v1: &Self::DeviceBuffer<T>,
+        _k2: &Self::DeviceBuffer<T>,
+        _v2: &Self::DeviceBuffer<T>,
+        _params: FlashDecodeParams,
+        _kv2_stride: usize,
+        _kv2_len: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        None
+    }
+
+    /// Optional fused paged-plus-tail single-token Split-K flash attention
+    /// decode over stacked uniform-size Tier 1 KV blocks (`k_blocks`, `v_blocks`,
+    /// `block_indices`) followed by a contiguous Tier 2 tail (`k_tail`, `v_tail`,
+    /// layout `[B, n_kv, tail_stride, d_head]`, valid prefix `tail_len`).
+    ///
+    /// `params.kv_len` is ignored in favor of `total_paged_tokens`, and
+    /// `params.window_size` / `params.num_sink_tokens` are evaluated over the
+    /// unified logical timeline `[0..total_paged_tokens + tail_len)`.
+    ///
+    /// # Preconditions
+    ///
+    /// Callers must ensure every physical block ID in `block_indices` is
+    /// strictly less than `params.kv_stride / block_size` (indices are not
+    /// downloaded for host-side bounds checks).
+    ///
+    /// Returning `None` directs callers to use the standard unfused composition.
+    #[allow(clippy::too_many_arguments)]
+    fn try_flash_decode_paged_two_tier_storage(
+        &self,
+        _q: &Self::DeviceBuffer<T>,
+        _k_blocks: &Self::DeviceBuffer<T>,
+        _v_blocks: &Self::DeviceBuffer<T>,
+        _block_indices: &Self::DeviceBuffer<u32>,
+        _k_tail: &Self::DeviceBuffer<T>,
+        _v_tail: &Self::DeviceBuffer<T>,
+        _params: FlashDecodeParams,
+        _blocks_per_head: usize,
+        _block_size: usize,
+        _total_paged_tokens: usize,
+        _tail_stride: usize,
+        _tail_len: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        None
+    }
 }
 
 /// Provider-owned scalar exponentiation.

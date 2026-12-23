@@ -21,6 +21,6 @@ pub use linear::{GatedDeltaNet, GatedLinearAttention, RecurrentState, LINEAR_ATT
 pub use mha::{multi_head_attention_cross, MhaProjectionParams, MultiHeadAttention};
 pub use sdp::ScaledDotProductAttention;
 pub use sparse::{
-    quest_upper_bound_dot, score_blocks_quest_host, select_top_k_blocks, BlockSummary, KvBlock,
-    KvCachePolicy, SinkRopeMode,
+    quest_upper_bound_dot, score_blocks_quest_host, score_blocks_quest_stacked_host,
+    select_top_k_blocks, BlockSummary, KvBlock, KvCachePolicy, SinkRopeMode,
 };

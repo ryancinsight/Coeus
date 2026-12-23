@@ -10,8 +10,9 @@
 mod backend;
 
 pub use backend::{
-    drain_metal_storage_pool, metal_device_limits, metal_storage_pool_stats, metal_supports_f16,
-    metal_supports_subgroups, HephaestusBackend, MetalProvider,
+    clear_metal_bind_group_cache, drain_metal_storage_pool, metal_bind_group_cache_stats,
+    metal_device_limits, metal_storage_pool_stats, metal_supports_f16, metal_supports_subgroups,
+    HephaestusBackend, MetalProvider,
 };
 #[doc(hidden)]
 pub use backend::{UnsupportedF16ConvOps, UnsupportedF16PoolOps, UnsupportedF16WindowOps};
@@ -20,6 +21,7 @@ pub use coeus_accelerator::{
     BufferPoolStats,
 };
 pub use hephaestus_metal::StoragePoolStats;
+pub use hephaestus_wgpu::BindGroupCacheStats;
 
 /// Convenient alias for the Metal-backed [`HephaestusBackend`].
 pub type MetalBackend = HephaestusBackend<MetalProvider>;

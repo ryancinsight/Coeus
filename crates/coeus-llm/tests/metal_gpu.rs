@@ -3326,3 +3326,553 @@ fn metal_clear_buffer_zero_in_batch_and_slab_pool_stats() {
         "expected real Metal slab pool reuse hits to increase: before={before:?}, after={after:?}"
     );
 }
+
+#[test]
+fn metal_two_tier_full_swa_and_paged_sparse_flash_decode_parity() {
+    use coeus_autograd::Var;
+    use coeus_metal::{clear_metal_bind_group_cache, metal_bind_group_cache_stats};
+    use coeus_nn::{GroupedQueryAttention, KvCache, KvCachePolicy, RotaryEmbedding, SinkRopeMode};
+    use eunomia::F16;
+
+    let cpu = MoiraiBackend::new();
+    let metal = MetalBackend::default();
+    let batch = 1usize;
+    let n_heads = 4usize;
+    let n_kv = 2usize;
+    let d_head = 16usize;
+    let d_model = n_heads * d_head;
+
+    let gqa_cpu = GroupedQueryAttention::<f32, MoiraiBackend>::new(
+        d_model, n_heads, n_kv, d_head, false, true, 1e-6, 314,
+    )
+    .unwrap();
+    let gqa_gpu = GroupedQueryAttention::<f32, MetalBackend>::new(
+        d_model, n_heads, n_kv, d_head, false, true, 1e-6, 314,
+    )
+    .unwrap();
+    let rope_cpu = RotaryEmbedding::<f32, MoiraiBackend>::new(1024, d_head, 10_000.0).unwrap();
+    let rope_gpu = RotaryEmbedding::<f32, MetalBackend>::new(1024, d_head, 10_000.0).unwrap();
+
+    // Helper: run prefill + decode steps and compare final token output against CPU.
+    let run_policy_parity =
+        |policy: KvCachePolicy, total_len: usize, decode_steps: usize, tol: f32, label: &str| {
+            let prompt_len = total_len - decode_steps;
+            let x_data: Vec<f32> = (0..(batch * total_len * d_model))
+                .map(|i| (((i * 17 + 5) % 41) as f32 - 20.0) * 0.02)
+                .collect();
+            let mut cc = KvCache::with_policy(policy);
+            let mut cg = KvCache::with_policy(policy);
+            let _ = gqa_cpu
+                .forward_with_rope_and_cache(
+                    &Var::new(
+                        Tensor::from_slice_on(
+                            [batch, prompt_len, d_model],
+                            &x_data[..batch * prompt_len * d_model],
+                            &cpu,
+                        )
+                        .unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    &rope_cpu,
+                    0,
+                    Some(&mut cc),
+                )
+                .unwrap();
+            let _ = gqa_gpu
+                .forward_with_rope_and_cache(
+                    &Var::new(
+                        Tensor::from_slice_on(
+                            [batch, prompt_len, d_model],
+                            &x_data[..batch * prompt_len * d_model],
+                            &metal,
+                        )
+                        .unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    &rope_gpu,
+                    0,
+                    Some(&mut cg),
+                )
+                .unwrap();
+            for pos in prompt_len..total_len {
+                let start = pos * d_model;
+                let end = start + d_model;
+                let yc = gqa_cpu
+                    .forward_with_rope_and_cache(
+                        &Var::new(
+                            Tensor::from_slice_on([batch, 1, d_model], &x_data[start..end], &cpu)
+                                .unwrap(),
+                            false,
+                        )
+                        .unwrap(),
+                        &rope_cpu,
+                        pos,
+                        Some(&mut cc),
+                    )
+                    .unwrap();
+                let yg = gqa_gpu
+                    .forward_with_rope_and_cache(
+                        &Var::new(
+                            Tensor::from_slice_on([batch, 1, d_model], &x_data[start..end], &metal)
+                                .unwrap(),
+                            false,
+                        )
+                        .unwrap(),
+                        &rope_gpu,
+                        pos,
+                        Some(&mut cg),
+                    )
+                    .unwrap();
+                let yg_host = yg.tensor.to_vec().unwrap();
+                assert_slice_close_f32(
+                    &yg_host,
+                    yc.tensor.as_slice(),
+                    tol,
+                    &format!("{label}_pos{pos}"),
+                );
+            }
+        };
+
+    // 1. Full 2-tier decode across block boundaries (single-split & Split-K 2-tier).
+    for &seq_k in &[65usize, 97, 130, 560] {
+        run_policy_parity(
+            KvCachePolicy::Full,
+            seq_k,
+            2,
+            2e-4,
+            &format!("metal_full_2tier_{seq_k}"),
+        );
+    }
+
+    // 2. SlidingWindow (Absolute) across window/block boundaries & window < 64 & window == 0.
+    for &(win, sink, total) in &[
+        (128usize, 4usize, 200usize),
+        (24, 4, 40),
+        (64, 0, 65),
+        (64, 0, 129),
+        (0, 4, 12),
+    ] {
+        run_policy_parity(
+            KvCachePolicy::SlidingWindow {
+                window_size: win,
+                num_sink_tokens: sink,
+                rope_mode: SinkRopeMode::Absolute,
+            },
+            total,
+            2,
+            2e-4,
+            &format!("metal_swa_w{win}_s{sink}_t{total}"),
+        );
+    }
+
+    // 3. BlockSparse Quest: short-circuit (all selected) & true sparse paged-tail / paged-only.
+    run_policy_parity(
+        KvCachePolicy::BlockSparse {
+            top_k_blocks: 0,
+            num_sink_blocks: 1,
+            num_recent_blocks: 1,
+        },
+        2 * 64 + 10,
+        2,
+        2e-4,
+        "metal_sparse_all_selected",
+    );
+    // True sparse with tail_len = 17 (paged + tail two-tier kernel).
+    run_policy_parity(
+        KvCachePolicy::BlockSparse {
+            top_k_blocks: 2,
+            num_sink_blocks: 1,
+            num_recent_blocks: 1,
+        },
+        6 * 64 + 17,
+        2,
+        2e-4,
+        "metal_sparse_paged_tail17",
+    );
+    // True sparse with tail_len = 0 (paged-only kernel).
+    run_policy_parity(
+        KvCachePolicy::BlockSparse {
+            top_k_blocks: 2,
+            num_sink_blocks: 1,
+            num_recent_blocks: 1,
+        },
+        6 * 64,
+        1,
+        2e-4,
+        "metal_sparse_paged_tail0",
+    );
+
+    // 4. Bind-group cache telemetry: hits strictly increase across consecutive
+    //    batched decode steps (which use the stable BatchUniformArena).
+    use coeus_ops::BatchControlOps;
+    clear_metal_bind_group_cache().unwrap();
+    let mut cg = KvCache::with_policy(KvCachePolicy::Full);
+    let pre_len = 70usize;
+    let x_pre: Vec<f32> = (0..(batch * pre_len * d_model))
+        .map(|i| ((i as f32) * 0.03).sin())
+        .collect();
+    let _ = gqa_gpu
+        .forward_with_rope_and_cache(
+            &Var::new(
+                Tensor::from_slice_on([batch, pre_len, d_model], &x_pre, &metal).unwrap(),
+                false,
+            )
+            .unwrap(),
+            &rope_gpu,
+            0,
+            Some(&mut cg),
+        )
+        .unwrap();
+    let before = metal_bind_group_cache_stats().unwrap();
+    for step in 0..4usize {
+        let tok: Vec<f32> = (0..d_model)
+            .map(|i| (((i + step) as f32) * 0.07).cos())
+            .collect();
+        let tok_var = Var::new(
+            Tensor::from_slice_on([batch, 1, d_model], &tok, &metal).unwrap(),
+            false,
+        )
+        .unwrap();
+        let _ = metal
+            .with_batch(|_| {
+                gqa_gpu
+                    .forward_with_rope_and_cache(&tok_var, &rope_gpu, pre_len + step, Some(&mut cg))
+                    .map_err(|e| match e {
+                        coeus_nn::ModuleError::Backend { source, .. } => source,
+                        other => panic!("unexpected module error in decode step: {other}"),
+                    })
+            })
+            .unwrap();
+    }
+    let after = metal_bind_group_cache_stats().unwrap();
+    assert!(
+        after.hits > before.hits,
+        "expected Metal bind-group cache hits to increase across batched decode steps: before={before:?}, after={after:?}"
+    );
+
+    // 5. F16 parity for Full 2-tier, SlidingWindow (Absolute), and BlockSparse paged-tail.
+    if coeus_metal::metal_supports_f16().unwrap_or(false) {
+        let to_f16_lin = |lin: &coeus_nn::Linear<f32, MetalBackend>| {
+            let w_f32 = lin.weight.tensor.to_vec().unwrap();
+            let shape = lin.weight.tensor.shape().to_vec();
+            let w_f16: Vec<F16> = w_f32.iter().map(|&v| F16::from_f64(f64::from(v))).collect();
+            coeus_nn::Linear {
+                weight: Var::new(
+                    Tensor::from_slice_on([shape[0], shape[1]], &w_f16, &metal).unwrap(),
+                    false,
+                )
+                .unwrap(),
+                bias: None,
+            }
+        };
+        let gqa_f16 = GroupedQueryAttention::<F16, MetalBackend>::from_parts_general(
+            to_f16_lin(&gqa_gpu.q_proj),
+            to_f16_lin(&gqa_gpu.k_proj),
+            to_f16_lin(&gqa_gpu.v_proj),
+            to_f16_lin(&gqa_gpu.o_proj),
+            None,
+            None,
+            d_model,
+            n_heads,
+            n_kv,
+            d_head,
+        )
+        .unwrap();
+        let gqa_cpu_no_qk = GroupedQueryAttention::<f32, MoiraiBackend>::from_parts_general(
+            coeus_nn::Linear {
+                weight: gqa_cpu.q_proj.weight.clone(),
+                bias: None,
+            },
+            coeus_nn::Linear {
+                weight: gqa_cpu.k_proj.weight.clone(),
+                bias: None,
+            },
+            coeus_nn::Linear {
+                weight: gqa_cpu.v_proj.weight.clone(),
+                bias: None,
+            },
+            coeus_nn::Linear {
+                weight: gqa_cpu.o_proj.weight.clone(),
+                bias: None,
+            },
+            None,
+            None,
+            d_model,
+            n_heads,
+            n_kv,
+            d_head,
+        )
+        .unwrap();
+        let rope_f16 = RotaryEmbedding::<F16, MetalBackend>::new(1024, d_head, 10_000.0).unwrap();
+
+        for &(label, policy, total_len) in &[
+            ("full_2tier_f16", KvCachePolicy::Full, 130usize),
+            (
+                "swa_abs_f16",
+                KvCachePolicy::SlidingWindow {
+                    window_size: 128,
+                    num_sink_tokens: 4,
+                    rope_mode: SinkRopeMode::Absolute,
+                },
+                200,
+            ),
+            (
+                "sparse_paged_tail_f16",
+                KvCachePolicy::BlockSparse {
+                    top_k_blocks: 2,
+                    num_sink_blocks: 1,
+                    num_recent_blocks: 1,
+                },
+                6 * 64 + 17,
+            ),
+        ] {
+            let prompt_len = total_len - 1;
+            let x_data: Vec<f32> = (0..(batch * total_len * d_model))
+                .map(|i| (((i * 19 + 7) % 37) as f32 - 18.0) * 0.02)
+                .collect();
+            let xp_f16: Vec<F16> = x_data[..prompt_len * d_model]
+                .iter()
+                .map(|&v| F16::from_f64(f64::from(v)))
+                .collect();
+            let xt_f16: Vec<F16> = x_data[prompt_len * d_model..]
+                .iter()
+                .map(|&v| F16::from_f64(f64::from(v)))
+                .collect();
+            let mut cc = KvCache::with_policy(policy);
+            let mut cg = KvCache::with_policy(policy);
+            let _ = gqa_cpu_no_qk
+                .forward_with_rope_cache_and_mask_dispatched(
+                    &Var::new(
+                        Tensor::from_slice_on(
+                            [batch, prompt_len, d_model],
+                            &x_data[..prompt_len * d_model],
+                            &cpu,
+                        )
+                        .unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    &rope_cpu,
+                    0,
+                    Some(&mut cc),
+                    None,
+                )
+                .unwrap();
+            let _ = gqa_f16
+                .forward_with_rope_cache_and_mask_dispatched(
+                    &Var::new(
+                        Tensor::from_slice_on([batch, prompt_len, d_model], &xp_f16, &metal)
+                            .unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    &rope_f16,
+                    0,
+                    Some(&mut cg),
+                    None,
+                )
+                .unwrap();
+            let yc = gqa_cpu_no_qk
+                .forward_with_rope_cache_and_mask_dispatched(
+                    &Var::new(
+                        Tensor::from_slice_on(
+                            [batch, 1, d_model],
+                            &x_data[prompt_len * d_model..],
+                            &cpu,
+                        )
+                        .unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    &rope_cpu,
+                    prompt_len,
+                    Some(&mut cc),
+                    None,
+                )
+                .unwrap();
+            let yg = gqa_f16
+                .forward_with_rope_cache_and_mask_dispatched(
+                    &Var::new(
+                        Tensor::from_slice_on([batch, 1, d_model], &xt_f16, &metal).unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    &rope_f16,
+                    prompt_len,
+                    Some(&mut cg),
+                    None,
+                )
+                .unwrap();
+            let yg_f32: Vec<f32> = yg
+                .tensor
+                .to_vec()
+                .unwrap()
+                .into_iter()
+                .map(|v| v.to_f64() as f32)
+                .collect();
+            assert_slice_close_f32(&yg_f32, yc.tensor.as_slice(), 2e-2, label);
+        }
+
+        // Direct F16 parity check of `score_blocks_quest_stacked_host` vs f64 `quest_upper_bound_dot`.
+        use coeus_nn::{quest_upper_bound_dot, score_blocks_quest_stacked_host};
+        let q_f32: Vec<f32> = (0..(n_kv * (n_heads / n_kv) * d_head))
+            .map(|i| (((i * 7 + 3) % 23) as f32 - 11.0) * 0.05)
+            .collect();
+        let num_blks = 4usize;
+        let kmin_f32: Vec<f32> = (0..(n_kv * num_blks * d_head))
+            .map(|i| (((i * 5 + 1) % 19) as f32 - 15.0) * 0.04)
+            .collect();
+        let kmax_f32: Vec<f32> = kmin_f32
+            .iter()
+            .enumerate()
+            .map(|(i, &lo)| lo + (((i * 3) % 11) as f32 + 1.0) * 0.05)
+            .collect();
+        let to_f16 = |src: &[f32]| -> Vec<F16> {
+            src.iter().map(|&v| F16::from_f64(f64::from(v))).collect()
+        };
+        let q_g16 =
+            Tensor::from_slice_on([n_kv, n_heads / n_kv, d_head], &to_f16(&q_f32), &metal).unwrap();
+        let kmin_g16 =
+            Tensor::from_slice_on([1, n_kv, num_blks, d_head], &to_f16(&kmin_f32), &metal).unwrap();
+        let kmax_g16 =
+            Tensor::from_slice_on([1, n_kv, num_blks, d_head], &to_f16(&kmax_f32), &metal).unwrap();
+        let gpu_scores = score_blocks_quest_stacked_host(
+            &q_g16,
+            &kmin_g16,
+            &kmax_g16,
+            num_blks,
+            1,
+            n_kv,
+            n_heads / n_kv,
+            d_head,
+            &metal,
+        )
+        .unwrap();
+        let n_rep = n_heads / n_kv;
+        for blk in 0..num_blks {
+            let mut ref_score = 0.0_f64;
+            for h in 0..n_kv {
+                let lo: Vec<f64> = (0..d_head)
+                    .map(|d| f64::from(kmin_f32[(h * num_blks + blk) * d_head + d]))
+                    .collect();
+                let hi: Vec<f64> = (0..d_head)
+                    .map(|d| f64::from(kmax_f32[(h * num_blks + blk) * d_head + d]))
+                    .collect();
+                let mut best_rep = f64::NEG_INFINITY;
+                for r in 0..n_rep {
+                    let qv: Vec<f64> = (0..d_head)
+                        .map(|d| f64::from(q_f32[(h * n_rep + r) * d_head + d]))
+                        .collect();
+                    best_rep = best_rep.max(quest_upper_bound_dot(&qv, &lo, &hi));
+                }
+                ref_score += best_rep;
+            }
+            assert!(
+                (gpu_scores[blk] - ref_score).abs() < 2e-2,
+                "quest_stacked_f16[{blk}]: gpu={} ref={ref_score}",
+                gpu_scores[blk]
+            );
+        }
+    }
+
+    // 6. Batch = 2 parity check across Full 2-tier, SlidingWindow Absolute, and BlockSparse paged+tail.
+    let batch2 = 2usize;
+    for &(label, policy, total_len) in &[
+        ("batch2_full_2tier", KvCachePolicy::Full, 130usize),
+        (
+            "batch2_swa_abs",
+            KvCachePolicy::SlidingWindow {
+                window_size: 128,
+                num_sink_tokens: 4,
+                rope_mode: SinkRopeMode::Absolute,
+            },
+            200,
+        ),
+        (
+            "batch2_sparse_paged_tail",
+            KvCachePolicy::BlockSparse {
+                top_k_blocks: 2,
+                num_sink_blocks: 1,
+                num_recent_blocks: 1,
+            },
+            6 * 64 + 17,
+        ),
+    ] {
+        let prompt_len = total_len - 2;
+        let x_data: Vec<f32> = (0..(batch2 * total_len * d_model))
+            .map(|i| (((i * 23 + 11) % 43) as f32 - 21.0) * 0.02)
+            .collect();
+        let stride_t = prompt_len * d_model;
+        let mut xp = Vec::with_capacity(batch2 * stride_t);
+        for b in 0..batch2 {
+            let base = b * total_len * d_model;
+            xp.extend_from_slice(&x_data[base..base + stride_t]);
+        }
+        let mut cc = KvCache::with_policy(policy);
+        let mut cg = KvCache::with_policy(policy);
+        let _ = gqa_cpu
+            .forward_with_rope_and_cache(
+                &Var::new(
+                    Tensor::from_slice_on([batch2, prompt_len, d_model], &xp, &cpu).unwrap(),
+                    false,
+                )
+                .unwrap(),
+                &rope_cpu,
+                0,
+                Some(&mut cc),
+            )
+            .unwrap();
+        let _ = gqa_gpu
+            .forward_with_rope_and_cache(
+                &Var::new(
+                    Tensor::from_slice_on([batch2, prompt_len, d_model], &xp, &metal).unwrap(),
+                    false,
+                )
+                .unwrap(),
+                &rope_gpu,
+                0,
+                Some(&mut cg),
+            )
+            .unwrap();
+        for pos in prompt_len..total_len {
+            let mut xt = Vec::with_capacity(batch2 * d_model);
+            for b in 0..batch2 {
+                let off = (b * total_len + pos) * d_model;
+                xt.extend_from_slice(&x_data[off..off + d_model]);
+            }
+            let yc = gqa_cpu
+                .forward_with_rope_and_cache(
+                    &Var::new(
+                        Tensor::from_slice_on([batch2, 1, d_model], &xt, &cpu).unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    &rope_cpu,
+                    pos,
+                    Some(&mut cc),
+                )
+                .unwrap();
+            let yg = gqa_gpu
+                .forward_with_rope_and_cache(
+                    &Var::new(
+                        Tensor::from_slice_on([batch2, 1, d_model], &xt, &metal).unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    &rope_gpu,
+                    pos,
+                    Some(&mut cg),
+                )
+                .unwrap();
+            let yg_host = yg.tensor.to_vec().unwrap();
+            assert_slice_close_f32(
+                &yg_host,
+                yc.tensor.as_slice(),
+                2e-4,
+                &format!("{label}_pos{pos}"),
+            );
+        }
+    }
+}

@@ -127,6 +127,46 @@ where
     ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<T>>> {
         None
     }
+
+    /// Optional fused two-tier single-token Split-K flash attention decode hook
+    /// returning a newly allocated compact output buffer.
+    ///
+    /// Returning `None` directs callers to fall back to the unfused composition.
+    #[allow(clippy::too_many_arguments)]
+    fn try_flash_decode_two_tier(
+        _q: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _k1: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _v1: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _k2: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _v2: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _cfg: hephaestus_core::FlashDecodeConfig,
+        _kv2_stride: usize,
+        _kv2_len: usize,
+    ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<T>>> {
+        None
+    }
+
+    /// Optional fused paged-plus-tail single-token Split-K flash attention
+    /// decode hook returning a newly allocated compact output buffer.
+    ///
+    /// Returning `None` directs callers to fall back to the unfused composition.
+    #[allow(clippy::too_many_arguments)]
+    fn try_flash_decode_paged_two_tier(
+        _q: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _k_blocks: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _v_blocks: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _block_indices: &<Self::Device as ComputeDevice>::Buffer<u32>,
+        _k_tail: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _v_tail: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _cfg: hephaestus_core::FlashDecodeConfig,
+        _blocks_per_head: usize,
+        _block_size: usize,
+        _total_paged_tokens: usize,
+        _tail_stride: usize,
+        _tail_len: usize,
+    ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<T>>> {
+        None
+    }
 }
 
 /// Provider implementation of scalar exponentiation over strided views.

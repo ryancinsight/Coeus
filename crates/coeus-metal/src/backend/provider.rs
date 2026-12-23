@@ -2,7 +2,8 @@ use super::unsupported_f16::{
     UnsupportedF16ConvOps, UnsupportedF16PoolOps, UnsupportedF16WindowOps,
 };
 use coeus_accelerator::{
-    argmax_last_dim_u32, fused_flash_decode, fused_flash_decode_paged, fused_rms_norm,
+    argmax_last_dim_u32, fused_flash_decode, fused_flash_decode_paged,
+    fused_flash_decode_paged_two_tier, fused_flash_decode_two_tier, fused_rms_norm,
     fused_rms_norm_offset, fused_rope, fused_swiglu, ActivationUnaryOperations, ArgReduceProvider,
     ArithmeticUnaryOperations, AttentionProvider, CatProvider, ConvolutionProvider,
     CrossEntropyProvider, CrossProductProvider, ElementwiseProvider, EmbeddingProvider,
@@ -25,6 +26,7 @@ use hephaestus_metal::{
     MetalRotaryEmbeddingOps, MetalScanOps, MetalSlidingWindowOps, MetalStaggered3DOps,
     MetalSwiGluOps, StoragePoolStats,
 };
+use hephaestus_wgpu::BindGroupCacheStats;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 static METAL_DEVICE: OnceLock<MetalDevice> = OnceLock::new();
@@ -110,12 +112,46 @@ pub fn metal_storage_pool_stats() -> hephaestus_core::Result<StoragePoolStats> {
 
 /// Drain all idle buffers held in the active Metal device's size-class slab pool.
 ///
+/// Automatically clears the dynamic-offset bind-group cache so retained slab
+/// references held by cached bind groups are released promptly.
+///
 /// # Errors
 ///
 /// Returns a typed Hephaestus acquisition error if no Metal device is available.
 pub fn drain_metal_storage_pool() -> hephaestus_core::Result<()> {
     let device = MetalProvider::try_device()?;
     device.drain_storage_pool();
+    Ok(())
+}
+
+/// Return a snapshot of the active Metal device's bind-group cache telemetry.
+///
+/// Cached dynamic-offset bind groups retain strong `wgpu::Buffer` handles (up to
+/// 2,048 entries). Call [`clear_metal_bind_group_cache`] at model or phase
+/// boundaries to release memory eagerly; [`drain_metal_storage_pool`] also
+/// clears this cache automatically.
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus acquisition error if no Metal device is available.
+pub fn metal_bind_group_cache_stats() -> hephaestus_core::Result<BindGroupCacheStats> {
+    let device = MetalProvider::try_device()?;
+    Ok(device.wgpu_device().bind_group_cache_stats())
+}
+
+/// Clear all entries held in the active Metal device's bind-group cache.
+///
+/// Safe to call at model or phase boundaries to eagerly release strong
+/// `wgpu::Buffer` handles retained by cached dynamic-offset bind groups (up to
+/// 2,048 entries); subsequent dispatches rebuild entries lazily. Also invoked
+/// automatically by [`drain_metal_storage_pool`].
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus acquisition error if no Metal device is available.
+pub fn clear_metal_bind_group_cache() -> hephaestus_core::Result<()> {
+    let device = MetalProvider::try_device()?;
+    device.wgpu_device().clear_bind_group_cache();
     Ok(())
 }
 
@@ -347,6 +383,55 @@ unsafe impl ElementwiseProvider<f32> for MetalProvider {
             total_valid_tokens,
         ))
     }
+
+    fn try_flash_decode_two_tier(
+        q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        k1: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        v1: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        k2: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        v2: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        cfg: hephaestus_core::FlashDecodeConfig,
+        kv2_stride: usize,
+        kv2_len: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_flash_decode_two_tier::<Self, f32>(
+            q, k1, v1, k2, v2, cfg, kv2_stride, kv2_len,
+        ))
+    }
+
+    fn try_flash_decode_paged_two_tier(
+        q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        k_blocks: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        v_blocks: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        block_indices: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        k_tail: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        v_tail: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        cfg: hephaestus_core::FlashDecodeConfig,
+        blocks_per_head: usize,
+        block_size: usize,
+        total_paged_tokens: usize,
+        tail_stride: usize,
+        tail_len: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_flash_decode_paged_two_tier::<Self, f32>(
+            q,
+            k_blocks,
+            v_blocks,
+            block_indices,
+            k_tail,
+            v_tail,
+            cfg,
+            blocks_per_head,
+            block_size,
+            total_paged_tokens,
+            tail_stride,
+            tail_len,
+        ))
+    }
 }
 
 // SAFETY: Provider kernels overwrite every logical output on success without reading prior contents.
@@ -423,6 +508,55 @@ unsafe impl ElementwiseProvider<F16> for MetalProvider {
             blocks_per_head,
             block_size,
             total_valid_tokens,
+        ))
+    }
+
+    fn try_flash_decode_two_tier(
+        q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        k1: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        v1: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        k2: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        v2: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        cfg: hephaestus_core::FlashDecodeConfig,
+        kv2_stride: usize,
+        kv2_len: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>>,
+    > {
+        Some(fused_flash_decode_two_tier::<Self, F16>(
+            q, k1, v1, k2, v2, cfg, kv2_stride, kv2_len,
+        ))
+    }
+
+    fn try_flash_decode_paged_two_tier(
+        q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        k_blocks: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        v_blocks: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        block_indices: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        k_tail: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        v_tail: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        cfg: hephaestus_core::FlashDecodeConfig,
+        blocks_per_head: usize,
+        block_size: usize,
+        total_paged_tokens: usize,
+        tail_stride: usize,
+        tail_len: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>>,
+    > {
+        Some(fused_flash_decode_paged_two_tier::<Self, F16>(
+            q,
+            k_blocks,
+            v_blocks,
+            block_indices,
+            k_tail,
+            v_tail,
+            cfg,
+            blocks_per_head,
+            block_size,
+            total_paged_tokens,
+            tail_stride,
+            tail_len,
         ))
     }
 }
