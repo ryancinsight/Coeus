@@ -477,3 +477,360 @@ fn lora_disabled_while_merged_matches_unadapted_base() {
         assert!((b - d).abs() < 1e-5, "disabled merged mismatch: {b} vs {d}");
     }
 }
+
+#[test]
+fn dora_step0_identity_detached_denom_gradcheck_and_merge_unmerge_roundtrip() {
+    let mut base = Linear::<f64, MoiraiBackend>::with_seed(4, 3, true, 17).unwrap();
+    base.bias = Some(
+        Var::new(
+            Tensor::from_slice([3], &[0.3_f64, -0.5, 0.7]).unwrap(),
+            false,
+        )
+        .unwrap(),
+    );
+    let orig_weight = base.weight.tensor.as_slice().to_vec();
+    let x = Var::new(
+        Tensor::from_slice([2, 4], &[0.4_f64, -0.2, 0.6, 0.1, -0.3, 0.5, -0.7, 0.2]).unwrap(),
+        false,
+    )
+    .unwrap();
+    let ref_out = base.forward(&x).unwrap();
+
+    let mut dora = LoraLinear::from_linear_with_dora(base, 2, 4.0, 0.0, true, 31).unwrap();
+    assert_eq!(dora.parameters().len(), 3);
+    let names: Vec<String> = dora
+        .named_parameters()
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    assert_eq!(
+        names,
+        vec!["lora_a.weight", "lora_b.weight", "lora_magnitude"]
+    );
+
+    // Step 0 identity (B = 0, m = sqrt(||W_0||_row^2 + eps)), bias NOT scaled.
+    let init_out = dora.forward(&x).unwrap();
+    for (i, (&a, &b)) in init_out
+        .tensor
+        .as_slice()
+        .iter()
+        .zip(ref_out.tensor.as_slice().iter())
+        .enumerate()
+    {
+        assert!((a - b).abs() < 1e-12, "dora step0[{i}]: {a} vs {b}");
+    }
+
+    // Perturb B and m so both directional and magnitude paths are active.
+    let b_init = Tensor::from_slice([3, 2], &[0.15_f64, -0.1, 0.2, 0.05, -0.12, 0.18]).unwrap();
+    let m_init: Vec<f64> = dora
+        .lora_magnitude
+        .as_ref()
+        .unwrap()
+        .tensor
+        .as_slice()
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| v * (0.9 + 0.1 * (i as f64)))
+        .collect();
+    dora.lora_b = Var::new(b_init, true).unwrap();
+    dora.lora_magnitude = Some(Var::new(Tensor::from_slice([3], &m_init).unwrap(), true).unwrap());
+
+    // Exact analytic check against explicit detached-denominator formula.
+    let adapted_out = dora.forward(&x).unwrap();
+    let w0 = &orig_weight;
+    let a_vals = dora.lora_a.tensor.as_slice().to_vec();
+    let b_vals = dora.lora_b.tensor.as_slice().to_vec();
+    let scale = 4.0 / 2.0;
+    let mut w_plus = [0.0_f64; 3 * 4];
+    let mut denoms = [0.0_f64; 3];
+    for r in 0..3 {
+        let mut nsq = 0.0_f64;
+        for c in 0..4 {
+            let mut ba = 0.0_f64;
+            for k in 0..2 {
+                ba += b_vals[r * 2 + k] * a_vals[k * 4 + c];
+            }
+            let val = w0[r * 4 + c] + scale * ba;
+            w_plus[r * 4 + c] = val;
+            nsq += val * val;
+        }
+        denoms[r] = (nsq + 1e-12).sqrt();
+    }
+    let bias_vals = [0.3_f64, -0.5, 0.7];
+    let x_vals = x.tensor.as_slice();
+    for row in 0..2 {
+        for r in 0..3 {
+            let mut dot = 0.0_f64;
+            for c in 0..4 {
+                dot += x_vals[row * 4 + c] * w_plus[r * 4 + c];
+            }
+            let expected = (m_init[r] / denoms[r]) * dot + bias_vals[r];
+            let actual = adapted_out.tensor.as_slice()[row * 3 + r];
+            assert!(
+                (actual - expected).abs() < 1e-10,
+                "dora forward[{row},{r}]: {actual} vs {expected}"
+            );
+        }
+    }
+
+    // Verify finite-difference gradient check for lora_magnitude and detached-denom lora_b.
+    let weights_out = [0.4_f64, -0.2, 0.7, -0.5, 0.1, 0.3];
+    let w_out_var = Var::new(Tensor::from_slice([2, 3], &weights_out).unwrap(), false).unwrap();
+    let loss =
+        coeus_autograd::sum(&coeus_autograd::mul(&adapted_out, &w_out_var).unwrap()).unwrap();
+    loss.backward().unwrap();
+    let grad_m = dora
+        .lora_magnitude
+        .as_ref()
+        .unwrap()
+        .grad()
+        .unwrap()
+        .as_slice()
+        .to_vec();
+    let grad_b = dora.lora_b.grad().unwrap().as_slice().to_vec();
+
+    let eps = 1e-6_f64;
+    for i in 0..3 {
+        let mut mp = m_init.clone();
+        let mut mm = m_init.clone();
+        mp[i] += eps;
+        mm[i] -= eps;
+        let eval = |m_vec: &[f64]| {
+            let mut s = 0.0_f64;
+            for row in 0..2 {
+                for r in 0..3 {
+                    let mut dot = 0.0_f64;
+                    for c in 0..4 {
+                        dot += x_vals[row * 4 + c] * w_plus[r * 4 + c];
+                    }
+                    let y = (m_vec[r] / denoms[r]) * dot + bias_vals[r];
+                    s += y * weights_out[row * 3 + r];
+                }
+            }
+            s
+        };
+        let fd = (eval(&mp) - eval(&mm)) / (2.0 * eps);
+        assert!(
+            (grad_m[i] - fd).abs() < 1e-6,
+            "dora grad_m[{i}]: analytic={} fd={fd}",
+            grad_m[i]
+        );
+    }
+    // Check lora_b gradient matches detached-denominator finite difference.
+    for r in 0..3 {
+        for k in 0..2 {
+            let idx = r * 2 + k;
+            let eval_b = |delta: f64| {
+                let mut s = 0.0_f64;
+                for row in 0..2 {
+                    let mut dot = 0.0_f64;
+                    for c in 0..4 {
+                        let w_val = w_plus[r * 4 + c] + scale * delta * a_vals[k * 4 + c];
+                        dot += x_vals[row * 4 + c] * w_val;
+                    }
+                    let y = (m_init[r] / denoms[r]) * dot + bias_vals[r];
+                    s += y * weights_out[row * 3 + r];
+                }
+                s
+            };
+            let fd = (eval_b(eps) - eval_b(-eps)) / (2.0 * eps);
+            assert!(
+                (grad_b[idx] - fd).abs() < 1e-6,
+                "dora grad_b[{idx}]: analytic={} fd={fd}",
+                grad_b[idx]
+            );
+        }
+    }
+
+    // Merge / disabled-while-merged / unmerge exact roundtrip.
+    dora.merge_into_base().unwrap();
+    let merged_out = dora.forward(&x).unwrap();
+    for (i, (&a, &m)) in adapted_out
+        .tensor
+        .as_slice()
+        .iter()
+        .zip(merged_out.tensor.as_slice().iter())
+        .enumerate()
+    {
+        assert!((a - m).abs() < 1e-10, "dora merged[{i}]: {a} vs {m}");
+    }
+    dora.set_enabled(false);
+    let disabled_merged = dora.forward(&x).unwrap();
+    for (i, (&b, &d)) in ref_out
+        .tensor
+        .as_slice()
+        .iter()
+        .zip(disabled_merged.tensor.as_slice().iter())
+        .enumerate()
+    {
+        assert!(
+            (b - d).abs() < 1e-10,
+            "dora disabled merged[{i}]: {b} vs {d}"
+        );
+    }
+    dora.set_enabled(true);
+    dora.unmerge_from_base().unwrap();
+    for (i, (&o, &u)) in orig_weight
+        .iter()
+        .zip(dora.base.weight.tensor.as_slice().iter())
+        .enumerate()
+    {
+        assert!((o - u).abs() < 1e-10, "dora unmerged[{i}]: {o} vs {u}");
+    }
+
+    // Zero-magnitude row triggers backup zero-guard fallback cleanly.
+    let mut m_zero = m_init;
+    m_zero[1] = 0.0;
+    dora.lora_magnitude = Some(Var::new(Tensor::from_slice([3], &m_zero).unwrap(), true).unwrap());
+    dora.merge_into_base().unwrap();
+    dora.set_enabled(false);
+    let disabled_zero = dora.forward(&x).unwrap();
+    for (&b, &d) in ref_out
+        .tensor
+        .as_slice()
+        .iter()
+        .zip(disabled_zero.tensor.as_slice().iter())
+    {
+        assert!(d.is_finite());
+        assert!((b - d).abs() < 1e-10);
+    }
+    dora.set_enabled(true);
+    dora.unmerge_from_base().unwrap();
+    for (&o, &u) in orig_weight
+        .iter()
+        .zip(dora.base.weight.tensor.as_slice().iter())
+    {
+        assert!((o - u).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn gqa_chunked_kv_cache_matches_full_forward_past_multiple_blocks() {
+    let seq = 150usize;
+    let d_model = 16usize;
+    let gqa =
+        GroupedQueryAttention::<f32, MoiraiBackend>::new(d_model, 4, 2, 4, false, true, 1e-6, 42)
+            .unwrap();
+    let rope = RotaryEmbedding::<f32, MoiraiBackend>::new(256, 4, 10_000.0).unwrap();
+    let x_data: Vec<f32> = (0..(seq * d_model))
+        .map(|i| ((i as f32) * 0.07).sin())
+        .collect();
+    let x_full = Var::new(
+        Tensor::from_slice([1, seq, d_model], &x_data).unwrap(),
+        false,
+    )
+    .unwrap();
+    let full_out = gqa
+        .forward_with_rope_and_cache(&x_full, &rope, 0, None)
+        .unwrap();
+    let full_s = full_out.tensor.as_slice();
+
+    // Prefill 10 tokens, then decode 140 single tokens crossing 64 and 128 boundaries.
+    let mut cache = KvCache::new();
+    let prefill = 10usize;
+    let x_pre = Var::new(
+        Tensor::from_slice([1, prefill, d_model], &x_data[..prefill * d_model]).unwrap(),
+        false,
+    )
+    .unwrap();
+    let pre_out = gqa
+        .forward_with_rope_and_cache(&x_pre, &rope, 0, Some(&mut cache))
+        .unwrap();
+    assert_eq!(cache.seq_len(), prefill);
+    for (i, (&a, &b)) in pre_out
+        .tensor
+        .as_slice()
+        .iter()
+        .zip(full_s[..prefill * d_model].iter())
+        .enumerate()
+    {
+        assert!((a - b).abs() < 1e-4, "prefill[{i}]: {a} vs {b}");
+    }
+
+    for pos in prefill..seq {
+        let tok = Var::new(
+            Tensor::from_slice([1, 1, d_model], &x_data[pos * d_model..(pos + 1) * d_model])
+                .unwrap(),
+            false,
+        )
+        .unwrap();
+        let step_out = gqa
+            .forward_with_rope_and_cache(&tok, &rope, pos, Some(&mut cache))
+            .unwrap();
+        assert_eq!(cache.seq_len(), pos + 1);
+        for d in 0..d_model {
+            let a = step_out.tensor.as_slice()[d];
+            let b = full_s[pos * d_model + d];
+            assert!(
+                (a - b).abs() < 1e-4,
+                "chunked KvCache mismatch at pos={pos} d={d}: {a} vs {b}"
+            );
+        }
+    }
+    cache.reset();
+    assert_eq!(cache.seq_len(), 0);
+}
+
+#[test]
+fn rope_u32_device_positions_matches_full_sequence() {
+    let rope = RotaryEmbedding::<f32, MoiraiBackend>::new(32, 4, 10_000.0).unwrap();
+    let data: Vec<f32> = (0..(6 * 2 * 4))
+        .map(|i| ((i as f32) * 0.13).cos())
+        .collect();
+    let full = Var::new(Tensor::from_slice([1, 6, 2, 4], &data).unwrap(), false).unwrap();
+    let full_out = rope.forward(&full).unwrap();
+    let full_s = full_out.tensor.as_slice();
+
+    let positions = [5u32, 0, 3, 2];
+    let mut pos_data = Vec::new();
+    for p in positions {
+        let pu = p as usize;
+        pos_data.extend_from_slice(&data[pu * 8..(pu + 1) * 8]);
+    }
+    let pos_in = Var::new(Tensor::from_slice([1, 4, 2, 4], &pos_data).unwrap(), false).unwrap();
+    let pos_t = Tensor::from_slice([4], &positions).unwrap();
+    let out = rope
+        .forward_with_positions_u32_device(&pos_in, &pos_t)
+        .unwrap();
+    let out_s = out.tensor.as_slice();
+    for (slot, p) in positions.into_iter().enumerate() {
+        let pu = p as usize;
+        for j in 0..8 {
+            let a = out_s[slot * 8 + j];
+            let b = full_s[pu * 8 + j];
+            assert!(
+                (a - b).abs() < 1e-6,
+                "rope u32 device[{slot}->{pu},{j}]: {a} vs {b}"
+            );
+        }
+    }
+    assert!(rope
+        .forward_with_positions(&pos_in, &[32, 0, 1, 2])
+        .is_err());
+}
+
+#[test]
+fn gqa_invalid_position_offset_does_not_mutate_kv_cache() {
+    let gqa = GroupedQueryAttention::<f32, MoiraiBackend>::new(16, 4, 2, 4, false, true, 1e-6, 7)
+        .unwrap();
+    let rope = RotaryEmbedding::<f32, MoiraiBackend>::new(32, 4, 10_000.0).unwrap();
+    let mut cache = KvCache::new();
+    let x2 = Var::new(Tensor::zeros([1, 2, 16]).unwrap(), false).unwrap();
+    let _ = gqa
+        .forward_with_rope_and_cache(&x2, &rope, 0, Some(&mut cache))
+        .unwrap();
+    assert_eq!(cache.seq_len(), 2);
+
+    // Wrong offset on single-token decode must fail WITHOUT appending to cache.
+    let x1 = Var::new(Tensor::zeros([1, 1, 16]).unwrap(), false).unwrap();
+    assert!(gqa
+        .forward_with_rope_and_cache(&x1, &rope, 5, Some(&mut cache))
+        .is_err());
+    assert_eq!(cache.seq_len(), 2);
+
+    // Wrong offset on chunked prefill must fail WITHOUT appending to cache.
+    assert!(gqa
+        .forward_with_rope_and_cache(&x2, &rope, 0, Some(&mut cache))
+        .is_err());
+    assert_eq!(cache.seq_len(), 2);
+}

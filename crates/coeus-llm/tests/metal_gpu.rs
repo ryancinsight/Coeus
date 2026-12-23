@@ -173,6 +173,8 @@ fn metal_lora_distillation_with_anchor_kl_converges() {
         teacher_top_ids: Some(top_ids),
         teacher_top_logprobs: Some(top_lps),
         top_k: 8,
+        teacher_temperature: Some(2.0),
+        teacher_logit_standardized: Some(false),
     };
 
     let mut trainer = DistillationTrainer::new(
@@ -189,6 +191,7 @@ fn metal_lora_distillation_with_anchor_kl_converges() {
                 temperature: 2.0,
                 divergence: DivergenceKind::ForwardKl,
                 chunk_tokens: 16,
+                ..HybridDistillationConfig::default()
             },
             ..TrainerConfig::default()
         },
@@ -241,6 +244,8 @@ fn metal_full_finetune_backward_exercises_gpu_embedding_scatter_add() {
         teacher_top_ids: None,
         teacher_top_logprobs: None,
         top_k: 0,
+        teacher_temperature: None,
+        teacher_logit_standardized: None,
     };
 
     let make_trainer_cfg = || TrainerConfig {
@@ -391,6 +396,8 @@ fn metal_chunked_prefill_and_gradient_checkpointing_match_cpu() {
         teacher_top_ids: None,
         teacher_top_logprobs: None,
         top_k: 0,
+        teacher_temperature: None,
+        teacher_logit_standardized: None,
     };
     let mut trainer = DistillationTrainer::new(
         &metal_model,
@@ -991,6 +998,7 @@ fn metal_chunked_distill_matches_cpu_with_multiple_chunks() {
         temperature: 2.0,
         divergence: DivergenceKind::ReverseKl,
         chunk_tokens: 4,
+        ..HybridDistillationConfig::default()
     };
 
     let h_cpu = Var::new(
@@ -1159,5 +1167,151 @@ fn metal_clip_grad_norm_batched_multi_param_edge_cases() {
     assert!(
         inf_norm.is_infinite() && inf_norm.is_sign_positive(),
         "got {inf_norm}"
+    );
+}
+
+#[test]
+fn metal_dora_lskd_jsd_anneal_and_hidden_distill_parity() {
+    use coeus_autograd::Var;
+    use coeus_llm::distill::{
+        compute_hidden_distill_loss, extract_teacher_topk_logits_chunked_with_lskd,
+        standardize_logits_rows, DivergenceSchedule, HiddenDistillKind, HiddenDistillProjectors,
+    };
+
+    let cpu = MoiraiBackend::new();
+    let metal = MetalBackend::default();
+
+    // 1. standardize_logits_rows CPU vs Metal parity.
+    let vals: Vec<f32> = (0..(3 * 16))
+        .map(|i| ((i as f32) * 0.27).sin() * 4.0)
+        .collect();
+    let z_cpu = Var::new(Tensor::from_slice_on([3, 16], &vals, &cpu).unwrap(), false).unwrap();
+    let z_gpu = Var::new(
+        Tensor::from_slice_on([3, 16], &vals, &metal).unwrap(),
+        false,
+    )
+    .unwrap();
+    let s_cpu = standardize_logits_rows(&z_cpu, 1e-6).unwrap();
+    let s_gpu = standardize_logits_rows(&z_gpu, 1e-6).unwrap();
+    assert_slice_close_f32(
+        &s_gpu.tensor.to_vec().unwrap(),
+        s_cpu.tensor.as_slice(),
+        1e-4,
+        "metal_lskd_standardize",
+    );
+
+    // 2. Hidden distill loss CPU vs Metal parity (both Cosine and NormalizedMse).
+    let s_vals: Vec<f32> = (0..(4 * 8)).map(|i| ((i as f32) * 0.13).sin()).collect();
+    let t_vals: Vec<f32> = (0..(4 * 8)).map(|i| ((i as f32) * 0.17).cos()).collect();
+    let mask = [false, true, true, true];
+    let p_cpu = HiddenDistillProjectors::<f32, MoiraiBackend>::new(1, 8, 8, 1).unwrap();
+    let p_gpu = HiddenDistillProjectors::<f32, MetalBackend>::new(1, 8, 8, 1).unwrap();
+    let hs_cpu = Var::new(
+        Tensor::from_slice_on([1, 4, 8], &s_vals, &cpu).unwrap(),
+        false,
+    )
+    .unwrap();
+    let hs_gpu = Var::new(
+        Tensor::from_slice_on([1, 4, 8], &s_vals, &metal).unwrap(),
+        false,
+    )
+    .unwrap();
+    let ht_cpu = Tensor::from_slice_on([1, 4, 8], &t_vals, &cpu).unwrap();
+    let ht_gpu = Tensor::from_slice_on([1, 4, 8], &t_vals, &metal).unwrap();
+    for kind in [HiddenDistillKind::Cosine, HiddenDistillKind::NormalizedMse] {
+        let lc = compute_hidden_distill_loss(
+            std::slice::from_ref(&hs_cpu),
+            std::slice::from_ref(&ht_cpu),
+            &mask,
+            &p_cpu,
+            kind,
+            1e-6,
+        )
+        .unwrap();
+        let lg = compute_hidden_distill_loss(
+            std::slice::from_ref(&hs_gpu),
+            std::slice::from_ref(&ht_gpu),
+            &mask,
+            &p_gpu,
+            kind,
+            1e-6,
+        )
+        .unwrap();
+        assert_slice_close_f32(
+            &lg.tensor.to_vec().unwrap(),
+            lc.tensor.as_slice(),
+            1e-4,
+            "metal_hidden_distill",
+        );
+    }
+
+    // 3. Live Metal DoRA + LSKD + JsdBetaCosine + Anchor-KL convergence.
+    let cfg = tiny_config(48, true);
+    let teacher = CausalLm::<f32, MetalBackend>::new(cfg.clone(), 501).unwrap();
+    let mut student = CausalLm::<f32, MetalBackend>::new(cfg, 502).unwrap();
+    student
+        .inject_lora(
+            &LoraConfig {
+                rank: 4,
+                alpha: 8.0,
+                dropout: 0.0,
+                use_dora: true,
+                ..LoraConfig::default()
+            },
+            503,
+        )
+        .unwrap();
+    let inp_ids = vec![1usize, 5, 9, 13, 17, 21, 25, 29];
+    let tgt_ids = vec![5usize, 9, 13, 17, 21, 25, 29, 33];
+    let ast_mask = vec![false, false, true, true, true, true, true, true];
+    let (top_ids, top_lps) =
+        extract_teacher_topk_logits_chunked_with_lskd(&teacher, &inp_ids, 8, 2.0, 4, true, 1e-6)
+            .unwrap();
+    let sample = TrainingSample {
+        input_ids: inp_ids,
+        target_ids: tgt_ids,
+        assistant_mask: ast_mask,
+        teacher_top_ids: Some(top_ids),
+        teacher_top_logprobs: Some(top_lps),
+        top_k: 8,
+        teacher_temperature: Some(2.0),
+        teacher_logit_standardized: Some(true),
+    };
+    let mut trainer = DistillationTrainer::new(
+        &student,
+        TrainerConfig {
+            learning_rate: 8e-3,
+            min_learning_rate: 1e-3,
+            warmup_steps: 1,
+            total_steps: 8,
+            divergence_schedule: Some(DivergenceSchedule::JsdBetaCosine {
+                start_beta: 0.9,
+                end_beta: 0.1,
+            }),
+            loss: HybridDistillationConfig {
+                ce_weight: 0.4,
+                kd_weight: 0.6,
+                anchor_kl_weight: 0.05,
+                temperature: 2.0,
+                divergence: DivergenceKind::GeneralizedJsd { beta: 0.5 },
+                chunk_tokens: 4,
+                logit_standardize: true,
+                logit_std_eps: 1e-6,
+            },
+            ..TrainerConfig::default()
+        },
+    )
+    .unwrap();
+    let mut losses = Vec::new();
+    for _ in 0..8 {
+        let m = trainer
+            .train_step(&mut student, std::slice::from_ref(&sample))
+            .unwrap();
+        assert!(m.loss.is_finite() && m.grad_norm.is_finite());
+        losses.push(m.loss);
+    }
+    assert!(
+        losses.last().unwrap() < losses.first().unwrap(),
+        "expected Metal DoRA+LSKD+JSD loss to decrease: {losses:?}"
     );
 }

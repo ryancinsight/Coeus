@@ -371,20 +371,26 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
         Ok(coeus_autograd::add(&x_cos, &rx_sin)?)
     }
 
-    /// Forward pass applying RoPE using explicit per-token `positions` (for packed
-    /// or non-contiguous sequences). `positions.len()` must equal `x.shape()[1]`.
+    /// Forward pass applying RoPE using device-resident `u32` position indices.
+    ///
+    /// Gathers `cos`/`sin` rows via [`coeus_ops::embedding_on_device`] without
+    /// downloading the precomputed tables to the host. `positions` must be rank-1
+    /// with length equal to `x.shape()[1]`.
     ///
     /// # Errors
     ///
-    /// Returns [`ModuleError::ShapeMismatch`] if any position is out of range or
-    /// lengths disagree.
-    pub fn forward_with_positions(
+    /// Returns [`ModuleError::InvalidRank`] if `x` has rank < 3 or `positions` is
+    /// not rank-1, [`ModuleError::ShapeMismatch`] if dimensions disagree, or
+    /// [`ModuleError::Backend`] if the backend gather kernel rejects an
+    /// out-of-range position index.
+    pub fn forward_with_positions_u32_device(
         &self,
         x: &Var<T, B>,
-        positions: &[usize],
+        positions: &Tensor<u32, B>,
     ) -> Result<Var<T, B>, ModuleError<B::Error>>
     where
-        B: coeus_ops::RotateHalfOps<T>,
+        B: coeus_ops::RotateHalfOps<T> + coeus_ops::EmbeddingOps<T>,
+        B::Error: From<coeus_core::BackendError>,
         T: coeus_cpu::RealScalar,
     {
         let shape = x.tensor.shape();
@@ -394,6 +400,14 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
                 module: "RotaryEmbedding",
                 expected: "at least 3",
                 actual: ndim,
+            });
+        }
+        let pos_shape = positions.shape();
+        if pos_shape.len() != 1 {
+            return Err(ModuleError::InvalidRank {
+                module: "RotaryEmbedding",
+                expected: "1 (positions)",
+                actual: pos_shape.len(),
             });
         }
         let seq_len = shape[1];
@@ -406,45 +420,24 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
                 actual: vec![d_head],
             });
         }
-        if positions.len() != seq_len {
+        if pos_shape[0] != seq_len {
             return Err(ModuleError::ShapeMismatch {
                 module: "RotaryEmbedding",
                 parameter: "positions length",
                 expected: vec![seq_len],
-                actual: vec![positions.len()],
+                actual: vec![pos_shape[0]],
             });
         }
         let backend = B::default();
-        let cos_host = self.cos.host_cow_on(&backend)?;
-        let sin_host = self.sin.host_cow_on(&backend)?;
-        let mut cos_gathered = Vec::with_capacity(seq_len * d_head);
-        let mut sin_gathered = Vec::with_capacity(seq_len * d_head);
-        for &pos in positions {
-            if pos >= self.max_len {
-                return Err(ModuleError::ShapeMismatch {
-                    module: "RotaryEmbedding",
-                    parameter: "position index",
-                    expected: vec![self.max_len],
-                    actual: vec![pos],
-                });
-            }
-            let start = pos * d_head;
-            cos_gathered.extend_from_slice(&cos_host[start..start + d_head]);
-            sin_gathered.extend_from_slice(&sin_host[start..start + d_head]);
-        }
+        let cos_gathered = coeus_ops::embedding_on_device(&self.cos, positions, &backend)?;
+        let sin_gathered = coeus_ops::embedding_on_device(&self.sin, positions, &backend)?;
 
         let mut broadcast_shape = vec![1; ndim];
         broadcast_shape[1] = seq_len;
         broadcast_shape[ndim - 1] = d_head;
 
-        let cos_var = Var::new(
-            Tensor::from_slice_on(broadcast_shape.clone(), &cos_gathered, &backend)?,
-            false,
-        )?;
-        let sin_var = Var::new(
-            Tensor::from_slice_on(broadcast_shape, &sin_gathered, &backend)?,
-            false,
-        )?;
+        let cos_var = Var::new(cos_gathered.reshape(broadcast_shape.clone()), false)?;
+        let sin_var = Var::new(sin_gathered.reshape(broadcast_shape), false)?;
 
         let x_cos = coeus_autograd::mul(x, &cos_var)?;
         let rx = coeus_autograd::rotate_half(x).map_err(|source| ModuleError::Backend {
@@ -454,6 +447,49 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
         let rx_sin = coeus_autograd::mul(&rx, &sin_var)?;
 
         Ok(coeus_autograd::add(&x_cos, &rx_sin)?)
+    }
+
+    /// Forward pass applying RoPE using explicit per-token `positions` (for packed
+    /// or non-contiguous sequences). `positions.len()` must equal `x.shape()[1]`.
+    ///
+    /// Uploads only the `u32` position vector and gathers `cos`/`sin` rows on
+    /// device via [`Self::forward_with_positions_u32_device`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError::ShapeMismatch`] if any position is out of range or
+    /// lengths disagree.
+    pub fn forward_with_positions(
+        &self,
+        x: &Var<T, B>,
+        positions: &[usize],
+    ) -> Result<Var<T, B>, ModuleError<B::Error>>
+    where
+        B: coeus_ops::RotateHalfOps<T> + coeus_ops::EmbeddingOps<T>,
+        B::Error: From<coeus_core::BackendError>,
+        T: coeus_cpu::RealScalar,
+    {
+        let mut pos_u32 = Vec::with_capacity(positions.len());
+        for &pos in positions {
+            if pos >= self.max_len {
+                return Err(ModuleError::ShapeMismatch {
+                    module: "RotaryEmbedding",
+                    parameter: "position index",
+                    expected: vec![self.max_len],
+                    actual: vec![pos],
+                });
+            }
+            let idx = u32::try_from(pos).map_err(|_| ModuleError::ShapeMismatch {
+                module: "RotaryEmbedding",
+                parameter: "position index fits in u32",
+                expected: vec![u32::MAX as usize],
+                actual: vec![pos],
+            })?;
+            pos_u32.push(idx);
+        }
+        let backend = B::default();
+        let pos_tensor = Tensor::from_slice_on([pos_u32.len()], &pos_u32, &backend)?;
+        self.forward_with_positions_u32_device(x, &pos_tensor)
     }
 }
 

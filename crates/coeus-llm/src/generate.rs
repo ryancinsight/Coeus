@@ -4,6 +4,7 @@ use crate::model::CausalLm;
 use coeus_autograd::no_grad_guard;
 use coeus_core::{FloatElement, NumericElement};
 use coeus_tensor::Tensor;
+use std::collections::HashSet;
 
 /// Sampling parameters for autoregressive decoding.
 #[derive(Debug, Clone)]
@@ -55,11 +56,12 @@ impl SplitMix64 {
     }
 }
 
-fn sample_next_token(
-    logits: &[f64],
-    generated_so_far: &[usize],
+fn sample_next_token_f32(
+    logits: &mut [f32],
+    seen_tokens: &HashSet<usize>,
     cfg: &GenerationConfig,
     rng: &mut SplitMix64,
+    candidates: &mut Vec<(usize, f32)>,
 ) -> Result<usize, String> {
     if !cfg.repetition_penalty.is_finite() || cfg.repetition_penalty <= 0.0 {
         return Err(format!(
@@ -67,75 +69,100 @@ fn sample_next_token(
             cfg.repetition_penalty
         ));
     }
-    let mut adjusted = logits.to_vec();
-    for (i, v) in adjusted.iter_mut().enumerate() {
-        if v.is_nan() || *v == f64::INFINITY {
-            return Err(format!("non-finite logit at token index {i}: {v}"));
-        }
-    }
-    if (cfg.repetition_penalty - 1.0).abs() > 1e-9 {
-        let seen: std::collections::HashSet<usize> = generated_so_far.iter().copied().collect();
-        for tok in seen {
-            if let Some(v) = adjusted.get_mut(tok) {
-                if v.is_finite() {
-                    if *v > 0.0 {
-                        *v /= cfg.repetition_penalty;
-                    } else {
-                        *v *= cfg.repetition_penalty;
-                    }
-                }
-            }
-        }
-    }
-
     if !cfg.temperature.is_finite() || cfg.temperature < 0.0 {
         return Err(format!(
             "temperature must be finite and >= 0, got {}",
             cfg.temperature
         ));
     }
-    if cfg.temperature <= 1e-6 {
-        return Ok(adjusted
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map_or(0, |(idx, _)| idx));
+    if !cfg.min_p.is_finite() || !(0.0..=1.0).contains(&cfg.min_p) {
+        return Err(format!(
+            "min_p must be finite and in [0.0, 1.0], got {}",
+            cfg.min_p
+        ));
+    }
+    if !cfg.top_p.is_finite() || !(0.0..=1.0).contains(&cfg.top_p) {
+        return Err(format!(
+            "top_p must be finite and in [0.0, 1.0], got {}",
+            cfg.top_p
+        ));
     }
 
-    let inv_t = 1.0 / cfg.temperature;
-    let max_val = adjusted.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if (cfg.repetition_penalty - 1.0).abs() > 1e-9 {
+        let penalty = cfg.repetition_penalty as f32;
+        for &tok in seen_tokens {
+            if let Some(v) = logits.get_mut(tok) {
+                if v.is_finite() {
+                    if *v > 0.0 {
+                        *v /= penalty;
+                    } else {
+                        *v *= penalty;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut max_val = f32::NEG_INFINITY;
+    let mut max_idx = 0usize;
+    for (i, &v) in logits.iter().enumerate() {
+        if v.is_nan() || v == f32::INFINITY {
+            return Err(format!("non-finite logit at token index {i}: {v}"));
+        }
+        if v > max_val {
+            max_val = v;
+            max_idx = i;
+        }
+    }
     if !max_val.is_finite() {
         return Err("all logits are non-finite".to_owned());
     }
-    let mut probs: Vec<(usize, f64)> = adjusted
-        .iter()
-        .enumerate()
-        .map(|(i, &x)| {
-            let p = if x.is_finite() {
-                ((x - max_val) * inv_t).exp()
-            } else {
-                0.0
-            };
-            (i, p)
-        })
-        .collect();
-    let sum: f64 = probs.iter().map(|(_, p)| p).sum();
+    if cfg.temperature <= 1e-6 {
+        return Ok(max_idx);
+    }
+
+    // Filter in logit space (`max + T * ln(min_p)`) before exp() or sorting.
+    let min_p_thresh = if cfg.min_p >= 1.0 {
+        max_val
+    } else if cfg.min_p > 0.0 {
+        max_val + (cfg.temperature * cfg.min_p.ln()) as f32
+    } else {
+        f32::NEG_INFINITY
+    };
+
+    candidates.clear();
+    for (i, &v) in logits.iter().enumerate() {
+        if v.is_finite() && v >= min_p_thresh {
+            candidates.push((i, v));
+        }
+    }
+    if candidates.is_empty() {
+        candidates.push((max_idx, max_val));
+    }
+
+    if cfg.top_k > 0 && cfg.top_k < candidates.len() {
+        candidates.select_nth_unstable_by(cfg.top_k - 1, |a, b| b.1.total_cmp(&a.1));
+        candidates.truncate(cfg.top_k);
+    }
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let inv_t = 1.0 / (cfg.temperature as f32);
+    let mut probs: Vec<(usize, f64)> = Vec::with_capacity(candidates.len());
+    let mut sum = 0.0_f64;
+    for &(id, logit) in candidates.iter() {
+        let p = f64::from(((logit - max_val) * inv_t).exp());
+        sum += p;
+        probs.push((id, p));
+    }
     if !sum.is_finite() || sum <= 0.0 {
         return Err("softmax normalization produced non-positive or non-finite sum".to_owned());
     }
+    let inv_sum = 1.0 / sum;
     for (_, p) in &mut probs {
-        *p /= sum;
+        *p *= inv_sum;
     }
-    probs.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-    if cfg.min_p > 0.0 && cfg.min_p.is_finite() {
-        let threshold = probs.first().map_or(0.0, |(_, p)| p * cfg.min_p);
-        probs.retain(|(_, p)| *p >= threshold);
-    }
-    if cfg.top_k > 0 && cfg.top_k < probs.len() {
-        probs.truncate(cfg.top_k);
-    }
-    if cfg.top_p > 0.0 && cfg.top_p < 1.0 && cfg.top_p.is_finite() {
+    if cfg.top_p > 0.0 && cfg.top_p < 1.0 {
         let mut cum = 0.0;
         let mut keep = 0;
         for (_, p) in &probs {
@@ -208,8 +235,11 @@ where
     let backend = B::default();
     let mut caches = model.new_kv_caches();
     let mut rng = SplitMix64(cfg.seed);
-    let mut all_tokens = prompt_ids.to_vec();
+    let mut seen_tokens: HashSet<usize> = prompt_ids.iter().copied().collect();
     let mut generated = Vec::with_capacity(cfg.max_new_tokens);
+    let v = model.config.vocab_size;
+    let mut logit_buf = vec![0.0_f32; v];
+    let mut candidates: Vec<(usize, f32)> = Vec::new();
 
     // Prefill full prompt, projecting only the final token's hidden state.
     let prompt_u32: Vec<u32> = prompt_ids
@@ -232,22 +262,21 @@ where
     let logits_var = model
         .project_lm_head(&last_hidden)
         .map_err(|e| e.to_string())?;
-    let v = model.config.vocab_size;
     let host_logits = logits_var
         .tensor
         .host_cow_on(&backend)
         .map_err(|e| e.to_string())?;
-    let last_row: Vec<f64> = host_logits[..v]
-        .iter()
-        .map(|&x| <T as NumericElement>::to_f64(x))
-        .collect();
+    for (dst, &src) in logit_buf.iter_mut().zip(&host_logits[..v]) {
+        *dst = <T as NumericElement>::to_f64(src) as f32;
+    }
 
-    let mut next_tok = sample_next_token(&last_row, &all_tokens, cfg, &mut rng)?;
+    let mut next_tok =
+        sample_next_token_f32(&mut logit_buf, &seen_tokens, cfg, &mut rng, &mut candidates)?;
     if is_stop(next_tok) {
         return Ok(generated);
     }
     generated.push(next_tok);
-    all_tokens.push(next_tok);
+    seen_tokens.insert(next_tok);
 
     // Incremental decode loop.
     for _ in 1..cfg.max_new_tokens {
@@ -266,16 +295,16 @@ where
             .tensor
             .host_cow_on(&backend)
             .map_err(|e| e.to_string())?;
-        let row: Vec<f64> = step_host[..v]
-            .iter()
-            .map(|&x| <T as NumericElement>::to_f64(x))
-            .collect();
-        next_tok = sample_next_token(&row, &all_tokens, cfg, &mut rng)?;
+        for (dst, &src) in logit_buf.iter_mut().zip(&step_host[..v]) {
+            *dst = <T as NumericElement>::to_f64(src) as f32;
+        }
+        next_tok =
+            sample_next_token_f32(&mut logit_buf, &seen_tokens, cfg, &mut rng, &mut candidates)?;
         if is_stop(next_tok) {
             break;
         }
         generated.push(next_tok);
-        all_tokens.push(next_tok);
+        seen_tokens.insert(next_tok);
     }
 
     Ok(generated)

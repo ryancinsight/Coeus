@@ -35,6 +35,9 @@ pub struct TeacherExampleRecord {
     pub top_k_ids: Vec<u32>,
     /// Flattened `[len * top_k]` teacher log-probabilities at `temperature`.
     pub top_k_logprobs: Vec<f32>,
+    /// Whether teacher logits were per-row z-score standardized (LSKD) before softmax.
+    #[serde(default)]
+    pub logit_standardized: bool,
 }
 
 /// Atomic streaming writer for offline teacher logit shards (JSONL).
@@ -230,6 +233,43 @@ where
         + Default
         + 'static,
 {
+    extract_teacher_topk_logits_chunked_with_lskd(
+        teacher,
+        input_ids,
+        top_k,
+        temperature,
+        chunk_tokens,
+        false,
+        1e-6,
+    )
+}
+
+/// Variant of [`extract_teacher_topk_logits_chunked`] with optional per-row
+/// z-score logit standardization (LSKD) applied before temperature scaling.
+///
+/// # Errors
+///
+/// Returns an error string on forward failure or invalid `top_k` / `temperature` / `logit_std_eps`.
+pub fn extract_teacher_topk_logits_chunked_with_lskd<T, B>(
+    teacher: &CausalLm<T, B>,
+    input_ids: &[usize],
+    top_k: usize,
+    temperature: f64,
+    chunk_tokens: usize,
+    logit_standardize: bool,
+    logit_std_eps: f64,
+) -> Result<(Vec<u32>, Vec<f32>), String>
+where
+    T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar + 'static,
+    B: coeus_ops::BackendOps<T>
+        + coeus_ops::AttentionOps<T>
+        + coeus_ops::RotateHalfOps<T>
+        + coeus_ops::RandomInitOps<T>
+        + coeus_ops::CatOps<T>
+        + coeus_ops::EmbeddingOps<T>
+        + Default
+        + 'static,
+{
     let v = teacher.config.vocab_size;
     if top_k == 0 || top_k > v {
         return Err(format!(
@@ -238,6 +278,11 @@ where
     }
     if !temperature.is_finite() || temperature <= 0.0 {
         return Err(format!("temperature must be > 0, got {temperature}"));
+    }
+    if logit_standardize && (!logit_std_eps.is_finite() || logit_std_eps <= 0.0) {
+        return Err(format!(
+            "logit_std_eps must be finite and > 0, got {logit_std_eps}"
+        ));
     }
     let inv_t = 1.0 / temperature;
     if !inv_t.is_finite() {
@@ -284,6 +329,7 @@ where
     let mut out_ids = Vec::with_capacity(out_cap);
     let mut out_lps = Vec::with_capacity(out_cap);
     let mut row_pairs: Vec<(u32, f64)> = Vec::with_capacity(v);
+    let mut row_scaled: Vec<f64> = Vec::with_capacity(v);
 
     let mut start = 0usize;
     while start < n {
@@ -299,9 +345,32 @@ where
         for local_row in 0..(end - start) {
             let row = start + local_row;
             let base = local_row * v;
+            let (mean, inv_std) = if logit_standardize {
+                let mut sum_z = 0.0_f64;
+                for c in 0..v {
+                    let z = <T as NumericElement>::to_f64(host[base + c]);
+                    if !z.is_finite() {
+                        return Err(format!(
+                            "non-finite teacher logit at row {row}, token {c}: {z}"
+                        ));
+                    }
+                    sum_z += z;
+                }
+                let mean = sum_z / <f64 as FloatElement>::from_count(v);
+                let mut sum_sq = 0.0_f64;
+                for c in 0..v {
+                    let d = <T as NumericElement>::to_f64(host[base + c]) - mean;
+                    sum_sq += d * d;
+                }
+                let var = sum_sq / <f64 as FloatElement>::from_count(v);
+                (mean, 1.0 / (var + logit_std_eps).sqrt())
+            } else {
+                (0.0_f64, 1.0_f64)
+            };
+            row_scaled.clear();
             let mut max_u = f64::NEG_INFINITY;
             for c in 0..v {
-                let u = <T as NumericElement>::to_f64(host[base + c]) * inv_t;
+                let u = (<T as NumericElement>::to_f64(host[base + c]) - mean) * inv_std * inv_t;
                 if !u.is_finite() {
                     return Err(format!(
                         "non-finite teacher logit at row {row}, token {c}: {u}"
@@ -310,17 +379,16 @@ where
                 if u > max_u {
                     max_u = u;
                 }
+                row_scaled.push(u);
             }
             let mut sum_exp = 0.0_f64;
-            for c in 0..v {
-                let u = <T as NumericElement>::to_f64(host[base + c]) * inv_t;
+            for &u in &row_scaled {
                 sum_exp += (u - max_u).exp();
             }
             let lse = max_u + sum_exp.ln();
 
             row_pairs.clear();
-            for c in 0..v {
-                let u = <T as NumericElement>::to_f64(host[base + c]) * inv_t;
+            for (c, &u) in row_scaled.iter().enumerate() {
                 row_pairs.push((
                     u32::try_from(c).map_err(|_| format!("vocab index {c} overflows u32"))?,
                     u - lse,

@@ -12,18 +12,33 @@ use coeus_autograd::{CausalMask, NullMask, Var};
 use coeus_core::{Float, FloatElement, MoiraiBackend, Scalar};
 use coeus_tensor::Tensor;
 
+/// Block size (tokens) for the hot tail of the 2-tier chunked [`KvCache`].
+///
+/// Appending single decode tokens concatenates only against the hot tail (up
+/// to `KV_BLOCK_SIZE - 1` tokens) and flushes into the committed history once
+/// every `KV_BLOCK_SIZE` tokens, cutting `O(T^2)` copy volume by ~64×.
+pub const KV_BLOCK_SIZE: usize = 64;
+
 /// Pair of cached `(key, value)` tensors `[batch, n_kv_heads, seq_len, d_head]`.
 pub type KvPair<T, B> = (Tensor<T, B>, Tensor<T, B>);
 
-/// Per-layer Key/Value cache for incremental autoregressive decoding.
+/// Per-layer 2-tier chunked Key/Value cache for incremental autoregressive decoding.
 ///
-/// Stores tensors of shape `[batch, n_kv_heads, cached_seq_len, d_head]`.
+/// Committed history lives in `(k, v)` while incoming tokens accumulate in a
+/// small hot tail `(tail_k, tail_v)` up to [`KV_BLOCK_SIZE`] tokens before
+/// flushing into history. Single-token decode in [`GroupedQueryAttention`]
+/// attends across both tiers directly via exact online softmax without
+/// copying committed history.
 #[derive(Clone)]
 pub struct KvCache<T: Scalar, B: coeus_ops::BackendOps<T> + Default = MoiraiBackend> {
-    /// Cached keys `[batch, n_kv_heads, seq_k, d_head]`.
+    /// Committed key history `[batch, n_kv_heads, committed_len, d_head]`.
     pub k: Option<Tensor<T, B>>,
-    /// Cached values `[batch, n_kv_heads, seq_k, d_head]`.
+    /// Committed value history `[batch, n_kv_heads, committed_len, d_head]`.
     pub v: Option<Tensor<T, B>>,
+    /// Hot tail keys `[batch, n_kv_heads, tail_len, d_head]` (`tail_len < KV_BLOCK_SIZE`).
+    tail_k: Option<Tensor<T, B>>,
+    /// Hot tail values `[batch, n_kv_heads, tail_len, d_head]` (`tail_len < KV_BLOCK_SIZE`).
+    tail_v: Option<Tensor<T, B>>,
 }
 
 impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> Default for KvCache<T, B> {
@@ -36,19 +51,129 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
     /// Create an empty KV cache.
     #[must_use]
     pub fn new() -> Self {
-        Self { k: None, v: None }
+        Self {
+            k: None,
+            v: None,
+            tail_k: None,
+            tail_v: None,
+        }
     }
 
     /// Current cached sequence length (`0` when empty).
     #[must_use]
     pub fn seq_len(&self) -> usize {
-        self.k.as_ref().map_or(0, |t| t.shape()[2])
+        let committed = self.k.as_ref().map_or(0, |t| t.shape()[2]);
+        let tail = self.tail_k.as_ref().map_or(0, |t| t.shape()[2]);
+        committed + tail
     }
 
     /// Drop all cached keys and values.
     pub fn reset(&mut self) {
         self.k = None;
         self.v = None;
+        self.tail_k = None;
+        self.tail_v = None;
+    }
+
+    /// Append new K and V slices into the 2-tier cache without forcing a
+    /// committed-history concatenation on every decode step.
+    ///
+    /// Flushes the hot tail into `(self.k, self.v)` once the tail reaches
+    /// [`KV_BLOCK_SIZE`] tokens.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error on inconsistent cache state, rank/shape mismatch,
+    /// or tensor concatenation failure.
+    pub fn append_into_tiers(
+        &mut self,
+        k_new: &Tensor<T, B>,
+        v_new: &Tensor<T, B>,
+    ) -> Result<(), B::Error>
+    where
+        B: coeus_ops::CatOps<T>,
+        B::Error: From<coeus_core::BackendError>,
+    {
+        if self.k.is_some() != self.v.is_some() || self.tail_k.is_some() != self.tail_v.is_some() {
+            return Err(coeus_core::BackendError::Storage {
+                operation: "KvCache::append_into_tiers",
+                reason: "inconsistent KvCache state: k/v tier presence mismatch".to_owned(),
+            }
+            .into());
+        }
+        if k_new.shape().len() != 4 || v_new.shape().len() != 4 {
+            return Err(coeus_core::BackendError::UnsupportedRank {
+                operation: "KvCache::append_into_tiers",
+                rank: k_new.shape().len(),
+                max_rank: 4,
+            }
+            .into());
+        }
+        if k_new.shape() != v_new.shape() {
+            return Err(coeus_core::BackendError::ShapeMismatch {
+                operation: "KvCache::append_into_tiers",
+                lhs: k_new.shape().to_vec(),
+                rhs: v_new.shape().to_vec(),
+            }
+            .into());
+        }
+        if let Some(ref k_hist) = self.k {
+            let sh = k_hist.shape();
+            let sn = k_new.shape();
+            if sh[0] != sn[0] || sh[1] != sn[1] || sh[3] != sn[3] {
+                return Err(coeus_core::BackendError::ShapeMismatch {
+                    operation: "KvCache::append_into_tiers",
+                    lhs: sh.to_vec(),
+                    rhs: sn.to_vec(),
+                }
+                .into());
+            }
+        }
+
+        let (tail_k, tail_v) = match (&self.tail_k, &self.tail_v) {
+            (Some(tk), Some(tv)) => (concat_dim2(tk, k_new)?, concat_dim2(tv, v_new)?),
+            _ => (k_new.clone(), v_new.clone()),
+        };
+
+        if tail_k.shape()[2] >= KV_BLOCK_SIZE {
+            let (hist_k, hist_v) = match (&self.k, &self.v) {
+                (Some(hk), Some(hv)) => (concat_dim2(hk, &tail_k)?, concat_dim2(hv, &tail_v)?),
+                _ => (tail_k, tail_v),
+            };
+            self.k = Some(hist_k);
+            self.v = Some(hist_v);
+            self.tail_k = None;
+            self.tail_v = None;
+        } else {
+            self.tail_k = Some(tail_k);
+            self.tail_v = Some(tail_v);
+        }
+        Ok(())
+    }
+
+    /// Return the contiguous committed + tail `(K, V)` tensors, concatenating
+    /// only if both tiers are populated.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error if cache is empty or concatenation fails.
+    fn materialize(&self) -> Result<KvPair<T, B>, B::Error>
+    where
+        B: coeus_ops::CatOps<T>,
+        B::Error: From<coeus_core::BackendError>,
+    {
+        match (&self.k, &self.v, &self.tail_k, &self.tail_v) {
+            (Some(hk), Some(hv), Some(tk), Some(tv)) => {
+                Ok((concat_dim2(hk, tk)?, concat_dim2(hv, tv)?))
+            }
+            (Some(hk), Some(hv), None, None) => Ok((hk.clone(), hv.clone())),
+            (None, None, Some(tk), Some(tv)) => Ok((tk.clone(), tv.clone())),
+            _ => Err(coeus_core::BackendError::Storage {
+                operation: "KvCache::materialize",
+                reason: "KvCache is empty or has inconsistent tiers".to_owned(),
+            }
+            .into()),
+        }
     }
 
     /// Append new K and V slices (`[batch, n_kv_heads, seq_new, d_head]`) along
@@ -71,41 +196,8 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
         B: coeus_ops::CatOps<T>,
         B::Error: From<coeus_core::BackendError>,
     {
-        if self.k.is_some() != self.v.is_some() {
-            return Err(coeus_core::BackendError::Storage {
-                operation: "KvCache::append",
-                reason: "inconsistent KvCache state: one of k/v is Some while the other is None"
-                    .to_owned(),
-            }
-            .into());
-        }
-        let (k_full, v_full) = match (&self.k, &self.v) {
-            (Some(k_prev), Some(v_prev)) => {
-                (concat_dim2(k_prev, k_new)?, concat_dim2(v_prev, v_new)?)
-            }
-            _ => {
-                if k_new.shape().len() != 4 || v_new.shape().len() != 4 {
-                    return Err(coeus_core::BackendError::UnsupportedRank {
-                        operation: "KvCache::append",
-                        rank: k_new.shape().len(),
-                        max_rank: 4,
-                    }
-                    .into());
-                }
-                if k_new.shape() != v_new.shape() {
-                    return Err(coeus_core::BackendError::ShapeMismatch {
-                        operation: "KvCache::append",
-                        lhs: k_new.shape().to_vec(),
-                        rhs: v_new.shape().to_vec(),
-                    }
-                    .into());
-                }
-                (k_new.clone(), v_new.clone())
-            }
-        };
-        self.k = Some(k_full.clone());
-        self.v = Some(v_full.clone());
-        Ok((k_full, v_full))
+        self.append_into_tiers(k_new, v_new)?;
+        self.materialize()
     }
 }
 
@@ -266,6 +358,47 @@ impl<
         })
     }
 
+    /// Construct a [`GroupedQueryAttention`] layer directly from preloaded projections
+    /// and optional QK-Norm layers without allocating or randomly initializing weights.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::init::InitializationError`] if head counts or `d_head` are invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        q_proj: Linear<T, B>,
+        k_proj: Linear<T, B>,
+        v_proj: Linear<T, B>,
+        o_proj: Linear<T, B>,
+        q_norm: Option<RMSNorm<T, B>>,
+        k_norm: Option<RMSNorm<T, B>>,
+        d_model: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        d_head: usize,
+    ) -> Result<Self, crate::init::InitializationError<B::Error>> {
+        if n_heads == 0 || n_kv_heads == 0 || d_head == 0 || !n_heads.is_multiple_of(n_kv_heads) {
+            return Err(crate::init::InitializationError::InvalidHeadConfiguration {
+                d_model,
+                heads: n_heads,
+            });
+        }
+        let scale = T::ONE / <T as FloatElement>::from_f64((d_head as f64).sqrt());
+        Ok(Self {
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            q_norm,
+            k_norm,
+            d_model,
+            n_heads,
+            n_kv_heads,
+            d_head,
+            scale,
+        })
+    }
+
     /// Forward pass with RoPE at `position_offset` and optional incremental [`KvCache`].
     ///
     /// Expects `x` of shape `[batch, seq_q, d_model]` and returns `[batch, seq_q, d_model]`.
@@ -280,6 +413,28 @@ impl<
         rope: &RotaryEmbedding<T, B>,
         position_offset: usize,
         kv_cache: Option<&mut KvCache<T, B>>,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>>
+    where
+        B: coeus_ops::RotateHalfOps<T> + coeus_ops::CatOps<T>,
+        B::Error: From<coeus_core::BackendError>,
+    {
+        self.forward_with_rope_cache_and_mask(x, rope, position_offset, kv_cache, None)
+    }
+
+    /// Forward pass with RoPE at `position_offset`, optional incremental [`KvCache`],
+    /// and an optional prebuilt chunked-prefill causal mask `[1, seq_q, seq_k]` so
+    /// multi-layer models build the mask once per forward pass instead of per layer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on invalid rank, shape/offset mismatch, or backend failure.
+    pub fn forward_with_rope_cache_and_mask(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        kv_cache: Option<&mut KvCache<T, B>>,
+        prebuilt_mask: Option<&Var<T, B>>,
     ) -> Result<Var<T, B>, ModuleError<B::Error>>
     where
         B: coeus_ops::RotateHalfOps<T> + coeus_ops::CatOps<T>,
@@ -321,7 +476,123 @@ impl<
         let k_h = coeus_autograd::permute(&k, &[0, 2, 1, 3])?;
         let v_h = coeus_autograd::permute(&v, &[0, 2, 1, 3])?;
 
+        // Fast 2-tier single-token decode: attend over committed history and hot
+        // tail via exact online softmax without concatenating committed history.
+        if seq_q == 1 {
+            if let Some(cache) = kv_cache {
+                let expected_pos = cache.seq_len();
+                let next_len =
+                    position_offset
+                        .checked_add(1)
+                        .ok_or_else(|| ModuleError::ShapeMismatch {
+                            module: "GroupedQueryAttention",
+                            parameter: "position_offset + seq_q overflow",
+                            expected: vec![expected_pos.saturating_add(1)],
+                            actual: vec![usize::MAX],
+                        })?;
+                if position_offset != expected_pos {
+                    return Err(ModuleError::ShapeMismatch {
+                        module: "GroupedQueryAttention",
+                        parameter: "position_offset + seq_q vs seq_k",
+                        expected: vec![expected_pos.saturating_add(1)],
+                        actual: vec![next_len],
+                    });
+                }
+                cache.append_into_tiers(&k_h.tensor, &v_h.tensor)?;
+                let seq_k = cache.seq_len();
+                let q_flat = coeus_autograd::reshape(&q_h, [batch * self.n_heads, 1, self.d_head])?;
+                let attn_out = match (&cache.k, &cache.v, &cache.tail_k, &cache.tail_v) {
+                    (Some(hk), Some(hv), Some(tk), Some(tv)) => {
+                        let backend = B::default();
+                        let scale_t = Var::new(Tensor::full_on([1], self.scale, &backend)?, false)?;
+                        let len_h = hk.shape()[2];
+                        let len_t = tk.shape()[2];
+                        let k1 = repeat_kv_tracked(&Var::new(hk.clone(), false)?, n_rep)?;
+                        let v1 = repeat_kv_tracked(&Var::new(hv.clone(), false)?, n_rep)?;
+                        let k2 = repeat_kv_tracked(&Var::new(tk.clone(), false)?, n_rep)?;
+                        let v2 = repeat_kv_tracked(&Var::new(tv.clone(), false)?, n_rep)?;
+                        let k1f = coeus_autograd::reshape(
+                            &k1,
+                            [batch * self.n_heads, len_h, self.d_head],
+                        )?;
+                        let v1f = coeus_autograd::reshape(
+                            &v1,
+                            [batch * self.n_heads, len_h, self.d_head],
+                        )?;
+                        let k2f = coeus_autograd::reshape(
+                            &k2,
+                            [batch * self.n_heads, len_t, self.d_head],
+                        )?;
+                        let v2f = coeus_autograd::reshape(
+                            &v2,
+                            [batch * self.n_heads, len_t, self.d_head],
+                        )?;
+                        let s1 = coeus_autograd::mul(
+                            &coeus_autograd::matmul(
+                                &q_flat,
+                                &coeus_autograd::permute(&k1f, &[0, 2, 1])?,
+                            )?,
+                            &scale_t,
+                        )?;
+                        let s2 = coeus_autograd::mul(
+                            &coeus_autograd::matmul(
+                                &q_flat,
+                                &coeus_autograd::permute(&k2f, &[0, 2, 1])?,
+                            )?,
+                            &scale_t,
+                        )?;
+                        two_segment_online_softmax_attention(&s1, &v1f, &s2, &v2f, &backend)?
+                    }
+                    (Some(sk_t), Some(sv_t), None, None) | (None, None, Some(sk_t), Some(sv_t)) => {
+                        let k_rep = repeat_kv_tracked(&Var::new(sk_t.clone(), false)?, n_rep)?;
+                        let v_rep = repeat_kv_tracked(&Var::new(sv_t.clone(), false)?, n_rep)?;
+                        let k_flat = coeus_autograd::reshape(
+                            &k_rep,
+                            [batch * self.n_heads, seq_k, self.d_head],
+                        )?;
+                        let v_flat = coeus_autograd::reshape(
+                            &v_rep,
+                            [batch * self.n_heads, seq_k, self.d_head],
+                        )?;
+                        let (out, _aw) = coeus_autograd::sdp_attention::<T, B, NullMask>(
+                            &q_flat, &k_flat, &v_flat, None, self.scale,
+                        )
+                        .map_err(|source| ModuleError::Backend {
+                            module: "GroupedQueryAttention",
+                            source,
+                        })?;
+                        out
+                    }
+                    _ => {
+                        return Err(ModuleError::Backend {
+                            module: "GroupedQueryAttention",
+                            source: coeus_core::BackendError::Storage {
+                                operation: "GroupedQueryAttention::forward_with_rope_and_cache",
+                                reason: "inconsistent KvCache state after append".to_owned(),
+                            }
+                            .into(),
+                        });
+                    }
+                };
+                let merged_split =
+                    coeus_autograd::reshape(&attn_out, [batch, self.n_heads, 1, self.d_head])?;
+                let merged_perm = coeus_autograd::permute(&merged_split, &[0, 2, 1, 3])?;
+                let merged =
+                    coeus_autograd::reshape(&merged_perm, [batch, 1, self.n_heads * self.d_head])?;
+                return self.o_proj.forward(&merged);
+            }
+        }
+
         let (k_full_var, v_full_var, seq_k) = if let Some(cache) = kv_cache {
+            let expected_pos = cache.seq_len();
+            if position_offset != expected_pos || position_offset.checked_add(seq_q).is_none() {
+                return Err(ModuleError::ShapeMismatch {
+                    module: "GroupedQueryAttention",
+                    parameter: "position_offset + seq_q vs seq_k",
+                    expected: vec![expected_pos.saturating_add(seq_q)],
+                    actual: vec![position_offset.saturating_add(seq_q)],
+                });
+            }
             let (k_cat, v_cat) = cache.append(&k_h.tensor, &v_h.tensor)?;
             let sk = k_cat.shape()[2];
             (Var::new(k_cat, false)?, Var::new(v_cat, false)?, sk)
@@ -370,21 +641,27 @@ impl<
             let backend = B::default();
             let scale_t = Var::new(Tensor::full_on([1], self.scale, &backend)?, false)?;
             let mut scores = coeus_autograd::mul(&scores, &scale_t)?;
-            let mut mask_vals = vec![T::ZERO; seq_q * seq_k];
-            let neg_inf = <T as FloatElement>::from_f64(f64::NEG_INFINITY);
-            for qi in 0..seq_q {
-                let max_key = position_offset + qi;
-                for ki in 0..seq_k {
-                    if ki > max_key {
-                        mask_vals[qi * seq_k + ki] = neg_inf;
+            let owned_mask;
+            let mask_var = if let Some(m) = prebuilt_mask {
+                m
+            } else {
+                let mut mask_vals = vec![T::ZERO; seq_q * seq_k];
+                let neg_inf = <T as FloatElement>::from_f64(f64::NEG_INFINITY);
+                for qi in 0..seq_q {
+                    let max_key = position_offset + qi;
+                    for ki in 0..seq_k {
+                        if ki > max_key {
+                            mask_vals[qi * seq_k + ki] = neg_inf;
+                        }
                     }
                 }
-            }
-            let mask_var = Var::new(
-                Tensor::from_slice_on([1, seq_q, seq_k], &mask_vals, &backend)?,
-                false,
-            )?;
-            scores = coeus_autograd::add(&scores, &mask_var)?;
+                owned_mask = Var::new(
+                    Tensor::from_slice_on([1, seq_q, seq_k], &mask_vals, &backend)?,
+                    false,
+                )?;
+                &owned_mask
+            };
+            scores = coeus_autograd::add(&scores, mask_var)?;
             let probs = coeus_autograd::softmax(&scores, 2)?;
             let out = coeus_autograd::matmul(&probs, &v_flat)?;
             (out, probs.tensor)
@@ -488,5 +765,183 @@ impl<
         let vars: Vec<Var<T, B>> = params.iter().map(|p| p.var.clone()).collect();
         self.load_parameters(&vars);
         Ok(())
+    }
+}
+
+/// IEEE-safe 2-segment online softmax attention merge for single-token decode.
+///
+/// Shifts each segment by its own finite max (never subtracting `-inf` or using
+/// `a + relu(b - a)`, which produces `NaN` when either segment is `-inf`) and
+/// combines segments using detached relative weights `w_i = exp(m_i - m_max)`
+/// with `w_i = 0` for all-`-inf` segments.
+fn two_segment_online_softmax_attention<
+    T: Float + FloatElement + coeus_cpu::RealScalar,
+    B: coeus_ops::BackendOps<T> + Default,
+>(
+    s1: &Var<T, B>,
+    v1: &Var<T, B>,
+    s2: &Var<T, B>,
+    v2: &Var<T, B>,
+    backend: &B,
+) -> Result<Var<T, B>, B::Error> {
+    let m1 = coeus_ops::max_axis(&s1.tensor, 2, backend)?;
+    let m2 = coeus_ops::max_axis(&s2.tensor, 2, backend)?;
+    let rows = m1.shape()[0];
+    let m1_h = m1.host_cow_on(backend)?;
+    let m2_h = m2.host_cow_on(backend)?;
+
+    let mut m1_safe = Vec::with_capacity(rows);
+    let mut m2_safe = Vec::with_capacity(rows);
+    let mut w1_vals = Vec::with_capacity(rows);
+    let mut w2_vals = Vec::with_capacity(rows);
+    let mut any_zero_denom = false;
+
+    for i in 0..rows {
+        let a = coeus_core::NumericElement::to_f64(m1_h[i]);
+        let b = coeus_core::NumericElement::to_f64(m2_h[i]);
+        let a_ok = a != f64::NEG_INFINITY && !a.is_nan();
+        let b_ok = b != f64::NEG_INFINITY && !b.is_nan();
+        if a.is_nan() || b.is_nan() {
+            m1_safe.push(T::ZERO);
+            m2_safe.push(T::ZERO);
+            w1_vals.push(<T as FloatElement>::from_f64(f64::NAN));
+            w2_vals.push(<T as FloatElement>::from_f64(f64::NAN));
+        } else if !a_ok && !b_ok {
+            m1_safe.push(T::ZERO);
+            m2_safe.push(T::ZERO);
+            w1_vals.push(T::ZERO);
+            w2_vals.push(T::ZERO);
+            any_zero_denom = true;
+        } else if a_ok && !b_ok {
+            m1_safe.push(m1_h[i]);
+            m2_safe.push(T::ZERO);
+            w1_vals.push(T::ONE);
+            w2_vals.push(T::ZERO);
+        } else if !a_ok && b_ok {
+            m1_safe.push(T::ZERO);
+            m2_safe.push(m2_h[i]);
+            w1_vals.push(T::ZERO);
+            w2_vals.push(T::ONE);
+        } else {
+            let m_max = a.max(b);
+            m1_safe.push(m1_h[i]);
+            m2_safe.push(m2_h[i]);
+            w1_vals.push(<T as FloatElement>::from_f64((a - m_max).exp()));
+            w2_vals.push(<T as FloatElement>::from_f64((b - m_max).exp()));
+        }
+    }
+
+    let m1_var = Var::new(
+        Tensor::from_slice_on([rows, 1, 1], &m1_safe, backend)?,
+        false,
+    )?;
+    let m2_var = Var::new(
+        Tensor::from_slice_on([rows, 1, 1], &m2_safe, backend)?,
+        false,
+    )?;
+    let w1_var = Var::new(
+        Tensor::from_slice_on([rows, 1, 1], &w1_vals, backend)?,
+        false,
+    )?;
+    let w2_var = Var::new(
+        Tensor::from_slice_on([rows, 1, 1], &w2_vals, backend)?,
+        false,
+    )?;
+
+    let p1 = coeus_autograd::mul(
+        &coeus_autograd::exp(&coeus_autograd::sub(s1, &m1_var)?)?,
+        &w1_var,
+    )?;
+    let p2 = coeus_autograd::mul(
+        &coeus_autograd::exp(&coeus_autograd::sub(s2, &m2_var)?)?,
+        &w2_var,
+    )?;
+    let l1 = coeus_autograd::sum_axis(&p1, 2)?;
+    let l2 = coeus_autograd::sum_axis(&p2, 2)?;
+    let o1 = coeus_autograd::matmul(&p1, v1)?;
+    let o2 = coeus_autograd::matmul(&p2, v2)?;
+    let num = coeus_autograd::add(&o1, &o2)?;
+    let mut denom = coeus_autograd::add(&l1, &l2)?;
+    if any_zero_denom {
+        let eps_fix: Vec<T> = w1_vals
+            .iter()
+            .zip(w2_vals.iter())
+            .map(|(&w1, &w2)| {
+                if w1 == T::ZERO && w2 == T::ZERO {
+                    T::ONE
+                } else {
+                    T::ZERO
+                }
+            })
+            .collect();
+        let eps_var = Var::new(
+            Tensor::from_slice_on([rows, 1, 1], &eps_fix, backend)?,
+            false,
+        )?;
+        denom = coeus_autograd::add(&denom, &eps_var)?;
+    }
+    coeus_autograd::div(&num, &denom)
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "unit test assertions surface failures immediately by design"
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_segment_online_softmax_handles_neg_inf_without_nan() {
+        let backend = MoiraiBackend;
+        let s1 = Var::new(
+            Tensor::from_slice_on([2, 1, 3], &[f32::NEG_INFINITY; 6], &backend).unwrap(),
+            false,
+        )
+        .unwrap();
+        let v1 = Var::new(
+            Tensor::from_slice_on([2, 3, 2], &[9.0_f32; 12], &backend).unwrap(),
+            false,
+        )
+        .unwrap();
+        let s2 = Var::new(
+            Tensor::from_slice_on([2, 1, 2], &[1.0_f32, 3.0, -2.0, -2.0], &backend).unwrap(),
+            false,
+        )
+        .unwrap();
+        let v2 = Var::new(
+            Tensor::from_slice_on(
+                [2, 2, 2],
+                &[1.0_f32, 2.0, 5.0, 6.0, 3.0, 4.0, 7.0, 8.0],
+                &backend,
+            )
+            .unwrap(),
+            false,
+        )
+        .unwrap();
+
+        let out = two_segment_online_softmax_attention(&s1, &v1, &s2, &v2, &backend).unwrap();
+        let expected =
+            coeus_autograd::matmul(&coeus_autograd::softmax(&s2, 2).unwrap(), &v2).unwrap();
+        for (i, (&a, &b)) in out
+            .tensor
+            .as_slice()
+            .iter()
+            .zip(expected.tensor.as_slice().iter())
+            .enumerate()
+        {
+            assert!(a.is_finite(), "output[{i}] is non-finite: {a}");
+            assert!((a - b).abs() < 1e-6, "output[{i}]: {a} vs {b}");
+        }
+
+        let s2_inf = Var::new(
+            Tensor::from_slice_on([2, 1, 2], &[f32::NEG_INFINITY; 4], &backend).unwrap(),
+            false,
+        )
+        .unwrap();
+        let z_out = two_segment_online_softmax_attention(&s1, &v1, &s2_inf, &v2, &backend).unwrap();
+        for &v in z_out.tensor.as_slice() {
+            assert_eq!(v, 0.0_f32);
+        }
     }
 }

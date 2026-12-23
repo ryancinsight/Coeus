@@ -124,6 +124,7 @@ fn scratch_distillation_converges_and_saves_adapter() {
             top_k: 16,
             top_k_ids: top_ids.clone(),
             top_k_logprobs: top_lps.clone(),
+            logit_standardized: false,
         })
         .unwrap();
     writer.finish().unwrap();
@@ -138,6 +139,8 @@ fn scratch_distillation_converges_and_saves_adapter() {
         teacher_top_ids: Some(top_ids),
         teacher_top_logprobs: Some(top_lps),
         top_k: 16,
+        teacher_temperature: Some(2.0),
+        teacher_logit_standardized: Some(false),
     };
 
     let mut trainer = DistillationTrainer::new(
@@ -154,6 +157,7 @@ fn scratch_distillation_converges_and_saves_adapter() {
                 temperature: 2.0,
                 divergence: DivergenceKind::ForwardKl,
                 chunk_tokens: 16,
+                ..HybridDistillationConfig::default()
             },
             ..TrainerConfig::default()
         },
@@ -871,6 +875,7 @@ fn anchor_kl_restores_adapters_on_error_and_merge_clears_lora_active() {
                 alpha: 8.0,
                 dropout: 0.0,
                 target_modules: vec!["q_proj".to_owned(), "v_proj".to_owned()],
+                use_dora: false,
             },
             42,
         )
@@ -1222,6 +1227,8 @@ fn sequence_packer_does_not_pad_non_teacher_to_max_len() {
         teacher_top_ids: None,
         teacher_top_logprobs: None,
         top_k: 0,
+        teacher_temperature: None,
+        teacher_logit_standardized: None,
     };
     let packed = packer.pack(&[sample]);
     assert_eq!(packed.len(), 1);
@@ -1243,6 +1250,8 @@ fn sequence_packer_does_not_pad_non_teacher_to_max_len() {
         teacher_top_ids: Some(vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19]),
         teacher_top_logprobs: Some(vec![-0.1; 10]),
         top_k: 2,
+        teacher_temperature: None,
+        teacher_logit_standardized: None,
     };
     let sliced = small_packer.pack(&[long_sample]);
     assert_eq!(sliced.len(), 2);
@@ -1325,6 +1334,7 @@ fn continual_pipeline_excludes_benchmark_ids_from_teacher_cache() {
             top_k: 4,
             top_k_ids: ids,
             top_k_logprobs: lps,
+            logit_standardized: false,
         }
     };
 
@@ -1737,5 +1747,772 @@ fn compute_dataset_perplexity_with_limits_truncates_and_chunks() {
     assert!(
         ppl.is_finite() && ppl >= 1.0,
         "expected finite ppl, got {ppl}"
+    );
+}
+
+#[test]
+fn direct_from_state_dict_and_inference_match_load_hf_state_dict() {
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.tie_word_embeddings = false;
+    cfg.attention_bias = true;
+    cfg.qk_norm = true;
+    cfg.max_position_embeddings = 32;
+    let src = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 71).unwrap();
+    let mut state = coeus_tensor::StateDict::new();
+    for p in src.trainable_named_parameters() {
+        state.insert(p.name, p.var.tensor);
+    }
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("coeus_llm_direct_load_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    coeus_tensor::save_safetensors(&state, &tmp_dir.join("model.safetensors"), None).unwrap();
+    let cfg_json = serde_json::json!({
+        "model_type": "qwen3",
+        "architectures": ["Qwen3ForCausalLM"],
+        "vocab_size": cfg.vocab_size,
+        "hidden_size": cfg.hidden_size,
+        "intermediate_size": cfg.intermediate_size,
+        "num_hidden_layers": cfg.num_hidden_layers,
+        "num_attention_heads": cfg.num_attention_heads,
+        "num_key_value_heads": cfg.num_key_value_heads,
+        "head_dim": cfg.head_dim,
+        "max_position_embeddings": cfg.max_position_embeddings,
+        "rms_norm_eps": cfg.rms_norm_eps,
+        "rope_theta": cfg.rope_theta,
+        "attention_bias": cfg.attention_bias,
+        "tie_word_embeddings": cfg.tie_word_embeddings
+    });
+    std::fs::write(tmp_dir.join("config.json"), cfg_json.to_string()).unwrap();
+
+    let infer_model =
+        CausalLm::<f32, MoiraiBackend>::from_safetensors_dir_inference(&tmp_dir).unwrap();
+    let train_model = CausalLm::<f32, MoiraiBackend>::from_safetensors_dir(&tmp_dir).unwrap();
+    assert!(infer_model.embed_tokens.weight.grad.is_none());
+    assert!(train_model.embed_tokens.weight.grad.is_some());
+
+    let ids = coeus_tensor::Tensor::from_slice([1, 5], &[1u32, 7, 13, 19, 25]).unwrap();
+    let ref_logits = src.forward_logits_u32(&ids, 0, None).unwrap();
+    let inf_logits = infer_model.forward_logits_u32(&ids, 0, None).unwrap();
+    let trn_logits = train_model.forward_logits_u32(&ids, 0, None).unwrap();
+    for (&r, (&i, &t)) in ref_logits.tensor.as_slice().iter().zip(
+        inf_logits
+            .tensor
+            .as_slice()
+            .iter()
+            .zip(trn_logits.tensor.as_slice().iter()),
+    ) {
+        assert!((r - i).abs() < 1e-6);
+        assert!((r - t).abs() < 1e-6);
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn chunked_active_pregather_sequential_loss_matches_dense_unchunked_grads() {
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.max_position_embeddings = 32;
+    let model = CausalLm::<f32, MoiraiBackend>::new(cfg, 88).unwrap();
+    let teacher = CausalLm::<f32, MoiraiBackend>::new(model.config.clone(), 89).unwrap();
+
+    let ids = vec![1usize, 5, 10, 15, 20, 25, 30, 35, 40, 45];
+    let targets = vec![5usize, 10, 15, 20, 25, 30, 35, 40, 45, 50];
+    // Leading masked prompt chunk, scattered active tokens, trailing masked token.
+    let mask = vec![
+        false, false, false, false, true, true, false, true, true, false,
+    ];
+    let k = 8usize;
+    let temp = 2.0_f64;
+    let (t_ids, t_lps) = extract_teacher_topk_logits(&teacher, &ids, k, temp).unwrap();
+    let t_lps_f32: Vec<f32> = t_lps.clone();
+
+    let ids_u32: Vec<u32> = ids.iter().map(|&x| x as u32).collect();
+    let inp = coeus_tensor::Tensor::from_slice([1, ids_u32.len()], &ids_u32).unwrap();
+    let hidden = model.forward_hidden_u32(&inp, 0, None).unwrap();
+    let anchor_hidden = teacher.forward_hidden_u32(&inp, 0, None).unwrap().tensor;
+
+    let loss_cfg = HybridDistillationConfig {
+        ce_weight: 0.4,
+        kd_weight: 0.6,
+        anchor_kl_weight: 0.15,
+        temperature: temp,
+        divergence: DivergenceKind::ForwardKl,
+        chunk_tokens: 2,
+        ..HybridDistillationConfig::default()
+    };
+    let loss_scale = 0.5_f64;
+
+    let (chunked_loss, chunked_hgrad) = coeus_llm::distill::chunked_lm_head_distill_loss_and_grad(
+        &model,
+        &hidden,
+        &targets,
+        &mask,
+        Some((&t_ids, &t_lps_f32, k)),
+        Some(&anchor_hidden),
+        &loss_cfg,
+        loss_scale,
+    )
+    .unwrap();
+    let chunked_emb_grad = model
+        .embed_tokens
+        .weight
+        .grad()
+        .unwrap()
+        .as_slice()
+        .to_vec();
+
+    // Unchunked reference on fresh model clone.
+    let model_ref = CausalLm::<f32, MoiraiBackend>::new(model.config.clone(), 88).unwrap();
+    let hidden_ref = model_ref.forward_hidden_u32(&inp, 0, None).unwrap();
+    let h_ref_var = coeus_autograd::Var::new(hidden_ref.tensor.clone(), true).unwrap();
+    let logits_ref = model_ref.project_lm_head(&h_ref_var).unwrap();
+    let logits_2d =
+        coeus_autograd::reshape(&logits_ref, [ids.len(), model_ref.config.vocab_size]).unwrap();
+    let anchor_logits_ref = model_ref
+        .project_lm_head(&coeus_autograd::Var::new(anchor_hidden, false).unwrap())
+        .unwrap()
+        .tensor
+        .reshape([ids.len(), model_ref.config.vocab_size]);
+    let ref_loss = coeus_llm::distill::hybrid_distill_loss(
+        &logits_2d,
+        &targets,
+        &mask,
+        coeus_llm::distill::TeacherSupervision::SparseTopK {
+            ids: &t_ids,
+            logprobs: &t_lps_f32,
+            k,
+        },
+        Some(&anchor_logits_ref),
+        &loss_cfg,
+    )
+    .unwrap();
+    let ref_loss_val = f64::from(ref_loss.tensor.as_slice()[0]);
+    let seed = coeus_tensor::Tensor::full([1], loss_scale as f32).unwrap();
+    ref_loss.backward_with_seed(seed).unwrap();
+    let ref_hgrad = h_ref_var.grad().unwrap().as_slice().to_vec();
+    let ref_emb_grad = model_ref
+        .embed_tokens
+        .weight
+        .grad()
+        .unwrap()
+        .as_slice()
+        .to_vec();
+
+    assert!(
+        (chunked_loss - ref_loss_val).abs() < 1e-4,
+        "loss mismatch: chunked={chunked_loss} ref={ref_loss_val}"
+    );
+    let max_h_diff = chunked_hgrad
+        .as_slice()
+        .iter()
+        .zip(ref_hgrad.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(max_h_diff < 1e-4, "hidden grad max diff={max_h_diff}");
+    let max_e_diff = chunked_emb_grad
+        .iter()
+        .zip(ref_emb_grad.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_e_diff < 1e-4,
+        "lm_head/embed grad max diff={max_e_diff}"
+    );
+}
+
+#[test]
+fn forward_hidden_with_taps_u32_matches_with_and_without_checkpointing() {
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.num_hidden_layers = 2;
+    cfg.max_position_embeddings = 16;
+    cfg.gradient_checkpointing = false;
+    let m_plain = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 91).unwrap();
+    cfg.gradient_checkpointing = true;
+    let m_ckpt = CausalLm::<f32, MoiraiBackend>::new(cfg, 91).unwrap();
+
+    let inp = coeus_tensor::Tensor::from_slice([1, 6], &[1u32, 3, 5, 7, 9, 11]).unwrap();
+    let (h_p, taps_p) = m_plain
+        .forward_hidden_with_taps_u32(&inp, 0, &[0, 1])
+        .unwrap();
+    let (h_c, taps_c) = m_ckpt
+        .forward_hidden_with_taps_u32(&inp, 0, &[0, 1])
+        .unwrap();
+    assert_eq!(taps_p.len(), 2);
+    assert_eq!(taps_c.len(), 2);
+    for (&a, &b) in h_p
+        .tensor
+        .as_slice()
+        .iter()
+        .zip(h_c.tensor.as_slice().iter())
+    {
+        assert!((a - b).abs() < 1e-5);
+    }
+    for (tp, tc) in taps_p.iter().zip(taps_c.iter()) {
+        for (&a, &b) in tp.tensor.as_slice().iter().zip(tc.tensor.as_slice().iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
+    }
+    assert!(m_plain.forward_hidden_with_taps_u32(&inp, 0, &[2]).is_err());
+}
+
+#[test]
+fn fast_sampling_is_deterministic_and_handles_filters() {
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.max_position_embeddings = 32;
+    let model = CausalLm::<f32, MoiraiBackend>::new(cfg, 99).unwrap();
+    let prompt = vec![1usize, 4, 8, 12];
+    let gcfg = GenerationConfig {
+        max_new_tokens: 12,
+        temperature: 0.8,
+        top_k: 10,
+        top_p: 0.9,
+        min_p: 0.05,
+        repetition_penalty: 1.15,
+        seed: 777,
+        stop_token_ids: Vec::new(),
+    };
+    let a = generate(&model, &prompt, &gcfg).unwrap();
+    let b = generate(&model, &prompt, &gcfg).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(a.len(), 12);
+
+    // Greedy mode determinism.
+    let g0 = GenerationConfig {
+        temperature: 0.0,
+        ..gcfg
+    };
+    let c = generate(&model, &prompt, &g0).unwrap();
+    let d = generate(&model, &prompt, &g0).unwrap();
+    assert_eq!(c, d);
+}
+
+#[test]
+fn lskd_standardization_parity_serde_and_mismatch_rejection() {
+    use coeus_llm::distill::{
+        extract_teacher_topk_logits_chunked_with_lskd, standardize_logits_rows,
+    };
+    // Shift and scale invariance check on standardize_logits_rows.
+    let raw = coeus_autograd::Var::<f32, MoiraiBackend>::new(
+        coeus_tensor::Tensor::<f32, MoiraiBackend>::from_slice(
+            [2, 4],
+            &[1.0_f32, 3.0, -2.0, 5.0, 0.2, 0.4, -0.1, 0.9],
+        )
+        .unwrap(),
+        false,
+    )
+    .unwrap();
+    let scaled = coeus_autograd::Var::<f32, MoiraiBackend>::new(
+        coeus_tensor::Tensor::<f32, MoiraiBackend>::from_slice(
+            [2, 4],
+            &raw.tensor
+                .as_slice()
+                .iter()
+                .map(|&v| v * 5.0 + 100.0)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap(),
+        false,
+    )
+    .unwrap();
+    let z1 = standardize_logits_rows(&raw, 1e-6).unwrap();
+    let z2 = standardize_logits_rows(&scaled, 1e-6).unwrap();
+    for (&a, &b) in z1.tensor.as_slice().iter().zip(z2.tensor.as_slice().iter()) {
+        assert!((a - b).abs() < 1e-3, "LSKD invariance: {a} vs {b}");
+    }
+
+    // Legacy v1 JSONL without logit_standardized defaults to false.
+    let v1_json = r#"{"example_id":"legacy","input_ids":[1,2],"target_ids":[2,3],"assistant_mask":[false,true],"temperature":2.0,"top_k":1,"top_k_ids":[2,3],"top_k_logprobs":[0.0,0.0]}"#;
+    let parsed_v1: TeacherExampleRecord = serde_json::from_str(v1_json).unwrap();
+    assert!(!parsed_v1.logit_standardized);
+
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.max_position_embeddings = 16;
+    let teacher = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 120).unwrap();
+    let mut student = CausalLm::<f32, MoiraiBackend>::new(cfg, 121).unwrap();
+    student.inject_lora(&LoraConfig::default(), 122).unwrap();
+
+    let ids = vec![1usize, 3, 5, 7, 9];
+    let targets = vec![3usize, 5, 7, 9, 11];
+    let mask = vec![false, false, true, true, true];
+    let (t_ids, t_lps) =
+        extract_teacher_topk_logits_chunked_with_lskd(&teacher, &ids, 8, 2.0, 4, true, 1e-6)
+            .unwrap();
+
+    // Parity between chunked LSKD loss/grad and unchunked hybrid_distill_loss.
+    let ids_u32: Vec<u32> = ids.iter().map(|&x| x as u32).collect();
+    let inp = coeus_tensor::Tensor::from_slice([1, ids_u32.len()], &ids_u32).unwrap();
+    let h_stu = student.forward_hidden_u32(&inp, 0, None).unwrap();
+    let lskd_cfg = HybridDistillationConfig {
+        ce_weight: 0.3,
+        kd_weight: 0.7,
+        anchor_kl_weight: 0.0,
+        temperature: 2.0,
+        divergence: DivergenceKind::ForwardKl,
+        chunk_tokens: 2,
+        logit_standardize: true,
+        logit_std_eps: 1e-6,
+    };
+    let (chunked_l, chunked_hg) = coeus_llm::distill::chunked_lm_head_distill_loss_and_grad(
+        &student,
+        &h_stu,
+        &targets,
+        &mask,
+        Some((&t_ids, &t_lps, 8)),
+        None,
+        &lskd_cfg,
+        1.0,
+    )
+    .unwrap();
+    let h_ref = coeus_autograd::Var::new(h_stu.tensor.clone(), true).unwrap();
+    let l_ref_2d = coeus_autograd::reshape(
+        &student.project_lm_head(&h_ref).unwrap(),
+        [ids.len(), student.config.vocab_size],
+    )
+    .unwrap();
+    let ref_l = coeus_llm::distill::hybrid_distill_loss(
+        &l_ref_2d,
+        &targets,
+        &mask,
+        coeus_llm::distill::TeacherSupervision::SparseTopK {
+            ids: &t_ids,
+            logprobs: &t_lps,
+            k: 8,
+        },
+        None,
+        &lskd_cfg,
+    )
+    .unwrap();
+    let ref_val = f64::from(ref_l.tensor.as_slice()[0]);
+    ref_l.backward().unwrap();
+    let ref_hg = h_ref.grad().unwrap().as_slice().to_vec();
+    assert!((chunked_l - ref_val).abs() < 1e-4);
+    for (&a, &b) in chunked_hg.as_slice().iter().zip(ref_hg.iter()) {
+        assert!((a - b).abs() < 1e-4);
+    }
+
+    // Mismatch between teacher logit_standardized=true and cfg.logit_standardize=false must error.
+    let bad_sample = TrainingSample {
+        input_ids: ids,
+        target_ids: targets,
+        assistant_mask: mask,
+        teacher_top_ids: Some(t_ids),
+        teacher_top_logprobs: Some(t_lps),
+        top_k: 8,
+        teacher_temperature: Some(2.0),
+        teacher_logit_standardized: Some(true),
+    };
+    let mut trainer = DistillationTrainer::new(
+        &student,
+        TrainerConfig {
+            loss: HybridDistillationConfig {
+                logit_standardize: false,
+                ..lskd_cfg
+            },
+            ..TrainerConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(trainer
+        .train_step(&mut student, std::slice::from_ref(&bad_sample))
+        .is_err());
+}
+
+#[test]
+fn temperature_and_jsd_beta_schedules_and_mismatch_guard() {
+    use coeus_llm::distill::{DivergenceSchedule, TemperatureSchedule};
+    let t_lin = TemperatureSchedule::Linear {
+        start: 4.0,
+        end: 1.0,
+    };
+    assert!(t_lin.validate().is_ok());
+    assert!((t_lin.at(1, 5) - 4.0).abs() < 1e-12);
+    assert!((t_lin.at(3, 5) - 2.5).abs() < 1e-12);
+    assert!((t_lin.at(5, 5) - 1.0).abs() < 1e-12);
+
+    let t_cos = TemperatureSchedule::Cosine {
+        start: 4.0,
+        end: 1.0,
+    };
+    assert!((t_cos.at(1, 5) - 4.0).abs() < 1e-12);
+    assert!((t_cos.at(3, 5) - 2.5).abs() < 1e-12);
+    assert!((t_cos.at(5, 5) - 1.0).abs() < 1e-12);
+    assert!(TemperatureSchedule::Constant(0.0).validate().is_err());
+
+    let d_jsd = DivergenceSchedule::JsdBetaCosine {
+        start_beta: 0.9,
+        end_beta: 0.1,
+    };
+    assert!(d_jsd.validate().is_ok());
+    match d_jsd.at(1, 5) {
+        DivergenceKind::GeneralizedJsd { beta } => assert!((beta - 0.9).abs() < 1e-12),
+        other => panic!("expected GeneralizedJsd, got {other:?}"),
+    }
+    match d_jsd.at(5, 5) {
+        DivergenceKind::GeneralizedJsd { beta } => assert!((beta - 0.1).abs() < 1e-12),
+        other => panic!("expected GeneralizedJsd, got {other:?}"),
+    }
+    assert!(DivergenceSchedule::JsdBetaCosine {
+        start_beta: 1.0,
+        end_beta: 0.1,
+    }
+    .validate()
+    .is_err());
+
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.max_position_embeddings = 16;
+    let mut student = CausalLm::<f32, MoiraiBackend>::new(cfg, 130).unwrap();
+    student
+        .inject_lora(
+            &LoraConfig {
+                rank: 4,
+                alpha: 8.0,
+                use_dora: true,
+                ..LoraConfig::default()
+            },
+            131,
+        )
+        .unwrap();
+    let mut trainer = DistillationTrainer::new(
+        &student,
+        TrainerConfig {
+            learning_rate: 1e-3,
+            total_steps: 4,
+            warmup_steps: 1,
+            temperature_schedule: Some(TemperatureSchedule::Cosine {
+                start: 3.0,
+                end: 1.0,
+            }),
+            divergence_schedule: Some(d_jsd),
+            loss: HybridDistillationConfig {
+                ce_weight: 0.5,
+                kd_weight: 0.5,
+                anchor_kl_weight: 0.0,
+                chunk_tokens: 8,
+                ..HybridDistillationConfig::default()
+            },
+            ..TrainerConfig::default()
+        },
+    )
+    .unwrap();
+    let seq_sample = TrainingSample {
+        input_ids: vec![1, 2, 3, 4],
+        target_ids: vec![2, 3, 4, 5],
+        assistant_mask: vec![false, true, true, true],
+        teacher_top_ids: None,
+        teacher_top_logprobs: None,
+        top_k: 0,
+        teacher_temperature: None,
+        teacher_logit_standardized: None,
+    };
+    let m1 = trainer
+        .train_step(&mut student, std::slice::from_ref(&seq_sample))
+        .unwrap();
+    let m2 = trainer
+        .train_step(&mut student, std::slice::from_ref(&seq_sample))
+        .unwrap();
+    assert!((m1.temperature - 3.0).abs() < 1e-12);
+    assert!(m2.temperature < m1.temperature);
+
+    // Reject annealing against a fixed-temperature cached teacher record.
+    let mismatch_sample = TrainingSample {
+        teacher_top_ids: Some(vec![1; 4]),
+        teacher_top_logprobs: Some(vec![0.0; 4]),
+        top_k: 1,
+        teacher_temperature: Some(2.0),
+        teacher_logit_standardized: Some(false),
+        ..seq_sample
+    };
+    assert!(trainer
+        .train_step(&mut student, std::slice::from_ref(&mismatch_sample))
+        .is_err());
+}
+
+#[test]
+fn hidden_distill_alignment_projectors_and_convergence() {
+    use coeus_llm::distill::{
+        compute_hidden_distill_loss, HiddenDistillKind, HiddenDistillProjectors, LayerAlignment,
+    };
+    use coeus_optim::Optimizer;
+    let uniform = LayerAlignment::Uniform { num_taps: 2 }
+        .resolve(4, 8)
+        .unwrap();
+    assert_eq!(uniform, vec![(1, 3), (3, 7)]);
+    assert!(LayerAlignment::Explicit(vec![(4, 0)])
+        .resolve(4, 8)
+        .is_err());
+
+    let s_data: Vec<f32> = (0..(4 * 6)).map(|i| ((i as f32) * 0.19).sin()).collect();
+    let t_data: Vec<f32> = (0..(4 * 8)).map(|i| ((i as f32) * 0.23).cos()).collect();
+    let mask = [false, true, true, true];
+    let t_tap = coeus_tensor::Tensor::from_slice([1, 4, 8], &t_data).unwrap();
+
+    for kind in [HiddenDistillKind::Cosine, HiddenDistillKind::NormalizedMse] {
+        let mut projs = HiddenDistillProjectors::<f32, MoiraiBackend>::new(1, 6, 8, 55).unwrap();
+        let mut opt =
+            coeus_optim::AdamW::with_defaults(projs.named_parameters(), 0.08, 0.0).unwrap();
+        let mut losses = Vec::new();
+        for _ in 0..12 {
+            opt.zero_grad().unwrap();
+            let s_tap = coeus_autograd::Var::new(
+                coeus_tensor::Tensor::from_slice([1, 4, 6], &s_data).unwrap(),
+                true,
+            )
+            .unwrap();
+            let loss = compute_hidden_distill_loss(
+                std::slice::from_ref(&s_tap),
+                std::slice::from_ref(&t_tap),
+                &mask,
+                &projs,
+                kind,
+                1e-6,
+            )
+            .unwrap();
+            losses.push(loss.tensor.as_slice()[0]);
+            loss.backward().unwrap();
+            // Masked token 0 must have zero gradient.
+            let g_s = s_tap.grad().unwrap();
+            for d in 0..6 {
+                assert!(g_s.as_slice()[d].abs() < 1e-7);
+            }
+            opt.step().unwrap();
+            let vars: Vec<_> = opt.params.iter().map(|p| p.var.clone()).collect();
+            projs.load_parameters(&vars);
+        }
+        assert!(
+            losses.last().unwrap() < losses.first().unwrap(),
+            "hidden distill {kind:?} failed to converge: {losses:?}"
+        );
+    }
+}
+
+#[test]
+fn dora_safetensors_roundtrip_and_no_weight_decay() {
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.max_position_embeddings = 16;
+    let mut model = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 140).unwrap();
+    model
+        .inject_lora(
+            &LoraConfig {
+                rank: 4,
+                alpha: 8.0,
+                dropout: 0.0,
+                use_dora: true,
+                ..LoraConfig::default()
+            },
+            141,
+        )
+        .unwrap();
+
+    let mut trainer = DistillationTrainer::new(
+        &model,
+        TrainerConfig {
+            learning_rate: 1e-2,
+            weight_decay: 0.1,
+            total_steps: 4,
+            warmup_steps: 1,
+            loss: HybridDistillationConfig {
+                ce_weight: 1.0,
+                kd_weight: 0.0,
+                anchor_kl_weight: 0.05,
+                chunk_tokens: 8,
+                ..HybridDistillationConfig::default()
+            },
+            ..TrainerConfig::default()
+        },
+    )
+    .unwrap();
+    // Verify lora_magnitude is excluded from weight decay.
+    let mut saw_mag = false;
+    for (p, &wd) in trainer
+        .optimizer
+        .params
+        .iter()
+        .zip(trainer.optimizer.param_weight_decays.iter())
+    {
+        if p.name.contains("lora_magnitude") {
+            saw_mag = true;
+            assert!(
+                wd.abs() < 1e-12,
+                "expected zero weight_decay for {}, got {wd}",
+                p.name
+            );
+        }
+    }
+    assert!(saw_mag);
+
+    let sample = TrainingSample {
+        input_ids: vec![1, 4, 7, 10],
+        target_ids: vec![4, 7, 10, 13],
+        assistant_mask: vec![false, true, true, true],
+        teacher_top_ids: None,
+        teacher_top_logprobs: None,
+        top_k: 0,
+        teacher_temperature: None,
+        teacher_logit_standardized: None,
+    };
+    for _ in 0..3 {
+        trainer
+            .train_step(&mut model, std::slice::from_ref(&sample))
+            .unwrap();
+    }
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "coeus_dora_adapter_{}.safetensors",
+        std::process::id()
+    ));
+    model.save_trainable_safetensors(&tmp_path).unwrap();
+
+    let mut reloaded = CausalLm::<f32, MoiraiBackend>::new(cfg, 140).unwrap();
+    reloaded.load_adapter_safetensors(&tmp_path).unwrap();
+    let _ = std::fs::remove_file(&tmp_path);
+    assert!(reloaded.lora_config.as_ref().unwrap().use_dora);
+
+    let inp = coeus_tensor::Tensor::from_slice([1, 4], &[1u32, 4, 7, 10]).unwrap();
+    let l1 = model.forward_logits_u32(&inp, 0, None).unwrap();
+    let l2 = reloaded.forward_logits_u32(&inp, 0, None).unwrap();
+    for (&a, &b) in l1.tensor.as_slice().iter().zip(l2.tensor.as_slice().iter()) {
+        assert!((a - b).abs() < 1e-5, "DoRA roundtrip mismatch: {a} vs {b}");
+    }
+}
+
+#[test]
+fn load_adapter_safetensors_rejects_dora_rank_and_target_mismatches() {
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.max_position_embeddings = 16;
+
+    let mut dora_model = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 201).unwrap();
+    dora_model
+        .inject_lora(
+            &LoraConfig {
+                rank: 4,
+                alpha: 8.0,
+                use_dora: true,
+                ..LoraConfig::default()
+            },
+            202,
+        )
+        .unwrap();
+    let dora_path = std::env::temp_dir().join(format!(
+        "coeus_dora_mismatch_{}.safetensors",
+        std::process::id()
+    ));
+    dora_model.save_trainable_safetensors(&dora_path).unwrap();
+
+    // Loading DoRA checkpoint into active plain LoRA must fail.
+    let mut plain_model = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 201).unwrap();
+    plain_model
+        .inject_lora(
+            &LoraConfig {
+                rank: 4,
+                alpha: 8.0,
+                use_dora: false,
+                ..LoraConfig::default()
+            },
+            203,
+        )
+        .unwrap();
+    assert!(plain_model.load_adapter_safetensors(&dora_path).is_err());
+
+    // Loading plain LoRA checkpoint into active DoRA must fail.
+    let plain_path = std::env::temp_dir().join(format!(
+        "coeus_plain_mismatch_{}.safetensors",
+        std::process::id()
+    ));
+    plain_model.save_trainable_safetensors(&plain_path).unwrap();
+    assert!(dora_model.load_adapter_safetensors(&plain_path).is_err());
+
+    // Mismatched rank must fail.
+    let mut rank8_dora = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 201).unwrap();
+    rank8_dora
+        .inject_lora(
+            &LoraConfig {
+                rank: 8,
+                alpha: 8.0,
+                use_dora: true,
+                ..LoraConfig::default()
+            },
+            204,
+        )
+        .unwrap();
+    assert!(rank8_dora.load_adapter_safetensors(&dora_path).is_err());
+
+    // Mismatched target_modules must fail.
+    let mut qonly_dora = CausalLm::<f32, MoiraiBackend>::new(cfg, 201).unwrap();
+    qonly_dora
+        .inject_lora(
+            &LoraConfig {
+                rank: 4,
+                alpha: 8.0,
+                dropout: 0.0,
+                target_modules: vec!["q_proj".to_owned()],
+                use_dora: true,
+            },
+            205,
+        )
+        .unwrap();
+    assert!(qonly_dora.load_adapter_safetensors(&dora_path).is_err());
+
+    let _ = std::fs::remove_file(&dora_path);
+    let _ = std::fs::remove_file(&plain_path);
+}
+
+#[test]
+fn generate_rejects_invalid_min_p_top_p_and_cli_lskd_flag() {
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.max_position_embeddings = 16;
+    let model = CausalLm::<f32, MoiraiBackend>::new(cfg, 210).unwrap();
+    let prompt = vec![1usize, 2, 3];
+
+    for bad_min_p in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+        let res = generate(
+            &model,
+            &prompt,
+            &GenerationConfig {
+                max_new_tokens: 2,
+                temperature: 0.7,
+                min_p: bad_min_p,
+                ..GenerationConfig::default()
+            },
+        );
+        assert!(res.is_err(), "expected Err for min_p={bad_min_p}");
+    }
+    for bad_top_p in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+        let res = generate(
+            &model,
+            &prompt,
+            &GenerationConfig {
+                max_new_tokens: 2,
+                temperature: 0.7,
+                top_p: bad_top_p,
+                ..GenerationConfig::default()
+            },
+        );
+        assert!(res.is_err(), "expected Err for top_p={bad_top_p}");
+    }
+
+    // CLI `generate` must reject unknown `--lskd` flag.
+    let bin = env!("CARGO_BIN_EXE_coeus-llm");
+    let output = std::process::Command::new(bin)
+        .args(["generate", "--scratch", "--prompt", "hi", "--lskd"])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "expected `coeus-llm generate --lskd` to fail"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--lskd"),
+        "expected stderr to mention --lskd, got: {stderr}"
     );
 }
