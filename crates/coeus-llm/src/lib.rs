@@ -23,7 +23,7 @@ pub mod pipeline;
 pub mod tokenizer;
 
 pub use config::{CausalLmConfig, ConfigError, ModelFamily};
-pub use generate::{generate, GenerationConfig};
+pub use generate::{generate, generate_with_metrics, GenerationConfig, GenerationOutput};
 pub use model::{CausalLm, DecoderBlock, MaybeLoraLinear, SwiGluMlp};
 pub use tokenizer::{
     BpeTokenizer, ByteTokenizer, ChatRole, ChatTemplate, ChatTurn, EncodedConversation, Tokenizer,

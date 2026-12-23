@@ -1,5 +1,56 @@
 # Changelog
 
+## [0.22.0] - 2026-12-23 - Pure-GPU unrepeated GQA decode, strided rank-3 matmul, auto-merged adapters, zero-copy decode embed, and bounded replay
+
+### Performance
+
+- [minor] `coeus-autograd`: allow device-resident rank-3 strided operands
+  directly in `matmul_operand` (`tensor.ndim() == 2 || tensor.ndim() == 3`),
+  passing transposed KV views straight to provider batched GEMM without
+  `mul(..., 1.0)` contiguous copies.
+
+- [minor] `coeus-nn`: eliminate `repeat_kv_tracked` during unmasked
+  `seq_q == 1` cached decode in `GroupedQueryAttention` (both 1-tier and
+  2-tier) by reshaping `q` to `[B * n_kv_heads, n_rep, d_head]` and keeping
+  `K`/`V` unrepeated. Add pure on-device `unmasked_single_tier_attention`
+  (avoiding `sdp_attention` blocking status downloads) and
+  `two_segment_online_softmax_unmasked` (using `coeus_ops::maximum` with zero
+  `host_cow_on` syncs). Cache `two_s_t`, `s_sq_t`, and `dora_eps_t` `[1]` device
+  tensors on `LoraLinear` when `use_dora == true` (kept in sync in
+  `set_scaling`) to eliminate per-forward DoRA scalar uploads.
+
+- [minor] `coeus-llm`: add zero-copy single-token inference fast paths
+  `CausalLm::forward_hidden_single_token` and
+  `CausalLm::forward_logits_single_token` (slicing row `tok` directly out of
+  `embed_tokens.weight` under `no_grad_guard()`). Avoid `f32 -> f64 -> f32`
+  logits conversion in `generate.rs` when `T == f32`, auto-merge adapters in
+  `coeus-llm generate` (with `--no-merge-adapter` opt-out), and load frozen
+  base weights via `CausalLm::from_safetensors_dir_with_grad(dir, false)` in
+  `run_distill_on` when LoRA/DoRA is active.
+
+### Added
+
+- [minor] `coeus-llm`: add `GenerationOutput`, `generate_with_metrics`
+  (exposing `prefill_ms`, `decode_tokens`, `decode_ms`, and `tok_per_sec`, also
+  printed by `coeus-llm generate`), `CausalLm::load_adapter_safetensors_with_grad`,
+  and `CausalLm::load_trainable_safetensors_with_grad` (passing `false` on
+  inference to skip adapter `GradBuffer` allocation).
+
+### Fixed
+
+- [patch] `coeus-llm`: lazily pack replay conversations with a
+  per-`conversation_id` round-robin window cursor in `pipeline.rs`
+  (`select_replay_micro_batches`) so `samples_per_step` strictly caps
+  micro-batches per optimizer step even on transcripts many times longer than
+  `max_seq_len`.
+
+- [patch] `coeus-nn`: generalize `two_segment_online_softmax_attention` to
+  handle `[rows, cols, len]` (`cols = n_rep > 1`) for grad-enabled 2-tier GQA
+  decode, constructing `[rows, cols, 1]` shift/weight/epsilon tensors.
+
+- [patch] `coeus-llm`: guard `tok_per_sec` in `generate_with_metrics` with
+  `decode_tokens > 0 && decode_ms > 0.0`.
+
 ## [0.21.0] - 2026-12-23 - DoRA, LSKD, schedules, hidden-state distillation, chunked KV cache, and fast inference
 
 ### Added

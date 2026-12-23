@@ -17,9 +17,10 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> BinaryAutogradOp<T, B> fo
 
     #[inline(always)]
     fn forward(a: &Tensor<T, B>, b: &Tensor<T, B>, backend: &B) -> Result<Tensor<T, B>, B::Error> {
-        // Keep the contiguous contraction order on CPU and for rank > 2
-        // strided operands. Device-resident 2-D views pass straight through
-        // to the provider's strided GEMM without a host roundtrip.
+        // Keep the contiguous contraction order on CPU and for rank > 3
+        // strided operands. Device-resident 2-D and 3-D views pass straight
+        // through to the provider's strided GEMM / batched GEMM without a
+        // host roundtrip or copy.
         let a = matmul_operand(a, backend)?;
         let b = matmul_operand(b, backend)?;
         coeus_ops::matmul(&a, &b, backend)
@@ -96,7 +97,9 @@ fn matmul_operand<'a, T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
     tensor: &'a Tensor<T, B>,
     backend: &B,
 ) -> Result<Cow<'a, Tensor<T, B>>, B::Error> {
-    if tensor.is_contiguous() || (tensor.ndim() == 2 && tensor.storage().try_as_slice().is_none()) {
+    if tensor.is_contiguous()
+        || ((tensor.ndim() == 2 || tensor.ndim() == 3) && tensor.storage().try_as_slice().is_none())
+    {
         Ok(Cow::Borrowed(tensor))
     } else {
         contiguous_operand(tensor, backend)

@@ -14,7 +14,7 @@ use coeus_core::FloatElement;
 use coeus_nn::LoraConfig;
 use coeus_tensor::{load_safetensors, save_safetensors, StateLimits};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -282,6 +282,35 @@ pub struct ContinualRunOutcome {
     pub manifest_path: PathBuf,
 }
 
+/// Select at most `max_samples` active training windows from `recs`, packing
+/// each conversation lazily and advancing a per-conversation round-robin cursor
+/// so long transcripts never explode a single optimizer step beyond `max_samples`.
+pub(crate) fn select_replay_micro_batches(
+    recs: &[ConversationRecord],
+    max_samples: usize,
+    template: ChatTemplate,
+    tokenizer: &dyn Tokenizer,
+    packer: &SequencePacker,
+    window_cursors: &mut HashMap<String, usize>,
+) -> Vec<TrainingSample> {
+    let mut batch = Vec::with_capacity(max_samples);
+    for rec in recs.iter().take(max_samples) {
+        let raw = TrainingSample::from_encoded(template.encode_conversation(&rec.turns, tokenizer));
+        let mut windows = packer.pack(std::slice::from_ref(&raw));
+        windows.retain(|s| !s.input_ids.is_empty() && s.assistant_mask.iter().any(|&m| m));
+        if windows.is_empty() {
+            continue;
+        }
+        let cursor = window_cursors
+            .entry(rec.conversation_id.clone())
+            .or_insert(0);
+        let idx = *cursor % windows.len();
+        *cursor = cursor.wrapping_add(1);
+        batch.push(windows.swap_remove(idx));
+    }
+    batch
+}
+
 fn unix_timestamp_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -432,7 +461,7 @@ where
     };
 
     if let Some(ref adapter_path) = cfg.resume_adapter {
-        model.load_adapter_safetensors(adapter_path)?;
+        model.load_adapter_safetensors_with_grad(adapter_path, true)?;
         if let (Some(ref requested), Some(ref loaded)) = (&cfg.lora, &model.lora_config) {
             if requested.use_dora != loaded.use_dora {
                 return Err(format!(
@@ -482,8 +511,9 @@ where
 
     let mut metrics = Vec::with_capacity(cfg.steps);
     let mut teacher_cursor = 0usize;
+    let mut window_cursors: HashMap<String, usize> = HashMap::new();
     for _ in 0..cfg.steps {
-        let batch: Vec<TrainingSample> = if !teacher_packed.is_empty() {
+        let active_batch: Vec<TrainingSample> = if !teacher_packed.is_empty() {
             let mut b = Vec::with_capacity(cfg.samples_per_step);
             for _ in 0..cfg.samples_per_step {
                 let idx = teacher_cursor % teacher_packed.len();
@@ -493,20 +523,15 @@ where
             b
         } else {
             let recs = replay_draw.next_batch(&[], cfg.samples_per_step, &replay_cfg);
-            let raw: Vec<TrainingSample> = recs
-                .iter()
-                .map(|rec| {
-                    TrainingSample::from_encoded(
-                        cfg.template.encode_conversation(&rec.turns, tokenizer),
-                    )
-                })
-                .collect();
-            packer.pack(&raw)
+            select_replay_micro_batches(
+                &recs,
+                cfg.samples_per_step,
+                cfg.template,
+                tokenizer,
+                &packer,
+                &mut window_cursors,
+            )
         };
-        let active_batch: Vec<TrainingSample> = batch
-            .into_iter()
-            .filter(|s| !s.input_ids.is_empty() && s.assistant_mask.iter().any(|&m| m))
-            .collect();
         if active_batch.is_empty() {
             continue;
         }
@@ -635,4 +660,91 @@ where
         promoted_adapter_path,
         manifest_path,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokenizer::ChatRole;
+
+    #[test]
+    fn replay_micro_batches_strictly_capped_for_long_conversation() {
+        let tok = ByteTokenizer;
+        let max_seq_len = 32usize;
+        let packer = SequencePacker {
+            max_seq_len,
+            pad_token_id: 0,
+        };
+        // Single conversation > 10x max_seq_len (~500 bytes -> 15+ packed windows).
+        let long_answer = "0123456789abcdef ".repeat(32);
+        let rec = ConversationRecord {
+            conversation_id: "long_transcript_1".to_owned(),
+            source_model: "manual".to_owned(),
+            timestamp: None,
+            domain_tags: vec![DomainTag::Rust],
+            turns: vec![
+                crate::tokenizer::ChatTurn {
+                    role: ChatRole::User,
+                    content: "explain".to_owned(),
+                    reasoning: None,
+                },
+                crate::tokenizer::ChatTurn {
+                    role: ChatRole::Assistant,
+                    content: long_answer,
+                    reasoning: None,
+                },
+            ],
+            quality_score: 1.0,
+            verification: VerificationStatus::Passed {
+                receipts: Vec::new(),
+            },
+        };
+        let full_raw =
+            TrainingSample::from_encoded(ChatTemplate::Plain.encode_conversation(&rec.turns, &tok));
+        let total_windows = packer.pack(&[full_raw]).len();
+        assert!(
+            total_windows >= 10,
+            "expected >= 10 windows from long conversation, got {total_windows}"
+        );
+
+        let mut cursors: HashMap<String, usize> = HashMap::new();
+        let mut seen_first_tokens = HashSet::new();
+        // Even if duplicate references to the long record appear in one draw,
+        // micro-batches are strictly capped to `samples_per_step`.
+        let recs_2 = vec![rec.clone(), rec.clone()];
+        for _ in 0..5 {
+            let batch = select_replay_micro_batches(
+                &recs_2,
+                2,
+                ChatTemplate::Plain,
+                &tok,
+                &packer,
+                &mut cursors,
+            );
+            assert_eq!(batch.len(), 2, "batch must be capped at samples_per_step=2");
+            for s in &batch {
+                assert!(s.input_ids.len() <= max_seq_len);
+                assert!(s.assistant_mask.iter().any(|&m| m));
+                seen_first_tokens.insert(s.input_ids.clone());
+            }
+        }
+        assert!(
+            seen_first_tokens.len() >= 2,
+            "expected cursor to rotate across distinct windows"
+        );
+
+        let batch_1 = select_replay_micro_batches(
+            &recs_2,
+            1,
+            ChatTemplate::Plain,
+            &tok,
+            &packer,
+            &mut cursors,
+        );
+        assert_eq!(
+            batch_1.len(),
+            1,
+            "batch must be capped at samples_per_step=1"
+        );
+    }
 }

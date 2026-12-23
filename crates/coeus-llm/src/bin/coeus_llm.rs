@@ -18,8 +18,8 @@ use coeus_llm::pipeline::{
     load_tokenizer, run_continual_distillation_cycle, split_train_and_benchmark, ContinualRunConfig,
 };
 use coeus_llm::{
-    generate, ByteTokenizer, CausalLm, CausalLmConfig, ChatRole, ChatTemplate, ChatTurn,
-    GenerationConfig, Tokenizer,
+    generate, generate_with_metrics, ByteTokenizer, CausalLm, CausalLmConfig, ChatRole,
+    ChatTemplate, ChatTurn, GenerationConfig, Tokenizer,
 };
 use coeus_nn::LoraConfig;
 use coeus_tensor::{inspect_safetensors, StateLimits};
@@ -706,7 +706,9 @@ where
     let tokenizer = load_tokenizer(args.model_dir.as_deref())?;
     let (mut model, base_label) = match args.model_dir {
         Some(ref dir) => (
-            CausalLm::<f32, B>::from_safetensors_dir(dir)?,
+            // LoRA/DoRA is always active in `run_distill_on`, so load frozen base
+            // weights without allocating wasted base GradBuffers.
+            CausalLm::<f32, B>::from_safetensors_dir_with_grad(dir, false)?,
             dir.display().to_string(),
         ),
         None => {
@@ -803,6 +805,7 @@ fn run_generate_on<B>(
     prompt_text: &str,
     model_dir: Option<&Path>,
     adapter: Option<&Path>,
+    merge_adapter: bool,
     max_new_tokens: usize,
     temperature: f64,
     template: ChatTemplate,
@@ -824,7 +827,10 @@ where
         None => CausalLm::<f32, B>::new(CausalLmConfig::tiny_scratch(tokenizer.vocab_size()), 42)?,
     };
     if let Some(ad_path) = adapter {
-        model.load_adapter_safetensors(ad_path)?;
+        model.load_adapter_safetensors_with_grad(ad_path, false)?;
+        if merge_adapter {
+            model.merge_adapters().map_err(|e| e.to_string())?;
+        }
     }
     let mut prompt_ids = Vec::new();
     match template {
@@ -856,7 +862,7 @@ where
     if let Some(eos) = tokenizer.eos_token_id() {
         stop_token_ids.push(eos);
     }
-    let out_ids = generate(
+    let out = generate_with_metrics(
         &model,
         &prompt_ids,
         &GenerationConfig {
@@ -867,9 +873,13 @@ where
         },
     )?;
     write_line(&format!(
-        "Generated (device={device_label}, tokens={}): {:?}",
-        out_ids.len(),
-        tokenizer.decode(&out_ids)
+        "Generated (device={device_label}, tokens={}, prefill_ms={:.1}, decode_tokens={}, decode_ms={:.1}, tok_per_sec={:.2}): {:?}",
+        out.tokens.len(),
+        out.prefill_ms,
+        out.decode_tokens,
+        out.decode_ms,
+        out.tok_per_sec,
+        tokenizer.decode(&out.tokens)
     ))
     .map_err(|e| e.to_string())
 }
@@ -1067,6 +1077,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut model_dir = None;
             let mut scratch = false;
             let mut adapter = None;
+            let mut no_merge_adapter = false;
             let mut max_new_tokens = None;
             let mut temperature = None;
             let mut template = None;
@@ -1111,6 +1122,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             flag,
                         )?;
                     }
+                    "--no-merge-adapter" => {
+                        if inline.is_some() {
+                            return Err("--no-merge-adapter does not take a value".into());
+                        }
+                        if no_merge_adapter {
+                            return Err("duplicate --no-merge-adapter flag".into());
+                        }
+                        no_merge_adapter = true;
+                        i += 1;
+                    }
                     "--max-new-tokens" => {
                         let raw = take_flag_value(&args, &mut i, flag, inline)?;
                         let v: usize = raw
@@ -1140,7 +1161,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             if show_help {
-                write_line("usage: coeus-llm generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--max-new-tokens 32] [--temperature 0.0] [--template plain|chatml|llama3] [--device cpu|metal]")
+                write_line("usage: coeus-llm generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--template plain|chatml|llama3] [--device cpu|metal]")
                     .map_err(|e| e.to_string())
             } else if model_dir.is_some() && scratch {
                 Err("cannot specify both --model-dir and --scratch".to_owned())
@@ -1154,6 +1175,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &prompt,
                     model_dir.as_deref(),
                     adapter.as_deref(),
+                    !no_merge_adapter,
                     max_new_tokens.unwrap_or(32),
                     temperature.unwrap_or(0.0),
                     template.unwrap_or(ChatTemplate::Plain),
@@ -1167,7 +1189,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => Err(err),
         },
         "help" | "--help" | "-h" => write_line(
-            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--max-new-tokens 32] [--temperature 0.0] [--template plain|chatml|llama3] [--device cpu|metal]",
+            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--template plain|chatml|llama3] [--device cpu|metal]",
         )
         .map_err(|e| e.to_string()),
         other => Err(format!(

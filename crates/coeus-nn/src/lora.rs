@@ -113,6 +113,12 @@ pub struct LoraLinear<
     pub use_dora: bool,
     /// Precomputed detached per-row squared norm `||W_{0,i}||^2`: `[out_features]`.
     base_row_norm_sq: Option<Tensor<T, B>>,
+    /// Cached device-resident `[1]` tensor holding `2 * scaling` (only when `use_dora` is true).
+    two_s_t: Option<Tensor<T, B>>,
+    /// Cached device-resident `[1]` tensor holding `scaling * scaling` (only when `use_dora` is true).
+    s_sq_t: Option<Tensor<T, B>>,
+    /// Cached device-resident `[1]` tensor holding `dora_eps::<T>()` (only when `use_dora` is true).
+    dora_eps_t: Option<Tensor<T, B>>,
     /// Detached denominator saved during DoRA [`Self::merge_into_base`] for exact unmerge.
     merged_denom: Option<Tensor<T, B>>,
     /// Backup of `W_0` saved during DoRA merge only if any magnitude entry is near zero.
@@ -216,7 +222,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             <T as FloatElement>::from_f64(alpha / <f64 as FloatElement>::from_count(rank));
         let scaling_var = Var::new(Tensor::full_on([1], scaling, &backend)?, false)?;
 
-        let (lora_magnitude, base_row_norm_sq) = if use_dora {
+        let (lora_magnitude, base_row_norm_sq, two_s_t, s_sq_t, dora_eps_t) = if use_dora {
             let w_sq = coeus_ops::mul(
                 &frozen_base.weight.tensor,
                 &frozen_base.weight.tensor,
@@ -230,9 +236,17 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             )?;
             let norm_sq_eps = coeus_ops::add(&row_sum_sq, &eps_t, &backend)?;
             let init_mag = coeus_ops::sqrt(&norm_sq_eps, &backend)?;
-            (Some(Var::new(init_mag, true)?), Some(row_sum_sq))
+            let two_s = Tensor::full_on([1], scaling + scaling, &backend)?;
+            let s_sq = Tensor::full_on([1], scaling * scaling, &backend)?;
+            (
+                Some(Var::new(init_mag, true)?),
+                Some(row_sum_sq),
+                Some(two_s),
+                Some(s_sq),
+                Some(eps_t),
+            )
         } else {
-            (None, None)
+            (None, None, None, None, None)
         };
 
         Ok(Self {
@@ -245,6 +259,9 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             scaling_var,
             use_dora,
             base_row_norm_sq,
+            two_s_t,
+            s_sq_t,
+            dora_eps_t,
             merged_denom: None,
             unmerged_base_backup: None,
             dropout: Dropout::new(dropout_p),
@@ -260,14 +277,18 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
     }
 
     /// Update the effective LoRA scaling multiplier, keeping the cached device
-    /// `scaling_var` tensor in sync.
+    /// `scaling_var`, `two_s_t`, and `s_sq_t` tensors in sync.
     ///
     /// # Errors
     ///
-    /// Returns a backend error if creating the cached scalar tensor fails.
+    /// Returns a backend error if creating the cached scalar tensors fails.
     pub fn set_scaling(&mut self, scaling: T) -> Result<(), B::Error> {
         let backend = B::default();
         self.scaling_var = Var::new(Tensor::full_on([1], scaling, &backend)?, false)?;
+        if self.use_dora {
+            self.two_s_t = Some(Tensor::full_on([1], scaling + scaling, &backend)?);
+            self.s_sq_t = Some(Tensor::full_on([1], scaling * scaling, &backend)?);
+        }
         self.scaling = scaling;
         Ok(())
     }
@@ -303,15 +324,24 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         let quad_prod = coeus_ops::mul(&b_aat, b, backend)?;
         let quad = coeus_ops::sum_axis(&quad_prod, 1, backend)?.reshape([out_features]);
 
-        let two_s = Tensor::full_on([1], self.scaling + self.scaling, backend)?;
-        let s_sq = Tensor::full_on([1], self.scaling * self.scaling, backend)?;
-        let term1 = coeus_ops::mul(&cross, &two_s, backend)?;
-        let term2 = coeus_ops::mul(&quad, &s_sq, backend)?;
+        let two_s = self
+            .two_s_t
+            .as_ref()
+            .expect("invariant: use_dora implies two_s_t is Some");
+        let s_sq = self
+            .s_sq_t
+            .as_ref()
+            .expect("invariant: use_dora implies s_sq_t is Some");
+        let term1 = coeus_ops::mul(&cross, two_s, backend)?;
+        let term2 = coeus_ops::mul(&quad, s_sq, backend)?;
         let nsq = coeus_ops::add(base_nsq, &term1, backend)?;
         let nsq = coeus_ops::add(&nsq, &term2, backend)?;
         let nsq_clamped = coeus_ops::relu(&nsq, backend)?;
-        let eps_t = Tensor::full_on([1], <T as FloatElement>::from_f64(dora_eps::<T>()), backend)?;
-        let nsq_eps = coeus_ops::add(&nsq_clamped, &eps_t, backend)?;
+        let eps_t = self
+            .dora_eps_t
+            .as_ref()
+            .expect("invariant: use_dora implies dora_eps_t is Some");
+        let nsq_eps = coeus_ops::add(&nsq_clamped, eps_t, backend)?;
         coeus_ops::sqrt(&nsq_eps, backend)
     }
 
@@ -627,5 +657,60 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
     fn train(&mut self, mode: bool) {
         self.base.train(mode);
         self.dropout.set_training(mode);
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "unit test assertions surface failures immediately by design"
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dora_set_scaling_keeps_cached_scalars_in_sync() {
+        let base = Linear::<f32, MoiraiBackend>::with_seed(8, 6, false, 11).unwrap();
+        let mut dora = LoraLinear::from_linear_with_dora(base, 3, 6.0, 0.0, true, 17).unwrap();
+        // Set non-zero lora_b so scaling affects the Gram denominator.
+        let b_data: Vec<f32> = (0..18).map(|i| (i as f32) * 0.05 - 0.4).collect();
+        dora.lora_b = Var::new(Tensor::from_slice([6, 3], &b_data).unwrap(), false).unwrap();
+
+        let new_scale = 0.75_f32;
+        dora.set_scaling(new_scale).unwrap();
+        assert!((dora.scaling() - new_scale).abs() < 1e-7);
+        assert!((dora.two_s_t.as_ref().unwrap().as_slice()[0] - (2.0 * new_scale)).abs() < 1e-7);
+        assert!(
+            (dora.s_sq_t.as_ref().unwrap().as_slice()[0] - (new_scale * new_scale)).abs() < 1e-7
+        );
+        assert!(
+            (dora.dora_eps_t.as_ref().unwrap().as_slice()[0] - (dora_eps::<f32>() as f32)).abs()
+                < 1e-12
+        );
+
+        let backend = MoiraiBackend;
+        let denom = dora.compute_dora_denom(&backend).unwrap();
+        // Direct full-matrix reference row norms of W_0 + s * (B @ A).
+        let w0 = &dora.base.weight.tensor;
+        let delta = coeus_ops::matmul(&dora.lora_b.tensor, &dora.lora_a.tensor, &backend).unwrap();
+        let s_t = Tensor::full_on([1], new_scale, &backend).unwrap();
+        let w_eff = coeus_ops::add(
+            w0,
+            &coeus_ops::mul(&delta, &s_t, &backend).unwrap(),
+            &backend,
+        )
+        .unwrap();
+        let w_sq = coeus_ops::mul(&w_eff, &w_eff, &backend).unwrap();
+        let ref_nsq = coeus_ops::sum_axis(&w_sq, 1, &backend).unwrap();
+        let eps = dora_eps::<f32>() as f32;
+        for (i, (&got, &nsq)) in denom
+            .as_slice()
+            .iter()
+            .zip(ref_nsq.as_slice().iter())
+            .enumerate()
+        {
+            let want = (nsq + eps).sqrt();
+            assert!((got - want).abs() < 1e-5, "row {i}: got={got} want={want}");
+        }
     }
 }
