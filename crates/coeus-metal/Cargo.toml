@@ -18,6 +18,7 @@ coeus-ops = { workspace = true, default-features = false }
 eunomia = { workspace = true }
 hephaestus-core = { workspace = true }
 hephaestus-metal = { workspace = true }
+hephaestus-wgpu = { workspace = true }
 leto = { workspace = true }
 leto-ops = { workspace = true }
 

@@ -2,7 +2,8 @@
 
 use crate::backend::{WgpuBackend, WgpuScalar};
 use coeus_accelerator::{
-    fused_flash_decode, fused_flash_decode_paged, fused_rms_norm_offset, ActivationUnaryOperations,
+    fused_flash_decode, fused_flash_decode_paged, fused_flash_decode_paged_two_tier,
+    fused_flash_decode_two_tier, fused_rms_norm_offset, ActivationUnaryOperations,
     ArithmeticUnaryOperations, ElementwiseProvider, FlashDecodeProvider, HephaestusBackend,
     ParameterizedElementwiseProvider, RmsNormProvider, ScalarPowerProvider,
 };
@@ -77,6 +78,55 @@ unsafe impl ElementwiseProvider<f32> for WgpuBackend {
             blocks_per_head,
             block_size,
             total_valid_tokens,
+        ))
+    }
+
+    fn try_flash_decode_two_tier(
+        q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        k1: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        v1: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        k2: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        v2: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        cfg: hephaestus_core::FlashDecodeConfig,
+        kv2_stride: usize,
+        kv2_len: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_flash_decode_two_tier::<Self, f32>(
+            q, k1, v1, k2, v2, cfg, kv2_stride, kv2_len,
+        ))
+    }
+
+    fn try_flash_decode_paged_two_tier(
+        q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        k_blocks: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        v_blocks: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        block_indices: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        k_tail: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        v_tail: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        cfg: hephaestus_core::FlashDecodeConfig,
+        blocks_per_head: usize,
+        block_size: usize,
+        total_paged_tokens: usize,
+        tail_stride: usize,
+        tail_len: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_flash_decode_paged_two_tier::<Self, f32>(
+            q,
+            k_blocks,
+            v_blocks,
+            block_indices,
+            k_tail,
+            v_tail,
+            cfg,
+            blocks_per_head,
+            block_size,
+            total_paged_tokens,
+            tail_stride,
+            tail_len,
         ))
     }
 }
@@ -190,6 +240,54 @@ where
             blocks_per_head,
             block_size,
             total_valid_tokens,
+        )
+    }
+
+    #[inline]
+    fn try_flash_decode_two_tier_storage(
+        &self,
+        q: &Self::DeviceBuffer<T>,
+        k1: &Self::DeviceBuffer<T>,
+        v1: &Self::DeviceBuffer<T>,
+        k2: &Self::DeviceBuffer<T>,
+        v2: &Self::DeviceBuffer<T>,
+        params: coeus_ops::FlashDecodeParams,
+        kv2_stride: usize,
+        kv2_len: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        HephaestusBackend::<WgpuBackend>::new()
+            .try_flash_decode_two_tier_storage(q, k1, v1, k2, v2, params, kv2_stride, kv2_len)
+    }
+
+    #[inline]
+    fn try_flash_decode_paged_two_tier_storage(
+        &self,
+        q: &Self::DeviceBuffer<T>,
+        k_blocks: &Self::DeviceBuffer<T>,
+        v_blocks: &Self::DeviceBuffer<T>,
+        block_indices: &Self::DeviceBuffer<u32>,
+        k_tail: &Self::DeviceBuffer<T>,
+        v_tail: &Self::DeviceBuffer<T>,
+        params: coeus_ops::FlashDecodeParams,
+        blocks_per_head: usize,
+        block_size: usize,
+        total_paged_tokens: usize,
+        tail_stride: usize,
+        tail_len: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        HephaestusBackend::<WgpuBackend>::new().try_flash_decode_paged_two_tier_storage(
+            q,
+            k_blocks,
+            v_blocks,
+            block_indices,
+            k_tail,
+            v_tail,
+            params,
+            blocks_per_head,
+            block_size,
+            total_paged_tokens,
+            tail_stride,
+            tail_len,
         )
     }
 }
