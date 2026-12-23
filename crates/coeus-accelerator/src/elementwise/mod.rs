@@ -5,8 +5,8 @@ mod dispatch;
 mod provider;
 
 pub use dispatch::{
-    ActivationUnaryOperations, ArithmeticUnaryOperations, BinaryElementwiseDispatch,
-    ScalarPowerDispatch, UnaryElementwiseDispatch,
+    ActivationUnaryOperations, ArithmeticUnaryOperations, BinaryComparisonDispatch,
+    BinaryElementwiseDispatch, ScalarPowerDispatch, UnaryElementwiseDispatch,
 };
 pub use provider::{
     parameterized_unary, ElementwiseProvider, ParameterizedElementwiseProvider, ScalarPowerProvider,

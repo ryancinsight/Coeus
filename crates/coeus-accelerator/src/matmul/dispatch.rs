@@ -186,6 +186,29 @@ where
     matmul_impl::<B, T>(a, a_layout, b, b_layout, c, c_layout, |_, _| None)
 }
 
+/// Dispatch rank-3 batched `c[b] = a[b] · b[b]` through the backend's
+/// Hephaestus dense-product seam.
+///
+/// # Errors
+///
+/// Returns the backend's configuration error when any layout is not rank 3 or
+/// violates the strided-layout invariant, and the backend's dispatch error when
+/// the provider rejects execution.
+pub fn batched_matmul<B, T>(
+    a: &B::DeviceBuffer<T>,
+    a_layout: &Layout,
+    b: &B::DeviceBuffer<T>,
+    b_layout: &Layout,
+    c: &mut B::DeviceBuffer<T>,
+    c_layout: &Layout,
+) -> Result<(), B::Error>
+where
+    B: MatmulBackend<T>,
+    T: Scalar + leto_ops::Scalar,
+{
+    batched_matmul_impl::<B, T>(a, a_layout, b, b_layout, c, c_layout, |_, _| None)
+}
+
 pub(crate) fn matmul_on_provider<P, T>(
     a: &crate::HephaestusStorage<P, T>,
     a_layout: &Layout,

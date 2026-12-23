@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-accelerator"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "aequitas",
  "coeus-core",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-autograd"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "aequitas",
  "apollo-fft",
@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-cpu"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "coeus-core",
  "leto",
@@ -471,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-cuda"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "coeus-accelerator",
  "coeus-autograd",
@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-dist"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "coeus-autograd",
  "coeus-core",
@@ -508,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-fft"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "apollo-fft",
  "coeus-autograd",
@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-llm"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "coeus-autograd",
  "coeus-core",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-metal"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "coeus-accelerator",
  "coeus-core",
@@ -549,15 +549,17 @@ dependencies = [
  "coeus-nn",
  "coeus-ops",
  "coeus-tensor",
+ "eunomia",
  "hephaestus-core",
  "hephaestus-metal",
+ "leto",
  "leto-ops",
  "tracing",
 ]
 
 [[package]]
 name = "coeus-nn"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "coeus-autograd",
  "coeus-core",
@@ -576,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-ops"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "aequitas",
  "coeus-core",
@@ -595,7 +597,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-optim"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "coeus-autograd",
  "coeus-core",
@@ -628,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-rocm"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "coeus-accelerator",
  "coeus-core",
@@ -655,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-tensor"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "coeus-autograd",
  "coeus-core",
@@ -679,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-wgpu"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "coeus-accelerator",
  "coeus-autograd",
@@ -999,9 +1001,9 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hephaestus-core"
-version = "0.40.0"
+version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71a63919a33c20e4190b1114c31b38042fffec7239ba9aef5d077069b45d389c"
+checksum = "712c780bb78f1b138674e468f7889542cb736f4e47e8e3e237575dc40e6d80e5"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -1012,9 +1014,9 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-cuda"
-version = "0.38.0"
+version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0a23d656a2977c4bcf7b5869f25cdb0f3d2037ada5117a51df0fb240d766b21"
+checksum = "07f00f9cc05d4b5d58a84904efc42e438c9372a1f96ce3be400a1e75243bbc48"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -1030,9 +1032,9 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-metal"
-version = "0.38.0"
+version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0cc2125a95c62d68c178030bcbf0ddfd881951cc5c859ff13fdca9d927168df"
+checksum = "5b8e55c1dc61b2b3744e76fae933fab58694c90c2689828b082244713e582658"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -1045,9 +1047,9 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-rocm"
-version = "0.38.0"
+version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1cec07192b6aa6c36456b910acb21fcc920a25b0fd81ae2e2e00a83d02f9597a"
+checksum = "f0de310b784fde23ad7067122ea2cd4457f1926b25ece79cc7d262df7ad5a996"
 dependencies = [
  "aequitas",
  "cubecl-hip-sys",
@@ -1061,9 +1063,9 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-wgpu"
-version = "0.38.0"
+version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b82fbfafe2bc208d87392830d1a0609ca2e0d537083d24419961a8d0a4309beb"
+checksum = "998bb7b2da2f4a2fc18e3fbc82bde7d5f093bb4b2da68882dcd3a655dbda362c"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -2612,18 +2614,18 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.22"
+version = "2.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b7327c14fbbaded77b23f1429185cf047428534ba6ca9f748e5cc2dcafc32ba"
+checksum = "9db61b622b9f55b89547fe01fd3aa62b9a706d134861ddb1756ee1ddab6749e2"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.22"
+version = "2.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b986a5e7f7af45e778b1dfb9aa98546d812c3bb6b7250d58fefc5014e90b8e7b"
+checksum = "647b465dac7ed29b9fc76840e98499e8923b0a8f4c559590c8a5aead4a78422b"
 dependencies = [
  "proc-macro2",
  "quote",

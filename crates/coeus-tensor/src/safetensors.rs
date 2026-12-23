@@ -344,6 +344,25 @@ fn decode_bytes_to_float_into<T: Float + FloatElement>(
                 for chunk in raw.chunks_exact(4) {
                     out_f32.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
                 }
+            } else if let Some(out_f16) = (out as &mut dyn Any).downcast_mut::<Vec<F16>>() {
+                let mut f32_buf = [0.0_f32; 1024];
+                let mut dst_buf = [F16::ZERO; 1024];
+                let mut chunks = raw.chunks_exact(4);
+                loop {
+                    let mut count = 0;
+                    for slot in &mut f32_buf {
+                        let Some(chunk) = chunks.next() else {
+                            break;
+                        };
+                        *slot = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        count += 1;
+                    }
+                    if count == 0 {
+                        break;
+                    }
+                    F16::narrow_slice(&f32_buf[..count], &mut dst_buf[..count]);
+                    out_f16.extend_from_slice(&dst_buf[..count]);
+                }
             } else {
                 for chunk in raw.chunks_exact(4) {
                     let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -360,13 +379,21 @@ fn decode_bytes_to_float_into<T: Float + FloatElement>(
             }
         }
         "F16" => {
-            for chunk in raw.chunks_exact(2) {
-                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
-                let v = F16(bits).to_f64();
-                out.push(<T as FloatElement>::from_f64(v));
+            if let Some(out_f16) = (out as &mut dyn Any).downcast_mut::<Vec<F16>>() {
+                for chunk in raw.chunks_exact(2) {
+                    out_f16.push(F16(u16::from_le_bytes([chunk[0], chunk[1]])));
+                }
+            } else {
+                for chunk in raw.chunks_exact(2) {
+                    let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    let v = F16(bits).to_f64();
+                    out.push(<T as FloatElement>::from_f64(v));
+                }
             }
         }
         "BF16" => {
+            // Note: BF16 has a wider exponent range than F16; values with
+            // |w| > 65504.0 saturate/overflow to ±inf when converting to F16.
             for chunk in raw.chunks_exact(2) {
                 let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
                 let v = Bf16(bits).to_f64();

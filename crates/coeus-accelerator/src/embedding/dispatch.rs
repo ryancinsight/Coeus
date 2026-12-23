@@ -21,6 +21,58 @@ where
     P: EmbeddingProvider<T>,
     T: Scalar,
 {
+    embedding_gather_impl::<P, T>(
+        table,
+        num_embeddings,
+        embedding_dim,
+        indices,
+        num_indices,
+        false,
+    )
+}
+
+/// Execute device-resident embedding gather via
+/// `hephaestus_core::EmbeddingOps::gather_into_unchecked`, skipping
+/// device-to-host index bounds readback.
+///
+/// Callers must guarantee every index in `indices` is `< num_embeddings`.
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus error on allocation, shape, or dispatch failure.
+pub fn embedding_gather_unchecked<P, T>(
+    table: &Buffer<P, T>,
+    num_embeddings: usize,
+    embedding_dim: usize,
+    indices: &Buffer<P, u32>,
+    num_indices: usize,
+) -> hephaestus_core::Result<Buffer<P, T>>
+where
+    P: EmbeddingProvider<T>,
+    T: Scalar,
+{
+    embedding_gather_impl::<P, T>(
+        table,
+        num_embeddings,
+        embedding_dim,
+        indices,
+        num_indices,
+        true,
+    )
+}
+
+fn embedding_gather_impl<P, T>(
+    table: &Buffer<P, T>,
+    num_embeddings: usize,
+    embedding_dim: usize,
+    indices: &Buffer<P, u32>,
+    num_indices: usize,
+    unchecked: bool,
+) -> hephaestus_core::Result<Buffer<P, T>>
+where
+    P: EmbeddingProvider<T>,
+    T: Scalar,
+{
     let table_len = num_embeddings.checked_mul(embedding_dim).ok_or_else(|| {
         HephaestusError::InvalidConfiguration {
             message: "embedding gather table length overflows usize".to_owned(),
@@ -52,21 +104,32 @@ where
         return crate::storage::alloc_pooled_zeroed::<P, T>(device, 0, themis::MemoryTier::Device);
     }
     // Always dispatch when `num_indices > 0` (even if `embedding_dim == 0`) so
-    // the device kernel still validates index bounds consistently with CPU.
+    // the checked device kernel still validates index bounds consistently with CPU.
     let output = crate::storage::alloc_pooled_uninitialized::<P, T>(
         device,
         out_len,
         themis::MemoryTier::Device,
     )?;
     let ops = P::Operations::default();
-    ops.gather_into(
-        device,
-        table,
-        num_embeddings,
-        embedding_dim,
-        indices,
-        &output,
-    )?;
+    if unchecked {
+        ops.gather_into_unchecked(
+            device,
+            table,
+            num_embeddings,
+            embedding_dim,
+            indices,
+            &output,
+        )?;
+    } else {
+        ops.gather_into(
+            device,
+            table,
+            num_embeddings,
+            embedding_dim,
+            indices,
+            &output,
+        )?;
+    }
     Ok(output)
 }
 

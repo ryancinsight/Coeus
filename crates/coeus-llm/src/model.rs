@@ -4,10 +4,10 @@
 
 use crate::config::CausalLmConfig;
 use coeus_autograd::{Parameter, Var};
-use coeus_core::{Float, FloatElement, MoiraiBackend};
+use coeus_core::{Float, FloatElement, MoiraiBackend, Storage};
 use coeus_nn::{
     silu, Embedding, GroupedQueryAttention, KvCache, Linear, LoraConfig, LoraLinear, Module,
-    ModuleError, RMSNorm, RotaryEmbedding,
+    ModuleError, RMSNorm, RotaryEmbedding, SdpAttentionDispatch,
 };
 use coeus_tensor::{
     load_safetensors, load_safetensors_sharded, save_safetensors, StateDict, StateLimits, Tensor,
@@ -197,8 +197,33 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
     ///
     /// Returns [`ModuleError`] on shape mismatch or backend failure.
     pub fn forward(&self, x: &Var<T, B>) -> Result<Var<T, B>, ModuleError<B::Error>> {
-        let gate = silu(&self.gate_proj.forward(x)?)?;
+        let gate_lin = self.gate_proj.forward(x)?;
         let up = self.up_proj.forward(x)?;
+        if !coeus_autograd::is_grad_enabled() {
+            let g_ok = gate_lin.tensor.is_contiguous()
+                && gate_lin.tensor.layout().offset() == 0
+                && gate_lin.tensor.storage().len() == gate_lin.tensor.numel();
+            let u_ok = up.tensor.is_contiguous()
+                && up.tensor.layout().offset() == 0
+                && up.tensor.storage().len() == up.tensor.numel();
+            if g_ok && u_ok && gate_lin.tensor.shape() == up.tensor.shape() {
+                let backend = B::default();
+                if let Some(res) = backend.try_swiglu_storage(
+                    gate_lin.tensor.storage(),
+                    up.tensor.storage(),
+                    gate_lin.tensor.numel(),
+                ) {
+                    let out_buf = res.map_err(|source| ModuleError::Backend {
+                        module: "SwiGluMlp",
+                        source,
+                    })?;
+                    let out_layout = coeus_core::Layout::new(gate_lin.tensor.shape_cloned());
+                    let fused = Var::new(Tensor::from_raw_parts(out_buf, out_layout), false)?;
+                    return self.down_proj.forward(&fused);
+                }
+            }
+        }
+        let gate = silu(&gate_lin)?;
         let fused = coeus_autograd::mul(&gate, &up)?;
         self.down_proj.forward(&fused)
     }
@@ -264,12 +289,8 @@ pub struct DecoderBlock<
 }
 
 impl<
-        T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar,
-        B: coeus_ops::BackendOps<T>
-            + coeus_ops::AttentionOps<T>
-            + coeus_ops::RotateHalfOps<T>
-            + coeus_ops::CatOps<T>
-            + Default,
+        T: Float + FloatElement + coeus_cpu::RealScalar,
+        B: SdpAttentionDispatch<T> + coeus_ops::RotateHalfOps<T> + coeus_ops::CatOps<T> + Default,
     > DecoderBlock<T, B>
 {
     /// Construct a new decoder block from `config`.
@@ -283,7 +304,8 @@ impl<
         seed: u64,
     ) -> Result<Self, coeus_nn::init::InitializationError<B::Error>>
     where
-        B: coeus_ops::RandomInitOps<T>,
+        T: coeus_ops::AttentionScalar,
+        B: coeus_ops::AttentionOps<T> + coeus_ops::RandomInitOps<T>,
     {
         let layer_seed = seed.wrapping_add((layer_idx as u64).wrapping_mul(101));
         Ok(Self {
@@ -354,7 +376,7 @@ impl<
         {
             self.forward_attn_with_lora(&normed, rope, position_offset, kv_cache, prebuilt_mask)?
         } else {
-            self.self_attn.forward_with_rope_cache_and_mask(
+            self.self_attn.forward_with_rope_cache_and_mask_dispatched(
                 &normed,
                 rope,
                 position_offset,
@@ -450,7 +472,7 @@ impl<
         let q_flat = coeus_autograd::reshape(&q_h, [batch * attn.n_heads, seq_q, attn.d_head])?;
         let k_flat = coeus_autograd::reshape(&k_rep, [batch * attn.n_heads, seq_k, attn.d_head])?;
         let v_flat = coeus_autograd::reshape(&v_rep, [batch * attn.n_heads, seq_k, attn.d_head])?;
-        let scale = T::ONE / <T as FloatElement>::from_f64((attn.d_head as f64).sqrt());
+        let scale = <T as FloatElement>::from_f64(1.0 / (attn.d_head as f64).sqrt());
 
         if position_offset.checked_add(seq_q) != Some(seq_k) {
             return Err(ModuleError::ShapeMismatch {
@@ -461,20 +483,16 @@ impl<
             });
         }
 
-        let (attn_out, _) = if seq_q == 1 && seq_k >= 1 {
-            coeus_autograd::sdp_attention::<T, B, coeus_autograd::NullMask>(
-                &q_flat, &k_flat, &v_flat, None, scale,
-            )?
+        let attn_out = if seq_q == 1 && seq_k >= 1 {
+            B::sdp_attention_dispatch(&q_flat, &k_flat, &v_flat, scale, false)?
         } else if position_offset == 0 && seq_q == seq_k {
-            coeus_autograd::sdp_attention::<T, B, coeus_autograd::CausalMask>(
-                &q_flat, &k_flat, &v_flat, None, scale,
-            )?
+            B::sdp_attention_dispatch(&q_flat, &k_flat, &v_flat, scale, true)?
         } else {
-            let k_t = coeus_autograd::permute(&k_flat, &[0, 2, 1])?;
-            let scores = coeus_autograd::matmul(&q_flat, &k_t)?;
             let backend = B::default();
             let scale_t = Var::new(Tensor::full_on([1], scale, &backend)?, false)?;
-            let mut scores = coeus_autograd::mul(&scores, &scale_t)?;
+            let q_scaled = coeus_autograd::mul(&q_flat, &scale_t)?;
+            let k_t = coeus_autograd::permute(&k_flat, &[0, 2, 1])?;
+            let mut scores = coeus_autograd::matmul(&q_scaled, &k_t)?;
             let owned_mask;
             let mask_var = if let Some(m) = prebuilt_mask {
                 m
@@ -497,8 +515,7 @@ impl<
             };
             scores = coeus_autograd::add(&scores, mask_var)?;
             let probs = coeus_autograd::softmax(&scores, 2)?;
-            let out = coeus_autograd::matmul(&probs, &v_flat)?;
-            (out, probs.tensor)
+            coeus_autograd::matmul(&probs, &v_flat)?
         };
         let merged_split =
             coeus_autograd::reshape(&attn_out, [batch, attn.n_heads, seq_q, attn.d_head])?;
@@ -709,7 +726,7 @@ impl<
                 .collect();
             out.extend(
                 self.self_attn
-                    .named_parameters()
+                    .named_parameters_general()
                     .into_iter()
                     .map(|p| p.with_prefix(&format!("{prefix}.self_attn"))),
             );
@@ -812,8 +829,9 @@ impl<
             self.input_layernorm
                 .load_parameters(&params[cursor..cursor + n1]);
             cursor += n1;
-            let sa = self.self_attn.parameters().len();
-            self.self_attn.load_parameters(&params[cursor..cursor + sa]);
+            let sa = self.self_attn.parameters_general().len();
+            self.self_attn
+                .load_parameters_general(&params[cursor..cursor + sa]);
             cursor += sa;
             let n2 = self.post_attention_layernorm.parameters().len();
             self.post_attention_layernorm
@@ -851,11 +869,9 @@ pub struct CausalLm<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Defau
 }
 
 impl<
-        T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar + 'static,
-        B: coeus_ops::BackendOps<T>
-            + coeus_ops::AttentionOps<T>
+        T: Float + FloatElement + coeus_cpu::RealScalar + 'static,
+        B: SdpAttentionDispatch<T>
             + coeus_ops::RotateHalfOps<T>
-            + coeus_ops::RandomInitOps<T>
             + coeus_ops::CatOps<T>
             + Default
             + 'static,
@@ -866,7 +882,11 @@ impl<
     /// # Errors
     ///
     /// Returns an error string if config validation or backend initialization fails.
-    pub fn new(config: CausalLmConfig, seed: u64) -> Result<Self, String> {
+    pub fn new(config: CausalLmConfig, seed: u64) -> Result<Self, String>
+    where
+        T: coeus_ops::AttentionScalar,
+        B: coeus_ops::AttentionOps<T> + coeus_ops::RandomInitOps<T>,
+    {
         config.validate().map_err(|e| e.to_string())?;
         let embed_tokens = Embedding::new_normal(config.vocab_size, config.hidden_size, 0.02, seed)
             .map_err(|e| e.to_string())?;
@@ -1064,7 +1084,7 @@ impl<
             } else {
                 (None, None)
             };
-            let self_attn = GroupedQueryAttention::from_parts(
+            let self_attn = GroupedQueryAttention::from_parts_general(
                 q_proj,
                 k_proj,
                 v_proj,
@@ -1275,7 +1295,10 @@ impl<
     /// # Errors
     ///
     /// Returns an error string if adapter initialization fails.
-    pub fn inject_lora(&mut self, cfg: &LoraConfig, seed: u64) -> Result<(), String> {
+    pub fn inject_lora(&mut self, cfg: &LoraConfig, seed: u64) -> Result<(), String>
+    where
+        B: coeus_ops::RandomInitOps<T>,
+    {
         const SUPPORTED: [&str; 7] = [
             "q_proj",
             "k_proj",
@@ -1374,6 +1397,14 @@ impl<
                 .rope
                 .sin
                 .slice(&[(position_offset, end), (0, self.rope.d_head)]),
+            cos_half: self
+                .rope
+                .cos_half
+                .slice(&[(position_offset, end), (0, self.rope.d_head / 2)]),
+            sin_half: self
+                .rope
+                .sin_half
+                .slice(&[(position_offset, end), (0, self.rope.d_head / 2)]),
             max_len: seq_q,
             d_head: self.rope.d_head,
             scaling: self.rope.scaling,
@@ -1553,6 +1584,39 @@ impl<
         B: coeus_ops::EmbeddingOps<T>,
     {
         let h = self.embed_tokens.forward_u32_device(input_ids)?;
+        Ok(self
+            .forward_from_embeddings(h, position_offset, kv_caches, &[])?
+            .0)
+    }
+
+    /// Zero-readback inference forward pass for host-validated `u32` token IDs.
+    ///
+    /// Callers must guarantee every index in `input_ids` is
+    /// `< config.vocab_size.min(embed_tokens.weight.shape()[0])`.
+    /// On GPU backends, [`coeus_ops::embedding_on_device_unchecked`] skips
+    /// device-to-host bounds readback; out-of-range indices are guarded/clamped
+    /// in the shader without UB, but must be prevented by the caller for
+    /// correct outputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on shape or backend failure.
+    pub fn forward_hidden_u32_unchecked(
+        &self,
+        input_ids: &Tensor<u32, B>,
+        position_offset: usize,
+        kv_caches: Option<&mut [KvCache<T, B>]>,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>>
+    where
+        B: coeus_ops::EmbeddingOps<T>,
+    {
+        let backend = B::default();
+        let embedded = coeus_ops::embedding_on_device_unchecked(
+            &self.embed_tokens.weight.tensor,
+            input_ids,
+            &backend,
+        )?;
+        let h = Var::new(embedded, false)?;
         Ok(self
             .forward_from_embeddings(h, position_offset, kv_caches, &[])?
             .0)
@@ -1834,7 +1898,10 @@ impl<
     ///
     /// Returns an error string if header inspection, LoRA metadata parsing,
     /// adapter injection, or tensor loading fails.
-    pub fn load_adapter_safetensors(&mut self, path: &Path) -> Result<(), String> {
+    pub fn load_adapter_safetensors(&mut self, path: &Path) -> Result<(), String>
+    where
+        B: coeus_ops::RandomInitOps<T>,
+    {
         self.load_adapter_safetensors_with_grad(path, true)
     }
 
@@ -1852,7 +1919,10 @@ impl<
         &mut self,
         path: &Path,
         requires_grad: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), String>
+    where
+        B: coeus_ops::RandomInitOps<T>,
+    {
         let header = coeus_tensor::inspect_safetensors(path, StateLimits::large_model())
             .map_err(|e| e.to_string())?;
         let is_lora = header

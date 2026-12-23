@@ -1,4 +1,6 @@
-use super::{embedding_gather, embedding_scatter_add, EmbeddingProvider};
+use super::{
+    embedding_gather, embedding_gather_unchecked, embedding_scatter_add, EmbeddingProvider,
+};
 use crate::{HephaestusBackend, HephaestusBackendError, HephaestusStorage};
 use coeus_core::Scalar;
 
@@ -29,6 +31,35 @@ where
         })
         .map_err(|source| {
             P::Error::from(HephaestusBackendError::device("embedding_gather", source))
+        })
+    }
+
+    fn embedding_gather_unchecked_storage(
+        &self,
+        table: &Self::DeviceBuffer<T>,
+        num_embeddings: usize,
+        embedding_dim: usize,
+        indices: &Self::DeviceBuffer<u32>,
+        num_indices: usize,
+    ) -> Result<Self::DeviceBuffer<T>, Self::Error> {
+        embedding_gather_unchecked::<P, T>(
+            table.buffer(),
+            num_embeddings,
+            embedding_dim,
+            indices.buffer(),
+            num_indices,
+        )
+        .map(|buffer| {
+            // SAFETY: `gather_into_unchecked` initializes all
+            // `num_indices * embedding_dim` output elements (or allocates
+            // zeroed length 0).
+            unsafe { HephaestusStorage::from_buffer(buffer) }
+        })
+        .map_err(|source| {
+            P::Error::from(HephaestusBackendError::device(
+                "embedding_gather_unchecked",
+                source,
+            ))
         })
     }
 

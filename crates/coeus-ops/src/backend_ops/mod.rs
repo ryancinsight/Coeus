@@ -23,9 +23,9 @@ pub use ops::{BinaryOp, ReductionOp, UnaryOp};
 pub use trait_def::BackendOps;
 pub use traits::Axis;
 pub use traits::{
-    AttentionOps, AttentionScalar, CatOps, ConvOps, ConvolutionBackward, ConvolutionForward,
-    CrossEntropyOps, CrossOps, CtcBatch, CtcOps, DigammaOps, ElementwiseOps, EmbeddingOps,
-    FiniteDifference3DOps, FiniteDifference3DScheme, MatmulOps, OptimizerOps, OptimizerStateRef,
-    OptimizerStepRule, OptimizerStepValidation, PoolOps, RandomInitOps, ReductionOps,
-    RotateHalfOps, ScalarPowerOps, Spacing3, StaggeredPairOps, UnfoldFoldOps,
+    AttentionOps, AttentionScalar, BatchControlOps, CatOps, ConvOps, ConvolutionBackward,
+    ConvolutionForward, CrossEntropyOps, CrossOps, CtcBatch, CtcOps, DigammaOps, ElementwiseOps,
+    EmbeddingOps, FiniteDifference3DOps, FiniteDifference3DScheme, MatmulOps, OptimizerOps,
+    OptimizerStateRef, OptimizerStepRule, OptimizerStepValidation, PoolOps, RandomInitOps,
+    ReductionOps, RotateHalfOps, ScalarPowerOps, Spacing3, StaggeredPairOps, UnfoldFoldOps,
 };

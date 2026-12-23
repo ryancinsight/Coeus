@@ -6,7 +6,7 @@
 use super::validation;
 use crate::module::{Module, ModuleError};
 use coeus_autograd::Var;
-use coeus_core::{Float, MoiraiBackend};
+use coeus_core::{Float, MoiraiBackend, Storage};
 use coeus_tensor::Tensor;
 
 /// Functional (stateless) RMS normalization.
@@ -99,6 +99,45 @@ impl<
             return Err(ModuleError::InvalidEpsilon { module: MODULE });
         }
         let backend = B::default();
+
+        // ── Fused inference fast path (computes in f32 internally on GPU) ──
+        let eps_f32 = self.eps as f32;
+        if !coeus_autograd::is_grad_enabled()
+            && eps_f32.is_finite()
+            && (self.eps == 0.0 || eps_f32 > 0.0)
+        {
+            let n = shape[..shape.len() - 1]
+                .iter()
+                .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+                .ok_or_else(|| {
+                    validation::shape_mismatch(
+                        MODULE,
+                        "flattened leading dims",
+                        &[usize::MAX, d],
+                        &shape,
+                    )
+                })?;
+            let x_compact = input.tensor.is_contiguous()
+                && input.tensor.layout().offset() == 0
+                && input.tensor.storage().len() == input.tensor.numel();
+            let w_compact = self.weight.tensor.is_contiguous()
+                && self.weight.tensor.layout().offset() == 0
+                && self.weight.tensor.storage().len() == self.weight.tensor.numel();
+            if x_compact && w_compact {
+                if let Some(res) = backend.try_rms_norm_storage(
+                    input.tensor.storage(),
+                    self.weight.tensor.storage(),
+                    n,
+                    d,
+                    eps_f32,
+                ) {
+                    let out_buf = res.map_err(|source| validation::backend(MODULE, source))?;
+                    let out_layout = coeus_core::Layout::new(shape);
+                    let out_tensor = Tensor::from_raw_parts(out_buf, out_layout);
+                    return Ok(Var::new(out_tensor, false)?);
+                }
+            }
+        }
 
         // Flatten leading dimensions to `[N, D]` for the 2D `rmsnorm` kernel.
         let flattened = if shape.len() == 2 {

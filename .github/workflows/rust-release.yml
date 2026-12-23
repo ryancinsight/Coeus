@@ -43,7 +43,7 @@ jobs:
           PACKAGE: ${{ inputs.package }}
           VERSION: ${{ inputs.version }}
           PUBLISH_SHA: ${{ inputs.publish_sha }}
-          MANUAL_COHORT: '{"coeus-core":"0.16.1","coeus-cpu":"0.22.0","coeus-tensor":"0.22.0","coeus-sparse":"0.16.1","coeus-ops":"0.22.0","coeus-autograd":"0.22.0","coeus-nn":"0.22.0","coeus-optim":"0.22.0"}'
+          MANUAL_COHORT: '{"coeus-core":"0.16.1","coeus-cpu":"0.23.0","coeus-tensor":"0.23.0","coeus-sparse":"0.16.1","coeus-ops":"0.23.0","coeus-autograd":"0.23.0","coeus-nn":"0.23.0","coeus-optim":"0.23.0"}'
         run: |
           set -euo pipefail
           mode=none

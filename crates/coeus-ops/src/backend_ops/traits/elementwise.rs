@@ -143,6 +143,34 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
         *input_layout = output_layout;
         Ok(())
     }
+
+    /// Optional fused RMS normalization over compact zero-offset `[rows, hidden]`
+    /// `x` and `[hidden]` `weight`, computing in `f32` internally on GPU backends.
+    ///
+    /// Returning `None` directs callers to use the standard unfused composition.
+    fn try_rms_norm_storage(
+        &self,
+        _x: &Self::DeviceBuffer<T>,
+        _weight: &Self::DeviceBuffer<T>,
+        _rows: usize,
+        _hidden: usize,
+        _eps: f32,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        None
+    }
+
+    /// Optional fused SwiGLU (`silu(gate) * up`) over compact zero-offset buffers
+    /// of length `len`, computing in `f32` internally on GPU backends.
+    ///
+    /// Returning `None` directs callers to use the standard unfused composition.
+    fn try_swiglu_storage(
+        &self,
+        _gate: &Self::DeviceBuffer<T>,
+        _up: &Self::DeviceBuffer<T>,
+        _len: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        None
+    }
 }
 
 /// Provider-owned scalar exponentiation.

@@ -145,6 +145,7 @@ pub fn compute_dataset_perplexity<T, B>(
 where
     T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar + 'static,
     B: coeus_ops::BackendOps<T>
+        + coeus_nn::SdpAttentionDispatch<T>
         + coeus_ops::AttentionOps<T>
         + coeus_ops::RotateHalfOps<T>
         + coeus_ops::RandomInitOps<T>
@@ -180,6 +181,7 @@ pub fn compute_dataset_perplexity_with_limits<T, B>(
 where
     T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar + 'static,
     B: coeus_ops::BackendOps<T>
+        + coeus_nn::SdpAttentionDispatch<T>
         + coeus_ops::AttentionOps<T>
         + coeus_ops::RotateHalfOps<T>
         + coeus_ops::RandomInitOps<T>
@@ -310,6 +312,7 @@ impl BenchmarkSuite {
             + coeus_ops::RandomInitOps<T>
             + coeus_ops::CatOps<T>
             + coeus_ops::EmbeddingOps<T>
+            + coeus_nn::SdpAttentionDispatch<T>
             + Default
             + 'static,
     {
@@ -344,6 +347,7 @@ impl BenchmarkSuite {
             + coeus_ops::RandomInitOps<T>
             + coeus_ops::CatOps<T>
             + coeus_ops::EmbeddingOps<T>
+            + coeus_nn::SdpAttentionDispatch<T>
             + Default
             + 'static,
     {

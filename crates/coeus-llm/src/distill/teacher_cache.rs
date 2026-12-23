@@ -225,6 +225,7 @@ pub fn extract_teacher_topk_logits_chunked<T, B>(
 where
     T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar + 'static,
     B: coeus_ops::BackendOps<T>
+        + coeus_nn::SdpAttentionDispatch<T>
         + coeus_ops::AttentionOps<T>
         + coeus_ops::RotateHalfOps<T>
         + coeus_ops::RandomInitOps<T>
@@ -262,6 +263,7 @@ pub fn extract_teacher_topk_logits_chunked_with_lskd<T, B>(
 where
     T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar + 'static,
     B: coeus_ops::BackendOps<T>
+        + coeus_nn::SdpAttentionDispatch<T>
         + coeus_ops::AttentionOps<T>
         + coeus_ops::RotateHalfOps<T>
         + coeus_ops::RandomInitOps<T>
@@ -428,6 +430,7 @@ pub fn extract_teacher_topk_logits<T, B>(
 where
     T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar + 'static,
     B: coeus_ops::BackendOps<T>
+        + coeus_nn::SdpAttentionDispatch<T>
         + coeus_ops::AttentionOps<T>
         + coeus_ops::RotateHalfOps<T>
         + coeus_ops::RandomInitOps<T>

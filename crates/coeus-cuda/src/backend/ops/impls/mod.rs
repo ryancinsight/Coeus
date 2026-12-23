@@ -1,4 +1,5 @@
 mod attention;
+mod batch;
 mod conv;
 mod cross;
 mod cross_entropy;

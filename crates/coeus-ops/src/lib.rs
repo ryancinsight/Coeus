@@ -21,9 +21,9 @@ pub mod backend_ops;
 mod layout;
 pub(crate) mod ptr;
 pub use backend_ops::{
-    cross_fold, AttentionOps, AttentionScalar, Axis, BackendOps, BinaryOp, CatOps, ConvOps,
-    ConvolutionBackward, ConvolutionForward, CpuBackend, CrossEntropyOps, CrossOps, CtcBatch,
-    CtcOps, DigammaOps, ElementwiseOps, EmbeddingOps, FiniteDifference3DOps,
+    cross_fold, AttentionOps, AttentionScalar, Axis, BackendOps, BatchControlOps, BinaryOp, CatOps,
+    ConvOps, ConvolutionBackward, ConvolutionForward, CpuBackend, CrossEntropyOps, CrossOps,
+    CtcBatch, CtcOps, DigammaOps, ElementwiseOps, EmbeddingOps, FiniteDifference3DOps,
     FiniteDifference3DScheme, MatmulOps, OptimizerOps, OptimizerStateRef, OptimizerStepRule,
     OptimizerStepValidation, PoolOps, RandomInitOps, ReductionOp, ReductionOps, RotateHalfOps,
     ScalarPowerOps, Spacing3, StaggeredPairOps, UnaryOp, UnfoldFoldOps,
@@ -68,7 +68,7 @@ pub use binary::{
 };
 pub use embedding::{
     embedding, embedding_backward, embedding_backward_on_device,
-    embedding_backward_with_padding_idx, embedding_on_device,
+    embedding_backward_with_padding_idx, embedding_on_device, embedding_on_device_unchecked,
 };
 pub use interpolation::{
     linear_interpolation, linear_interpolation_backward, BoundaryPolicy, Dimension,

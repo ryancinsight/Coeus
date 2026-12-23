@@ -359,6 +359,7 @@ pub fn run_continual_distillation_cycle<T, B>(
 where
     T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar + 'static,
     B: coeus_ops::BackendOps<T>
+        + coeus_nn::SdpAttentionDispatch<T>
         + coeus_ops::AttentionOps<T>
         + coeus_ops::RotateHalfOps<T>
         + coeus_ops::RandomInitOps<T>
