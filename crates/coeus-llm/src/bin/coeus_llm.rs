@@ -405,7 +405,7 @@ where
         + 'static,
 {
     let tokenizer = load_tokenizer(Some(model_dir))?;
-    let teacher = CausalLm::<f32, B>::from_safetensors_dir(model_dir)?;
+    let teacher = CausalLm::<f32, B>::from_safetensors_dir_inference(model_dir)?;
     let seq_cap = max_seq_len
         .unwrap_or(1024)
         .min(teacher.config.max_position_embeddings)
@@ -766,7 +766,7 @@ where
 {
     let tokenizer = load_tokenizer(model_dir)?;
     let mut model = match model_dir {
-        Some(dir) => CausalLm::<f32, B>::from_safetensors_dir(dir)?,
+        Some(dir) => CausalLm::<f32, B>::from_safetensors_dir_inference(dir)?,
         None => CausalLm::<f32, B>::new(CausalLmConfig::tiny_scratch(tokenizer.vocab_size()), 42)?,
     };
     if let Some(ad_path) = adapter {

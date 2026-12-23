@@ -69,7 +69,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         }
     }
 
-    /// Inject a LoRA adapter if not already wrapped.
+    /// Inject a LoRA/DoRA adapter if not already wrapped.
     ///
     /// # Errors
     ///
@@ -83,8 +83,14 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         B: coeus_ops::RandomInitOps<T>,
     {
         if let Self::Base(base) = self {
-            let wrapped =
-                LoraLinear::from_linear((**base).clone(), cfg.rank, cfg.alpha, cfg.dropout, seed)?;
+            let wrapped = LoraLinear::from_linear_with_dora(
+                (**base).clone(),
+                cfg.rank,
+                cfg.alpha,
+                cfg.dropout,
+                cfg.use_dora,
+                seed,
+            )?;
             *self = Self::Lora(Box::new(wrapped));
         }
         Ok(())
@@ -310,16 +316,32 @@ impl<
         position_offset: usize,
         kv_cache: Option<&mut KvCache<T, B>>,
     ) -> Result<Var<T, B>, ModuleError<B::Error>> {
+        self.forward_with_mask(x, rope, position_offset, kv_cache, None)
+    }
+
+    fn forward_with_mask(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        kv_cache: Option<&mut KvCache<T, B>>,
+        prebuilt_mask: Option<&Var<T, B>>,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>> {
         let normed = self.input_layernorm.forward(x)?;
         let attn_out = if self.attn_q_lora.is_some()
             || self.attn_k_lora.is_some()
             || self.attn_v_lora.is_some()
             || self.attn_o_lora.is_some()
         {
-            self.forward_attn_with_lora(&normed, rope, position_offset, kv_cache)?
+            self.forward_attn_with_lora(&normed, rope, position_offset, kv_cache, prebuilt_mask)?
         } else {
-            self.self_attn
-                .forward_with_rope_and_cache(&normed, rope, position_offset, kv_cache)?
+            self.self_attn.forward_with_rope_cache_and_mask(
+                &normed,
+                rope,
+                position_offset,
+                kv_cache,
+                prebuilt_mask,
+            )?
         };
         let h = coeus_autograd::add(x, &attn_out)?;
         let normed2 = self.post_attention_layernorm.forward(&h)?;
@@ -333,6 +355,7 @@ impl<
         rope: &RotaryEmbedding<T, B>,
         position_offset: usize,
         kv_cache: Option<&mut KvCache<T, B>>,
+        prebuilt_mask: Option<&Var<T, B>>,
     ) -> Result<Var<T, B>, ModuleError<B::Error>> {
         let shape = x.tensor.shape();
         let batch = shape[0];
@@ -433,21 +456,27 @@ impl<
             let backend = B::default();
             let scale_t = Var::new(Tensor::full_on([1], scale, &backend)?, false)?;
             let mut scores = coeus_autograd::mul(&scores, &scale_t)?;
-            let mut mask_vals = vec![T::ZERO; seq_q * seq_k];
-            let neg_inf = <T as FloatElement>::from_f64(f64::NEG_INFINITY);
-            for qi in 0..seq_q {
-                let max_key = position_offset + qi;
-                for ki in 0..seq_k {
-                    if ki > max_key {
-                        mask_vals[qi * seq_k + ki] = neg_inf;
+            let owned_mask;
+            let mask_var = if let Some(m) = prebuilt_mask {
+                m
+            } else {
+                let mut mask_vals = vec![T::ZERO; seq_q * seq_k];
+                let neg_inf = <T as FloatElement>::from_f64(f64::NEG_INFINITY);
+                for qi in 0..seq_q {
+                    let max_key = position_offset + qi;
+                    for ki in 0..seq_k {
+                        if ki > max_key {
+                            mask_vals[qi * seq_k + ki] = neg_inf;
+                        }
                     }
                 }
-            }
-            let mask_var = Var::new(
-                Tensor::from_slice_on([1, seq_q, seq_k], &mask_vals, &backend)?,
-                false,
-            )?;
-            scores = coeus_autograd::add(&scores, &mask_var)?;
+                owned_mask = Var::new(
+                    Tensor::from_slice_on([1, seq_q, seq_k], &mask_vals, &backend)?,
+                    false,
+                )?;
+                &owned_mask
+            };
+            scores = coeus_autograd::add(&scores, mask_var)?;
             let probs = coeus_autograd::softmax(&scores, 2)?;
             let out = coeus_autograd::matmul(&probs, &v_flat)?;
             (out, probs.tensor)
@@ -520,38 +549,42 @@ impl<
             }
         }
         if cfg.matches_target("q_proj") {
-            self.attn_q_lora = Some(LoraLinear::from_linear(
+            self.attn_q_lora = Some(LoraLinear::from_linear_with_dora(
                 self.self_attn.q_proj.clone(),
                 cfg.rank,
                 cfg.alpha,
                 cfg.dropout,
+                cfg.use_dora,
                 base_seed,
             )?);
         }
         if cfg.matches_target("k_proj") {
-            self.attn_k_lora = Some(LoraLinear::from_linear(
+            self.attn_k_lora = Some(LoraLinear::from_linear_with_dora(
                 self.self_attn.k_proj.clone(),
                 cfg.rank,
                 cfg.alpha,
                 cfg.dropout,
+                cfg.use_dora,
                 base_seed.wrapping_add(1),
             )?);
         }
         if cfg.matches_target("v_proj") {
-            self.attn_v_lora = Some(LoraLinear::from_linear(
+            self.attn_v_lora = Some(LoraLinear::from_linear_with_dora(
                 self.self_attn.v_proj.clone(),
                 cfg.rank,
                 cfg.alpha,
                 cfg.dropout,
+                cfg.use_dora,
                 base_seed.wrapping_add(2),
             )?);
         }
         if cfg.matches_target("o_proj") {
-            self.attn_o_lora = Some(LoraLinear::from_linear(
+            self.attn_o_lora = Some(LoraLinear::from_linear_with_dora(
                 self.self_attn.o_proj.clone(),
                 cfg.rank,
                 cfg.alpha,
                 cfg.dropout,
+                cfg.use_dora,
                 base_seed.wrapping_add(3),
             )?);
         }
@@ -685,8 +718,9 @@ impl<
             .into_iter()
             .flatten()
             {
-                l.load_parameters(&params[cursor..cursor + 2]);
-                cursor += 2;
+                let n = l.parameters().len();
+                l.load_parameters(&params[cursor..cursor + n]);
+                cursor += n;
             }
             for proj in [
                 &mut self.mlp.gate_proj,
@@ -694,8 +728,9 @@ impl<
                 &mut self.mlp.down_proj,
             ] {
                 if matches!(proj, MaybeLoraLinear::Lora(_)) {
-                    proj.load_parameters(&params[cursor..cursor + 2]);
-                    cursor += 2;
+                    let n = proj.parameters().len();
+                    proj.load_parameters(&params[cursor..cursor + n]);
+                    cursor += n;
                 }
             }
         } else {
@@ -716,6 +751,9 @@ impl<
         }
     }
 }
+
+/// Final normalized hidden states paired with tapped intermediate decoder block outputs.
+pub type HiddenWithTaps<T, B> = (Var<T, B>, Vec<Var<T, B>>);
 
 /// Complete decoder-only causal language model (`Llama`, `Qwen2.5`, `Qwen3`).
 #[derive(Clone)]
@@ -800,6 +838,256 @@ impl<
         })
     }
 
+    /// Construct a [`CausalLm`] directly by moving tensors out of `state`
+    /// with zero random weight initialization and zero unused `GradBuffer`s
+    /// when `requires_grad == false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string if config validation fails, a
+    /// required tensor key is missing, or any tensor shape mismatches.
+    pub fn from_state_dict(
+        config: CausalLmConfig,
+        state: &mut StateDict<T, B>,
+        requires_grad: bool,
+    ) -> Result<Self, String> {
+        config.validate().map_err(|e| e.to_string())?;
+        let take_var = |state: &mut StateDict<T, B>,
+                        key: &str,
+                        expected: &[usize]|
+         -> Result<Var<T, B>, String> {
+            let t = state
+                .tensors
+                .remove(key)
+                .ok_or_else(|| format!("missing required weight tensor '{key}'"))?;
+            if t.shape() != expected {
+                return Err(format!(
+                    "weight '{key}' shape {:?} does not match expected {expected:?}",
+                    t.shape()
+                ));
+            }
+            Var::new(t, requires_grad).map_err(|e| e.to_string())
+        };
+        let make_norm = |state: &mut StateDict<T, B>,
+                         key: &str,
+                         dim: usize,
+                         eps: f64|
+         -> Result<RMSNorm<T, B>, String> {
+            let mut n = RMSNorm::<T, B>::new(dim, eps).map_err(|e| e.to_string())?;
+            n.weight = take_var(state, key, &[dim])?;
+            Ok(n)
+        };
+        let make_linear = |state: &mut StateDict<T, B>,
+                           w_key: &str,
+                           b_key: Option<&str>,
+                           out_dim: usize,
+                           in_dim: usize|
+         -> Result<Linear<T, B>, String> {
+            let weight = take_var(state, w_key, &[out_dim, in_dim])?;
+            let bias = match b_key {
+                Some(bk) => Some(take_var(state, bk, &[out_dim])?),
+                None => None,
+            };
+            Ok(Linear { weight, bias })
+        };
+
+        let emb_w = take_var(
+            state,
+            "model.embed_tokens.weight",
+            &[config.vocab_size, config.hidden_size],
+        )?;
+        let embed_tokens = Embedding {
+            weight: emb_w,
+            num_embeddings: config.vocab_size,
+            embedding_dim: config.hidden_size,
+            padding_idx: None,
+        };
+        let norm = make_norm(
+            state,
+            "model.norm.weight",
+            config.hidden_size,
+            config.rms_norm_eps,
+        )?;
+        let lm_head = if config.tie_word_embeddings {
+            None
+        } else {
+            Some(make_linear(
+                state,
+                "lm_head.weight",
+                None,
+                config.vocab_size,
+                config.hidden_size,
+            )?)
+        };
+
+        let q_dim = config.num_attention_heads * config.head_dim;
+        let kv_dim = config.num_key_value_heads * config.head_dim;
+        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        for i in 0..config.num_hidden_layers {
+            let p = format!("model.layers.{i}");
+            let input_layernorm = make_norm(
+                state,
+                &format!("{p}.input_layernorm.weight"),
+                config.hidden_size,
+                config.rms_norm_eps,
+            )?;
+            let post_attention_layernorm = make_norm(
+                state,
+                &format!("{p}.post_attention_layernorm.weight"),
+                config.hidden_size,
+                config.rms_norm_eps,
+            )?;
+            let q_bias_key = config
+                .attention_bias
+                .then(|| format!("{p}.self_attn.q_proj.bias"));
+            let k_bias_key = config
+                .attention_bias
+                .then(|| format!("{p}.self_attn.k_proj.bias"));
+            let v_bias_key = config
+                .attention_bias
+                .then(|| format!("{p}.self_attn.v_proj.bias"));
+            let q_proj = make_linear(
+                state,
+                &format!("{p}.self_attn.q_proj.weight"),
+                q_bias_key.as_deref(),
+                q_dim,
+                config.hidden_size,
+            )?;
+            let k_proj = make_linear(
+                state,
+                &format!("{p}.self_attn.k_proj.weight"),
+                k_bias_key.as_deref(),
+                kv_dim,
+                config.hidden_size,
+            )?;
+            let v_proj = make_linear(
+                state,
+                &format!("{p}.self_attn.v_proj.weight"),
+                v_bias_key.as_deref(),
+                kv_dim,
+                config.hidden_size,
+            )?;
+            let o_proj = make_linear(
+                state,
+                &format!("{p}.self_attn.o_proj.weight"),
+                None,
+                config.hidden_size,
+                q_dim,
+            )?;
+            let (q_norm, k_norm) = if config.qk_norm {
+                (
+                    Some(make_norm(
+                        state,
+                        &format!("{p}.self_attn.q_norm.weight"),
+                        config.head_dim,
+                        config.rms_norm_eps,
+                    )?),
+                    Some(make_norm(
+                        state,
+                        &format!("{p}.self_attn.k_norm.weight"),
+                        config.head_dim,
+                        config.rms_norm_eps,
+                    )?),
+                )
+            } else {
+                (None, None)
+            };
+            let self_attn = GroupedQueryAttention::from_parts(
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                q_norm,
+                k_norm,
+                config.hidden_size,
+                config.num_attention_heads,
+                config.num_key_value_heads,
+                config.head_dim,
+            )
+            .map_err(|e| e.to_string())?;
+            let gate_proj = MaybeLoraLinear::Base(Box::new(make_linear(
+                state,
+                &format!("{p}.mlp.gate_proj.weight"),
+                None,
+                config.intermediate_size,
+                config.hidden_size,
+            )?));
+            let up_proj = MaybeLoraLinear::Base(Box::new(make_linear(
+                state,
+                &format!("{p}.mlp.up_proj.weight"),
+                None,
+                config.intermediate_size,
+                config.hidden_size,
+            )?));
+            let down_proj = MaybeLoraLinear::Base(Box::new(make_linear(
+                state,
+                &format!("{p}.mlp.down_proj.weight"),
+                None,
+                config.hidden_size,
+                config.intermediate_size,
+            )?));
+            layers.push(DecoderBlock {
+                input_layernorm,
+                self_attn,
+                attn_q_lora: None,
+                attn_k_lora: None,
+                attn_v_lora: None,
+                attn_o_lora: None,
+                post_attention_layernorm,
+                mlp: SwiGluMlp {
+                    gate_proj,
+                    up_proj,
+                    down_proj,
+                },
+            });
+        }
+
+        let rope = RotaryEmbedding::with_scaling(
+            config.max_position_embeddings,
+            config.head_dim,
+            config.rope_theta,
+            config.rope_scaling,
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(Self {
+            config,
+            embed_tokens,
+            layers,
+            norm,
+            lm_head,
+            rope,
+            lora_active: false,
+            lora_config: None,
+        })
+    }
+
+    /// Load a pretrained HuggingFace model directory with explicit `requires_grad`
+    /// control, bypassing random weight initialization.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string if config/weights cannot be read or a
+    /// required tensor key is missing.
+    pub fn from_safetensors_dir_with_grad(dir: &Path, requires_grad: bool) -> Result<Self, String> {
+        let cfg =
+            CausalLmConfig::from_hf_json(&dir.join("config.json")).map_err(|e| e.to_string())?;
+        let mut state = load_safetensors_sharded::<T, B>(dir, StateLimits::large_model())
+            .map_err(|e| e.to_string())?;
+        Self::from_state_dict(cfg, &mut state, requires_grad)
+    }
+
+    /// Load a pretrained HuggingFace model directory in inference mode
+    /// (`requires_grad = false`, zero random weight init, zero `GradBuffer`s).
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string if config/weights cannot be read or a
+    /// required tensor key is missing.
+    pub fn from_safetensors_dir_inference(dir: &Path) -> Result<Self, String> {
+        Self::from_safetensors_dir_with_grad(dir, false)
+    }
+
     /// Load a pretrained HuggingFace model directory (containing `config.json` and
     /// `model.safetensors` or `model.safetensors.index.json`).
     ///
@@ -808,13 +1096,7 @@ impl<
     /// Returns a descriptive error string if config/weights cannot be read or a
     /// required tensor key is missing.
     pub fn from_safetensors_dir(dir: &Path) -> Result<Self, String> {
-        let cfg =
-            CausalLmConfig::from_hf_json(&dir.join("config.json")).map_err(|e| e.to_string())?;
-        let state = load_safetensors_sharded::<T, B>(dir, StateLimits::large_model())
-            .map_err(|e| e.to_string())?;
-        let mut model = Self::new(cfg, 42)?;
-        model.load_hf_state_dict(&state)?;
-        Ok(model)
+        Self::from_safetensors_dir_with_grad(dir, true)
     }
 
     /// Load HuggingFace-named weights from a [`StateDict`] into this model.
@@ -990,24 +1272,106 @@ impl<
         (0..self.layers.len()).map(|_| KvCache::new()).collect()
     }
 
+    fn build_rope_window(
+        &self,
+        seq_q: usize,
+        position_offset: usize,
+    ) -> Result<RotaryEmbedding<T, B>, ModuleError<B::Error>> {
+        let end = position_offset
+            .checked_add(seq_q)
+            .ok_or_else(|| ModuleError::ShapeMismatch {
+                module: "CausalLm",
+                parameter: "position_offset + seq_q overflow",
+                expected: vec![self.rope.max_len],
+                actual: vec![usize::MAX],
+            })?;
+        if end > self.rope.max_len {
+            return Err(ModuleError::ShapeMismatch {
+                module: "CausalLm",
+                parameter: "input sequence end position",
+                expected: vec![self.rope.max_len],
+                actual: vec![end],
+            });
+        }
+        Ok(RotaryEmbedding {
+            cos: self
+                .rope
+                .cos
+                .slice(&[(position_offset, end), (0, self.rope.d_head)]),
+            sin: self
+                .rope
+                .sin
+                .slice(&[(position_offset, end), (0, self.rope.d_head)]),
+            max_len: seq_q,
+            d_head: self.rope.d_head,
+            scaling: self.rope.scaling,
+        })
+    }
+
+    fn build_chunked_prefill_mask(
+        seq_q: usize,
+        position_offset: usize,
+    ) -> Result<Option<Var<T, B>>, ModuleError<B::Error>> {
+        if seq_q <= 1 || position_offset == 0 {
+            return Ok(None);
+        }
+        let seq_k = position_offset + seq_q;
+        let backend = B::default();
+        let mut mask_vals = vec![T::ZERO; seq_q * seq_k];
+        let neg_inf = <T as FloatElement>::from_f64(f64::NEG_INFINITY);
+        for qi in 0..seq_q {
+            let max_key = position_offset + qi;
+            for ki in 0..seq_k {
+                if ki > max_key {
+                    mask_vals[qi * seq_k + ki] = neg_inf;
+                }
+            }
+        }
+        let mask_var = Var::new(
+            Tensor::from_slice_on([1, seq_q, seq_k], &mask_vals, &backend)?,
+            false,
+        )?;
+        Ok(Some(mask_var))
+    }
+
     fn forward_from_embeddings(
         &self,
         mut h: Var<T, B>,
         position_offset: usize,
         mut kv_caches: Option<&mut [KvCache<T, B>]>,
-    ) -> Result<Var<T, B>, ModuleError<B::Error>> {
+        tap_layers: &[usize],
+    ) -> Result<HiddenWithTaps<T, B>, ModuleError<B::Error>> {
+        for &tap_idx in tap_layers {
+            if tap_idx >= self.layers.len() {
+                return Err(ModuleError::ShapeMismatch {
+                    module: "CausalLm",
+                    parameter: "tap_layer index",
+                    expected: vec![self.layers.len()],
+                    actual: vec![tap_idx],
+                });
+            }
+        }
         let use_ckpt = self.config.gradient_checkpointing
             && kv_caches.is_none()
             && coeus_autograd::is_grad_enabled();
+        let seq_q = h.tensor.shape()[1];
+        // Hoist the RoPE window slice and optional chunked-prefill causal mask once per forward.
+        let rope_win = self.build_rope_window(seq_q, position_offset)?;
+        let prebuilt_mask = if kv_caches.is_some() {
+            Self::build_chunked_prefill_mask(seq_q, position_offset)?
+        } else {
+            None
+        };
+        let mut taps: Vec<Option<Var<T, B>>> = vec![None; tap_layers.len()];
 
         for (i, layer) in self.layers.iter().enumerate() {
             if use_ckpt {
                 let layer_clone = layer.clone();
-                let rope_clone = self.rope.clone();
+                let rope_clone = rope_win.clone();
                 let track = self.lora_active;
                 h = coeus_autograd::checkpoint_with_params(&[h], track, move |inputs| {
                     layer_clone
-                        .forward(&inputs[0], &rope_clone, position_offset, None)
+                        .forward_with_mask(&inputs[0], &rope_clone, 0, None, None)
                         .map_err(|e| match e {
                             ModuleError::Backend { source, .. } => source,
                             other => coeus_core::BackendError::Storage {
@@ -1019,10 +1383,29 @@ impl<
                 })?;
             } else {
                 let cache = kv_caches.as_deref_mut().map(|cs| &mut cs[i]);
-                h = layer.forward(&h, &self.rope, position_offset, cache)?;
+                let layer_offset = if cache.is_some() { position_offset } else { 0 };
+                let layer_rope = if cache.is_some() {
+                    &self.rope
+                } else {
+                    &rope_win
+                };
+                h = layer.forward_with_mask(
+                    &h,
+                    layer_rope,
+                    layer_offset,
+                    cache,
+                    prebuilt_mask.as_ref(),
+                )?;
+            }
+            for (slot, &tap_idx) in tap_layers.iter().enumerate() {
+                if tap_idx == i {
+                    taps[slot] = Some(h.clone());
+                }
             }
         }
-        self.norm.forward(&h)
+        let final_h = self.norm.forward(&h)?;
+        let captured = taps.into_iter().flatten().collect();
+        Ok((final_h, captured))
     }
 
     /// Forward pass returning final normalized hidden states `[batch, seq, hidden_size]`.
@@ -1044,7 +1427,9 @@ impl<
         kv_caches: Option<&mut [KvCache<T, B>]>,
     ) -> Result<Var<T, B>, ModuleError<B::Error>> {
         let h = self.embed_tokens.forward_indices(input_ids)?;
-        self.forward_from_embeddings(h, position_offset, kv_caches)
+        Ok(self
+            .forward_from_embeddings(h, position_offset, kv_caches, &[])?
+            .0)
     }
 
     /// Device-resident forward pass for `u32` token IDs returning final
@@ -1070,7 +1455,30 @@ impl<
         B: coeus_ops::EmbeddingOps<T>,
     {
         let h = self.embed_tokens.forward_u32_device(input_ids)?;
-        self.forward_from_embeddings(h, position_offset, kv_caches)
+        Ok(self
+            .forward_from_embeddings(h, position_offset, kv_caches, &[])?
+            .0)
+    }
+
+    /// Device-resident forward pass returning both final normalized hidden states
+    /// and intermediate [`DecoderBlock`] outputs at each index in `tap_layers`.
+    ///
+    /// Composable with `config.gradient_checkpointing`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] if any tap index is out of range or forward fails.
+    pub fn forward_hidden_with_taps_u32(
+        &self,
+        input_ids: &Tensor<u32, B>,
+        position_offset: usize,
+        tap_layers: &[usize],
+    ) -> Result<HiddenWithTaps<T, B>, ModuleError<B::Error>>
+    where
+        B: coeus_ops::EmbeddingOps<T>,
+    {
+        let h = self.embed_tokens.forward_u32_device(input_ids)?;
+        self.forward_from_embeddings(h, position_offset, None, tap_layers)
     }
 
     /// Project normalized hidden states `[..., hidden_size]` through the LM head
@@ -1222,6 +1630,10 @@ impl<
                     "lora_target_modules".to_owned(),
                     cfg.target_modules.join(","),
                 );
+                meta.insert(
+                    "lora_use_dora".to_owned(),
+                    if cfg.use_dora { "true" } else { "false" }.to_owned(),
+                );
             }
         }
         save_safetensors(&state, path, Some(meta)).map_err(|e| e.to_string())
@@ -1297,11 +1709,22 @@ impl<
                     "LoRA adapter checkpoint has empty 'lora_target_modules' metadata".to_owned(),
                 );
             }
+            let use_dora = match header.metadata.get("lora_use_dora") {
+                Some(v) if v == "true" => true,
+                Some(v) if v == "false" => false,
+                Some(other) => {
+                    return Err(format!(
+                        "invalid 'lora_use_dora' metadata '{other}' in adapter checkpoint"
+                    ));
+                }
+                None => false,
+            };
             let cfg = LoraConfig {
                 rank,
                 alpha,
                 dropout,
                 target_modules,
+                use_dora,
             };
             self.inject_lora(&cfg, 0)?;
         }

@@ -374,114 +374,192 @@ where
     let track_grad = coeus_autograd::is_grad_enabled();
     let hidden_flat =
         ensure_compact_contiguous_device(&hidden.tensor, &backend)?.reshape([total_tokens, d]);
-    let anchor_flat = match anchor_hidden {
-        Some(a) => Some(ensure_compact_contiguous_device(a, &backend)?.reshape([total_tokens, d])),
-        None => None,
+
+    // Pre-gather only active assistant token rows (`[M, D]`) so masked prompt
+    // tokens never execute wasteful `[prompt, V]` LM-head matmuls.
+    let active_indices: Vec<u32> = assistant_mask
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &m)| m.then_some(i))
+        .map(|i| u32::try_from(i).map_err(|_| format!("token index {i} overflows u32")))
+        .collect::<Result<_, _>>()?;
+    let active_idx_tensor = Tensor::from_slice_on([total_active], &active_indices, &backend)
+        .map_err(|e| e.to_string())?;
+    let hidden_active = coeus_ops::embedding_on_device(&hidden_flat, &active_idx_tensor, &backend)
+        .map_err(|e| e.to_string())?;
+    let anchor_active = if cfg.anchor_kl_weight > 0.0 {
+        match anchor_hidden {
+            Some(a) => {
+                let af = ensure_compact_contiguous_device(a, &backend)?.reshape([total_tokens, d]);
+                Some(
+                    coeus_ops::embedding_on_device(&af, &active_idx_tensor, &backend)
+                        .map_err(|e| e.to_string())?,
+                )
+            }
+            None => None,
+        }
+    } else {
+        None
     };
-    let weights = HybridLossWeights::new(cfg, &backend)?;
+
+    let active_targets: Vec<usize> = active_indices
+        .iter()
+        .map(|&idx| targets[idx as usize])
+        .collect();
+    let active_teacher: Option<(Vec<u32>, Vec<T>, usize)> = teacher_topk.map(|(ids, lps, k)| {
+        let mut a_ids = Vec::with_capacity(total_active * k);
+        let mut a_lps = Vec::with_capacity(total_active * k);
+        for &idx in &active_indices {
+            let row = idx as usize;
+            a_ids.extend_from_slice(&ids[row * k..(row + 1) * k]);
+            a_lps.extend_from_slice(&lps[row * k..(row + 1) * k]);
+        }
+        (a_ids, a_lps, k)
+    });
+
     let chunk = cfg.chunk_tokens.max(1);
+    let all_true_mask = vec![true; chunk.min(total_active)];
     let mut grad_tensors: Vec<Tensor<T, B>> = Vec::new();
     let mut total_loss_dev: Option<Tensor<T, B>> = None;
-    type ChunkScaleCache<U, C> = (usize, Tensor<U, C>, Option<Tensor<U, C>>);
-    let mut cached_scale: Option<ChunkScaleCache<T, B>> = None;
+
+    let mut add_loss_dev = |term: &Tensor<T, B>, weight_f64: f64| -> Result<(), String> {
+        let w_t = Tensor::full_on([1], <T as FloatElement>::from_f64(weight_f64), &backend)
+            .map_err(|e| e.to_string())?;
+        let scaled = coeus_ops::mul(term, &w_t, &backend).map_err(|e| e.to_string())?;
+        total_loss_dev = Some(match total_loss_dev.take() {
+            Some(acc) => coeus_ops::add(&acc, &scaled, &backend).map_err(|e| e.to_string())?,
+            None => scaled,
+        });
+        Ok(())
+    };
 
     let mut start = 0;
-    while start < total_tokens {
-        let end = (start + chunk).min(total_tokens);
+    while start < total_active {
+        let end = (start + chunk).min(total_active);
         let chunk_len = end - start;
-        let chunk_mask = &assistant_mask[start..end];
-        let chunk_active = chunk_mask.iter().filter(|&&m| m).count();
+        let chunk_mask = &all_true_mask[..chunk_len];
+        let chunk_weight = <f64 as FloatElement>::from_count(chunk_len)
+            / <f64 as FloatElement>::from_count(total_active);
 
-        if chunk_active == 0 {
+        let h_slice = hidden_active.slice(&[(start, end), (0, d)]);
+        let h_var = Var::new(h_slice, track_grad).map_err(|e| e.to_string())?;
+        let chunk_logits = model.project_lm_head(&h_var).map_err(|e| e.to_string())?;
+        let logits_val = chunk_logits.tensor.clone();
+        let mut d_logits: Option<Tensor<T, B>> = None;
+
+        // Sequential loss-gradient accumulation: each term computes its gradient
+        // w.r.t. logits and drops its autograd graph before the next term runs.
+        if cfg.ce_weight > 0.0 {
+            let z_ce = Var::new(logits_val.clone(), track_grad).map_err(|e| e.to_string())?;
+            let ce = masked_cross_entropy_loss(&z_ce, &active_targets[start..end], IGNORE_INDEX)
+                .map_err(|e| e.to_string())?;
+            add_loss_dev(&ce.tensor, cfg.ce_weight * chunk_weight)?;
             if track_grad {
+                let seed = Tensor::full_on(
+                    [1],
+                    <T as FloatElement>::from_f64(cfg.ce_weight * chunk_weight * loss_scale),
+                    &backend,
+                )
+                .map_err(|e| e.to_string())?;
+                ce.backward_with_seed(seed).map_err(|e| e.to_string())?;
+                let g = z_ce.grad().ok_or("CE loss missing logit gradient")?;
+                d_logits = Some(match d_logits {
+                    Some(acc) => coeus_ops::add(&acc, &g, &backend).map_err(|e| e.to_string())?,
+                    None => g,
+                });
+            }
+        }
+
+        if cfg.kd_weight > 0.0 {
+            if let Some((ref ids, ref lps, k)) = active_teacher {
+                let z_kd = Var::new(logits_val.clone(), track_grad).map_err(|e| e.to_string())?;
+                let kd = distillation_kl_loss_sparse_topk(
+                    &z_kd,
+                    &ids[start * k..end * k],
+                    &lps[start * k..end * k],
+                    k,
+                    cfg.temperature,
+                    cfg.divergence,
+                    Some(chunk_mask),
+                )
+                .map_err(|e| e.to_string())?;
+                add_loss_dev(&kd.tensor, cfg.kd_weight * chunk_weight)?;
+                if track_grad {
+                    let seed = Tensor::full_on(
+                        [1],
+                        <T as FloatElement>::from_f64(cfg.kd_weight * chunk_weight * loss_scale),
+                        &backend,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    kd.backward_with_seed(seed).map_err(|e| e.to_string())?;
+                    let g = z_kd.grad().ok_or("KD loss missing logit gradient")?;
+                    d_logits = Some(match d_logits {
+                        Some(acc) => {
+                            coeus_ops::add(&acc, &g, &backend).map_err(|e| e.to_string())?
+                        }
+                        None => g,
+                    });
+                }
+            }
+        }
+
+        // Only project anchor_hidden AFTER CE and KD graphs have been dropped.
+        if cfg.anchor_kl_weight > 0.0 {
+            if let Some(ref af) = anchor_active {
+                let anchor_logits = {
+                    let _g = no_grad_guard();
+                    let a_slice = af.slice(&[(start, end), (0, d)]);
+                    let a_var = Var::new(a_slice, false).map_err(|e| e.to_string())?;
+                    model
+                        .project_lm_head(&a_var)
+                        .map_err(|e| e.to_string())?
+                        .tensor
+                };
+                let z_anc = Var::new(logits_val.clone(), track_grad).map_err(|e| e.to_string())?;
+                let anc = distillation_kl_loss_dense(
+                    &z_anc,
+                    &anchor_logits,
+                    1.0,
+                    DivergenceKind::ForwardKl,
+                    Some(chunk_mask),
+                )
+                .map_err(|e| e.to_string())?;
+                add_loss_dev(&anc.tensor, cfg.anchor_kl_weight * chunk_weight)?;
+                if track_grad {
+                    let seed = Tensor::full_on(
+                        [1],
+                        <T as FloatElement>::from_f64(
+                            cfg.anchor_kl_weight * chunk_weight * loss_scale,
+                        ),
+                        &backend,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    anc.backward_with_seed(seed).map_err(|e| e.to_string())?;
+                    let g = z_anc
+                        .grad()
+                        .ok_or("Anchor-KL loss missing logit gradient")?;
+                    d_logits = Some(match d_logits {
+                        Some(acc) => {
+                            coeus_ops::add(&acc, &g, &backend).map_err(|e| e.to_string())?
+                        }
+                        None => g,
+                    });
+                }
+            }
+        }
+        drop(logits_val);
+
+        if track_grad {
+            if let Some(d_seed) = d_logits {
+                chunk_logits
+                    .backward_with_seed(d_seed)
+                    .map_err(|e| e.to_string())?;
+                let h_grad = h_var.grad().ok_or("chunk hidden missing gradient")?;
+                grad_tensors.push(h_grad);
+            } else {
                 grad_tensors
                     .push(Tensor::zeros_on([chunk_len, d], &backend).map_err(|e| e.to_string())?);
             }
-            start = end;
-            continue;
-        }
-
-        let h_slice = hidden_flat.slice(&[(start, end), (0, d)]);
-        let h_var = Var::new(h_slice, track_grad).map_err(|e| e.to_string())?;
-        let chunk_logits = model.project_lm_head(&h_var).map_err(|e| e.to_string())?;
-
-        let anchor_logits = if let Some(ref af) = anchor_flat {
-            let _g = no_grad_guard();
-            let a_slice = af.slice(&[(start, end), (0, d)]);
-            let a_var = Var::new(a_slice, false).map_err(|e| e.to_string())?;
-            Some(
-                model
-                    .project_lm_head(&a_var)
-                    .map_err(|e| e.to_string())?
-                    .tensor,
-            )
-        } else {
-            None
-        };
-
-        let teacher_sup = match teacher_topk {
-            Some((ids, lps, k)) => TeacherSupervision::SparseTopK {
-                ids: &ids[start * k..end * k],
-                logprobs: &lps[start * k..end * k],
-                k,
-            },
-            None => TeacherSupervision::None,
-        };
-
-        let chunk_loss = hybrid_distill_loss_with_weights(
-            &chunk_logits,
-            &targets[start..end],
-            chunk_mask,
-            teacher_sup,
-            anchor_logits.as_ref(),
-            cfg,
-            &weights,
-            &backend,
-        )?;
-        let (chunk_weight_t, seed_opt) = match cached_scale {
-            Some((active, ref cw, ref seed)) if active == chunk_active => {
-                (cw.clone(), seed.clone())
-            }
-            _ => {
-                let chunk_weight = <f64 as FloatElement>::from_count(chunk_active)
-                    / <f64 as FloatElement>::from_count(total_active);
-                let cw =
-                    Tensor::full_on([1], <T as FloatElement>::from_f64(chunk_weight), &backend)
-                        .map_err(|e| e.to_string())?;
-                // Apply `loss_scale` (1 / valid_micro_batches) here so BOTH `lm_head`
-                // (including tied `embed_tokens`) AND `hidden_grad` share identical scaling.
-                let seed = if track_grad {
-                    Some(
-                        Tensor::full_on(
-                            [1],
-                            <T as FloatElement>::from_f64(chunk_weight * loss_scale),
-                            &backend,
-                        )
-                        .map_err(|e| e.to_string())?,
-                    )
-                } else {
-                    None
-                };
-                cached_scale = Some((chunk_active, cw.clone(), seed.clone()));
-                (cw, seed)
-            }
-        };
-        let weighted_chunk = coeus_ops::mul(&chunk_loss.tensor, &chunk_weight_t, &backend)
-            .map_err(|e| e.to_string())?;
-        total_loss_dev = Some(match total_loss_dev {
-            Some(acc) => {
-                coeus_ops::add(&acc, &weighted_chunk, &backend).map_err(|e| e.to_string())?
-            }
-            None => weighted_chunk,
-        });
-
-        if let Some(seed) = seed_opt {
-            chunk_loss
-                .backward_with_seed(seed)
-                .map_err(|e| e.to_string())?;
-
-            let h_grad = h_var.grad().ok_or("chunk hidden missing gradient")?;
-            grad_tensors.push(h_grad.clone());
         }
 
         start = end;
@@ -498,9 +576,21 @@ where
     };
 
     let grad_tensor = if track_grad {
-        let refs: Vec<&Tensor<T, B>> = grad_tensors.iter().collect();
-        let catted = coeus_ops::cat_on_device(&refs, 0).map_err(|e| e.to_string())?;
-        ensure_compact_contiguous_device(&catted, &backend)?.reshape(shape)
+        let active_grad = if grad_tensors.len() == 1 {
+            grad_tensors.pop().ok_or("missing active gradient chunk")?
+        } else {
+            let refs: Vec<&Tensor<T, B>> = grad_tensors.iter().collect();
+            coeus_ops::cat_on_device(&refs, 0).map_err(|e| e.to_string())?
+        };
+        let scattered = coeus_ops::embedding_backward_on_device(
+            &active_grad,
+            &active_idx_tensor,
+            total_tokens,
+            None,
+            &backend,
+        )
+        .map_err(|e| e.to_string())?;
+        ensure_compact_contiguous_device(&scattered, &backend)?.reshape(shape)
     } else {
         Tensor::zeros_on(shape, &backend).map_err(|e| e.to_string())?
     };
