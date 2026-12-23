@@ -2037,6 +2037,43 @@ fn metal_f16_decode_crossing_kv_block_64_stays_finite_and_matches_cpu() {
         saw_2tier,
         "expected F16 decode to cross KV_BLOCK_SIZE=64 into 2-tier cache"
     );
+
+    // Verify exact, overflow-free F16 cat+max_axis on Metal for extreme/infinite pairs.
+    for (av, bv, expected) in [
+        (-35_000.0_f64, 35_000.0_f64, 35_000.0_f64),
+        (65_504.0_f64, -32_768.0_f64, 65_504.0_f64),
+        (65_504.0_f64, -64.0625_f64, 65_504.0_f64),
+        (f64::NEG_INFINITY, 1.0_f64, 1.0_f64),
+        (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+    ] {
+        let af = eunomia::F16::from_f64(av);
+        let bf = eunomia::F16::from_f64(bv);
+        let ef = eunomia::F16::from_f64(expected);
+        let a = Tensor::from_slice_on([1, 1, 1], &[af], &metal).unwrap();
+        let b = Tensor::from_slice_on([1, 1, 1], &[bf], &metal).unwrap();
+        let stacked_ab = coeus_ops::cat_on_device(&[&a, &b], 2).unwrap();
+        let max_ab = coeus_ops::max_axis(&stacked_ab, 2, &metal)
+            .unwrap()
+            .to_vec()
+            .unwrap();
+        let stacked_ba = coeus_ops::cat_on_device(&[&b, &a], 2).unwrap();
+        let max_ba = coeus_ops::max_axis(&stacked_ba, 2, &metal)
+            .unwrap()
+            .to_vec()
+            .unwrap();
+        assert_eq!(
+            max_ab[0].to_bits(),
+            ef.to_bits(),
+            "Metal F16 cat+max_axis({av}, {bv}): got={}, expected={expected}",
+            max_ab[0].to_f64()
+        );
+        assert_eq!(
+            max_ba[0].to_bits(),
+            ef.to_bits(),
+            "Metal F16 cat+max_axis({bv}, {av}): got={}, expected={expected}",
+            max_ba[0].to_f64()
+        );
+    }
 }
 
 #[test]

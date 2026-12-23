@@ -13,7 +13,7 @@ use hephaestus_core::{
 };
 
 fn unsupported_unary_operation(operation: UnaryOp) -> hephaestus_core::HephaestusError {
-    hephaestus_core::HephaestusError::DispatchFailed {
+    hephaestus_core::HephaestusError::Unsupported {
         message: format!(
             "unary elementwise operation {operation:?} is not implemented by provider"
         ),
@@ -510,14 +510,6 @@ where
             | UnaryOp::ThresholdGrad(_)
             | UnaryOp::Celu(_)
             | UnaryOp::CeluGrad(_) => parameterized_unary::<P, N>(operation, input, output),
-            UnaryOp::Sin
-            | UnaryOp::Cos
-            | UnaryOp::Exp
-            | UnaryOp::Log
-            | UnaryOp::Neg
-            | UnaryOp::Abs
-            | UnaryOp::Sqrt
-            | UnaryOp::Recip => unreachable!("handled by core unary dispatch"),
             _ => Err(unsupported_unary_operation(operation)),
         }
     }

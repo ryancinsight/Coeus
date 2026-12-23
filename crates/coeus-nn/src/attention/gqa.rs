@@ -429,27 +429,28 @@ fn unmasked_single_tier_attention<
     coeus_ops::matmul(&probs, v, backend)
 }
 
-/// Overflow-free on-device elementwise maximum for narrow floats (`F16`) where
-/// `a + relu(b - a)` overflows when `a = -35000, b = +35000`.
+/// Exact, overflow-free on-device elementwise maximum across all finite and
+/// infinite values (including narrow `F16` pairs where `a + relu(b - a)` or
+/// half-scaled arithmetic overflows binary16).
 ///
-/// Computes `0.5 * a + 0.5 * b + |0.5 * b - 0.5 * a|`, which remains finite
-/// for every pair of finite `F16` values in `[-65504, +65504]`.
+/// For 2-byte floats (`F16`), stacks `[a, b]` along the trailing axis via
+/// [`coeus_ops::cat_on_device`] and reduces with [`coeus_ops::max_axis`]
+/// (native `max(a, b)`, zero overflow, zero rounding error, zero host readback).
 fn overflow_safe_max_on_device<
     T: Float + FloatElement + coeus_cpu::RealScalar,
-    B: coeus_ops::BackendOps<T> + Default,
+    B: coeus_ops::BackendOps<T> + coeus_ops::CatOps<T> + Default,
 >(
     a: &Tensor<T, B>,
     b: &Tensor<T, B>,
     backend: &B,
-) -> Result<Tensor<T, B>, B::Error> {
+) -> Result<Tensor<T, B>, B::Error>
+where
+    B::Error: From<coeus_core::BackendError>,
+{
     if std::mem::size_of::<T>() == 2 {
-        let half = Tensor::full_on([1], <T as FloatElement>::from_f64(0.5), backend)?;
-        let ha = coeus_ops::mul(a, &half, backend)?;
-        let hb = coeus_ops::mul(b, &half, backend)?;
-        let sum_h = coeus_ops::add(&ha, &hb, backend)?;
-        let diff_h = coeus_ops::sub(&hb, &ha, backend)?;
-        let abs_diff = coeus_ops::abs(&diff_h, backend)?;
-        coeus_ops::add(&sum_h, &abs_diff, backend)
+        let last_dim = a.ndim().saturating_sub(1);
+        let stacked = coeus_ops::cat_on_device(&[a, b], last_dim)?;
+        coeus_ops::max_axis(&stacked, last_dim, backend)
     } else {
         coeus_ops::maximum(a, b, backend)
     }
@@ -459,14 +460,17 @@ fn overflow_safe_max_on_device<
 /// single-token decode (all finite scores, zero host synchronization).
 fn two_segment_online_softmax_unmasked<
     T: Float + FloatElement + coeus_cpu::RealScalar,
-    B: coeus_ops::BackendOps<T> + Default,
+    B: coeus_ops::BackendOps<T> + coeus_ops::CatOps<T> + Default,
 >(
     s1: &Tensor<T, B>,
     v1: &Tensor<T, B>,
     s2: &Tensor<T, B>,
     v2: &Tensor<T, B>,
     backend: &B,
-) -> Result<Tensor<T, B>, B::Error> {
+) -> Result<Tensor<T, B>, B::Error>
+where
+    B::Error: From<coeus_core::BackendError>,
+{
     let m1 = coeus_ops::max_axis(s1, 2, backend)?;
     let m2 = coeus_ops::max_axis(s2, 2, backend)?;
     let m_max = overflow_safe_max_on_device(&m1, &m2, backend)?;
@@ -1114,13 +1118,11 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                         } else {
                             let scale_t =
                                 Var::new(Tensor::full_on([1], self.scale, &backend)?, false)?;
+                            let q_scaled = coeus_autograd::mul(&q_group, &scale_t)?;
                             let kv = Var::new(k_flat, false)?;
                             let vv = Var::new(v_flat, false)?;
                             let kt = coeus_autograd::permute(&kv, &[0, 2, 1])?;
-                            let scores = coeus_autograd::mul(
-                                &coeus_autograd::matmul(&q_group, &kt)?,
-                                &scale_t,
-                            )?;
+                            let scores = coeus_autograd::matmul(&q_scaled, &kt)?;
                             let probs = coeus_autograd::softmax(&scores, 2)?;
                             coeus_autograd::matmul(&probs, &vv)?
                         }
@@ -1647,18 +1649,38 @@ mod tests {
         use eunomia::F16;
 
         let backend = MoiraiBackend;
+        let cases = [
+            (-35_000.0_f64, 35_000.0_f64, 35_000.0_f64),
+            (65_504.0_f64, -32_768.0_f64, 65_504.0_f64),
+            (65_504.0_f64, -64.0625_f64, 65_504.0_f64),
+            (f64::NEG_INFINITY, 1.0_f64, 1.0_f64),
+            (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+        ];
+        for (av, bv, expected) in cases {
+            let af = F16::from_f64(av);
+            let bf = F16::from_f64(bv);
+            let ef = F16::from_f64(expected);
+            let a = Tensor::from_slice_on([1, 1, 1], &[af], &backend).unwrap();
+            let b = Tensor::from_slice_on([1, 1, 1], &[bf], &backend).unwrap();
+
+            let max_ab = overflow_safe_max_on_device(&a, &b, &backend).unwrap();
+            let max_ba = overflow_safe_max_on_device(&b, &a, &backend).unwrap();
+            assert_eq!(
+                max_ab.as_slice()[0].to_bits(),
+                ef.to_bits(),
+                "overflow_safe_max_on_device({av}, {bv}): got={}, expected={expected}",
+                max_ab.as_slice()[0].to_f64()
+            );
+            assert_eq!(
+                max_ba.as_slice()[0].to_bits(),
+                ef.to_bits(),
+                "overflow_safe_max_on_device({bv}, {av}): got={}, expected={expected}",
+                max_ba.as_slice()[0].to_f64()
+            );
+        }
+
         let neg = F16::from_f64(-35_000.0);
         let pos = F16::from_f64(35_000.0);
-        let a = Tensor::from_slice_on([1, 1, 1], &[neg], &backend).unwrap();
-        let b = Tensor::from_slice_on([1, 1, 1], &[pos], &backend).unwrap();
-
-        let max_ab = overflow_safe_max_on_device(&a, &b, &backend).unwrap();
-        let max_ba = overflow_safe_max_on_device(&b, &a, &backend).unwrap();
-        let got_ab = max_ab.as_slice()[0].to_f64();
-        let got_ba = max_ba.as_slice()[0].to_f64();
-        assert!(got_ab.is_finite() && (got_ab - 35_000.0).abs() <= 32.0);
-        assert!(got_ba.is_finite() && (got_ba - 35_000.0).abs() <= 32.0);
-
         let s1 = Tensor::from_slice_on([1, 1, 2], &[neg, neg], &backend).unwrap();
         let v1 = Tensor::from_slice_on(
             [1, 2, 2],

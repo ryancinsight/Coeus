@@ -656,8 +656,8 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
         }
         let pos_limit = self
             .max_len
-            .min(self.cos.shape()[0])
-            .min(self.sin.shape()[0]);
+            .min(self.cos.shape().first().copied().unwrap_or(0))
+            .min(self.sin.shape().first().copied().unwrap_or(0));
         let mut pos_u32 = Vec::with_capacity(positions.len());
         for &pos in positions {
             if pos >= pos_limit {
