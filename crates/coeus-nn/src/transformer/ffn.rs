@@ -159,4 +159,10 @@ impl<T: Float + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T> + Default> Mo
             self.dropout.p,
         )
     }
+
+    fn load_parameters(&mut self, params: &[Var<T, B>]) {
+        let l1_count = self.linear1.parameters().len();
+        self.linear1.load_parameters(&params[..l1_count]);
+        self.linear2.load_parameters(&params[l1_count..]);
+    }
 }

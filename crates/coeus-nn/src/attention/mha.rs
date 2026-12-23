@@ -346,4 +346,27 @@ impl<
     fn forward(&self, input: &Var<T, B>) -> Result<Var<T, B>, ModuleError<B::Error>> {
         self.forward_cross(input, input, input, None)
     }
+
+    fn load_parameters(&mut self, params: &[Var<T, B>]) {
+        self.w_q = params[0].clone();
+        self.w_k = params[1].clone();
+        self.w_v = params[2].clone();
+        self.w_o = params[3].clone();
+        let mut cursor = 4;
+        if self.b_q.is_some() {
+            self.b_q = Some(params[cursor].clone());
+            cursor += 1;
+        }
+        if self.b_k.is_some() {
+            self.b_k = Some(params[cursor].clone());
+            cursor += 1;
+        }
+        if self.b_v.is_some() {
+            self.b_v = Some(params[cursor].clone());
+            cursor += 1;
+        }
+        if self.b_o.is_some() {
+            self.b_o = Some(params[cursor].clone());
+        }
+    }
 }

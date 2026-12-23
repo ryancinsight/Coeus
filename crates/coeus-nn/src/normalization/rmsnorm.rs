@@ -11,12 +11,12 @@ use coeus_tensor::Tensor;
 
 /// Functional (stateless) RMS normalization.
 ///
-/// Applies RMSNorm over the last dimension of a rank-2 input `[N, D]`.
+/// Applies RMSNorm over the last dimension of an input with rank at least 2 (`[..., D]`).
 /// `weight` defaults to ones of shape `[D]`.
 ///
 /// # Errors
 ///
-/// Returns a typed module or backend failure when the input is not rank two,
+/// Returns a typed module or backend failure when the input has rank less than 2,
 /// the weight shape differs from the trailing dimension, epsilon is invalid,
 /// or a backend operation fails.
 pub fn rms_norm<
@@ -38,7 +38,7 @@ pub fn rms_norm<
 
 /// Root Mean Square Normalization (RMSNorm) module.
 ///
-/// Applies RMSNorm over the last dimension of a 2D tensor `[N, D]`.
+/// Applies RMSNorm over the last dimension of a tensor with rank at least 2 (`[..., D]`).
 #[derive(Clone)]
 pub struct RMSNorm<T: Float, B: coeus_ops::BackendOps<T> + Default = MoiraiBackend> {
     /// Trainable scale parameter gamma: `[D]`.
@@ -76,14 +76,17 @@ impl<
         vec![self.weight.clone()]
     }
 
+    fn load_parameters(&mut self, params: &[Var<T, B>]) {
+        self.weight = params[0].clone();
+    }
+
     fn forward(&self, input: &Var<T, B>) -> Result<Var<T, B>, ModuleError<B::Error>> {
         const MODULE: &str = "RMSNorm";
         let shape = input.tensor.shape_cloned();
-        if shape.len() != 2 {
-            return Err(validation::invalid_rank(MODULE, "2", shape.len()));
+        if shape.len() < 2 {
+            return Err(validation::invalid_rank(MODULE, "at least 2", shape.len()));
         }
-        let _n = shape[0];
-        let d = shape[1];
+        let d = shape[shape.len() - 1];
         if self.weight.tensor.shape() != [d] {
             return Err(validation::shape_mismatch(
                 MODULE,
@@ -97,8 +100,26 @@ impl<
         }
         let backend = B::default();
 
+        // Flatten leading dimensions to `[N, D]` for the 2D `rmsnorm` kernel.
+        let flattened = if shape.len() == 2 {
+            input.clone()
+        } else {
+            let n = shape[..shape.len() - 1]
+                .iter()
+                .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+                .ok_or_else(|| {
+                    validation::shape_mismatch(
+                        MODULE,
+                        "flattened leading dims",
+                        &[usize::MAX, d],
+                        &shape,
+                    )
+                })?;
+            coeus_autograd::reshape(input, [n, d])?
+        };
+
         // ── Mean square ──
-        let x_sq = coeus_ops::mul(&input.tensor, &input.tensor, &backend)?;
+        let x_sq = coeus_ops::mul(&flattened.tensor, &flattened.tensor, &backend)?;
         let mut rms = coeus_ops::mean_axis(&x_sq, 1, &backend)
             .map_err(|source| validation::backend(MODULE, source))?; // [N, 1]
 
@@ -109,18 +130,17 @@ impl<
             .map_err(|source| validation::backend(MODULE, source))?;
 
         // ── Normalize ──
-        let x_hat = coeus_ops::div(&input.tensor, &rms, &backend)?; // [N, D]
+        let x_hat = coeus_ops::div(&flattened.tensor, &rms, &backend)?; // [N, D]
 
         // ── Scale ──
         let w_reshaped = self.weight.tensor.reshape([1, d]);
         let out_tensor = coeus_ops::mul(&x_hat, &w_reshaped, &backend)?;
 
-        Ok(coeus_autograd::rmsnorm(
-            input,
-            &self.weight,
-            out_tensor,
-            x_hat,
-            rms,
-        )?)
+        let normed = coeus_autograd::rmsnorm(&flattened, &self.weight, out_tensor, x_hat, rms)?;
+        if shape.len() == 2 {
+            Ok(normed)
+        } else {
+            Ok(coeus_autograd::reshape(&normed, shape)?)
+        }
     }
 }

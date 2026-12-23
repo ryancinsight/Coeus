@@ -1,0 +1,1741 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "test assertions surface failures immediately by design"
+)]
+
+use coeus_autograd::DivergenceKind;
+use coeus_core::MoiraiBackend;
+use coeus_llm::continual::{
+    import_antigravity_transcript, import_chatgpt_export, import_claude_export,
+    import_gemini_export, import_markdown_log, scrub_secrets_and_pii, verify_conversation_record,
+    BenchmarkSuite, ConversationRecord, DomainTag, EvalResult, PromotionDecision, PromotionGate,
+    ReplayBuffer, ReplayConfig, SimHashDeduplicator, VerificationStatus,
+};
+use coeus_llm::distill::{
+    extract_teacher_topk_logits, DistillationTrainer, HybridDistillationConfig,
+    TeacherExampleRecord, TeacherShardReader, TeacherShardWriter, TrainerConfig, TrainingSample,
+};
+use coeus_llm::{
+    generate, BpeTokenizer, ByteTokenizer, CausalLm, CausalLmConfig, ChatRole, ChatTemplate,
+    ChatTurn, GenerationConfig, Tokenizer,
+};
+use coeus_nn::LoraConfig;
+use std::collections::BTreeMap;
+
+#[test]
+fn hf_config_bpe_tokenizer_and_assistant_mask() {
+    let qwen3_json = r#"{
+        "model_type": "qwen3",
+        "vocab_size": 151936,
+        "hidden_size": 2560,
+        "intermediate_size": 9728,
+        "num_hidden_layers": 36,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1000000.0,
+        "max_position_embeddings": 32768
+    }"#;
+    let cfg = CausalLmConfig::from_hf_json_str(qwen3_json).unwrap();
+    assert!(cfg.qk_norm);
+    assert!(!cfg.attention_bias);
+    assert_eq!(cfg.num_key_value_heads, 8);
+
+    let tok_json = r#"{
+        "added_tokens": [
+            {"id": 4, "content": "<|im_start|>", "special": true},
+            {"id": 5, "content": "<|im_end|>", "special": true}
+        ],
+        "model": {
+            "vocab": {"a": 0, "b": 1, "ab": 2, "c": 3},
+            "merges": ["a b"]
+        }
+    }"#;
+    let bpe = BpeTokenizer::from_hf_json_str(tok_json).unwrap();
+    assert_eq!(bpe.encode("<|im_start|>abc<|im_end|>"), vec![4, 2, 3, 5]);
+    assert_eq!(bpe.eos_token_id(), Some(5));
+
+    let byte_tok = ByteTokenizer;
+    let turns = vec![
+        ChatTurn {
+            role: ChatRole::User,
+            content: "hi".to_owned(),
+            reasoning: None,
+        },
+        ChatTurn {
+            role: ChatRole::Assistant,
+            content: "ok".to_owned(),
+            reasoning: None,
+        },
+    ];
+    let enc = ChatTemplate::Plain.encode_conversation(&turns, &byte_tok);
+    assert_eq!(enc.input_ids.len(), enc.target_ids.len());
+    assert_eq!(enc.input_ids.len(), enc.assistant_mask.len());
+    // Ensure prompt tokens are masked (false) and assistant tokens are unmasked (true).
+    assert!(enc.assistant_mask.iter().any(|&m| !m));
+    assert!(enc.assistant_mask.iter().any(|&m| m));
+}
+
+#[test]
+fn scratch_distillation_converges_and_saves_adapter() {
+    let tok = ByteTokenizer;
+    let cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    let teacher = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 11).unwrap();
+    let mut student = CausalLm::<f32, MoiraiBackend>::new(cfg, 22).unwrap();
+    student
+        .inject_lora(
+            &LoraConfig {
+                rank: 8,
+                alpha: 16.0,
+                dropout: 0.0,
+                ..LoraConfig::default()
+            },
+            33,
+        )
+        .unwrap();
+
+    let turns = vec![
+        ChatTurn {
+            role: ChatRole::User,
+            content: "What is B/A?".to_owned(),
+            reasoning: None,
+        },
+        ChatTurn {
+            role: ChatRole::Assistant,
+            content: "Nonlinearity parameter in ultrasound.".to_owned(),
+            reasoning: None,
+        },
+    ];
+    let enc = ChatTemplate::Plain.encode_conversation(&turns, &tok);
+    let (top_ids, top_lps) =
+        extract_teacher_topk_logits(&teacher, &enc.input_ids, 16, 2.0).unwrap();
+
+    // Test teacher shard writer/reader round-trip.
+    let tmp = std::env::temp_dir().join(format!("coeus_llm_shard_{}.jsonl", std::process::id()));
+    let mut writer = TeacherShardWriter::create(&tmp).unwrap();
+    writer
+        .write_record(&TeacherExampleRecord {
+            example_id: "ex0".to_owned(),
+            input_ids: enc.input_ids.iter().map(|&x| x as u32).collect(),
+            target_ids: enc.target_ids.iter().map(|&x| x as u32).collect(),
+            assistant_mask: enc.assistant_mask.clone(),
+            temperature: 2.0,
+            top_k: 16,
+            top_k_ids: top_ids.clone(),
+            top_k_logprobs: top_lps.clone(),
+        })
+        .unwrap();
+    writer.finish().unwrap();
+    let loaded_records = TeacherShardReader::open(&tmp).unwrap().into_records();
+    let _ = std::fs::remove_file(&tmp);
+    assert_eq!(loaded_records.len(), 1);
+
+    let sample = TrainingSample {
+        input_ids: enc.input_ids.clone(),
+        target_ids: enc.target_ids,
+        assistant_mask: enc.assistant_mask,
+        teacher_top_ids: Some(top_ids),
+        teacher_top_logprobs: Some(top_lps),
+        top_k: 16,
+    };
+
+    let mut trainer = DistillationTrainer::new(
+        &student,
+        TrainerConfig {
+            learning_rate: 1e-2,
+            min_learning_rate: 1e-3,
+            warmup_steps: 1,
+            total_steps: 12,
+            loss: HybridDistillationConfig {
+                ce_weight: 0.5,
+                kd_weight: 0.5,
+                anchor_kl_weight: 0.05,
+                temperature: 2.0,
+                divergence: DivergenceKind::ForwardKl,
+                chunk_tokens: 16,
+            },
+            ..TrainerConfig::default()
+        },
+    )
+    .unwrap();
+
+    let first = trainer
+        .train_step(&mut student, std::slice::from_ref(&sample))
+        .unwrap();
+    let mut last = first.clone();
+    for _ in 0..7 {
+        last = trainer
+            .train_step(&mut student, std::slice::from_ref(&sample))
+            .unwrap();
+    }
+    assert!(
+        last.loss < first.loss,
+        "expected distillation loss drop: first={}, last={}",
+        first.loss,
+        last.loss
+    );
+
+    // Adapter safetensors save/load round-trip.
+    let adapter_path = std::env::temp_dir().join(format!(
+        "coeus_llm_adapter_{}.safetensors",
+        std::process::id()
+    ));
+    student.save_trainable_safetensors(&adapter_path).unwrap();
+    student.load_trainable_safetensors(&adapter_path).unwrap();
+    let _ = std::fs::remove_file(&adapter_path);
+
+    // Greedy generation runs cleanly via KV cache.
+    let out = generate(
+        &student,
+        &enc.input_ids[..8],
+        &GenerationConfig {
+            max_new_tokens: 6,
+            temperature: 0.0,
+            ..GenerationConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(out.len(), 6);
+}
+
+#[test]
+fn ingestion_scrubbing_dedup_rustc_verify_and_promotion_gate() {
+    let scrubbed =
+        scrub_secrets_and_pii("Use key sk-1234567890abcdef123456 and mail me at user@example.org");
+    assert!(!scrubbed.contains("sk-1234567890abcdef123456"));
+    assert!(!scrubbed.contains("user@example.org"));
+    assert!(scrubbed.contains("[REDACTED_SECRET]"));
+    assert!(scrubbed.contains("[REDACTED_EMAIL]"));
+
+    let mut dedup = SimHashDeduplicator::new(3);
+    assert!(dedup.insert_if_novel("ultrasound acoustic attenuation follows a power law"));
+    assert!(!dedup.insert_if_novel("ultrasound acoustic attenuation follows a power law"));
+    assert!(dedup.insert_if_novel("rust ownership borrow checker guarantees memory safety"));
+
+    // Real rustc verification: valid snippet passes, broken snippet fails.
+    let mut good = ConversationRecord {
+        conversation_id: "rust_good".to_owned(),
+        source_model: "claude".to_owned(),
+        timestamp: None,
+        domain_tags: Vec::new(),
+        turns: vec![
+            ChatTurn {
+                role: ChatRole::User,
+                content: "Write a Rust function computing acoustic impedance Z = rho * c."
+                    .to_owned(),
+                reasoning: None,
+            },
+            ChatTurn {
+                role: ChatRole::Assistant,
+                content:
+                    "```rust\npub fn acoustic_impedance(rho: f64, c: f64) -> f64 { rho * c }\n```"
+                        .to_owned(),
+                reasoning: None,
+            },
+        ],
+        quality_score: 1.0,
+        verification: VerificationStatus::Unverified,
+    };
+    verify_conversation_record(&mut good, true);
+    assert!(matches!(
+        good.verification,
+        VerificationStatus::Passed { .. }
+    ));
+    assert!(good.domain_tags.contains(&DomainTag::Ultrasound));
+    assert!(good.domain_tags.contains(&DomainTag::Rust));
+
+    let mut bad = good.clone();
+    bad.conversation_id = "rust_bad".to_owned();
+    bad.turns[1].content = "```rust\npub fn broken(x: i32) -> &'static str { x }\n```".to_owned();
+    bad.verification = VerificationStatus::Unverified;
+    verify_conversation_record(&mut bad, true);
+    assert!(matches!(
+        bad.verification,
+        VerificationStatus::Failed { .. }
+    ));
+
+    // Replay buffer stratification.
+    let mut buf = ReplayBuffer::new();
+    buf.push(good.clone());
+    buf.push(bad); // ignored because Failed
+    assert_eq!(buf.len(), 1);
+    let sampled = buf.sample_batch(std::slice::from_ref(&good), 2, &ReplayConfig::default());
+    assert!(!sampled.is_empty());
+
+    // Multi-format importers.
+    let dir = std::env::temp_dir().join(format!("coeus_llm_ingest_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let ag_path = dir.join("transcript.jsonl");
+    std::fs::write(
+        &ag_path,
+        "{\"role\":\"user\",\"content\":\"Hi\"}\n{\"role\":\"assistant\",\"content\":\"Hello from Rust\"}\n",
+    )
+    .unwrap();
+    assert_eq!(import_antigravity_transcript(&ag_path).unwrap().len(), 1);
+
+    let md_path = dir.join("notes.md");
+    std::fs::write(
+        &md_path,
+        "## User\nKZK?\n## Assistant\nParabolic equation.\n",
+    )
+    .unwrap();
+    assert_eq!(import_markdown_log(&md_path).unwrap().len(), 1);
+
+    let claude_path = dir.join("claude.json");
+    std::fs::write(
+        &claude_path,
+        r#"[{"uuid":"c1","chat_messages":[{"sender":"human","text":"Q"},{"sender":"assistant","text":"A"}]}]"#,
+    )
+    .unwrap();
+    assert_eq!(import_claude_export(&claude_path).unwrap().len(), 1);
+
+    let gpt_path = dir.join("chatgpt.json");
+    std::fs::write(
+        &gpt_path,
+        r#"[{"id":"g1","current_node":"n2","mapping":{"n1":{"parent":null,"message":{"author":{"role":"user"},"content":{"parts":["Q"]}}},"n2":{"parent":"n1","message":{"author":{"role":"assistant"},"content":{"parts":["A"]}}}}}]"#,
+    )
+    .unwrap();
+    assert_eq!(import_chatgpt_export(&gpt_path).unwrap().len(), 1);
+
+    let gemini_path = dir.join("gemini.json");
+    std::fs::write(
+        &gemini_path,
+        r#"[{"id":"gm1","contents":[{"role":"user","parts":[{"text":"Q"}]},{"role":"model","parts":[{"text":"A"}]}]}]"#,
+    )
+    .unwrap();
+    assert_eq!(import_gemini_export(&gemini_path).unwrap().len(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Promotion gate logic.
+    let gate = PromotionGate {
+        max_anchor_nll_regression: 0.05,
+        min_mean_improvement: 0.01,
+    };
+    let mut base_nll = BTreeMap::new();
+    base_nll.insert(DomainTag::Rust, 2.0);
+    base_nll.insert(DomainTag::Ultrasound, 2.5);
+    let baseline = EvalResult {
+        domain_nll: base_nll,
+        domain_ppl: BTreeMap::new(),
+        mean_nll: 2.25,
+    };
+
+    let mut good_nll = BTreeMap::new();
+    good_nll.insert(DomainTag::Rust, 2.01);
+    good_nll.insert(DomainTag::Ultrasound, 1.9);
+    let good_cand = EvalResult {
+        domain_nll: good_nll,
+        domain_ppl: BTreeMap::new(),
+        mean_nll: 1.955,
+    };
+    assert!(matches!(
+        gate.evaluate(&baseline, &good_cand),
+        PromotionDecision::Promote { .. }
+    ));
+
+    let mut reg_nll = BTreeMap::new();
+    reg_nll.insert(DomainTag::Rust, 2.3); // regressed +0.3 > 0.05
+    reg_nll.insert(DomainTag::Ultrasound, 1.5);
+    let reg_cand = EvalResult {
+        domain_nll: reg_nll,
+        domain_ppl: BTreeMap::new(),
+        mean_nll: 1.9,
+    };
+    assert!(matches!(
+        gate.evaluate(&baseline, &reg_cand),
+        PromotionDecision::Reject { .. }
+    ));
+
+    // BenchmarkSuite smoke test on tiny scratch model.
+    let mut suite = BenchmarkSuite::default();
+    suite.domain_sets.insert(DomainTag::Ultrasound, vec![good]);
+    let tok = ByteTokenizer;
+    let m = CausalLm::<f32, MoiraiBackend>::new(CausalLmConfig::tiny_scratch(tok.vocab_size()), 5)
+        .unwrap();
+    let res = suite.evaluate_model(&m, &tok, ChatTemplate::Plain).unwrap();
+    assert!(res.mean_nll.is_finite() && res.mean_nll > 0.0);
+}
+
+#[test]
+fn safetensors_dir_loading_and_kv_cache_greedy_equivalence() {
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.tie_word_embeddings = false;
+    let model = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 77).unwrap();
+
+    // Write config.json + HuggingFace-named model.safetensors.
+    let dir = std::env::temp_dir().join(format!("coeus_llm_hf_dir_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_json = serde_json::json!({
+        "model_type": "qwen3",
+        "vocab_size": cfg.vocab_size,
+        "hidden_size": cfg.hidden_size,
+        "intermediate_size": cfg.intermediate_size,
+        "num_hidden_layers": cfg.num_hidden_layers,
+        "num_attention_heads": cfg.num_attention_heads,
+        "num_key_value_heads": cfg.num_key_value_heads,
+        "head_dim": cfg.head_dim,
+        "rms_norm_eps": cfg.rms_norm_eps,
+        "rope_theta": cfg.rope_theta,
+        "max_position_embeddings": cfg.max_position_embeddings,
+        "tie_word_embeddings": false
+    });
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_vec(&cfg_json).unwrap(),
+    )
+    .unwrap();
+
+    let mut state = coeus_tensor::StateDict::<f32, MoiraiBackend>::new();
+    for p in model.trainable_named_parameters() {
+        state.insert(p.name, p.var.tensor);
+    }
+    coeus_tensor::save_safetensors(&state, &dir.join("model.safetensors"), None).unwrap();
+
+    let loaded = CausalLm::<f32, MoiraiBackend>::from_safetensors_dir(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let prompt = tok.encode("USR: ultrasound\nAST: ");
+    let inp_i32: Vec<i32> = prompt.iter().map(|&x| x as i32).collect();
+    let inp_t = coeus_tensor::Tensor::from_slice([1, inp_i32.len()], &inp_i32).unwrap();
+    let orig_logits = model.forward_logits(&inp_t, 0, None).unwrap();
+    let load_logits = loaded.forward_logits(&inp_t, 0, None).unwrap();
+    for (i, (&a, &b)) in orig_logits
+        .tensor
+        .as_slice()
+        .iter()
+        .zip(load_logits.tensor.as_slice().iter())
+        .enumerate()
+    {
+        assert!(
+            (a - b).abs() < 1e-5,
+            "HF safetensors reload mismatch[{i}]: {a} vs {b}"
+        );
+    }
+
+    // Verify KV-cached greedy generation matches uncached step-by-step full forward.
+    let gen_cached = generate(
+        &loaded,
+        &prompt,
+        &GenerationConfig {
+            max_new_tokens: 6,
+            temperature: 0.0,
+            repetition_penalty: 1.0,
+            ..GenerationConfig::default()
+        },
+    )
+    .unwrap();
+    let mut seq = prompt.clone();
+    let mut gen_uncached = Vec::new();
+    let v = loaded.config.vocab_size;
+    for _ in 0..gen_cached.len() {
+        let s_i32: Vec<i32> = seq.iter().map(|&x| x as i32).collect();
+        let t = coeus_tensor::Tensor::from_slice([1, s_i32.len()], &s_i32).unwrap();
+        let lg = loaded.forward_logits(&t, 0, None).unwrap();
+        let row = &lg.tensor.as_slice()[(seq.len() - 1) * v..seq.len() * v];
+        let next = row
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        gen_uncached.push(next);
+        seq.push(next);
+    }
+    assert_eq!(gen_cached, gen_uncached);
+}
+
+#[test]
+fn gradient_checkpointing_matches_standard_grads() {
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.gradient_checkpointing = false;
+    let m_std = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 55).unwrap();
+
+    cfg.gradient_checkpointing = true;
+    let m_ckpt = CausalLm::<f32, MoiraiBackend>::new(cfg, 55).unwrap();
+
+    let turns = vec![
+        ChatTurn {
+            role: ChatRole::User,
+            content: "Rayleigh?".to_owned(),
+            reasoning: None,
+        },
+        ChatTurn {
+            role: ChatRole::Assistant,
+            content: "Scattering.".to_owned(),
+            reasoning: None,
+        },
+    ];
+    let enc = ChatTemplate::Plain.encode_conversation(&turns, &tok);
+    let inp_i32: Vec<i32> = enc.input_ids.iter().map(|&x| x as i32).collect();
+    let inp_t = coeus_tensor::Tensor::from_slice([1, inp_i32.len()], &inp_i32).unwrap();
+
+    let loss_cfg = HybridDistillationConfig {
+        ce_weight: 1.0,
+        kd_weight: 0.0,
+        anchor_kl_weight: 0.0,
+        chunk_tokens: 16,
+        ..HybridDistillationConfig::default()
+    };
+
+    let h_std = m_std.forward_hidden(&inp_t, 0, None).unwrap();
+    let (l_std, g_std) = coeus_llm::distill::chunked_lm_head_distill_loss_and_grad(
+        &m_std,
+        &h_std,
+        &enc.target_ids,
+        &enc.assistant_mask,
+        None,
+        None,
+        &loss_cfg,
+        1.0,
+    )
+    .unwrap();
+    h_std.backward_with_seed(g_std).unwrap();
+
+    let h_ckpt = m_ckpt.forward_hidden(&inp_t, 0, None).unwrap();
+    let (l_ckpt, g_ckpt) = coeus_llm::distill::chunked_lm_head_distill_loss_and_grad(
+        &m_ckpt,
+        &h_ckpt,
+        &enc.target_ids,
+        &enc.assistant_mask,
+        None,
+        None,
+        &loss_cfg,
+        1.0,
+    )
+    .unwrap();
+    h_ckpt.backward_with_seed(g_ckpt).unwrap();
+
+    assert!((l_std - l_ckpt).abs() < 1e-5, "loss: {l_std} vs {l_ckpt}");
+    for (p_s, p_c) in m_std
+        .trainable_named_parameters()
+        .iter()
+        .zip(m_ckpt.trainable_named_parameters().iter())
+    {
+        let gs = p_s.var.grad().unwrap();
+        let gc = p_c.var.grad().unwrap();
+        let max_diff = gs
+            .as_slice()
+            .iter()
+            .zip(gc.as_slice().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "checkpoint grad mismatch on {}: max_diff={max_diff}",
+            p_s.name
+        );
+    }
+}
+
+#[test]
+fn continual_replay_and_anchor_kl_preserves_task_a() {
+    let tok = ByteTokenizer;
+    let cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    let mut model = CausalLm::<f32, MoiraiBackend>::new(cfg, 88).unwrap();
+    model
+        .inject_lora(
+            &LoraConfig {
+                rank: 8,
+                alpha: 16.0,
+                dropout: 0.0,
+                ..LoraConfig::default()
+            },
+            99,
+        )
+        .unwrap();
+
+    let task_a = ConversationRecord {
+        conversation_id: "rust_a".to_owned(),
+        source_model: "claude".to_owned(),
+        timestamp: None,
+        domain_tags: vec![DomainTag::Rust],
+        turns: vec![
+            ChatTurn {
+                role: ChatRole::User,
+                content: "ownership?".to_owned(),
+                reasoning: None,
+            },
+            ChatTurn {
+                role: ChatRole::Assistant,
+                content: "one owner per value.".to_owned(),
+                reasoning: None,
+            },
+        ],
+        quality_score: 1.0,
+        verification: VerificationStatus::Passed {
+            receipts: vec!["ok".to_owned()],
+        },
+    };
+    let task_b = ConversationRecord {
+        conversation_id: "us_b".to_owned(),
+        source_model: "gemini".to_owned(),
+        timestamp: None,
+        domain_tags: vec![DomainTag::Ultrasound],
+        turns: vec![
+            ChatTurn {
+                role: ChatRole::User,
+                content: "impedance?".to_owned(),
+                reasoning: None,
+            },
+            ChatTurn {
+                role: ChatRole::Assistant,
+                content: "Z = rho * c.".to_owned(),
+                reasoning: None,
+            },
+        ],
+        quality_score: 1.0,
+        verification: VerificationStatus::Passed {
+            receipts: vec!["ok".to_owned()],
+        },
+    };
+
+    let enc_a = ChatTemplate::Plain.encode_conversation(&task_a.turns, &tok);
+    let sample_a = TrainingSample::from_encoded(enc_a);
+
+    let mut trainer_a = DistillationTrainer::new(
+        &model,
+        TrainerConfig {
+            learning_rate: 1.5e-2,
+            min_learning_rate: 5e-3,
+            warmup_steps: 1,
+            total_steps: 20,
+            loss: HybridDistillationConfig {
+                ce_weight: 1.0,
+                kd_weight: 0.0,
+                anchor_kl_weight: 0.0,
+                chunk_tokens: 32,
+                ..HybridDistillationConfig::default()
+            },
+            ..TrainerConfig::default()
+        },
+    )
+    .unwrap();
+    for _ in 0..8 {
+        trainer_a
+            .train_step(&mut model, std::slice::from_ref(&sample_a))
+            .unwrap();
+    }
+
+    let mut suite = BenchmarkSuite::default();
+    suite
+        .domain_sets
+        .insert(DomainTag::Rust, vec![task_a.clone()]);
+    suite
+        .domain_sets
+        .insert(DomainTag::Ultrasound, vec![task_b.clone()]);
+    let after_a = suite
+        .evaluate_model(&model, &tok, ChatTemplate::Plain)
+        .unwrap();
+    let nll_a_before_b = after_a.domain_nll[&DomainTag::Rust];
+    let nll_b_before_b = after_a.domain_nll[&DomainTag::Ultrasound];
+
+    // Train Task B with ReplayBuffer (50% Task A replay) + Anchor-KL.
+    let mut replay = ReplayBuffer::new();
+    replay.push(task_a);
+    let mut trainer_b = DistillationTrainer::new(
+        &model,
+        TrainerConfig {
+            learning_rate: 1e-2,
+            min_learning_rate: 3e-3,
+            warmup_steps: 1,
+            total_steps: 20,
+            loss: HybridDistillationConfig {
+                ce_weight: 1.0,
+                kd_weight: 0.0,
+                anchor_kl_weight: 0.1,
+                chunk_tokens: 32,
+                ..HybridDistillationConfig::default()
+            },
+            ..TrainerConfig::default()
+        },
+    )
+    .unwrap();
+    let replay_cfg = ReplayConfig {
+        new_ratio: 0.5,
+        ..ReplayConfig::default()
+    };
+    let batch = replay.sample_batch(std::slice::from_ref(&task_b), 2, &replay_cfg);
+    let samples_b: Vec<TrainingSample> = batch
+        .into_iter()
+        .map(|r| {
+            TrainingSample::from_encoded(ChatTemplate::Plain.encode_conversation(&r.turns, &tok))
+        })
+        .collect();
+    for _ in 0..8 {
+        trainer_b.train_step(&mut model, &samples_b).unwrap();
+    }
+
+    let after_b = suite
+        .evaluate_model(&model, &tok, ChatTemplate::Plain)
+        .unwrap();
+    let nll_a_after_b = after_b.domain_nll[&DomainTag::Rust];
+    let nll_b_after_b = after_b.domain_nll[&DomainTag::Ultrasound];
+
+    assert!(
+        nll_b_after_b < nll_b_before_b,
+        "Task B should improve: {nll_b_before_b} -> {nll_b_after_b}"
+    );
+    assert!(
+        nll_a_after_b < nll_a_before_b + 0.5,
+        "Task A catastrophically forgotten: {nll_a_before_b} -> {nll_a_after_b}"
+    );
+}
+
+#[test]
+fn full_finetune_grad_accum_scales_lm_head_and_tied_embed_equally() {
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.tie_word_embeddings = false;
+    let m_single = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 123).unwrap();
+    let m_accum = CausalLm::<f32, MoiraiBackend>::new(cfg, 123).unwrap();
+
+    let turns = vec![
+        ChatTurn {
+            role: ChatRole::User,
+            content: "q".to_owned(),
+            reasoning: None,
+        },
+        ChatTurn {
+            role: ChatRole::Assistant,
+            content: "abc".to_owned(),
+            reasoning: None,
+        },
+    ];
+    let enc = ChatTemplate::Plain.encode_conversation(&turns, &tok);
+    let inp_i32: Vec<i32> = enc.input_ids.iter().map(|&x| x as i32).collect();
+    let inp_t = coeus_tensor::Tensor::from_slice([1, inp_i32.len()], &inp_i32).unwrap();
+    let loss_cfg = HybridDistillationConfig {
+        ce_weight: 1.0,
+        kd_weight: 0.0,
+        anchor_kl_weight: 0.0,
+        chunk_tokens: 4,
+        ..HybridDistillationConfig::default()
+    };
+
+    // Single batch at scale 1.0.
+    let h1 = m_single.forward_hidden(&inp_t, 0, None).unwrap();
+    let (_, g1) = coeus_llm::distill::chunked_lm_head_distill_loss_and_grad(
+        &m_single,
+        &h1,
+        &enc.target_ids,
+        &enc.assistant_mask,
+        None,
+        None,
+        &loss_cfg,
+        1.0,
+    )
+    .unwrap();
+    h1.backward_with_seed(g1).unwrap();
+
+    // Two identical micro-batches at scale 0.5 must produce identical grads on ALL params including lm_head.
+    for _ in 0..2 {
+        let h2 = m_accum.forward_hidden(&inp_t, 0, None).unwrap();
+        let (_, g2) = coeus_llm::distill::chunked_lm_head_distill_loss_and_grad(
+            &m_accum,
+            &h2,
+            &enc.target_ids,
+            &enc.assistant_mask,
+            None,
+            None,
+            &loss_cfg,
+            0.5,
+        )
+        .unwrap();
+        h2.backward_with_seed(g2).unwrap();
+    }
+
+    for (p1, p2) in m_single
+        .trainable_named_parameters()
+        .iter()
+        .zip(m_accum.trainable_named_parameters().iter())
+    {
+        let g1 = p1.var.grad().unwrap();
+        let g2 = p2.var.grad().unwrap();
+        let max_diff = g1
+            .as_slice()
+            .iter()
+            .zip(g2.as_slice().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "grad_accum mismatch on {}: max_diff={max_diff}",
+            p1.name
+        );
+    }
+}
+
+#[test]
+fn byte_level_bpe_preserves_newlines_and_unicode_and_chatml_masks_trailing_nl() {
+    // Build a minimal ByteLevel vocab covering newline ('Ċ'), space ('Ġ'),
+    // ASCII letters, and UTF-8 bytes of 'μ' (0xCE = 'Î', 0xBC = '¼').
+    let tok_json = r#"{
+        "added_tokens": [
+            {"id": 10, "content": "<|im_start|>", "special": true},
+            {"id": 11, "content": "<|im_end|>", "special": true},
+            {"id": 12, "content": "<think>", "special": false},
+            {"id": 13, "content": "</think>", "special": false}
+        ],
+        "model": {
+            "vocab": {
+                "a": 0, "b": 1, "Ġ": 2, "Ċ": 3, "Ġa": 4,
+                "Î": 5, "¼": 6, "m": 7, "u": 8, "s": 9
+            },
+            "merges": ["Ġ a"]
+        }
+    }"#;
+    let tok = BpeTokenizer::from_hf_json_str(tok_json).unwrap();
+    let encoded = tok.encode("<|im_start|>a\n aμm<|im_end|>\n");
+    // Expect: <|im_start|>=10, a=0, \n=3, " a"=4, μ=(5,6), m=7, <|im_end|>=11, \n=3
+    assert_eq!(encoded, vec![10, 0, 3, 4, 5, 6, 7, 11, 3]);
+    assert_eq!(tok.decode(&encoded), "<|im_start|>a\n aμm<|im_end|>\n");
+
+    // Non-special added tokens <think> and </think> are matched atomically.
+    assert_eq!(tok.encode("<think>a</think>"), vec![12, 0, 13]);
+
+    // ChatML does NOT prepend BOS and does NOT unmask trailing '\n' after <|im_end|>.
+    let turns = vec![
+        ChatTurn {
+            role: ChatRole::User,
+            content: "a".to_owned(),
+            reasoning: Some("ignored_user_think".to_owned()),
+        },
+        ChatTurn {
+            role: ChatRole::Assistant,
+            content: "b".to_owned(),
+            reasoning: None,
+        },
+    ];
+    let enc = ChatTemplate::ChatMl.encode_conversation(&turns, &tok);
+    // Last target token is the trailing '\n' after '<|im_end|>' -> MUST be masked false.
+    assert_eq!(enc.assistant_mask.last(), Some(&false));
+    assert!(!enc.input_ids.contains(&12)); // user reasoning not emitted
+}
+
+#[test]
+fn hf_llama3_rope_multi_eos_and_rejects_unknown_model_type() {
+    let llama3_json = r#"{
+        "model_type": "llama",
+        "vocab_size": 128256,
+        "hidden_size": 4096,
+        "intermediate_size": 14336,
+        "num_hidden_layers": 32,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "eos_token_id": [128001, 128008, 128009],
+        "rope_scaling": {
+            "rope_type": "llama3",
+            "factor": 8.0,
+            "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 8192
+        }
+    }"#;
+    let cfg = CausalLmConfig::from_hf_json_str(llama3_json).unwrap();
+    assert_eq!(cfg.eos_token_ids, vec![128001, 128008, 128009]);
+    assert!(matches!(
+        cfg.rope_scaling,
+        coeus_nn::RopeScaling::Llama3 { .. }
+    ));
+    let roundtrip: CausalLmConfig =
+        serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(roundtrip.rope_scaling, cfg.rope_scaling);
+
+    let bad_type = r#"{
+        "model_type": "unknown_arch",
+        "vocab_size": 100,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4
+    }"#;
+    assert!(CausalLmConfig::from_hf_json_str(bad_type).is_err());
+}
+
+#[test]
+fn anchor_kl_restores_adapters_on_error_and_merge_clears_lora_active() {
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.max_position_embeddings = 8;
+    let mut model = CausalLm::<f32, MoiraiBackend>::new(cfg, 41).unwrap();
+    model
+        .inject_lora(
+            &LoraConfig {
+                rank: 4,
+                alpha: 8.0,
+                dropout: 0.0,
+                target_modules: vec!["q_proj".to_owned(), "v_proj".to_owned()],
+            },
+            42,
+        )
+        .unwrap();
+    assert!(model.lora_active);
+
+    // Reject empty target_modules.
+    let mut m_empty =
+        CausalLm::<f32, MoiraiBackend>::new(CausalLmConfig::tiny_scratch(tok.vocab_size()), 43)
+            .unwrap();
+    assert!(m_empty
+        .inject_lora(
+            &LoraConfig {
+                target_modules: vec![],
+                ..LoraConfig::default()
+            },
+            44,
+        )
+        .is_err());
+
+    // Merge unwraps LoRA and clears lora_active.
+    model.merge_adapters().unwrap();
+    assert!(!model.lora_active);
+    assert!(!model.layers[0].has_lora());
+}
+
+#[test]
+fn promotion_gate_rejects_nan_and_rustc_verifier_blocks_macros_and_scrubs_hardened() {
+    let gate = PromotionGate::default();
+    let mut base_nll = BTreeMap::new();
+    base_nll.insert(DomainTag::Rust, 2.0);
+    let baseline = EvalResult {
+        domain_nll: base_nll,
+        domain_ppl: BTreeMap::new(),
+        mean_nll: 2.0,
+    };
+    let mut nan_nll = BTreeMap::new();
+    nan_nll.insert(DomainTag::Rust, f64::NAN);
+    let nan_cand = EvalResult {
+        domain_nll: nan_nll,
+        domain_ppl: BTreeMap::new(),
+        mean_nll: f64::NAN,
+    };
+    assert!(matches!(
+        gate.evaluate(&baseline, &nan_cand),
+        PromotionDecision::Reject { .. }
+    ));
+
+    let empty_base = EvalResult::default();
+    assert!(matches!(
+        gate.evaluate(&empty_base, &baseline),
+        PromotionDecision::Reject { .. }
+    ));
+
+    // rustc verifier blocks compile-time file read macros.
+    let blocked = coeus_llm::continual::verify_rust_snippet(
+        r#"pub const S: &str = include_str!("/etc/passwd");"#,
+        "sec_test",
+    );
+    assert!(blocked.is_err());
+    assert!(blocked.unwrap_err().contains("forbidden"));
+
+    // Hardened PII scrubber preserves serde@1.0.210, catches KEY=hf_..., unclosed PEM, and /Users/...
+    let text = "serde@1.0.210 TOKEN=hf_1234567890abcdefghijklmnop /Users/alice/secret.rs\n-----BEGIN PRIVATE KEY-----\nabc";
+    let scrubbed = scrub_secrets_and_pii(text);
+    assert!(scrubbed.contains("serde@1.0.210"));
+    assert!(scrubbed.contains("TOKEN=[REDACTED_SECRET]"));
+    assert!(scrubbed.contains("/Users/[REDACTED_USER]/secret.rs"));
+    assert!(scrubbed.contains("[REDACTED_PRIVATE_KEY]"));
+    assert!(!scrubbed.contains("hf_1234567890"));
+}
+
+#[test]
+fn spaced_forbidden_macros_blocked_and_chunked_teacher_logits_match() {
+    let spaced_inc = coeus_llm::continual::verify_rust_snippet(
+        r#"pub const S: &str = include_str ! ("/etc/passwd");"#,
+        "spaced_inc",
+    );
+    assert!(spaced_inc.is_err());
+    assert!(spaced_inc.unwrap_err().contains("forbidden"));
+
+    let spaced_path =
+        coeus_llm::continual::verify_rust_snippet(r#"#[ path = "evil.rs" ] mod m;"#, "spaced_path");
+    assert!(spaced_path.is_err());
+    assert!(spaced_path.unwrap_err().contains("forbidden"));
+
+    // Comment injection, cfg_attr, r#path, macro_rules!, and br/cr raw strings must be blocked.
+    for (label, snippet) in [
+        ("comment_inc", "pub const S: &str = include_str/* */!(\"/etc/passwd\");"),
+        ("cfg_attr", "#[cfg_attr(all(), path = \"/etc/passwd\")] mod x;"),
+        ("raw_path", "#[r#path = \"/etc/passwd\"] mod x;"),
+        ("macro_rules", "macro_rules! m { () => {}; }"),
+        (
+            "raw_byte_bslash",
+            "pub const B: &[u8] = br\"\\\"; pub const S: &str = include_str!(\"/etc/passwd\");",
+        ),
+        (
+            "raw_byte_hash",
+            "pub const B: &[u8] = br#\"\"\"#; pub const S: &str = include_str!(\"/etc/passwd\");",
+        ),
+        (
+            "raw_c_bslash",
+            "pub const C: &core::ffi::CStr = cr\"\\\"; pub const S: &str = include_str!(\"/etc/passwd\");",
+        ),
+        (
+            "raw_c_hash",
+            "pub const C: &core::ffi::CStr = cr#\"\"\"#; pub const S: &str = include_str!(\"/etc/passwd\");",
+        ),
+    ] {
+        let res = coeus_llm::continual::verify_rust_snippet(snippet, label);
+        assert!(res.is_err(), "expected {label} to be blocked");
+        assert!(res.unwrap_err().contains("forbidden"), "unexpected err for {label}");
+    }
+
+    // Harmless comment/string mentions and dotenv! must not false-positive.
+    let ok_snippet = "// don't use env!\npub fn greeting() -> &'static str { \"include_str!\" }";
+    let ok_res = coeus_llm::continual::verify_rust_snippet(ok_snippet, "harmless");
+    assert!(ok_res.is_ok(), "harmless snippet blocked: {ok_res:?}");
+
+    let tok = ByteTokenizer;
+    let cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    let teacher = CausalLm::<f32, MoiraiBackend>::new(cfg, 31).unwrap();
+    let ids = tok.encode("del^2 p - (1/c0^2) d^2p/dt^2 = 0");
+    let (id_small, lp_small) =
+        coeus_llm::distill::extract_teacher_topk_logits_chunked(&teacher, &ids, 8, 2.0, 2).unwrap();
+    let (id_large, lp_large) =
+        coeus_llm::distill::extract_teacher_topk_logits_chunked(&teacher, &ids, 8, 2.0, 64)
+            .unwrap();
+    assert_eq!(id_small, id_large);
+    for (a, b) in lp_small.iter().zip(lp_large.iter()) {
+        assert!((a - b).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn continual_pipeline_promotes_rejects_safely_and_resumes() {
+    use coeus_llm::pipeline::{
+        load_tokenizer, run_continual_distillation_cycle, split_train_and_benchmark,
+        AdapterManifest, ContinualRunConfig,
+    };
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir_guard = TempDirGuard(
+        std::env::temp_dir().join(format!("coeus_llm_pipeline_{}_{nanos}", std::process::id())),
+    );
+    let dir = &dir_guard.0;
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+
+    // `load_tokenizer(Some(dir_without_tokenizer_json))` must error instead of falling back to ByteTokenizer.
+    assert!(load_tokenizer(Some(dir)).is_err());
+
+    let make_rec =
+        |id: &str, domain: DomainTag, u: &str, a: &str| coeus_llm::continual::ConversationRecord {
+            conversation_id: id.to_owned(),
+            source_model: "test".to_owned(),
+            timestamp: None,
+            domain_tags: vec![domain],
+            turns: vec![
+                ChatTurn {
+                    role: ChatRole::User,
+                    content: u.to_owned(),
+                    reasoning: None,
+                },
+                ChatTurn {
+                    role: ChatRole::Assistant,
+                    content: a.to_owned(),
+                    reasoning: None,
+                },
+            ],
+            quality_score: 1.0,
+            verification: coeus_llm::continual::VerificationStatus::Unverified,
+        };
+
+    // Include duplicate `u1` to verify `split_train_and_benchmark` deduplicates before splitting.
+    let records = vec![
+        make_rec(
+            "u1",
+            DomainTag::Ultrasound,
+            "Define MI.",
+            "MI = p_neg / sqrt(f).",
+        ),
+        make_rec(
+            "u1",
+            DomainTag::Ultrasound,
+            "Define MI.",
+            "MI = p_neg / sqrt(f).",
+        ),
+        make_rec(
+            "u2",
+            DomainTag::Ultrasound,
+            "Define MI.",
+            "MI = p_neg / sqrt(f).",
+        ),
+        make_rec(
+            "r1",
+            DomainTag::Rust,
+            "Fn?",
+            "pub fn id(x: i32) -> i32 { x }",
+        ),
+        make_rec(
+            "r2",
+            DomainTag::Rust,
+            "Fn?",
+            "pub fn id(x: i32) -> i32 { x }",
+        ),
+    ];
+    let split = split_train_and_benchmark(&records, 1);
+    assert_eq!(split.train.len(), 2);
+    assert_eq!(split.benchmark.domain_sets.len(), 2);
+
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.max_position_embeddings = 128;
+    let mut model = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 91).unwrap();
+
+    let run1_cfg = ContinualRunConfig {
+        output_dir: dir.clone(),
+        template: ChatTemplate::Plain,
+        lora: Some(LoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            dropout: 0.0,
+            ..LoraConfig::default()
+        }),
+        trainer: TrainerConfig {
+            learning_rate: 5e-3,
+            min_learning_rate: 5e-3,
+            warmup_steps: 1,
+            total_steps: 4,
+            loss: HybridDistillationConfig {
+                ce_weight: 1.0,
+                kd_weight: 0.0,
+                anchor_kl_weight: 0.02,
+                chunk_tokens: 32,
+                ..HybridDistillationConfig::default()
+            },
+            ..TrainerConfig::default()
+        },
+        gate: PromotionGate {
+            max_anchor_nll_regression: 0.5,
+            min_mean_improvement: 0.0,
+        },
+        steps: 3,
+        samples_per_step: 2,
+        max_seq_len: 128,
+        seed: 7,
+        resume_adapter: None,
+        resume_optimizer: None,
+    };
+
+    let out1 = run_continual_distillation_cycle(
+        &mut model,
+        &split.train,
+        &split.benchmark,
+        None,
+        &tok,
+        "scratch",
+        &run1_cfg,
+    )
+    .unwrap();
+    assert!(matches!(out1.decision, PromotionDecision::Promote { .. }));
+    let promo_adapter = out1.promoted_adapter_path.clone().unwrap();
+    let promo_optim = dir.join("promoted/optimizer.safetensors");
+    let promo_manifest = dir.join("promoted/manifest.json");
+    let promo_adapter_before = std::fs::read(&promo_adapter).unwrap();
+    let promo_optim_before = std::fs::read(&promo_optim).unwrap();
+    let promo_manifest_before = std::fs::read(&promo_manifest).unwrap();
+    let manifest1 = AdapterManifest::load(&out1.manifest_path).unwrap();
+    assert!(manifest1.promoted);
+    assert_eq!(manifest1.version, 1);
+    assert_eq!(manifest1.step, 3);
+
+    // Loading a saved LoRA adapter onto a fresh base model (no prior inject_lora) must succeed.
+    let mut fresh = CausalLm::<f32, MoiraiBackend>::new(cfg, 91).unwrap();
+    fresh.load_adapter_safetensors(&promo_adapter).unwrap();
+    assert!(fresh.lora_active);
+    let inp_u32 = coeus_tensor::Tensor::from_slice([1, 4], &[1u32, 2, 3, 4]).unwrap();
+    let lg_trained = model.forward_logits_u32(&inp_u32, 0, None).unwrap();
+    let lg_fresh = fresh.forward_logits_u32(&inp_u32, 0, None).unwrap();
+    for (&a, &b) in lg_trained
+        .tensor
+        .as_slice()
+        .iter()
+        .zip(lg_fresh.tensor.as_slice().iter())
+    {
+        assert!(
+            (a - b).abs() < 1e-5,
+            "fresh LoRA adapter reload mismatch: {a} vs {b}"
+        );
+    }
+
+    // Force rejection with an impossibly high min_mean_improvement and verify ALL promoted/ files are untouched.
+    let mut reject_cfg = run1_cfg.clone();
+    reject_cfg.gate = PromotionGate {
+        max_anchor_nll_regression: 0.5,
+        min_mean_improvement: 100.0,
+    };
+    reject_cfg.resume_adapter = Some(promo_adapter.clone());
+    reject_cfg.resume_optimizer = Some(promo_optim.clone());
+    reject_cfg.steps = 2;
+
+    let out2 = run_continual_distillation_cycle(
+        &mut model,
+        &split.train,
+        &split.benchmark,
+        None,
+        &tok,
+        "scratch",
+        &reject_cfg,
+    )
+    .unwrap();
+    assert!(matches!(out2.decision, PromotionDecision::Reject { .. }));
+    assert!(out2.promoted_adapter_path.is_none());
+    assert_eq!(promo_adapter_before, std::fs::read(&promo_adapter).unwrap());
+    assert_eq!(promo_optim_before, std::fs::read(&promo_optim).unwrap());
+    assert_eq!(
+        promo_manifest_before,
+        std::fs::read(&promo_manifest).unwrap()
+    );
+    let manifest2 = AdapterManifest::load(&out2.manifest_path).unwrap();
+    assert!(!manifest2.promoted);
+    assert!(!manifest2.rejection_reasons.is_empty());
+    assert_eq!(manifest2.step, 5); // 3 resumed + 2 new steps
+}
+
+#[test]
+fn sequence_packer_does_not_pad_non_teacher_to_max_len() {
+    use coeus_llm::distill::SequencePacker;
+
+    let packer = SequencePacker {
+        max_seq_len: 40_960,
+        pad_token_id: 0,
+    };
+    let sample = TrainingSample {
+        input_ids: vec![10, 11, 12, 13, 14],
+        target_ids: vec![11, 12, 13, 14, 15],
+        assistant_mask: vec![false, false, true, true, true],
+        teacher_top_ids: None,
+        teacher_top_logprobs: None,
+        top_k: 0,
+    };
+    let packed = packer.pack(&[sample]);
+    assert_eq!(packed.len(), 1);
+    assert_eq!(packed[0].input_ids.len(), 5);
+    assert_eq!(packed[0].target_ids.len(), 5);
+    assert_eq!(packed[0].assistant_mask.len(), 5);
+    assert_eq!(packed[0].input_ids, vec![10, 11, 12, 13, 14]);
+    assert!(packed[0].teacher_top_ids.is_none());
+
+    // Long sequences still slice cleanly to <= max_seq_len.
+    let small_packer = SequencePacker {
+        max_seq_len: 3,
+        pad_token_id: 0,
+    };
+    let long_sample = TrainingSample {
+        input_ids: vec![1, 2, 3, 4, 5],
+        target_ids: vec![2, 3, 4, 5, 6],
+        assistant_mask: vec![true, true, true, true, true],
+        teacher_top_ids: Some(vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19]),
+        teacher_top_logprobs: Some(vec![-0.1; 10]),
+        top_k: 2,
+    };
+    let sliced = small_packer.pack(&[long_sample]);
+    assert_eq!(sliced.len(), 2);
+    assert_eq!(sliced[0].input_ids, vec![1, 2, 3]);
+    assert_eq!(
+        sliced[0].teacher_top_ids.as_deref(),
+        Some(&[10, 11, 12, 13, 14, 15][..])
+    );
+    assert_eq!(sliced[1].input_ids, vec![4, 5]);
+    assert_eq!(
+        sliced[1].teacher_top_ids.as_deref(),
+        Some(&[16, 17, 18, 19][..])
+    );
+}
+
+#[test]
+fn continual_pipeline_excludes_benchmark_ids_from_teacher_cache() {
+    use coeus_llm::pipeline::{run_continual_distillation_cycle, ContinualRunConfig};
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir_guard = TempDirGuard(std::env::temp_dir().join(format!(
+        "coeus_llm_leak_guard_{}_{nanos}",
+        std::process::id()
+    )));
+    std::fs::create_dir_all(&dir_guard.0).unwrap();
+
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.max_position_embeddings = 128;
+    let mut model = CausalLm::<f32, MoiraiBackend>::new(cfg, 17).unwrap();
+
+    let make_rec = |id: &str, u: &str, a: &str| ConversationRecord {
+        conversation_id: id.to_owned(),
+        source_model: "test".to_owned(),
+        timestamp: None,
+        domain_tags: vec![DomainTag::Rust],
+        turns: vec![
+            ChatTurn {
+                role: ChatRole::User,
+                content: u.to_owned(),
+                reasoning: None,
+            },
+            ChatTurn {
+                role: ChatRole::Assistant,
+                content: a.to_owned(),
+                reasoning: None,
+            },
+        ],
+        quality_score: 1.0,
+        verification: VerificationStatus::Unverified,
+    };
+
+    let bench_rec = make_rec("eval_only_id", "Q eval", "A eval");
+    let train_rec = make_rec("train_only_id", "Q train", "A train");
+    let mut suite = BenchmarkSuite::default();
+    suite
+        .domain_sets
+        .insert(DomainTag::Rust, vec![bench_rec.clone()]);
+    let mut replay = ReplayBuffer::new();
+    replay.push(train_rec.clone());
+
+    let to_teacher = |rec: &ConversationRecord| {
+        let enc = ChatTemplate::Plain.encode_conversation(&rec.turns, &tok);
+        let (ids, lps) = extract_teacher_topk_logits(&model, &enc.input_ids, 4, 2.0).unwrap();
+        TeacherExampleRecord {
+            example_id: rec.conversation_id.clone(),
+            input_ids: enc.input_ids.iter().map(|&x| x as u32).collect(),
+            target_ids: enc.target_ids.iter().map(|&x| x as u32).collect(),
+            assistant_mask: enc.assistant_mask,
+            temperature: 2.0,
+            top_k: 4,
+            top_k_ids: ids,
+            top_k_logprobs: lps,
+        }
+    };
+
+    let bench_teacher = to_teacher(&bench_rec);
+    let train_teacher = to_teacher(&train_rec);
+    let leaked_only = vec![bench_teacher.clone()];
+    let run_cfg = ContinualRunConfig {
+        output_dir: dir_guard.0.clone(),
+        template: ChatTemplate::Plain,
+        lora: Some(LoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            dropout: 0.0,
+            ..LoraConfig::default()
+        }),
+        trainer: TrainerConfig {
+            learning_rate: 1e-3,
+            min_learning_rate: 1e-3,
+            warmup_steps: 1,
+            total_steps: 2,
+            loss: HybridDistillationConfig {
+                ce_weight: 0.5,
+                kd_weight: 0.5,
+                anchor_kl_weight: 0.0,
+                chunk_tokens: 32,
+                ..HybridDistillationConfig::default()
+            },
+            ..TrainerConfig::default()
+        },
+        gate: PromotionGate {
+            max_anchor_nll_regression: 10.0,
+            min_mean_improvement: -10.0,
+        },
+        steps: 1,
+        samples_per_step: 1,
+        max_seq_len: 128,
+        seed: 3,
+        resume_adapter: None,
+        resume_optimizer: None,
+    };
+
+    // Only benchmark teacher record -> MUST be rejected as empty after leakage filtering.
+    let err = run_continual_distillation_cycle(
+        &mut model,
+        &replay,
+        &suite,
+        Some(&leaked_only),
+        &tok,
+        "scratch",
+        &run_cfg,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("non-benchmark"),
+        "expected non-benchmark leakage error, got: {err}"
+    );
+
+    // Mixed benchmark + train teacher records -> succeeds cleanly using train_only_id.
+    let mixed = vec![bench_teacher, train_teacher];
+    let out = run_continual_distillation_cycle(
+        &mut model,
+        &replay,
+        &suite,
+        Some(&mixed),
+        &tok,
+        "scratch",
+        &run_cfg,
+    )
+    .unwrap();
+    assert_eq!(out.metrics.len(), 1);
+}
+
+#[test]
+fn antigravity_and_gemini_cli_real_transcript_schemas_and_dir_discovery() {
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir_guard = TempDirGuard(std::env::temp_dir().join(format!(
+        "coeus_llm_real_ingest_{}_{nanos}",
+        std::process::id()
+    )));
+    let root = &dir_guard.0;
+
+    // 1. Real Antigravity transcript layout: <uuid>/.system_generated/logs/transcript.jsonl
+    let ag_dir = root.join("conv-uuid-1234/.system_generated/logs");
+    std::fs::create_dir_all(&ag_dir).unwrap();
+    let ag_file = ag_dir.join("transcript.jsonl");
+    let ag_lines = [
+        serde_json::json!({
+            "type": "SYSTEM_MESSAGE",
+            "content": "internal system event"
+        }),
+        serde_json::json!({
+            "type": "USER_INPUT",
+            "created_at": "2026-12-01T10:00:00Z",
+            "content": "<USER_REQUEST>\nCompute Z = rho * c\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nCurrent time: 2026\n</ADDITIONAL_METADATA>"
+        }),
+        serde_json::json!({
+            "type": "CHECKPOINT",
+            "content": "checkpoint blob"
+        }),
+        serde_json::json!({
+            "type": "GENERIC",
+            "content": "tool dump"
+        }),
+        serde_json::json!({
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-3-pro",
+            "thinking": "Multiply density by sound speed.",
+            "content": "For water, Z = 1000 * 1500 = 1.5 MRayl."
+        }),
+    ]
+    .iter()
+    .map(|v| serde_json::to_string(v).unwrap())
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(&ag_file, ag_lines).unwrap();
+
+    // 2. Real Gemini CLI session layout: chats/session-2026.jsonl
+    let gc_dir = root.join("project-hash/chats");
+    std::fs::create_dir_all(&gc_dir).unwrap();
+    let gc_file = gc_dir.join("session-2026.jsonl");
+    let gc_lines = [
+        serde_json::json!({
+            "sessionId": "s1",
+            "kind": "main",
+            "startTime": "2026-12-02T00:00:00Z"
+        }),
+        serde_json::json!({
+            "type": "user",
+            "timestamp": "2026-12-02T00:01:00Z",
+            "content": [{"text": "Explain Rust lifetimes."}]
+        }),
+        serde_json::json!({
+            "$set": {"summary": "lifetimes"}
+        }),
+        serde_json::json!({
+            "type": "gemini",
+            "model": "gemini-2.5-pro",
+            "thoughts": [
+                {"subject": "Scope", "description": "References cannot outlive owners."}
+            ],
+            "content": "Lifetimes ensure references remain valid."
+        }),
+    ]
+    .iter()
+    .map(|v| serde_json::to_string(v).unwrap())
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(&gc_file, gc_lines).unwrap();
+
+    // Recursive discovery on root returns both distinct records.
+    let recs = import_antigravity_transcript(root).unwrap();
+    assert_eq!(recs.len(), 2);
+
+    let ag_rec = recs
+        .iter()
+        .find(|r| r.conversation_id == "conv-uuid-1234")
+        .expect("missing Antigravity UUID conversation");
+    assert_eq!(ag_rec.source_model, "gemini-3-pro");
+    assert_eq!(ag_rec.turns.len(), 2);
+    assert_eq!(ag_rec.turns[0].role, ChatRole::User);
+    assert_eq!(ag_rec.turns[0].content, "Compute Z = rho * c");
+    assert!(!ag_rec.turns[0].content.contains("USER_REQUEST"));
+    assert!(!ag_rec.turns[0].content.contains("ADDITIONAL_METADATA"));
+    assert_eq!(ag_rec.turns[1].role, ChatRole::Assistant);
+    assert_eq!(
+        ag_rec.turns[1].reasoning.as_deref(),
+        Some("Multiply density by sound speed.")
+    );
+    assert_eq!(
+        ag_rec.turns[1].content,
+        "For water, Z = 1000 * 1500 = 1.5 MRayl."
+    );
+
+    let gc_rec = recs
+        .iter()
+        .find(|r| r.conversation_id == "project-hash/chats/session-2026")
+        .expect("missing Gemini CLI session conversation");
+    assert_eq!(gc_rec.source_model, "gemini-2.5-pro");
+    assert_eq!(gc_rec.turns.len(), 2);
+    assert_eq!(gc_rec.turns[0].role, ChatRole::User);
+    assert_eq!(gc_rec.turns[0].content, "Explain Rust lifetimes.");
+    assert_eq!(gc_rec.turns[1].role, ChatRole::Assistant);
+    assert_eq!(
+        gc_rec.turns[1].reasoning.as_deref(),
+        Some("Scope: References cannot outlive owners.")
+    );
+    assert_eq!(
+        gc_rec.turns[1].content,
+        "Lifetimes ensure references remain valid."
+    );
+}
+
+#[test]
+fn code_bpe_merges_rust_tokens_contractions_digits_and_endoftext() {
+    let tok_json = r#"{
+        "added_tokens": [
+            {"id": 30, "content": "<|endoftext|>", "special": true}
+        ],
+        "model": {
+            "vocab": {
+                "Ġ": 0, "Ċ": 1, ":": 2, "::": 3, "-": 4, ">": 5, "->": 6, "Ġ->": 7,
+                "f": 8, "n": 9, "fn": 10, "Ġfn": 11,
+                "d": 12, "o": 13, "don": 14, "'": 15, "t": 16, "'t": 17,
+                "1": 18, "2": 19, "3": 20, "4": 21, "5": 22,
+                "123": 23, "45": 24,
+                "x": 25, "y": 26
+            },
+            "merges": [
+                ": :",
+                "- >",
+                "Ġ ->",
+                "f n",
+                "Ġ fn",
+                "d o",
+                "do n",
+                "' t",
+                "1 2",
+                "12 3",
+                "4 5"
+            ]
+        }
+    }"#;
+    let tok = BpeTokenizer::from_hf_json_str(tok_json).unwrap();
+    assert_eq!(tok.eos_token_id(), Some(30));
+    assert_eq!(tok.bos_token_id(), None);
+
+    let ids = tok.encode("x::y -> fn don't 12345");
+    // Expect: x=25, ::=3, y=26, " ->"=7, " fn"=11, don=14, "'t"=17, 123=23, 45=24 (with " " before don and 123)
+    assert!(ids.contains(&3), "expected merged '::' in {ids:?}");
+    assert!(ids.contains(&7), "expected merged ' ->' in {ids:?}");
+    assert!(ids.contains(&11), "expected merged ' fn' in {ids:?}");
+    assert!(
+        ids.contains(&17),
+        "expected split contraction \"'t\" in {ids:?}"
+    );
+    assert!(ids.contains(&23), "expected 3-digit chunk '123' in {ids:?}");
+    assert!(
+        ids.contains(&24),
+        "expected trailing 2-digit chunk '45' in {ids:?}"
+    );
+    assert_eq!(tok.decode(&ids), "x::y -> fn don't 12345");
+}
+
+#[test]
+fn review_regressions_wrappers_session_ids_eos_precedence_and_whitespace() {
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir_guard = TempDirGuard(std::env::temp_dir().join(format!(
+        "coeus_llm_review_reg_{}_{nanos}",
+        std::process::id()
+    )));
+    let root = &dir_guard.0;
+
+    // 1. Quoted/literal <USER_REQUEST> and unclosed <ADDITIONAL_METADATA> must NOT corrupt or truncate.
+    let single_file = root.join("tricky_transcript.jsonl");
+    std::fs::create_dir_all(root).unwrap();
+    let tricky_user_1 = "Please explain literal <USER_REQUEST>tags</USER_REQUEST> in XML.";
+    let tricky_user_2 = "<USER_REQUEST>\nHere is a code block:\n```\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nkept inside fence\n```\nAnd an unclosed <ADDITIONAL_METADATA> mention stays intact.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntrailer removed\n</ADDITIONAL_METADATA>";
+    let lines = [
+        serde_json::json!({"type": "USER_INPUT", "content": tricky_user_1}),
+        serde_json::json!({"type": "PLANNER_RESPONSE", "content": "They wrap prompts."}),
+        serde_json::json!({"type": "USER_INPUT", "content": tricky_user_2}),
+        serde_json::json!({"type": "PLANNER_RESPONSE", "content": "Handled safely."}),
+    ]
+    .iter()
+    .map(|v| serde_json::to_string(v).unwrap())
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(&single_file, lines).unwrap();
+
+    let tricky_recs = import_antigravity_transcript(&single_file).unwrap();
+    assert_eq!(tricky_recs.len(), 1);
+    assert_eq!(tricky_recs[0].turns[0].content, tricky_user_1);
+    let unwrapped_2 = &tricky_recs[0].turns[2].content;
+    assert!(
+        unwrapped_2.contains("</USER_REQUEST>"),
+        "fenced closing tag lost: {unwrapped_2}"
+    );
+    assert!(
+        unwrapped_2.contains("kept inside fence"),
+        "fenced metadata lost: {unwrapped_2}"
+    );
+    assert!(
+        unwrapped_2.contains("unclosed <ADDITIONAL_METADATA> mention stays intact."),
+        "unclosed metadata truncated message: {unwrapped_2}"
+    );
+    assert!(
+        !unwrapped_2.contains("trailer removed"),
+        "outer metadata trailer should be stripped: {unwrapped_2}"
+    );
+
+    // 2. Two distinct proj1/chats/session-2026.jsonl and proj2/chats/session-2026.jsonl get distinct IDs.
+    let multi_root = root.join("multi");
+    let p1 = multi_root.join("proj1/chats");
+    let p2 = multi_root.join("proj2/chats");
+    std::fs::create_dir_all(&p1).unwrap();
+    std::fs::create_dir_all(&p2).unwrap();
+    let sess = serde_json::json!({"type": "user", "content": [{"text": "Hi"}]}).to_string();
+    let sess_reply = serde_json::json!({"type": "gemini", "content": "Hello"}).to_string();
+    let body = format!("{sess}\n{sess_reply}\n");
+    std::fs::write(p1.join("session-2026.jsonl"), &body).unwrap();
+    std::fs::write(p2.join("session-2026.jsonl"), &body).unwrap();
+    let multi_recs = import_antigravity_transcript(&multi_root).unwrap();
+    assert_eq!(multi_recs.len(), 2);
+    assert_ne!(multi_recs[0].conversation_id, multi_recs[1].conversation_id);
+    assert!(multi_recs
+        .iter()
+        .any(|r| r.conversation_id == "proj1/chats/session-2026"));
+    assert!(multi_recs
+        .iter()
+        .any(|r| r.conversation_id == "proj2/chats/session-2026"));
+
+    // 3. <|endoftext|> sets eos_token_id (above </s>/<eos>, below <|im_end|>) and NOT bos_token_id.
+    let eot_vs_s = r#"{
+        "added_tokens": [
+            {"id": 2, "content": "</s>", "special": true},
+            {"id": 3, "content": "<eos>", "special": true},
+            {"id": 50256, "content": "<|endoftext|>", "special": true}
+        ],
+        "model": {"vocab": {"a": 0}, "merges": []}
+    }"#;
+    let tok_eot = BpeTokenizer::from_hf_json_str(eot_vs_s).unwrap();
+    assert_eq!(tok_eot.eos_token_id(), Some(50256));
+    assert_eq!(tok_eot.bos_token_id(), None);
+
+    let im_end_vs_eot = r#"{
+        "added_tokens": [
+            {"id": 151643, "content": "<|endoftext|>", "special": true},
+            {"id": 151645, "content": "<|im_end|>", "special": true}
+        ],
+        "model": {"vocab": {"a": 0}, "merges": []}
+    }"#;
+    let tok_qwen = BpeTokenizer::from_hf_json_str(im_end_vs_eot).unwrap();
+    assert_eq!(tok_qwen.eos_token_id(), Some(151645));
+    assert_eq!(tok_qwen.bos_token_id(), None);
+
+    // 4. Whitespace pre-tokenization: "\t foo" -> ["\t", " foo"] and "a  \tb" -> ["a", "  ", "\t", "b"].
+    let ws_json = r#"{
+        "model": {
+            "vocab": {
+                "Ġ": 0, "Ċ": 1, "ĉ": 2, "a": 3, "b": 4, "f": 5, "o": 6,
+                "foo": 7, "Ġfoo": 8, "ĠĠ": 9
+            },
+            "merges": ["f o", "fo o", "Ġ foo", "Ġ Ġ"]
+        }
+    }"#;
+    let ws_tok = BpeTokenizer::from_hf_json_str(ws_json).unwrap();
+    assert_eq!(ws_tok.encode("\t foo"), vec![2, 8]);
+    assert_eq!(ws_tok.encode("a  \tb"), vec![3, 9, 2, 4]);
+    assert_eq!(ws_tok.decode(&ws_tok.encode("\t foo")), "\t foo");
+    assert_eq!(ws_tok.decode(&ws_tok.encode("a  \tb")), "a  \tb");
+}
+
+#[test]
+fn compute_dataset_perplexity_with_limits_truncates_and_chunks() {
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.max_position_embeddings = 64;
+    let model = CausalLm::<f32, MoiraiBackend>::new(cfg, 55).unwrap();
+    let rec = ConversationRecord {
+        conversation_id: "long_eval".to_owned(),
+        source_model: "test".to_owned(),
+        timestamp: None,
+        domain_tags: vec![DomainTag::Physics],
+        turns: vec![
+            ChatTurn {
+                role: ChatRole::User,
+                content: "Explain.".to_owned(),
+                reasoning: None,
+            },
+            ChatTurn {
+                role: ChatRole::Assistant,
+                content: "A".repeat(200),
+                reasoning: None,
+            },
+        ],
+        quality_score: 1.0,
+        verification: VerificationStatus::Unverified,
+    };
+    let (nll, ppl) = coeus_llm::continual::compute_dataset_perplexity_with_limits(
+        &model,
+        &[rec],
+        &tok,
+        ChatTemplate::Plain,
+        24,
+        8,
+    )
+    .unwrap();
+    assert!(
+        nll.is_finite() && nll > 0.0,
+        "expected finite nll, got {nll}"
+    );
+    assert!(
+        ppl.is_finite() && ppl >= 1.0,
+        "expected finite ppl, got {ppl}"
+    );
+}

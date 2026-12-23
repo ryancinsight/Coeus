@@ -217,7 +217,7 @@ fn gammaln_scalar_and_empty_layouts() {
         -2.5 * (-0.577_215_664_901_532_9 - 2.0 * core::f64::consts::LN_2),
         128.0 * f64::EPSILON,
     );
-    assert_eq!(y.tensor.shape(), &[]);
+    assert_eq!(y.tensor.shape(), &[] as &[usize]);
     scalar.zero_grad().unwrap();
     let scaled = coeus_autograd::scalar_mul(&lgamma(&scalar).unwrap(), -2.5).unwrap();
     scaled.backward().unwrap();

@@ -25,18 +25,7 @@ pub fn matmul_accumulate<T: Scalar, B: MatmulOps<T> + ElementwiseOps<T>>(
     let mut temp = backend.allocate_zeroed::<T>(temp_len)?;
     let temp_layout = Layout::new(c_layout.shape_cloned());
     backend.matmul(a, a_layout, b, b_layout, &mut temp, &temp_layout)?;
-    let c_ptr = c as *mut B::DeviceBuffer<T>;
-    unsafe {
-        backend.elementwise_binary(
-            BinaryOp::Add,
-            &*c_ptr,
-            c_layout,
-            &temp,
-            &temp_layout,
-            &mut *c_ptr,
-            c_layout,
-        )?;
-    }
+    backend.elementwise_binary_update(BinaryOp::Add, c, c_layout, &temp, &temp_layout)?;
     Ok(())
 }
 
@@ -123,17 +112,6 @@ pub fn batched_matmul_accumulate<T: Scalar, B: MatmulOps<T> + ElementwiseOps<T>>
     let mut temp = backend.allocate_zeroed::<T>(temp_len)?;
     let temp_layout = Layout::new(c_layout.shape_cloned());
     batched_matmul(backend, a, a_layout, b, b_layout, &mut temp, &temp_layout)?;
-    let c_ptr = c as *mut B::DeviceBuffer<T>;
-    unsafe {
-        backend.elementwise_binary(
-            BinaryOp::Add,
-            &*c_ptr,
-            c_layout,
-            &temp,
-            &temp_layout,
-            &mut *c_ptr,
-            c_layout,
-        )?;
-    }
+    backend.elementwise_binary_update(BinaryOp::Add, c, c_layout, &temp, &temp_layout)?;
     Ok(())
 }

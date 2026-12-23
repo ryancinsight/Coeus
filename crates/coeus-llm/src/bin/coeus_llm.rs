@@ -1,0 +1,1116 @@
+//! Command-line interface for Coeus LLM inspection, conversation ingestion,
+//! verification, scratch distillation demos, and generation.
+
+use coeus_autograd::DivergenceKind;
+use coeus_core::MoiraiBackend;
+use coeus_llm::continual::ingest::import_antigravity_transcript_with_limit;
+use coeus_llm::continual::{
+    import_chatgpt_export, import_claude_export, import_gemini_export, import_markdown_log,
+    mine_atlas_corpus, verify_conversation_record, ConversationRecord, PromotionDecision,
+    PromotionGate, ReplayBuffer,
+};
+use coeus_llm::distill::{
+    extract_teacher_topk_logits, extract_teacher_topk_logits_chunked, DistillationTrainer,
+    HybridDistillationConfig, TeacherExampleRecord, TeacherShardReader, TeacherShardWriter,
+    TrainerConfig, TrainingSample,
+};
+use coeus_llm::pipeline::{
+    load_tokenizer, run_continual_distillation_cycle, split_train_and_benchmark, ContinualRunConfig,
+};
+use coeus_llm::{
+    generate, ByteTokenizer, CausalLm, CausalLmConfig, ChatRole, ChatTemplate, ChatTurn,
+    GenerationConfig, Tokenizer,
+};
+use coeus_nn::LoraConfig;
+use coeus_tensor::{inspect_safetensors, StateLimits};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+fn write_line(msg: &str) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(msg.as_bytes())?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+fn run_inspect_safetensors(path: &Path) -> Result<(), String> {
+    let header =
+        inspect_safetensors(path, StateLimits::large_model()).map_err(|e| e.to_string())?;
+    write_line(&format!(
+        "Safetensors: {} tensors | header={} bytes | data={} bytes",
+        header.tensors.len(),
+        header.header_len,
+        header.data_len
+    ))
+    .map_err(|e| e.to_string())?;
+    for (name, entry) in header.tensors.iter().take(20) {
+        write_line(&format!("  {name}: {} {:?}", entry.dtype, entry.shape))
+            .map_err(|e| e.to_string())?;
+    }
+    if header.tensors.len() > 20 {
+        write_line(&format!(
+            "  ... (showing 20 of {} tensors)",
+            header.tensors.len()
+        ))
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn run_ingest(
+    format: &str,
+    input: &Path,
+    output_jsonl: &Path,
+    check_rustc: bool,
+    max_files: usize,
+) -> Result<(), String> {
+    let mut records = match format {
+        "antigravity" => import_antigravity_transcript_with_limit(input, max_files),
+        "markdown" => import_markdown_log(input),
+        "claude" => import_claude_export(input),
+        "chatgpt" => import_chatgpt_export(input),
+        "gemini" => import_gemini_export(input),
+        "atlas" => {
+            let repo_name = input
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("atlas");
+            mine_atlas_corpus(input, repo_name, max_files)
+        }
+        other => return Err(format!("unknown ingest format '{other}'")),
+    }
+    .map_err(|e| e.to_string())?;
+
+    let mut buffer = if output_jsonl.exists() {
+        ReplayBuffer::load_jsonl(output_jsonl).map_err(|e| e.to_string())?
+    } else {
+        ReplayBuffer::new()
+    };
+    let before = buffer.len();
+    let imported = records.len();
+    let mut failed = 0usize;
+    for rec in &mut records {
+        verify_conversation_record(rec, check_rustc);
+        if matches!(
+            rec.verification,
+            coeus_llm::continual::VerificationStatus::Failed { .. }
+        ) {
+            failed += 1;
+        }
+        buffer.push(rec.clone());
+    }
+    let added = buffer.len().saturating_sub(before);
+    buffer.save_jsonl(output_jsonl).map_err(|e| e.to_string())?;
+    write_line(&format!(
+        "Processed {imported} records from {} (added={added}, rejected={failed}, skipped_dup={}) -> replay buffer ({} total, domains={:?})",
+        input.display(),
+        imported.saturating_sub(added + failed),
+        buffer.len(),
+        buffer.domain_counts()
+    ))
+    .map_err(|e| e.to_string())
+}
+
+fn run_scratch_demo_on<B>(device_label: &str) -> Result<(), String>
+where
+    B: coeus_ops::BackendOps<f32>
+        + coeus_ops::AttentionOps<f32>
+        + coeus_ops::RotateHalfOps<f32>
+        + coeus_ops::RandomInitOps<f32>
+        + coeus_ops::OptimizerOps<f32>
+        + coeus_ops::CatOps<f32>
+        + coeus_ops::EmbeddingOps<f32>
+        + Default
+        + 'static,
+{
+    let tok = ByteTokenizer;
+    let cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    let teacher = CausalLm::<f32, B>::new(cfg.clone(), 101)?;
+    let mut student = CausalLm::<f32, B>::new(cfg, 202)?;
+    student.inject_lora(
+        &LoraConfig {
+            rank: 8,
+            alpha: 16.0,
+            dropout: 0.0,
+            ..LoraConfig::default()
+        },
+        303,
+    )?;
+
+    let turns = vec![
+        ChatTurn {
+            role: ChatRole::User,
+            content: "State the Westervelt equation in nonlinear ultrasound.".to_owned(),
+            reasoning: None,
+        },
+        ChatTurn {
+            role: ChatRole::Assistant,
+            content: "del^2 p - (1/c0^2) d^2p/dt^2 + (delta/c0^4) d^3p/dt^3 + (beta/(rho0 c0^4)) d^2(p^2)/dt^2 = 0".to_owned(),
+            reasoning: None,
+        },
+    ];
+    let enc = ChatTemplate::Plain.encode_conversation(&turns, &tok);
+    let (top_ids, top_lps) = extract_teacher_topk_logits(&teacher, &enc.input_ids, 16, 2.0)?;
+    let sample = TrainingSample {
+        input_ids: enc.input_ids.clone(),
+        target_ids: enc.target_ids,
+        assistant_mask: enc.assistant_mask,
+        teacher_top_ids: Some(top_ids),
+        teacher_top_logprobs: Some(top_lps),
+        top_k: 16,
+    };
+
+    let mut trainer = DistillationTrainer::new(
+        &student,
+        TrainerConfig {
+            learning_rate: 5e-3,
+            min_learning_rate: 5e-4,
+            warmup_steps: 2,
+            total_steps: 10,
+            loss: HybridDistillationConfig {
+                ce_weight: 0.4,
+                kd_weight: 0.6,
+                anchor_kl_weight: 0.05,
+                temperature: 2.0,
+                divergence: DivergenceKind::ForwardKl,
+                chunk_tokens: 64,
+            },
+            ..TrainerConfig::default()
+        },
+    )?;
+
+    write_line(&format!(
+        "Scratch LoRA distillation demo (device={device_label}): trainable_params={}",
+        student.trainable_param_count()
+    ))
+    .map_err(|e| e.to_string())?;
+
+    for _ in 0..8 {
+        let m = trainer.train_step(&mut student, std::slice::from_ref(&sample))?;
+        write_line(&format!(
+            "  step {:02} | loss={:.4} | grad_norm={:.4} | lr={:.5}",
+            m.step, m.loss, m.grad_norm, m.learning_rate
+        ))
+        .map_err(|e| e.to_string())?;
+    }
+
+    let mut prompt = vec![ByteTokenizer::BOS];
+    prompt.extend(tok.encode("USR: State the Westervelt equation.\nAST: "));
+    let out_ids = generate(
+        &student,
+        &prompt,
+        &GenerationConfig {
+            max_new_tokens: 16,
+            temperature: 0.0,
+            ..GenerationConfig::default()
+        },
+    )?;
+    write_line(&format!("Sample greedy output: {:?}", tok.decode(&out_ids)))
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceKind {
+    Cpu,
+    Metal,
+}
+
+fn parse_device_value(val: &str) -> Result<DeviceKind, String> {
+    match val {
+        "cpu" => Ok(DeviceKind::Cpu),
+        "metal" => Ok(DeviceKind::Metal),
+        "" => Err("missing value for --device (expected 'cpu' or 'metal')".to_owned()),
+        other => Err(format!(
+            "unsupported device '{other}' (expected 'cpu' or 'metal')"
+        )),
+    }
+}
+
+fn parse_device_flag(extra_args: &[String]) -> Result<Option<DeviceKind>, String> {
+    let mut device: Option<DeviceKind> = None;
+    let mut i = 0;
+    while i < extra_args.len() {
+        let arg = extra_args[i].as_str();
+        if arg == "--help" || arg == "-h" {
+            return Ok(None);
+        }
+        if arg == "--device" {
+            let val = extra_args.get(i + 1).ok_or_else(|| {
+                "missing value after --device (expected 'cpu' or 'metal')".to_owned()
+            })?;
+            if val.starts_with('-') {
+                return Err(format!(
+                    "missing value after --device before flag '{val}' (expected 'cpu' or 'metal')"
+                ));
+            }
+            if device.is_some() {
+                return Err("duplicate --device flag".to_owned());
+            }
+            device = Some(parse_device_value(val)?);
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--device=") {
+            if device.is_some() {
+                return Err("duplicate --device flag".to_owned());
+            }
+            device = Some(parse_device_value(val)?);
+            i += 1;
+        } else {
+            return Err(format!("unknown distill-scratch-demo flag '{arg}'"));
+        }
+    }
+    Ok(Some(device.unwrap_or(DeviceKind::Cpu)))
+}
+
+fn run_scratch_demo(device: DeviceKind) -> Result<(), String> {
+    match device {
+        DeviceKind::Cpu => run_scratch_demo_on::<MoiraiBackend>("cpu"),
+        DeviceKind::Metal => {
+            #[cfg(feature = "metal")]
+            {
+                run_scratch_demo_on::<coeus_metal::MetalBackend>("metal")
+            }
+            #[cfg(not(feature = "metal"))]
+            {
+                Err("Metal backend not compiled in; rebuild with `--features metal`".to_owned())
+            }
+        }
+    }
+}
+
+fn parse_template_value(val: &str) -> Result<ChatTemplate, String> {
+    match val {
+        "plain" => Ok(ChatTemplate::Plain),
+        "chatml" => Ok(ChatTemplate::ChatMl),
+        "llama3" => Ok(ChatTemplate::Llama3),
+        other => Err(format!(
+            "unsupported template '{other}' (expected 'plain', 'chatml', or 'llama3')"
+        )),
+    }
+}
+
+fn split_flag(arg: &str) -> (&str, Option<&str>) {
+    match arg.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (arg, None),
+    }
+}
+
+fn take_raw_value<'a>(
+    args: &'a [String],
+    i: &mut usize,
+    flag: &str,
+    inline: Option<&'a str>,
+) -> Result<&'a str, String> {
+    if let Some(val) = inline {
+        if val.is_empty() {
+            return Err(format!("missing value for {flag}"));
+        }
+        *i += 1;
+        return Ok(val);
+    }
+    let val = args
+        .get(*i + 1)
+        .ok_or_else(|| format!("missing value after {flag}"))?;
+    *i += 2;
+    Ok(val.as_str())
+}
+
+fn take_flag_value<'a>(
+    args: &'a [String],
+    i: &mut usize,
+    flag: &str,
+    inline: Option<&'a str>,
+) -> Result<&'a str, String> {
+    let val = take_raw_value(args, i, flag, inline)?;
+    if inline.is_none() && val.starts_with("--") {
+        return Err(format!("missing value after {flag} before flag '{val}'"));
+    }
+    Ok(val)
+}
+
+fn parse_pos_usize(raw: &str, flag: &str) -> Result<usize, String> {
+    let v: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid {flag} integer '{raw}'"))?;
+    if v == 0 {
+        return Err(format!("{flag} must be >= 1, got 0"));
+    }
+    Ok(v)
+}
+
+fn parse_pos_f64(raw: &str, flag: &str) -> Result<f64, String> {
+    let v: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid {flag} float '{raw}'"))?;
+    if !v.is_finite() || v <= 0.0 {
+        return Err(format!("{flag} must be finite and > 0, got {v}"));
+    }
+    Ok(v)
+}
+
+fn parse_nonneg_f64(raw: &str, flag: &str) -> Result<f64, String> {
+    let v: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid {flag} float '{raw}'"))?;
+    if !v.is_finite() || v < 0.0 {
+        return Err(format!("{flag} must be finite and >= 0, got {v}"));
+    }
+    Ok(v)
+}
+
+fn set_once<T>(slot: &mut Option<T>, val: T, flag: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate {flag} flag"));
+    }
+    *slot = Some(val);
+    Ok(())
+}
+
+fn load_jsonl_records(path: &Path) -> Result<Vec<ConversationRecord>, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let reader = BufReader::new(file);
+    let mut out = Vec::new();
+    for (line_no, line) in reader.lines().enumerate() {
+        let line = line.map_err(|e| format!("read {}:{}: {e}", path.display(), line_no + 1))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let rec: ConversationRecord = serde_json::from_str(&line)
+            .map_err(|e| format!("parse {}:{}: {e}", path.display(), line_no + 1))?;
+        out.push(rec);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cache_teacher_on<B>(
+    model_dir: &Path,
+    input: &Path,
+    output: &Path,
+    top_k: usize,
+    temperature: f64,
+    chunk_tokens: usize,
+    max_seq_len: Option<usize>,
+    template: ChatTemplate,
+    device_label: &str,
+) -> Result<(), String>
+where
+    B: coeus_ops::BackendOps<f32>
+        + coeus_ops::AttentionOps<f32>
+        + coeus_ops::RotateHalfOps<f32>
+        + coeus_ops::RandomInitOps<f32>
+        + coeus_ops::CatOps<f32>
+        + coeus_ops::EmbeddingOps<f32>
+        + Default
+        + 'static,
+{
+    let tokenizer = load_tokenizer(Some(model_dir))?;
+    let teacher = CausalLm::<f32, B>::from_safetensors_dir(model_dir)?;
+    let seq_cap = max_seq_len
+        .unwrap_or(1024)
+        .min(teacher.config.max_position_embeddings)
+        .max(1);
+    let records = load_jsonl_records(input)?;
+    let mut writer = TeacherShardWriter::create(output).map_err(|e| e.to_string())?;
+    let mut written = 0usize;
+    for rec in &records {
+        let enc = template.encode_conversation(&rec.turns, &tokenizer);
+        if enc.input_ids.is_empty() {
+            continue;
+        }
+        let take = enc.input_ids.len().min(seq_cap);
+        if !enc.assistant_mask[..take].iter().any(|&m| m) {
+            continue;
+        }
+        let (top_ids, top_lps) = extract_teacher_topk_logits_chunked(
+            &teacher,
+            &enc.input_ids[..take],
+            top_k,
+            temperature,
+            chunk_tokens,
+        )?;
+        let inp_u32: Vec<u32> = enc.input_ids[..take]
+            .iter()
+            .map(|&id| u32::try_from(id).map_err(|_| format!("token id {id} overflows u32")))
+            .collect::<Result<_, _>>()?;
+        let tgt_u32: Vec<u32> = enc.target_ids[..take]
+            .iter()
+            .map(|&id| u32::try_from(id).map_err(|_| format!("token id {id} overflows u32")))
+            .collect::<Result<_, _>>()?;
+        writer
+            .write_record(&TeacherExampleRecord {
+                example_id: rec.conversation_id.clone(),
+                input_ids: inp_u32,
+                target_ids: tgt_u32,
+                assistant_mask: enc.assistant_mask[..take].to_vec(),
+                temperature,
+                top_k,
+                top_k_ids: top_ids,
+                top_k_logprobs: top_lps,
+            })
+            .map_err(|e| e.to_string())?;
+        written += 1;
+    }
+    writer.finish().map_err(|e| e.to_string())?;
+    write_line(&format!(
+        "Cached {written} teacher examples (device={device_label}, top_k={top_k}, temp={temperature}) -> {}",
+        output.display()
+    ))
+    .map_err(|e| e.to_string())
+}
+
+struct DistillArgs {
+    output_dir: PathBuf,
+    replay: PathBuf,
+    model_dir: Option<PathBuf>,
+    teacher_cache: Option<PathBuf>,
+    resume_adapter: Option<PathBuf>,
+    resume_optim: Option<PathBuf>,
+    steps: usize,
+    samples_per_step: usize,
+    max_seq_len: Option<usize>,
+    chunk_tokens: usize,
+    gradient_checkpointing: bool,
+    lr: f64,
+    rank: usize,
+    anchor_kl: f64,
+    eval_per_domain: usize,
+    template: ChatTemplate,
+    device: DeviceKind,
+}
+
+fn parse_distill_args(args: &[String]) -> Result<Option<DistillArgs>, String> {
+    let mut output_dir = None;
+    let mut replay = None;
+    let mut model_dir = None;
+    let mut scratch = false;
+    let mut teacher_cache = None;
+    let mut resume_adapter = None;
+    let mut resume_optim = None;
+    let mut steps = None;
+    let mut samples_per_step = None;
+    let mut max_seq_len = None;
+    let mut chunk_tokens = None;
+    let mut gradient_checkpointing = false;
+    let mut lr = None;
+    let mut rank = None;
+    let mut anchor_kl = None;
+    let mut eval_per_domain = None;
+    let mut template = None;
+    let mut device = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(args[i].as_str());
+        match flag {
+            "--help" | "-h" => return Ok(None),
+            "--scratch" => {
+                if inline.is_some() {
+                    return Err("--scratch does not take a value".to_owned());
+                }
+                if scratch {
+                    return Err("duplicate --scratch flag".to_owned());
+                }
+                scratch = true;
+                i += 1;
+            }
+            "--gradient-checkpointing" => {
+                if inline.is_some() {
+                    return Err("--gradient-checkpointing does not take a value".to_owned());
+                }
+                if gradient_checkpointing {
+                    return Err("duplicate --gradient-checkpointing flag".to_owned());
+                }
+                gradient_checkpointing = true;
+                i += 1;
+            }
+            "--output-dir" => {
+                set_once(
+                    &mut output_dir,
+                    PathBuf::from(take_flag_value(args, &mut i, flag, inline)?),
+                    flag,
+                )?;
+            }
+            "--replay" => {
+                set_once(
+                    &mut replay,
+                    PathBuf::from(take_flag_value(args, &mut i, flag, inline)?),
+                    flag,
+                )?;
+            }
+            "--model-dir" => {
+                set_once(
+                    &mut model_dir,
+                    PathBuf::from(take_flag_value(args, &mut i, flag, inline)?),
+                    flag,
+                )?;
+            }
+            "--teacher-cache" => {
+                set_once(
+                    &mut teacher_cache,
+                    PathBuf::from(take_flag_value(args, &mut i, flag, inline)?),
+                    flag,
+                )?;
+            }
+            "--resume-adapter" => {
+                set_once(
+                    &mut resume_adapter,
+                    PathBuf::from(take_flag_value(args, &mut i, flag, inline)?),
+                    flag,
+                )?;
+            }
+            "--resume-optim" => {
+                set_once(
+                    &mut resume_optim,
+                    PathBuf::from(take_flag_value(args, &mut i, flag, inline)?),
+                    flag,
+                )?;
+            }
+            "--steps" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut steps, parse_pos_usize(raw, flag)?, flag)?;
+            }
+            "--samples-per-step" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut samples_per_step, parse_pos_usize(raw, flag)?, flag)?;
+            }
+            "--max-seq-len" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut max_seq_len, parse_pos_usize(raw, flag)?, flag)?;
+            }
+            "--chunk-tokens" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut chunk_tokens, parse_pos_usize(raw, flag)?, flag)?;
+            }
+            "--lr" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut lr, parse_pos_f64(raw, flag)?, flag)?;
+            }
+            "--rank" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut rank, parse_pos_usize(raw, flag)?, flag)?;
+            }
+            "--anchor-kl" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut anchor_kl, parse_nonneg_f64(raw, flag)?, flag)?;
+            }
+            "--eval-per-domain" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut eval_per_domain, parse_pos_usize(raw, flag)?, flag)?;
+            }
+            "--template" => {
+                set_once(
+                    &mut template,
+                    parse_template_value(take_flag_value(args, &mut i, flag, inline)?)?,
+                    flag,
+                )?;
+            }
+            "--device" => {
+                set_once(
+                    &mut device,
+                    parse_device_value(take_flag_value(args, &mut i, flag, inline)?)?,
+                    flag,
+                )?;
+            }
+            other => return Err(format!("unknown distill flag '{other}'")),
+        }
+    }
+    if model_dir.is_some() && scratch {
+        return Err("cannot specify both --model-dir and --scratch".to_owned());
+    }
+    if model_dir.is_none() && !scratch {
+        return Err("distill requires either --model-dir <dir> or --scratch".to_owned());
+    }
+    if resume_optim.is_some() && resume_adapter.is_none() {
+        return Err("--resume-optim requires --resume-adapter".to_owned());
+    }
+    Ok(Some(DistillArgs {
+        output_dir: output_dir.ok_or("missing required --output-dir <dir>")?,
+        replay: replay.ok_or("missing required --replay <replay.jsonl>")?,
+        model_dir,
+        teacher_cache,
+        resume_adapter,
+        resume_optim,
+        steps: steps.unwrap_or(8),
+        samples_per_step: samples_per_step.unwrap_or(2),
+        max_seq_len,
+        chunk_tokens: chunk_tokens.unwrap_or(128),
+        gradient_checkpointing,
+        lr: lr.unwrap_or(2e-4),
+        rank: rank.unwrap_or(8),
+        anchor_kl: anchor_kl.unwrap_or(0.05),
+        eval_per_domain: eval_per_domain.unwrap_or(2),
+        template: template.unwrap_or(ChatTemplate::Plain),
+        device: device.unwrap_or(DeviceKind::Cpu),
+    }))
+}
+
+fn run_distill_on<B>(args: &DistillArgs, device_label: &str) -> Result<(), String>
+where
+    B: coeus_ops::BackendOps<f32>
+        + coeus_ops::AttentionOps<f32>
+        + coeus_ops::RotateHalfOps<f32>
+        + coeus_ops::RandomInitOps<f32>
+        + coeus_ops::OptimizerOps<f32>
+        + coeus_ops::CatOps<f32>
+        + coeus_ops::EmbeddingOps<f32>
+        + Default
+        + 'static,
+{
+    let tokenizer = load_tokenizer(args.model_dir.as_deref())?;
+    let (mut model, base_label) = match args.model_dir {
+        Some(ref dir) => (
+            CausalLm::<f32, B>::from_safetensors_dir(dir)?,
+            dir.display().to_string(),
+        ),
+        None => {
+            let mut cfg = CausalLmConfig::tiny_scratch(tokenizer.vocab_size());
+            cfg.max_position_embeddings = cfg.max_position_embeddings.max(256);
+            (CausalLm::<f32, B>::new(cfg, 42)?, "scratch".to_owned())
+        }
+    };
+    if args.gradient_checkpointing {
+        model.config.gradient_checkpointing = true;
+    }
+    let effective_max_seq_len = args
+        .max_seq_len
+        .unwrap_or(1024)
+        .min(model.config.max_position_embeddings)
+        .max(1);
+    let records = load_jsonl_records(&args.replay)?;
+    let split = split_train_and_benchmark(&records, args.eval_per_domain);
+    let teacher_recs = match args.teacher_cache {
+        Some(ref p) => Some(
+            TeacherShardReader::open(p)
+                .map_err(|e| e.to_string())?
+                .into_records(),
+        ),
+        None => None,
+    };
+    let has_teacher = teacher_recs.as_ref().is_some_and(|r| !r.is_empty());
+    let run_cfg = ContinualRunConfig {
+        output_dir: args.output_dir.clone(),
+        template: args.template,
+        lora: Some(LoraConfig {
+            rank: args.rank,
+            alpha: (args.rank as f64) * 2.0,
+            dropout: 0.0,
+            ..LoraConfig::default()
+        }),
+        trainer: TrainerConfig {
+            learning_rate: args.lr,
+            min_learning_rate: args.lr * 0.1,
+            warmup_steps: 1.min(args.steps),
+            total_steps: args.steps.max(1),
+            loss: HybridDistillationConfig {
+                ce_weight: if has_teacher { 0.4 } else { 1.0 },
+                kd_weight: if has_teacher { 0.6 } else { 0.0 },
+                anchor_kl_weight: args.anchor_kl,
+                chunk_tokens: args.chunk_tokens,
+                ..HybridDistillationConfig::default()
+            },
+            ..TrainerConfig::default()
+        },
+        gate: PromotionGate::default(),
+        steps: args.steps,
+        samples_per_step: args.samples_per_step,
+        max_seq_len: effective_max_seq_len,
+        seed: 42,
+        resume_adapter: args.resume_adapter.clone(),
+        resume_optimizer: args.resume_optim.clone(),
+    };
+    let outcome = run_continual_distillation_cycle(
+        &mut model,
+        &split.train,
+        &split.benchmark,
+        teacher_recs.as_deref(),
+        &tokenizer,
+        &base_label,
+        &run_cfg,
+    )?;
+    let status = match outcome.decision {
+        PromotionDecision::Promote { mean_nll_delta } => {
+            format!("PROMOTED (mean_nll_delta={mean_nll_delta:+.4})")
+        }
+        PromotionDecision::Reject { ref reasons } => format!("REJECTED ({})", reasons.join("; ")),
+    };
+    write_line(&format!(
+        "Distill complete (device={device_label}, steps={}, base_nll={:.4}, cand_nll={:.4}) -> {status} | manifest={}",
+        outcome.metrics.len(),
+        outcome.baseline.mean_nll,
+        outcome.candidate.mean_nll,
+        outcome.manifest_path.display()
+    ))
+    .map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_generate_on<B>(
+    prompt_text: &str,
+    model_dir: Option<&Path>,
+    adapter: Option<&Path>,
+    max_new_tokens: usize,
+    temperature: f64,
+    template: ChatTemplate,
+    device_label: &str,
+) -> Result<(), String>
+where
+    B: coeus_ops::BackendOps<f32>
+        + coeus_ops::AttentionOps<f32>
+        + coeus_ops::RotateHalfOps<f32>
+        + coeus_ops::RandomInitOps<f32>
+        + coeus_ops::CatOps<f32>
+        + coeus_ops::EmbeddingOps<f32>
+        + Default
+        + 'static,
+{
+    let tokenizer = load_tokenizer(model_dir)?;
+    let mut model = match model_dir {
+        Some(dir) => CausalLm::<f32, B>::from_safetensors_dir(dir)?,
+        None => CausalLm::<f32, B>::new(CausalLmConfig::tiny_scratch(tokenizer.vocab_size()), 42)?,
+    };
+    if let Some(ad_path) = adapter {
+        model.load_adapter_safetensors(ad_path)?;
+    }
+    let mut prompt_ids = Vec::new();
+    match template {
+        ChatTemplate::Plain => {
+            if let Some(bos) = tokenizer.bos_token_id() {
+                prompt_ids.push(bos);
+            }
+            prompt_ids.extend(tokenizer.encode("USR: "));
+            prompt_ids.extend(tokenizer.encode(prompt_text));
+            prompt_ids.extend(tokenizer.encode("\nAST: "));
+        }
+        ChatTemplate::ChatMl => {
+            prompt_ids.extend(tokenizer.encode("<|im_start|>user\n"));
+            prompt_ids.extend(tokenizer.encode(prompt_text));
+            prompt_ids.extend(tokenizer.encode("<|im_end|>\n<|im_start|>assistant\n"));
+        }
+        ChatTemplate::Llama3 => {
+            if let Some(bos) = tokenizer.bos_token_id() {
+                prompt_ids.push(bos);
+            }
+            prompt_ids.extend(tokenizer.encode("<|start_header_id|>user<|end_header_id|>\n\n"));
+            prompt_ids.extend(tokenizer.encode(prompt_text));
+            prompt_ids.extend(
+                tokenizer.encode("<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"),
+            );
+        }
+    }
+    let mut stop_token_ids = Vec::new();
+    if let Some(eos) = tokenizer.eos_token_id() {
+        stop_token_ids.push(eos);
+    }
+    let out_ids = generate(
+        &model,
+        &prompt_ids,
+        &GenerationConfig {
+            max_new_tokens,
+            temperature,
+            stop_token_ids,
+            ..GenerationConfig::default()
+        },
+    )?;
+    write_line(&format!(
+        "Generated (device={device_label}, tokens={}): {:?}",
+        out_ids.len(),
+        tokenizer.decode(&out_ids)
+    ))
+    .map_err(|e| e.to_string())
+}
+
+macro_rules! dispatch_device {
+    ($device:expr, $fn_ident:ident $(, $arg:expr)* $(,)?) => {
+        match $device {
+            DeviceKind::Cpu => $fn_ident::<MoiraiBackend>($($arg,)* "cpu"),
+            DeviceKind::Metal => {
+                #[cfg(feature = "metal")]
+                {
+                    $fn_ident::<coeus_metal::MetalBackend>($($arg,)* "metal")
+                }
+                #[cfg(not(feature = "metal"))]
+                {
+                    Err("Metal backend not compiled in; rebuild with `--features metal`".to_owned())
+                }
+            }
+        }
+    };
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    let cmd = args.get(1).map_or("help", String::as_str);
+    let result = match cmd {
+        "inspect-safetensors" => {
+            if args.len() > 3 {
+                return Err("usage: coeus-llm inspect-safetensors <path>".into());
+            }
+            let path = args
+                .get(2)
+                .ok_or("usage: coeus-llm inspect-safetensors <path>")?;
+            run_inspect_safetensors(Path::new(path))
+        }
+        "ingest" => {
+            if matches!(args.get(2).map(String::as_str), Some("--help" | "-h")) {
+                write_line("usage: coeus-llm ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]")
+                    .map_err(|e| e.to_string())
+            } else {
+                let format = args
+                    .get(2)
+                    .ok_or("usage: coeus-llm ingest <format> <input> <output.jsonl> [--rustc] [--max-files 200]")?;
+                let input = args.get(3).ok_or("missing <input>")?;
+                let output = args.get(4).ok_or("missing <output.jsonl>")?;
+                let mut check_rustc = false;
+                let mut max_files = None;
+                let mut i = 5;
+                while i < args.len() {
+                    let (flag, inline) = split_flag(args[i].as_str());
+                    match flag {
+                        "--rustc" => {
+                            if inline.is_some() {
+                                return Err("--rustc does not take a value".into());
+                            }
+                            if check_rustc {
+                                return Err("duplicate --rustc flag".into());
+                            }
+                            check_rustc = true;
+                            i += 1;
+                        }
+                        "--max-files" => {
+                            let raw = take_flag_value(&args, &mut i, flag, inline)?;
+                            set_once(&mut max_files, parse_pos_usize(raw, flag)?, flag)?;
+                        }
+                        other => return Err(format!("unknown ingest flag '{other}'").into()),
+                    }
+                }
+                if max_files.is_some() && !matches!(format.as_str(), "atlas" | "antigravity") {
+                    return Err("--max-files is only supported with `ingest atlas` or `ingest antigravity`".into());
+                }
+                run_ingest(
+                    format,
+                    Path::new(input),
+                    Path::new(output),
+                    check_rustc,
+                    max_files.unwrap_or(200),
+                )
+            }
+        }
+        "cache-teacher" => {
+            let mut model_dir = None;
+            let mut input = None;
+            let mut output = None;
+            let mut top_k = None;
+            let mut temperature = None;
+            let mut chunk_tokens = None;
+            let mut max_seq_len = None;
+            let mut template = None;
+            let mut device = None;
+            let mut i = 2;
+            let mut show_help = false;
+            while i < args.len() {
+                let (flag, inline) = split_flag(args[i].as_str());
+                match flag {
+                    "--help" | "-h" => {
+                        show_help = true;
+                        break;
+                    }
+                    "--model-dir" => {
+                        set_once(
+                            &mut model_dir,
+                            PathBuf::from(take_flag_value(&args, &mut i, flag, inline)?),
+                            flag,
+                        )?;
+                    }
+                    "--input" => {
+                        set_once(
+                            &mut input,
+                            PathBuf::from(take_flag_value(&args, &mut i, flag, inline)?),
+                            flag,
+                        )?;
+                    }
+                    "--output" => {
+                        set_once(
+                            &mut output,
+                            PathBuf::from(take_flag_value(&args, &mut i, flag, inline)?),
+                            flag,
+                        )?;
+                    }
+                    "--top-k" => {
+                        let raw = take_flag_value(&args, &mut i, flag, inline)?;
+                        set_once(&mut top_k, parse_pos_usize(raw, flag)?, flag)?;
+                    }
+                    "--temperature" => {
+                        let raw = take_flag_value(&args, &mut i, flag, inline)?;
+                        set_once(&mut temperature, parse_pos_f64(raw, flag)?, flag)?;
+                    }
+                    "--chunk-tokens" => {
+                        let raw = take_flag_value(&args, &mut i, flag, inline)?;
+                        set_once(&mut chunk_tokens, parse_pos_usize(raw, flag)?, flag)?;
+                    }
+                    "--max-seq-len" => {
+                        let raw = take_flag_value(&args, &mut i, flag, inline)?;
+                        set_once(&mut max_seq_len, parse_pos_usize(raw, flag)?, flag)?;
+                    }
+                    "--template" => {
+                        set_once(
+                            &mut template,
+                            parse_template_value(take_flag_value(&args, &mut i, flag, inline)?)?,
+                            flag,
+                        )?;
+                    }
+                    "--device" => {
+                        set_once(
+                            &mut device,
+                            parse_device_value(take_flag_value(&args, &mut i, flag, inline)?)?,
+                            flag,
+                        )?;
+                    }
+                    other => return Err(format!("unknown cache-teacher flag '{other}'").into()),
+                }
+            }
+            if show_help {
+                write_line("usage: coeus-llm cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--device cpu|metal]")
+                    .map_err(|e| e.to_string())
+            } else {
+                let model_dir = model_dir.ok_or("missing required --model-dir <dir>")?;
+                let input = input.ok_or("missing required --input <replay.jsonl>")?;
+                let output = output.ok_or("missing required --output <teacher.ckd>")?;
+                dispatch_device!(
+                    device.unwrap_or(DeviceKind::Cpu),
+                    run_cache_teacher_on,
+                    &model_dir,
+                    &input,
+                    &output,
+                    top_k.unwrap_or(32),
+                    temperature.unwrap_or(2.0),
+                    chunk_tokens.unwrap_or(128),
+                    max_seq_len,
+                    template.unwrap_or(ChatTemplate::Plain),
+                )
+            }
+        }
+        "distill" => match parse_distill_args(&args[2..]) {
+            Ok(Some(d_args)) => dispatch_device!(d_args.device, run_distill_on, &d_args),
+            Ok(None) => write_line("usage: coeus-llm distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]")
+                .map_err(|e| e.to_string()),
+            Err(err) => Err(err),
+        },
+        "generate" => {
+            let mut prompt = None;
+            let mut model_dir = None;
+            let mut scratch = false;
+            let mut adapter = None;
+            let mut max_new_tokens = None;
+            let mut temperature = None;
+            let mut template = None;
+            let mut device = None;
+            let mut i = 2;
+            let mut show_help = false;
+            while i < args.len() {
+                let (flag, inline) = split_flag(args[i].as_str());
+                match flag {
+                    "--help" | "-h" => {
+                        show_help = true;
+                        break;
+                    }
+                    "--scratch" => {
+                        if inline.is_some() {
+                            return Err("--scratch does not take a value".into());
+                        }
+                        if scratch {
+                            return Err("duplicate --scratch flag".into());
+                        }
+                        scratch = true;
+                        i += 1;
+                    }
+                    "--prompt" => {
+                        set_once(
+                            &mut prompt,
+                            take_raw_value(&args, &mut i, flag, inline)?.to_owned(),
+                            flag,
+                        )?;
+                    }
+                    "--model-dir" => {
+                        set_once(
+                            &mut model_dir,
+                            PathBuf::from(take_flag_value(&args, &mut i, flag, inline)?),
+                            flag,
+                        )?;
+                    }
+                    "--adapter" => {
+                        set_once(
+                            &mut adapter,
+                            PathBuf::from(take_flag_value(&args, &mut i, flag, inline)?),
+                            flag,
+                        )?;
+                    }
+                    "--max-new-tokens" => {
+                        let raw = take_flag_value(&args, &mut i, flag, inline)?;
+                        let v: usize = raw
+                            .parse()
+                            .map_err(|_| format!("invalid --max-new-tokens integer '{raw}'"))?;
+                        set_once(&mut max_new_tokens, v, flag)?;
+                    }
+                    "--temperature" => {
+                        let raw = take_flag_value(&args, &mut i, flag, inline)?;
+                        set_once(&mut temperature, parse_nonneg_f64(raw, flag)?, flag)?;
+                    }
+                    "--template" => {
+                        set_once(
+                            &mut template,
+                            parse_template_value(take_flag_value(&args, &mut i, flag, inline)?)?,
+                            flag,
+                        )?;
+                    }
+                    "--device" => {
+                        set_once(
+                            &mut device,
+                            parse_device_value(take_flag_value(&args, &mut i, flag, inline)?)?,
+                            flag,
+                        )?;
+                    }
+                    other => return Err(format!("unknown generate flag '{other}'").into()),
+                }
+            }
+            if show_help {
+                write_line("usage: coeus-llm generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--max-new-tokens 32] [--temperature 0.0] [--template plain|chatml|llama3] [--device cpu|metal]")
+                    .map_err(|e| e.to_string())
+            } else if model_dir.is_some() && scratch {
+                Err("cannot specify both --model-dir and --scratch".to_owned())
+            } else if model_dir.is_none() && !scratch {
+                Err("generate requires either --model-dir <dir> or --scratch".to_owned())
+            } else {
+                let prompt = prompt.ok_or("missing required --prompt <text>")?;
+                dispatch_device!(
+                    device.unwrap_or(DeviceKind::Cpu),
+                    run_generate_on,
+                    &prompt,
+                    model_dir.as_deref(),
+                    adapter.as_deref(),
+                    max_new_tokens.unwrap_or(32),
+                    temperature.unwrap_or(0.0),
+                    template.unwrap_or(ChatTemplate::Plain),
+                )
+            }
+        }
+        "distill-scratch-demo" => match parse_device_flag(&args[2..]) {
+            Ok(Some(device)) => run_scratch_demo(device),
+            Ok(None) => write_line("usage: coeus-llm distill-scratch-demo [--device cpu|metal]")
+                .map_err(|e| e.to_string()),
+            Err(err) => Err(err),
+        },
+        "help" | "--help" | "-h" => write_line(
+            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--max-new-tokens 32] [--temperature 0.0] [--template plain|chatml|llama3] [--device cpu|metal]",
+        )
+        .map_err(|e| e.to_string()),
+        other => Err(format!(
+            "unknown command '{other}' (try `coeus-llm --help`)"
+        )),
+    };
+    if let Err(err) = result {
+        let _ = writeln!(std::io::stderr().lock(), "error: {err}");
+        std::process::exit(1);
+    }
+    Ok(())
+}

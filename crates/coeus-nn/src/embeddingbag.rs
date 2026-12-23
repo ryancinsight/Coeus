@@ -179,6 +179,10 @@ where
         vec![self.weight.clone()]
     }
 
+    fn load_parameters(&mut self, params: &[Var<T, B>]) {
+        self.weight = params[0].clone();
+    }
+
     /// Forward pass treating `input` as flat index tensor for a single bag.
     fn forward(&self, input: &Var<T, B>) -> Result<Var<T, B>, ModuleError<B::Error>> {
         let mut indices = Vec::with_capacity(input.tensor.numel());

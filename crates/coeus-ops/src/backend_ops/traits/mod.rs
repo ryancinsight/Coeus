@@ -36,6 +36,8 @@
 )]
 
 pub mod attention;
+/// Device-resident n-D concatenation capability.
+pub mod cat;
 pub mod conv;
 /// Per-channel 3-vector cross product capability.
 pub mod cross;
@@ -43,6 +45,8 @@ pub mod cross_entropy;
 pub mod ctc;
 pub mod digamma;
 pub mod elementwise;
+/// Device-resident embedding gather and scatter-add backward capability.
+pub mod embedding;
 /// Three-dimensional first-derivative stencils.
 pub mod finite_difference;
 pub mod matmul;
@@ -55,12 +59,14 @@ pub mod rotate_half;
 pub mod unfold_fold;
 
 pub use attention::{AttentionOps, AttentionScalar};
+pub use cat::CatOps;
 pub use conv::{ConvOps, ConvolutionBackward, ConvolutionForward};
 pub use cross::CrossOps;
 pub use cross_entropy::CrossEntropyOps;
 pub use ctc::{CtcBatch, CtcOps};
 pub use digamma::DigammaOps;
 pub use elementwise::{ElementwiseOps, ScalarPowerOps};
+pub use embedding::EmbeddingOps;
 pub use finite_difference::{
     Axis, FiniteDifference3DOps, FiniteDifference3DScheme, Spacing3, StaggeredPairOps,
 };

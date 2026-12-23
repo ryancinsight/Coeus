@@ -99,22 +99,31 @@ fn test_wgpu_parity_rank_one_scan() {
 }
 
 #[test]
-fn test_wgpu_reduction_rejects_unsupported_rank() {
-    let input = Tensor::from_slice(vec![2, 2, 2], &[1.0f32; 8])
+fn test_wgpu_rank_three_reduction_parity_and_noncontiguous_rejection() {
+    let s = seq();
+    let data = (0..12).map(|x| x as f32 * 0.25 - 1.0).collect::<Vec<_>>();
+    let input = Tensor::from_slice(vec![2, 3, 2], &data)
         .expect("invariant: test backend operation succeeds");
     let gpu_input = to_gpu(&input);
 
-    let error = match coeus_ops::sum_axis(&gpu_input, 1, &wgpu()) {
-        Ok(_) => panic!("rank-three WGPU reduction unexpectedly succeeded"),
+    let cpu = coeus_ops::sum_axis(&input, 1, &s).expect("valid CPU rank-three sum axis");
+    let gpu = to_cpu(
+        &coeus_ops::sum_axis(&gpu_input, 1, &wgpu()).expect("valid WGPU rank-three sum axis"),
+    );
+    assert_eq!(gpu.shape(), &[2, 1, 2]);
+    assert_parity("rank-three-sum-axis1", cpu.as_slice(), gpu.as_slice());
+
+    let noncontig = gpu_input.permute(&[1, 0, 2]);
+    let error = match coeus_ops::sum_axis(&noncontig, 1, &wgpu()) {
+        Ok(_) => panic!("non-contiguous rank-three WGPU reduction unexpectedly succeeded"),
         Err(error) => error,
     };
 
     assert!(matches!(
         error,
-        coeus_wgpu::WgpuBackendError::Validation(coeus_core::BackendError::UnsupportedRank {
-            operation: "reduction",
-            rank: 3,
-            max_rank: 2,
+        coeus_wgpu::WgpuBackendError::Validation(coeus_core::BackendError::Storage {
+            operation: "reduce",
+            ..
         })
     ));
 }

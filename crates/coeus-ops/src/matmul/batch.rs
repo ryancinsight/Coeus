@@ -72,7 +72,7 @@ impl BatchPlan {
         let reshaped;
         let output_layout = if out.shape() == self.shape.as_ref() {
             out.layout()
-        } else if out.is_contiguous() && out.numel() == self.shape.iter().product() {
+        } else if out.is_contiguous() && out.numel() == self.shape.iter().product::<usize>() {
             // A contiguous accumulation destination may use a different
             // shape for the same row-major sequence.
             let logical = Layout::new(self.shape.clone());

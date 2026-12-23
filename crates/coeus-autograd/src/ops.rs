@@ -46,14 +46,15 @@ pub use nn::{
     adaptive_max_pool1d, avg_pool1d, avg_pool2d, avg_pool3d, batchnorm1d, batchnorm2d, batchnorm3d,
     batchnorm_nd, bce_with_logits, binary_cross_entropy, causal_softmax, conv1d, conv2d, conv3d,
     conv_transpose1d, conv_transpose2d, conv_transpose3d, cosine_embedding_loss, cosine_similarity,
-    cross_entropy_loss, ctc_loss, dropout, fold1d, fold2d, huber_loss, kl_divergence, l1_loss,
-    layernorm, log_softmax, margin_ranking_loss, masked_softmax, max_pool1d, max_pool2d,
+    cross_entropy_loss, ctc_loss, distillation_kl_loss_dense, distillation_kl_loss_sparse_topk,
+    dropout, fold1d, fold2d, huber_loss, kl_divergence, l1_loss, layernorm, log_softmax,
+    margin_ranking_loss, masked_cross_entropy_loss, masked_softmax, max_pool1d, max_pool2d,
     max_pool3d, multi_label_margin_loss, multi_margin, nll_loss, pairwise_distance, poisson_nll,
     rmsnorm, sdp_attention, smooth_l1_loss, soft_margin, softmax, softmin, unfold1d, unfold2d,
-    AttentionMask, BatchNormArgs, CausalMask, NullMask,
+    AttentionMask, BatchNormArgs, CausalMask, DivergenceKind, NullMask,
 };
 
-pub use embedding::{embedding, embedding_with_padding_idx};
+pub use embedding::{embedding, embedding_device, embedding_with_padding_idx};
 pub use interpolation::{grid_sample_3d, linear_interpolation};
 pub use resize::{resize_1d, resize_1d_with_scale, resize_2d, resize_2d_with_scale};
 pub use scan::selective_scan;

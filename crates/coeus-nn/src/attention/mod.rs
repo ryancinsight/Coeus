@@ -1,5 +1,7 @@
 // ── Attention module root ──
 
+/// Grouped-query attention layer and incremental KV cache.
+pub mod gqa;
 /// Attention mask types (causal, null).
 pub mod mask;
 /// Multi-head attention layer.
@@ -10,5 +12,6 @@ mod validation;
 
 // Re-export from coeus_autograd (the single authoritative source)
 pub use coeus_autograd::{AttentionMask, CausalMask, NullMask};
+pub use gqa::{GroupedQueryAttention, KvCache};
 pub use mha::{multi_head_attention_cross, MhaProjectionParams, MultiHeadAttention};
 pub use sdp::ScaledDotProductAttention;

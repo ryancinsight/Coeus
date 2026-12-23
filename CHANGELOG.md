@@ -1,5 +1,89 @@
 # Changelog
 
+## [0.18.0] - 2026-12-22 - Coeus LLM, Metal GPU distillation, and continual learning stack
+
+### Added
+
+- [minor] `coeus-llm`: new workspace crate providing `Llama` / `Qwen2.5` / `Qwen3`
+  `CausalLm`, `ByteTokenizer` and pure-Rust code-aware ByteLevel `BpeTokenizer`
+  with deterministic EOS precedence, `ChatTemplate` (`ChatMl`, `Llama3`, `Plain`)
+  with exact assistant-only masks, KV-cached `generate`, chunked LM-head hybrid
+  distillation trainer with atomic `.ckd` JSONL teacher cache and Anchor-KL,
+  continual multi-model conversation ingestion (including Antigravity and Gemini
+  CLI transcript schemas with bounded recursive discovery, PII scrubbing,
+  SimHash deduplication, sandboxed `rustc` verification, `ReplayBuffer`, and
+  `PromotionGate`), the `pipeline` module (`AdapterManifest`,
+  `run_continual_distillation_cycle` with atomic `promoted/` swap and rollback,
+  `BenchmarkSuite::evaluate_model_with_limits`), and the production `coeus-llm`
+  CLI (`ingest`, `cache-teacher`, `distill`, `generate`, `distill-scratch-demo`)
+  with `--device cpu|metal`, `--max-seq-len`, `--samples-per-step`,
+  `--chunk-tokens`, `--gradient-checkpointing`, and `--max-files`.
+
+- [minor] `coeus-tensor`: native zero-`unsafe` single-file and sharded
+  HuggingFace `safetensors` I/O (`F32`/`F64`/`F16`/`BF16` conversion via
+  `eunomia`, duplicate-key and overlap rejection, symlink-safe bounded shard
+  loading, atomic temp+rename writes) and `StateLimits::large_model()`
+  (64 GiB total / 16 GiB per tensor).
+
+- [minor] `coeus-autograd`: activation/gradient checkpointing (`checkpoint`,
+  `checkpoint_with_params`, `enable_grad_guard`), exact analytic
+  `masked_cross_entropy_loss` plus dense and sparse top-K `ForwardKl`,
+  `ReverseKl`, and `GeneralizedJsd` distillation losses, and device-resident
+  GPU paths (`distill_device.rs`) preserving the zero-copy `f64` CPU fast path
+  with precision-aware `kl_eps::<T>()`, cancellation-free masked log-sum-exp,
+  and IEEE-safe `ForwardKl` `-inf` student penalty.
+
+- [minor] `coeus-nn`: rank `>= 2` `RMSNorm`, `Embedding::new_normal` /
+  `new_normal_with_padding_idx` / `from_weight` / `forward_u32_device`,
+  `RotaryEmbedding` offset/position forward and
+  `RopeScaling::{Linear, NtkAware, Yarn, Llama3}`, runtime
+  `GroupedQueryAttention` with optional QK-Norm and device-resident `KvCache`,
+  and `LoraLinear` adapter wrapping with toggle/merge/unmerge support.
+
+- [minor] `coeus-optim`: `AdamWParamGroup` / `AdamW::from_groups` with
+  drift-free ratio-preserving `set_lr`, `AdamW::state_dict` / `load_state_dict`
+  with duplicate-name and exact-integer step validation, and batched
+  single-sync GPU `clip_grad_norm` with overflow-safe `dnrm2` fallback on CPU.
+
+- [minor] `coeus-metal`, `coeus-accelerator`, `coeus-ops`: add `MetalBackend`
+  alias, progressive high-memory `max_buffer_size` acquisition (`2 GiB ->
+  256 MiB`) with optional `ShaderF16`, `metal_device_limits()`,
+  `metal_supports_f16()`, device-resident `EmbeddingOps` (`embedding_on_device`,
+  `embedding_backward_on_device`) and `CatOps` (`cat_on_device`), and
+  contiguous rank-N (`N > 2`) axis reduction folding onto rank-2 Hephaestus
+  `AxisReductionOps` views.
+
+### Fixed
+
+- [patch] `coeus-ops`: replace unsound raw-pointer buffer aliasing in default
+  `matmul_accumulate` and `batched_matmul_accumulate` with
+  `ElementwiseOps::elementwise_binary_update`; use broadcast scalar tensors in
+  `where_cond` and `clamp_tensor`.
+
+- [patch] `coeus-autograd`: materialize non-contiguous rank `> 2` gradients
+  before `reduce_broadcast`, validate `padding_idx` eagerly in
+  `embedding_device`, and guard dense `GeneralizedJsd` CPU backward against
+  `-inf` student logits.
+
+- [patch] `coeus-nn`: implement `Module::load_parameters` (and
+  `load_named_parameters` on decoder/model structs) across `RMSNorm`,
+  `Embedding`, `EmbeddingBag`, `SwiGlu`, `MultiHeadAttention`, `FeedForward`,
+  `TransformerEncoder*`, `TransformerDecoder*`, and `Transformer`.
+
+- [patch] `coeus-llm`: stop padding single-sample non-teacher sequences to
+  `max_position_embeddings` in `SequencePacker::pack`, prevent benchmark
+  leakage in `run_continual_distillation_cycle`, enforce `max_seq_len` and
+  `chunk_tokens` in benchmark evaluation, and harden `rustc` verification
+  sandboxing and `stderr` draining.
+
+- [patch] Versions: `coeus-core` and `coeus-sparse` remain `0.16.1`,
+  `coeus-python` remains `0.12.1`, and `coeus-tensor`, `coeus-cpu`, `coeus-ops`,
+  `coeus-accelerator`, `coeus-autograd`, `coeus-nn`, `coeus-optim`,
+  `coeus-dist`, `coeus-fft`, `coeus-wgpu`, `coeus-cuda`, `coeus-rocm`,
+  `coeus-metal`, and the new `coeus-llm` move to `0.18.0`. The manual CPU
+  batch in `rust-release.yml` lists the updated versions under the `0.18.0`
+  release line.
+
 ## [0.17.0] - 2026-12-21 - Aequitas 0.12 provider migration
 
 - [minor] Move the provider cohort to Aequitas 0.12.0, Leto 0.55.0, Leto

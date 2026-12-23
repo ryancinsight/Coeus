@@ -263,6 +263,20 @@ impl<
     fn forward(&self, input: &Var<T, B>) -> Result<Var<T, B>, ModuleError<B::Error>> {
         self.forward_with_mask(input, None)
     }
+
+    fn load_parameters(&mut self, params: &[Var<T, B>]) {
+        let mut cursor = 0;
+        let n1 = self.norm1.parameters().len();
+        self.norm1.load_parameters(&params[cursor..cursor + n1]);
+        cursor += n1;
+        let a1 = self.self_attn.parameters().len();
+        self.self_attn.load_parameters(&params[cursor..cursor + a1]);
+        cursor += a1;
+        let n2 = self.norm2.parameters().len();
+        self.norm2.load_parameters(&params[cursor..cursor + n2]);
+        cursor += n2;
+        self.ffn.load_parameters(&params[cursor..]);
+    }
 }
 
 /// Manual Clone impl.

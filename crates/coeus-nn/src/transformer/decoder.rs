@@ -106,6 +106,47 @@ impl<
             })
             .collect()
     }
+
+    /// Write optimizer-updated parameters back into all decoder layers.
+    pub fn load_parameters(&mut self, params: &[Var<T, B>]) {
+        let mut cursor = 0;
+        for layer in &mut self.layers {
+            let count = layer.parameters().len();
+            layer.load_parameters(&params[cursor..cursor + count]);
+            cursor += count;
+        }
+    }
+
+    /// Validate hierarchical parameter names and write updated parameters back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::module::ParameterLoadError`] if the count or path order
+    /// differs from [`Self::named_parameters`].
+    pub fn load_named_parameters(
+        &mut self,
+        parameters: &[coeus_autograd::Parameter<T, B>],
+    ) -> Result<(), crate::module::ParameterLoadError> {
+        let expected = self.named_parameters();
+        if expected.len() != parameters.len() {
+            return Err(crate::module::ParameterLoadError::Count {
+                expected: expected.len(),
+                actual: parameters.len(),
+            });
+        }
+        for (index, (expected, actual)) in expected.iter().zip(parameters).enumerate() {
+            if expected.name != actual.name {
+                return Err(crate::module::ParameterLoadError::Name {
+                    index,
+                    expected: expected.name.clone(),
+                    actual: actual.name.clone(),
+                });
+            }
+        }
+        let vars: Vec<Var<T, B>> = parameters.iter().map(|p| p.var.clone()).collect();
+        self.load_parameters(&vars);
+        Ok(())
+    }
 }
 
 /// Manual Clone impl.

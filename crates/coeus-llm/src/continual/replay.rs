@@ -1,0 +1,313 @@
+//! Persistent stratified experience replay buffer preventing catastrophic
+//! forgetting across sequential multi-model conversation updates.
+
+use crate::continual::schema::{ConversationRecord, DomainTag, VerificationStatus};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static REPLAY_SAVE_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// Sampling weights and mix ratios for continual replay updates.
+#[derive(Debug, Clone)]
+pub struct ReplayConfig {
+    /// Fraction of each sampled batch drawn from newly ingested records (`0.0..=1.0`).
+    pub new_ratio: f64,
+    /// Relative sampling weight per domain for historical replay anchors.
+    pub domain_weights: BTreeMap<DomainTag, f64>,
+    /// Deterministic PRNG seed.
+    pub seed: u64,
+}
+
+impl Default for ReplayConfig {
+    fn default() -> Self {
+        let mut domain_weights = BTreeMap::new();
+        domain_weights.insert(DomainTag::Ultrasound, 0.30);
+        domain_weights.insert(DomainTag::Physics, 0.20);
+        domain_weights.insert(DomainTag::Biology, 0.15);
+        domain_weights.insert(DomainTag::Rust, 0.25);
+        domain_weights.insert(DomainTag::General, 0.10);
+        Self {
+            new_ratio: 0.4,
+            domain_weights,
+            seed: 42,
+        }
+    }
+}
+
+/// Persistent JSONL-backed replay buffer partitioned by [`DomainTag`].
+#[derive(Debug, Clone, Default)]
+pub struct ReplayBuffer {
+    buckets: BTreeMap<DomainTag, Vec<ConversationRecord>>,
+    seen_ids: HashSet<String>,
+    max_capacity: Option<usize>,
+    draw_counter: u64,
+}
+
+impl ReplayBuffer {
+    /// Create an empty replay buffer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create an empty replay buffer with an optional total capacity limit.
+    #[must_use]
+    pub fn with_capacity(max_capacity: usize) -> Self {
+        Self {
+            max_capacity: Some(max_capacity),
+            ..Self::default()
+        }
+    }
+
+    /// Insert a record into its primary domain bucket (skips `Failed` and duplicate IDs).
+    pub fn push(&mut self, record: ConversationRecord) {
+        if matches!(record.verification, VerificationStatus::Failed { .. }) {
+            return;
+        }
+        if !self.seen_ids.insert(record.conversation_id.clone()) {
+            return;
+        }
+        if let Some(cap) = self.max_capacity {
+            if cap == 0 {
+                self.seen_ids.remove(&record.conversation_id);
+                return;
+            }
+            if self.len() >= cap {
+                // Evict one entry from the largest bucket to preserve domain diversity.
+                if let Some((&largest_tag, _)) = self.buckets.iter().max_by_key(|(_, v)| v.len()) {
+                    if let Some(b) = self.buckets.get_mut(&largest_tag) {
+                        if !b.is_empty() {
+                            let removed = b.remove(0);
+                            self.seen_ids.remove(&removed.conversation_id);
+                        }
+                    }
+                }
+            }
+        }
+        let primary = record
+            .domain_tags
+            .first()
+            .copied()
+            .unwrap_or(DomainTag::General);
+        self.buckets.entry(primary).or_default().push(record);
+    }
+
+    /// Total number of records across all domain buckets.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.buckets.values().map(Vec::len).sum()
+    }
+
+    /// Whether the replay buffer contains no records.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Count of records in each domain bucket.
+    #[must_use]
+    pub fn domain_counts(&self) -> BTreeMap<DomainTag, usize> {
+        self.buckets.iter().map(|(&k, v)| (k, v.len())).collect()
+    }
+
+    /// Sample a stratified continual-learning batch mixing `new_records` with
+    /// historical anchors without replacement across populated domain buckets.
+    #[must_use]
+    pub fn sample_batch(
+        &self,
+        new_records: &[ConversationRecord],
+        batch_size: usize,
+        cfg: &ReplayConfig,
+    ) -> Vec<ConversationRecord> {
+        self.sample_batch_with_nonce(new_records, batch_size, cfg, self.draw_counter)
+    }
+
+    /// Mutable variant of [`Self::sample_batch`] that advances an internal draw
+    /// counter so consecutive calls draw varied stratified batches.
+    pub fn next_batch(
+        &mut self,
+        new_records: &[ConversationRecord],
+        batch_size: usize,
+        cfg: &ReplayConfig,
+    ) -> Vec<ConversationRecord> {
+        let nonce = self.draw_counter;
+        self.draw_counter = self.draw_counter.wrapping_add(1);
+        self.sample_batch_with_nonce(new_records, batch_size, cfg, nonce)
+    }
+
+    fn sample_batch_with_nonce(
+        &self,
+        new_records: &[ConversationRecord],
+        batch_size: usize,
+        cfg: &ReplayConfig,
+        nonce: u64,
+    ) -> Vec<ConversationRecord> {
+        if batch_size == 0 {
+            return Vec::new();
+        }
+        let mut rng = cfg
+            .seed
+            .wrapping_add(nonce.wrapping_mul(0xD6E8_FEB8_6659_FD93));
+        let mut next_usize = |bound: usize| -> usize {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) as usize) % bound
+        };
+
+        let mut out = Vec::with_capacity(batch_size);
+        let safe_ratio = if cfg.new_ratio.is_finite() {
+            cfg.new_ratio.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let new_target = if self.is_empty() {
+            batch_size
+        } else {
+            ((batch_size as f64) * safe_ratio).round() as usize
+        };
+        let mut valid_new: Vec<&ConversationRecord> = new_records
+            .iter()
+            .filter(|r| !matches!(r.verification, VerificationStatus::Failed { .. }))
+            .collect();
+        // Fisher-Yates partial shuffle for sampling without replacement.
+        let take_new = new_target.min(valid_new.len());
+        for i in 0..take_new {
+            let j = i + next_usize(valid_new.len() - i);
+            valid_new.swap(i, j);
+            out.push(valid_new[i].clone());
+        }
+
+        let remaining = batch_size.saturating_sub(out.len());
+        if remaining == 0 || self.is_empty() {
+            return out;
+        }
+
+        // Largest-remainder proportional allocation rotated by nonce so no domain starves.
+        let mut populated: Vec<(DomainTag, f64)> = self
+            .buckets
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(&tag, _)| {
+                let w = cfg.domain_weights.get(&tag).copied().unwrap_or(0.1);
+                let safe_w = if w.is_finite() && w > 0.0 { w } else { 0.1 };
+                (tag, safe_w)
+            })
+            .collect();
+        let weight_sum: f64 = populated.iter().map(|(_, w)| w).sum();
+        let rot = (nonce as usize) % populated.len();
+        populated.rotate_left(rot);
+
+        let mut quotas: Vec<(DomainTag, usize, f64)> = populated
+            .iter()
+            .map(|&(tag, w)| {
+                let exact = (remaining as f64) * (w / weight_sum);
+                let base = exact.floor() as usize;
+                (tag, base, exact - (base as f64))
+            })
+            .collect();
+        let assigned: usize = quotas.iter().map(|(_, q, _)| q).sum();
+        let extra = remaining.saturating_sub(assigned);
+        let mut rem_order: Vec<usize> = (0..quotas.len()).collect();
+        rem_order.sort_by(|&a, &b| quotas[b].2.total_cmp(&quotas[a].2));
+        for idx in rem_order.into_iter().take(extra) {
+            quotas[idx].1 += 1;
+        }
+
+        // Draw without replacement from each bucket according to quota.
+        let mut leftover_pool: Vec<&ConversationRecord> = Vec::new();
+        for (tag, quota, _) in quotas {
+            let bucket = &self.buckets[&tag];
+            let mut indices: Vec<usize> = (0..bucket.len()).collect();
+            let take = quota.min(indices.len());
+            for i in 0..take {
+                let j = i + next_usize(indices.len() - i);
+                indices.swap(i, j);
+                out.push(bucket[indices[i]].clone());
+            }
+            for &idx in &indices[take..] {
+                leftover_pool.push(&bucket[idx]);
+            }
+        }
+        // If some bucket was smaller than its quota, top up from remaining unique records.
+        let mut i = 0;
+        while out.len() < batch_size && i < leftover_pool.len() {
+            let j = i + next_usize(leftover_pool.len() - i);
+            leftover_pool.swap(i, j);
+            out.push(leftover_pool[i].clone());
+            i += 1;
+        }
+        out
+    }
+
+    /// Persist all replay records to a JSONL file atomically via temp file + rename.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if writing or renaming fails.
+    pub fn save_jsonl(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp_name = format!(
+            ".{}.tmp-{}-{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("replay"),
+            std::process::id(),
+            REPLAY_SAVE_NONCE.fetch_add(1, Ordering::Relaxed)
+        );
+        let tmp_path = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+            _ => Path::new(&tmp_name).to_path_buf(),
+        };
+        let write_res = (|| -> std::io::Result<()> {
+            let mut writer = BufWriter::new(File::create(&tmp_path)?);
+            for records in self.buckets.values() {
+                for rec in records {
+                    let line = serde_json::to_string(rec).map_err(std::io::Error::other)?;
+                    writer.write_all(line.as_bytes())?;
+                    writer.write_all(b"\n")?;
+                }
+            }
+            writer.flush()?;
+            writer.get_ref().sync_all()
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Load replay records from a JSONL file with line-numbered diagnostics.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O or JSON parse error if the file is unreadable or invalid.
+    pub fn load_jsonl(path: &Path) -> std::io::Result<Self> {
+        let mut buffer = Self::new();
+        let reader = BufReader::new(File::open(path)?);
+        for (line_no, line) in reader.lines().enumerate() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let rec: ConversationRecord = serde_json::from_str(&line).map_err(|e| {
+                std::io::Error::other(format!("{}:{}: {e}", path.display(), line_no + 1))
+            })?;
+            buffer.push(rec);
+        }
+        Ok(buffer)
+    }
+}

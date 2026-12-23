@@ -119,3 +119,153 @@ pub fn embedding_with_padding_idx<
         creator,
     })
 }
+
+/// Autograd node for device-resident `u32` embedding lookups backed by
+/// [`coeus_ops::EmbeddingOps`].
+pub struct EmbeddingDeviceNode<
+    T: Scalar,
+    B: coeus_ops::BackendOps<T> + coeus_ops::EmbeddingOps<T> + Default,
+> where
+    B::Error: From<coeus_core::BackendError>,
+{
+    /// Accumulated gradient buffer for the output of this node.
+    pub output_grad: Arc<GradBuffer<T, B>>,
+    /// Input variables tracked for backward propagation.
+    pub inputs: Vec<Var<T, B>>,
+    /// Device-resident `u32` index tensor used for the lookup.
+    pub indices: Tensor<u32, B>,
+    /// Number of embedding rows in the weight table.
+    pub num_embeddings: usize,
+    /// Optional padding index whose gradient is zeroed.
+    pub padding_idx: Option<usize>,
+}
+
+impl<T: Scalar, B: coeus_ops::BackendOps<T> + coeus_ops::EmbeddingOps<T> + Default>
+    BackwardNode<T, B> for EmbeddingDeviceNode<T, B>
+where
+    B::Error: From<coeus_core::BackendError>,
+{
+    #[inline]
+    fn op_name(&self) -> &'static str {
+        "embedding_device"
+    }
+
+    #[inline]
+    fn output_grad(&self) -> &Arc<GradBuffer<T, B>> {
+        &self.output_grad
+    }
+
+    #[inline]
+    fn inputs(&self) -> &[Var<T, B>] {
+        &self.inputs
+    }
+
+    #[inline]
+    fn backward(
+        &self,
+        grad_out: &Tensor<T, B>,
+        input_grads: &[Option<Arc<GradBuffer<T, B>>>],
+    ) -> Result<(), B::Error> {
+        let backend = B::default();
+        if let Some(Some(ref gw)) = input_grads.first() {
+            let gw_update = coeus_ops::embedding_backward_on_device(
+                grad_out,
+                &self.indices,
+                self.num_embeddings,
+                self.padding_idx,
+                &backend,
+            )?;
+            let gl = gw.write();
+            coeus_ops::add_assign(gl, &gw_update, &backend)?;
+        }
+        Ok(())
+    }
+}
+
+/// Device-resident tracked embedding lookup using `u32` indices and
+/// [`coeus_ops::EmbeddingOps`].
+///
+/// # Errors
+///
+/// Returns a backend error if `weight` is not rank-2, any index is out of
+/// range, or backend dispatch fails.
+pub fn embedding_device<
+    T: Scalar,
+    B: coeus_ops::BackendOps<T> + coeus_ops::EmbeddingOps<T> + Default,
+>(
+    weight: &Var<T, B>,
+    indices: &Tensor<u32, B>,
+    padding_idx: Option<usize>,
+) -> Result<Var<T, B>, B::Error>
+where
+    B::Error: From<coeus_core::BackendError>,
+{
+    let backend = B::default();
+    let out_tensor = coeus_ops::embedding_on_device(&weight.tensor, indices, &backend)?;
+    let num_embeddings = weight.tensor.shape()[0];
+    if let Some(pad) = padding_idx {
+        if pad >= num_embeddings {
+            return Err(coeus_core::BackendError::IndexOutOfRange {
+                operation: "embedding_device",
+                position: 0,
+                index: pad,
+                bound: num_embeddings,
+            }
+            .into());
+        }
+    }
+    let requires_grad = crate::grad_mode::should_track_var(weight);
+
+    let grad = if requires_grad {
+        Some(Arc::new(GradBuffer::new(Tensor::zeros_on(
+            out_tensor.shape_cloned(),
+            &backend,
+        )?)))
+    } else {
+        None
+    };
+
+    let creator = if requires_grad {
+        let output_grad = grad
+            .as_ref()
+            .expect("invariant: requires_grad gates both the Some(grad) construction above and this read")
+            .clone();
+        let node = EmbeddingDeviceNode {
+            output_grad,
+            inputs: vec![weight.clone()],
+            indices: indices.clone(),
+            num_embeddings: weight.tensor.shape()[0],
+            padding_idx,
+        };
+        Some(Arc::new(node) as Arc<dyn BackwardNode<T, B>>)
+    } else {
+        None
+    };
+
+    Ok(Var {
+        tensor: out_tensor,
+        grad,
+        creator,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coeus_core::SequentialBackend;
+
+    #[test]
+    fn embedding_device_rejects_out_of_bounds_padding_idx_under_no_grad() {
+        let _guard = crate::no_grad_guard();
+        let backend = SequentialBackend::new();
+        let weight = Var::new(
+            Tensor::<f32, SequentialBackend>::zeros_on([3, 4], &backend)
+                .expect("invariant: test tensor allocation succeeds"),
+            false,
+        )
+        .expect("invariant: test var allocation succeeds");
+        let indices = Tensor::<u32, SequentialBackend>::from_slice_on([2], &[0u32, 1], &backend)
+            .expect("invariant: test tensor allocation succeeds");
+        assert!(embedding_device(&weight, &indices, Some(3)).is_err());
+    }
+}

@@ -121,8 +121,7 @@ impl<T: Float, B: coeus_ops::BackendOps<T> + coeus_ops::OptimizerOps<T> + Defaul
 
     fn clip_grad_norm(&mut self, max_norm: T) -> Result<T, B::Error>
     where
-        B::DeviceBuffer<T>:
-            coeus_core::CpuAddressableStorage<T> + coeus_core::CpuAddressableStorageMut<T>,
+        T: coeus_core::Float,
     {
         crate::clip::clip_grad_norm_iter(
             self.params.iter().map(|parameter| &parameter.var),

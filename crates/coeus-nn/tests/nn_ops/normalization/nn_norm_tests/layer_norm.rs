@@ -296,7 +296,7 @@ fn rmsnorm_rejects_invalid_rank_with_typed_error() {
         error,
         ModuleError::InvalidRank {
             module: "RMSNorm",
-            expected: "2",
+            expected: "at least 2",
             actual: 1
         }
     ));

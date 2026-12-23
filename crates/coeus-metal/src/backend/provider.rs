@@ -1,25 +1,87 @@
 use coeus_accelerator::{
-    ActivationUnaryOperations, ArithmeticUnaryOperations, AttentionProvider, ConvolutionProvider,
-    CrossEntropyProvider, CrossProductProvider, ElementwiseProvider, HephaestusProvider,
-    MatmulProvider, ParameterizedElementwiseProvider, PoolingProvider, RandomInitProvider,
-    ReductionProvider, RotateHalfProvider, ScalarPowerProvider, StaggeredProvider,
-    StatefulUpdateProvider, UnfoldFoldProvider,
+    ActivationUnaryOperations, ArithmeticUnaryOperations, AttentionProvider, CatProvider,
+    ConvolutionProvider, CrossEntropyProvider, CrossProductProvider, ElementwiseProvider,
+    EmbeddingProvider, HephaestusProvider, MatmulProvider, ParameterizedElementwiseProvider,
+    PoolingProvider, RandomInitProvider, ReductionProvider, RotateHalfProvider,
+    ScalarPowerProvider, StaggeredProvider, StatefulUpdateProvider, UnfoldFoldProvider,
 };
 use coeus_core::Scalar;
-use hephaestus_core::{CrossProductOps, DialectScalar, PoolingOps, SlidingWindowOps, Wgsl};
-use hephaestus_metal::{
-    MetalAttentionOps, MetalAxisReductionOps, MetalConvolutionOps, MetalCrossEntropyOps,
-    MetalCrossProductOps, MetalDenseProductOps, MetalDevice, MetalElementwiseOps,
-    MetalParameterizedUnaryOps, MetalPoolingOps, MetalRandomOps, MetalScanOps,
-    MetalSlidingWindowOps, MetalStaggered3DOps,
+use hephaestus_core::{
+    ComputeDeviceAcquisition, ComputeDeviceCapabilities, CrossProductOps, DeviceFeature,
+    DeviceLimits, DevicePreference, DialectScalar, PoolingOps, SlidingWindowOps, Wgsl,
 };
-use std::sync::OnceLock;
+use hephaestus_metal::{
+    MetalAttentionOps, MetalAxisReductionOps, MetalCatOps, MetalConvolutionOps,
+    MetalCrossEntropyOps, MetalCrossProductOps, MetalDenseProductOps, MetalDevice,
+    MetalElementwiseOps, MetalEmbeddingOps, MetalParameterizedUnaryOps, MetalPoolingOps,
+    MetalRandomOps, MetalScanOps, MetalSlidingWindowOps, MetalStaggered3DOps,
+};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 static METAL_DEVICE: OnceLock<MetalDevice> = OnceLock::new();
+static METAL_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Provider marker for the native Metal device.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MetalProvider;
+
+fn acquire_metal_device() -> hephaestus_core::Result<MetalDevice> {
+    // Progressive buffer limits so Apple Silicon hosts get large total allocations
+    // while portable hosts degrade cleanly. Note: `hephaestus_core::DeviceLimits`
+    // does not yet expose `max_storage_buffer_binding_size`, so individual shader
+    // storage-buffer bindings remain capped at WGPU's 128 MiB downlevel default
+    // until `hephaestus-core` exposes that field.
+    const BUFFER_TIERS: [u64; 4] = [2_u64 << 30, 1_u64 << 30, 512_u64 << 20, 256_u64 << 20];
+    let optional_features = [DeviceFeature::ShaderF16];
+
+    for max_buffer_size in BUFFER_TIERS {
+        let required_limits = DeviceLimits {
+            max_buffer_size,
+            max_compute_workgroup_size_x: 256,
+            max_compute_workgroup_size_y: 256,
+            max_compute_workgroup_size_z: 64,
+            max_compute_invocations_per_workgroup: 256,
+            max_compute_workgroup_storage_size: 16_352,
+            max_storage_buffers_per_shader_stage: Some(8),
+            max_buffers_and_acceleration_structures_per_shader_stage: None,
+            max_immediate_size: 0,
+        };
+        if let Ok(device) = MetalDevice::try_acquire_device(
+            "hephaestus-metal-device",
+            DevicePreference::HighPerformance,
+            &optional_features,
+            required_limits,
+        ) {
+            return Ok(device);
+        }
+    }
+    MetalDevice::try_default()
+}
+
+/// Return the active Metal device's enabled compute limits.
+///
+/// Note that `hephaestus_core::DeviceLimits` does not currently expose
+/// `max_storage_buffer_binding_size`, so individual shader storage-buffer
+/// bindings remain capped at WGPU's 128 MiB downlevel default even when
+/// `max_buffer_size` is larger.
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus acquisition error if no Metal device is available.
+pub fn metal_device_limits() -> hephaestus_core::Result<DeviceLimits> {
+    let device = MetalProvider::try_device()?;
+    Ok(device.device_limits())
+}
+
+/// Return whether the active Metal device has `ShaderF16` enabled.
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus acquisition error if no Metal device is available.
+pub fn metal_supports_f16() -> hephaestus_core::Result<bool> {
+    let device = MetalProvider::try_device()?;
+    Ok(device.supports_device_feature(DeviceFeature::ShaderF16))
+}
 
 // SAFETY: Metal buffers retain the WGPU/Metal device context and WGPU queue
 // submission supplies the synchronization boundary required by the handle.
@@ -32,7 +94,13 @@ unsafe impl HephaestusProvider for MetalProvider {
         if let Some(device) = METAL_DEVICE.get() {
             return Ok(device);
         }
-        let candidate = MetalDevice::try_default()?;
+        let _guard = METAL_INIT_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(device) = METAL_DEVICE.get() {
+            return Ok(device);
+        }
+        let candidate = acquire_metal_device()?;
         let _ = METAL_DEVICE.set(candidate);
         METAL_DEVICE
             .get()
@@ -112,6 +180,14 @@ impl RandomInitProvider<f32> for MetalProvider {
 
 impl RotateHalfProvider<f32> for MetalProvider {
     type Operations = MetalElementwiseOps;
+}
+
+impl EmbeddingProvider<f32> for MetalProvider {
+    type Operations = MetalEmbeddingOps;
+}
+
+impl CatProvider<f32> for MetalProvider {
+    type Operations = MetalCatOps;
 }
 
 impl ParameterizedElementwiseProvider for MetalProvider {

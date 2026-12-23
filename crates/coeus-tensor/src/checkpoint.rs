@@ -37,6 +37,31 @@ impl Default for StateLimits {
     }
 }
 
+impl StateLimits {
+    /// Resource bounds sized for multi-gigabyte LLM checkpoints (64 GiB total).
+    #[must_use]
+    pub const fn large_model() -> Self {
+        let sixty_four_gib = if usize::BITS >= 64 {
+            64usize << 30
+        } else {
+            usize::MAX
+        };
+        let sixteen_gib = if usize::BITS >= 64 {
+            16usize << 30
+        } else {
+            usize::MAX
+        };
+        Self {
+            archive_bytes: sixty_four_gib,
+            tensors: 1_000_000,
+            name_bytes: 65_536,
+            rank: 64,
+            tensor_bytes: sixteen_gib,
+            total_tensor_bytes: sixty_four_gib,
+        }
+    }
+}
+
 #[derive(Archive, Deserialize, Serialize)]
 struct StateArchiveData {
     magic: [u8; 4],

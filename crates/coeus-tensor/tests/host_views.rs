@@ -32,7 +32,7 @@ fn owned_host_values_accept_scalar_empty_and_rank_seven() {
         let actual =
             info_span!("act").in_scope(|| (scalar.to_vec(), empty.host_cow(), view.host_cow()));
         info_span!("assert").in_scope(|| {
-            assert_eq!(scalar.shape(), &[]);
+            assert_eq!(scalar.shape(), &[] as &[usize]);
             assert_eq!(actual.0.expect("scalar logical values"), [23]);
             assert!(matches!(actual.1.expect("empty view"), Cow::Borrowed([])));
             assert_eq!(view.ndim(), 7);

@@ -1,0 +1,31 @@
+//! Decoder-only LLM architectures, HuggingFace `safetensors` / `tokenizer.json`
+//! loading, LoRA distillation engine, and continual conversation learning pipeline.
+//!
+//! Designed to specialize a personal model for physics, biology (ultrasound
+//! research), and Rust programming while continually learning from future
+//! conversations with other models without catastrophic forgetting.
+
+#![deny(missing_docs)]
+
+/// Model architecture configuration and HuggingFace `config.json` parsing.
+pub mod config;
+/// Continual learning pipeline: ingestion, verification, replay, and promotion gates.
+pub mod continual;
+/// Knowledge-distillation losses, chunked LM head, teacher cache, and trainer.
+pub mod distill;
+/// KV-cached autoregressive text generation and sampling.
+pub mod generate;
+/// Decoder-only causal language model (`Llama`, `Qwen2.5`, `Qwen3`).
+pub mod model;
+/// Reusable continual distillation pipelines, checkpointing, and lineage manifests.
+pub mod pipeline;
+/// Tokenization (`ByteTokenizer`, HuggingFace `tokenizer.json` BPE) and chat templates.
+pub mod tokenizer;
+
+pub use config::{CausalLmConfig, ConfigError, ModelFamily};
+pub use generate::{generate, GenerationConfig};
+pub use model::{CausalLm, DecoderBlock, MaybeLoraLinear, SwiGluMlp};
+pub use tokenizer::{
+    BpeTokenizer, ByteTokenizer, ChatRole, ChatTemplate, ChatTurn, EncodedConversation, Tokenizer,
+    TokenizerError,
+};

@@ -18,6 +18,10 @@ pub use classification::{
     bce_with_logits, binary_cross_entropy, cross_entropy_loss, kl_divergence,
     multi_label_soft_margin_loss, nll_loss,
 };
+pub use coeus_autograd::{
+    distillation_kl_loss_dense, distillation_kl_loss_sparse_topk, masked_cross_entropy_loss,
+    DivergenceKind,
+};
 pub use ctc::ctc_loss;
 pub use margin::{
     hinge_embedding_loss, margin_ranking_loss, multi_label_margin_loss, multi_margin, soft_margin,

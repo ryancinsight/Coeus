@@ -9,11 +9,23 @@
 
 mod backend;
 
-pub use backend::{HephaestusBackend, MetalProvider};
+pub use backend::{metal_device_limits, metal_supports_f16, HephaestusBackend, MetalProvider};
+
+/// Convenient alias for the Metal-backed [`HephaestusBackend`].
+pub type MetalBackend = HephaestusBackend<MetalProvider>;
 
 #[cfg(test)]
 mod tests {
-    use super::{HephaestusBackend, MetalProvider};
+    #![cfg_attr(
+        target_os = "macos",
+        expect(
+            clippy::unwrap_used,
+            reason = "test assertions surface failures immediately by design"
+        )
+    )]
+    #[cfg(target_os = "macos")]
+    use super::{metal_device_limits, metal_supports_f16};
+    use super::{HephaestusBackend, MetalBackend, MetalProvider};
 
     /// The provider seam, not a per-vendor kernel, is what supplies matmul to
     /// this backend: the bound resolves only through
@@ -25,5 +37,319 @@ mod tests {
     fn backend_satisfies_matmul_through_the_provider_seam() {
         fn require<B: coeus_ops::MatmulOps<f32>>() {}
         require::<HephaestusBackend<MetalProvider>>();
+        require::<MetalBackend>();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_device_acquires_high_memory_limits_and_reports_f16() {
+        let limits = metal_device_limits().unwrap();
+        assert!(
+            limits.max_buffer_size >= 256_u64 << 20,
+            "expected >= 256 MiB max_buffer_size, got {}",
+            limits.max_buffer_size
+        );
+        assert!(
+            limits.max_storage_buffers_per_shader_stage.unwrap_or(0) >= 8,
+            "expected >= 8 storage buffers per stage, got {:?}",
+            limits.max_storage_buffers_per_shader_stage
+        );
+        let _has_f16 = metal_supports_f16().unwrap();
+    }
+
+    #[test]
+    fn backend_satisfies_embedding_and_cat_through_the_provider_seam() {
+        fn require<B: coeus_ops::EmbeddingOps<f32> + coeus_ops::CatOps<f32>>() {}
+        require::<HephaestusBackend<MetalProvider>>();
+        require::<MetalBackend>();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_embedding_forward_and_backward_match_cpu() {
+        let metal = MetalBackend::default();
+        let cpu = coeus_core::MoiraiBackend::new();
+
+        let weight_data: Vec<f32> = (0..15).map(|i| (i as f32) * 0.25 - 1.0).collect();
+        let idx_data: Vec<u32> = vec![0, 2, 1, 2, 4, 1];
+
+        let w_cpu = coeus_tensor::Tensor::from_slice_on([5, 3], &weight_data, &cpu).unwrap();
+        let i_cpu = coeus_tensor::Tensor::from_slice_on([2, 3], &idx_data, &cpu).unwrap();
+        let w_gpu = coeus_tensor::Tensor::from_slice_on([5, 3], &weight_data, &metal).unwrap();
+        let i_gpu = coeus_tensor::Tensor::from_slice_on([2, 3], &idx_data, &metal).unwrap();
+
+        let out_cpu = coeus_ops::embedding_on_device(&w_cpu, &i_cpu, &cpu).unwrap();
+        let out_gpu = coeus_ops::embedding_on_device(&w_gpu, &i_gpu, &metal).unwrap();
+        let out_gpu_host = out_gpu.to_vec().unwrap();
+
+        assert_eq!(out_gpu.shape(), &[2, 3, 3]);
+        assert_eq!(out_gpu.shape(), out_cpu.shape());
+        for (a, b) in out_gpu_host.iter().zip(out_cpu.as_slice().iter()) {
+            assert!(
+                (a - b).abs() < 1e-6,
+                "embedding forward mismatch: gpu={a} cpu={b}"
+            );
+        }
+
+        let grad_data: Vec<f32> = (0..18).map(|i| (i as f32) * 0.1 + 0.5).collect();
+        let go_cpu = coeus_tensor::Tensor::from_slice_on([2, 3, 3], &grad_data, &cpu).unwrap();
+        let go_gpu = coeus_tensor::Tensor::from_slice_on([2, 3, 3], &grad_data, &metal).unwrap();
+
+        // Repeated indices (1 and 2) plus padding_idx = Some(1) must zero row 1.
+        let gw_cpu =
+            coeus_ops::embedding_backward_on_device(&go_cpu, &i_cpu, 5, Some(1), &cpu).unwrap();
+        let gw_gpu =
+            coeus_ops::embedding_backward_on_device(&go_gpu, &i_gpu, 5, Some(1), &metal).unwrap();
+        let gw_gpu_host = gw_gpu.to_vec().unwrap();
+
+        assert_eq!(gw_gpu.shape(), &[5, 3]);
+        assert_eq!(gw_gpu.shape(), gw_cpu.shape());
+        for (a, b) in gw_gpu_host.iter().zip(gw_cpu.as_slice().iter()) {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "embedding backward mismatch: gpu={a} cpu={b}"
+            );
+        }
+        assert_eq!(&gw_gpu_host[3..6], &[0.0, 0.0, 0.0]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_cat_dim2_kv_cache_matches_cpu() {
+        let cpu = coeus_core::MoiraiBackend::new();
+        let metal = MetalBackend::default();
+
+        // [batch=2, n_kv_heads=2, seq=3, d_head=4] and [2, 2, 2, 4]
+        let a_data: Vec<f32> = (0..48).map(|i| (i as f32) * 0.1).collect();
+        let b_data: Vec<f32> = (0..32).map(|i| -(i as f32) * 0.25).collect();
+
+        let a_cpu = coeus_tensor::Tensor::from_slice_on([2, 2, 3, 4], &a_data, &cpu).unwrap();
+        let b_cpu = coeus_tensor::Tensor::from_slice_on([2, 2, 2, 4], &b_data, &cpu).unwrap();
+        let a_gpu = coeus_tensor::Tensor::from_slice_on([2, 2, 3, 4], &a_data, &metal).unwrap();
+        let b_gpu = coeus_tensor::Tensor::from_slice_on([2, 2, 2, 4], &b_data, &metal).unwrap();
+
+        let c_cpu = coeus_ops::cat_on_device(&[&a_cpu, &b_cpu], 2).unwrap();
+        let c_gpu = coeus_ops::cat_on_device(&[&a_gpu, &b_gpu], 2).unwrap();
+        let c_gpu_host = c_gpu.to_vec().unwrap();
+
+        assert_eq!(c_gpu.shape(), &[2, 2, 5, 4]);
+        assert_eq!(c_gpu.shape(), c_cpu.shape());
+        for (a, b) in c_gpu_host.iter().zip(c_cpu.as_slice().iter()) {
+            assert!((a - b).abs() < 1e-6, "cat dim=2 mismatch: gpu={a} cpu={b}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_matmul_accumulate_2d_and_3d_match_cpu() {
+        let cpu = coeus_core::MoiraiBackend::new();
+        let metal = MetalBackend::default();
+
+        // 2D: [2, 3] @ [3, 4] += [2, 4]
+        let a2: Vec<f32> = (0..6).map(|i| (i as f32) * 0.25 - 0.5).collect();
+        let b2: Vec<f32> = (0..12).map(|i| (i as f32) * 0.1 + 0.2).collect();
+        let c2: Vec<f32> = (0..8).map(|i| -(i as f32) * 0.3).collect();
+
+        let a2_c = coeus_tensor::Tensor::from_slice_on([2, 3], &a2, &cpu).unwrap();
+        let b2_c = coeus_tensor::Tensor::from_slice_on([3, 4], &b2, &cpu).unwrap();
+        let mut c2_c = coeus_tensor::Tensor::from_slice_on([2, 4], &c2, &cpu).unwrap();
+        coeus_ops::matmul_accumulate(&a2_c, &b2_c, &mut c2_c, &cpu).unwrap();
+
+        let a2_g = coeus_tensor::Tensor::from_slice_on([2, 3], &a2, &metal).unwrap();
+        let b2_g = coeus_tensor::Tensor::from_slice_on([3, 4], &b2, &metal).unwrap();
+        let mut c2_g = coeus_tensor::Tensor::from_slice_on([2, 4], &c2, &metal).unwrap();
+        coeus_ops::matmul_accumulate(&a2_g, &b2_g, &mut c2_g, &metal).unwrap();
+
+        for (g, c) in c2_g.to_vec().unwrap().iter().zip(c2_c.as_slice().iter()) {
+            assert!(
+                (g - c).abs() < 1e-5,
+                "2D matmul_accumulate mismatch: gpu={g} cpu={c}"
+            );
+        }
+
+        // 3D: [2, 2, 3] @ [2, 3, 4] += [2, 2, 4]
+        let a3: Vec<f32> = (0..12).map(|i| (i as f32) * 0.15 - 0.4).collect();
+        let b3: Vec<f32> = (0..24).map(|i| (i as f32) * 0.05 + 0.1).collect();
+        let c3: Vec<f32> = (0..16).map(|i| (i as f32) * 0.2 - 1.0).collect();
+
+        let a3_c = coeus_tensor::Tensor::from_slice_on([2, 2, 3], &a3, &cpu).unwrap();
+        let b3_c = coeus_tensor::Tensor::from_slice_on([2, 3, 4], &b3, &cpu).unwrap();
+        let mut c3_c = coeus_tensor::Tensor::from_slice_on([2, 2, 4], &c3, &cpu).unwrap();
+        coeus_ops::matmul_accumulate(&a3_c, &b3_c, &mut c3_c, &cpu).unwrap();
+
+        let a3_g = coeus_tensor::Tensor::from_slice_on([2, 2, 3], &a3, &metal).unwrap();
+        let b3_g = coeus_tensor::Tensor::from_slice_on([2, 3, 4], &b3, &metal).unwrap();
+        let mut c3_g = coeus_tensor::Tensor::from_slice_on([2, 2, 4], &c3, &metal).unwrap();
+        coeus_ops::matmul_accumulate(&a3_g, &b3_g, &mut c3_g, &metal).unwrap();
+
+        for (g, c) in c3_g.to_vec().unwrap().iter().zip(c3_c.as_slice().iter()) {
+            assert!(
+                (g - c).abs() < 1e-5,
+                "3D matmul_accumulate mismatch: gpu={g} cpu={c}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_rank_n_axis_reductions_match_cpu() {
+        let cpu = coeus_core::MoiraiBackend::new();
+        let metal = MetalBackend::default();
+
+        // 3D [2, 3, 4] along axes 0, 1, and 2.
+        let data3: Vec<f32> = (0..24).map(|i| (i as f32) * 0.25 - 2.0).collect();
+        let t3_c = coeus_tensor::Tensor::from_slice_on([2, 3, 4], &data3, &cpu).unwrap();
+        let t3_g = coeus_tensor::Tensor::from_slice_on([2, 3, 4], &data3, &metal).unwrap();
+
+        for axis in 0..3 {
+            let s_c = coeus_ops::sum_axis(&t3_c, axis, &cpu).unwrap();
+            let s_g = coeus_ops::sum_axis(&t3_g, axis, &metal).unwrap();
+            assert_eq!(s_g.shape(), s_c.shape());
+            for (g, c) in s_g.to_vec().unwrap().iter().zip(s_c.as_slice().iter()) {
+                assert!(
+                    (g - c).abs() < 1e-5,
+                    "3D sum_axis({axis}) mismatch: gpu={g} cpu={c}"
+                );
+            }
+
+            let m_c = coeus_ops::mean_axis(&t3_c, axis, &cpu).unwrap();
+            let m_g = coeus_ops::mean_axis(&t3_g, axis, &metal).unwrap();
+            assert_eq!(m_g.shape(), m_c.shape());
+            for (g, c) in m_g.to_vec().unwrap().iter().zip(m_c.as_slice().iter()) {
+                assert!(
+                    (g - c).abs() < 1e-5,
+                    "3D mean_axis({axis}) mismatch: gpu={g} cpu={c}"
+                );
+            }
+        }
+
+        // 5D [2, 2, 3, 4, 5] along middle axis 2 (GQA repeat_kv_tracked backward pattern).
+        let data5: Vec<f32> = (0..240).map(|i| ((i % 19) as f32) * 0.1 - 0.8).collect();
+        let t5_c = coeus_tensor::Tensor::from_slice_on([2, 2, 3, 4, 5], &data5, &cpu).unwrap();
+        let t5_g = coeus_tensor::Tensor::from_slice_on([2, 2, 3, 4, 5], &data5, &metal).unwrap();
+
+        let s5_c = coeus_ops::sum_axis(&t5_c, 2, &cpu).unwrap();
+        let s5_g = coeus_ops::sum_axis(&t5_g, 2, &metal).unwrap();
+        assert_eq!(s5_g.shape(), &[2, 2, 1, 4, 5]);
+        assert_eq!(s5_g.shape(), s5_c.shape());
+        for (g, c) in s5_g.to_vec().unwrap().iter().zip(s5_c.as_slice().iter()) {
+            assert!(
+                (g - c).abs() < 1e-5,
+                "5D sum_axis(2) mismatch: gpu={g} cpu={c}"
+            );
+        }
+
+        let m5_c = coeus_ops::mean_axis(&t5_c, 2, &cpu).unwrap();
+        let m5_g = coeus_ops::mean_axis(&t5_g, 2, &metal).unwrap();
+        assert_eq!(m5_g.shape(), &[2, 2, 1, 4, 5]);
+        assert_eq!(m5_g.shape(), m5_c.shape());
+        for (g, c) in m5_g.to_vec().unwrap().iter().zip(m5_c.as_slice().iter()) {
+            assert!(
+                (g - c).abs() < 1e-5,
+                "5D mean_axis(2) mismatch: gpu={g} cpu={c}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_embedding_prefix_slice_and_bounds_validation() {
+        let cpu = coeus_core::MoiraiBackend::new();
+        let metal = MetalBackend::default();
+
+        // Offset-0 prefix slice with oversized backing storage: [5, 3] sliced to [3, 3].
+        let w_data: Vec<f32> = (0..15).map(|i| (i as f32) * 0.5 - 2.0).collect();
+        let w_cpu_full = coeus_tensor::Tensor::from_slice_on([5, 3], &w_data, &cpu).unwrap();
+        let w_gpu_full = coeus_tensor::Tensor::from_slice_on([5, 3], &w_data, &metal).unwrap();
+        let w_cpu = w_cpu_full.slice(&[(0, 3), (0, 3)]);
+        let w_gpu = w_gpu_full.slice(&[(0, 3), (0, 3)]);
+
+        let idx_full_data: Vec<u32> = vec![0, 2, 1, 2, 0, 1];
+        let i_cpu_full = coeus_tensor::Tensor::from_slice_on([6], &idx_full_data, &cpu).unwrap();
+        let i_gpu_full = coeus_tensor::Tensor::from_slice_on([6], &idx_full_data, &metal).unwrap();
+        let i_cpu = i_cpu_full.slice(&[(0, 4)]);
+        let i_gpu = i_gpu_full.slice(&[(0, 4)]);
+
+        let out_cpu = coeus_ops::embedding_on_device(&w_cpu, &i_cpu, &cpu).unwrap();
+        let out_gpu = coeus_ops::embedding_on_device(&w_gpu, &i_gpu, &metal).unwrap();
+        assert_eq!(out_gpu.shape(), &[4, 3]);
+        for (g, c) in out_gpu
+            .to_vec()
+            .unwrap()
+            .iter()
+            .zip(out_cpu.as_slice().iter())
+        {
+            assert!((g - c).abs() < 1e-6);
+        }
+
+        let go_data: Vec<f32> = (0..18).map(|i| (i as f32) * 0.25).collect();
+        let go_cpu_full = coeus_tensor::Tensor::from_slice_on([6, 3], &go_data, &cpu).unwrap();
+        let go_gpu_full = coeus_tensor::Tensor::from_slice_on([6, 3], &go_data, &metal).unwrap();
+        let go_cpu = go_cpu_full.slice(&[(0, 4), (0, 3)]);
+        let go_gpu = go_gpu_full.slice(&[(0, 4), (0, 3)]);
+
+        let gw_cpu =
+            coeus_ops::embedding_backward_on_device(&go_cpu, &i_cpu, 3, Some(1), &cpu).unwrap();
+        let gw_gpu =
+            coeus_ops::embedding_backward_on_device(&go_gpu, &i_gpu, 3, Some(1), &metal).unwrap();
+        assert_eq!(gw_gpu.shape(), &[3, 3]);
+        for (g, c) in gw_gpu
+            .to_vec()
+            .unwrap()
+            .iter()
+            .zip(gw_cpu.as_slice().iter())
+        {
+            assert!((g - c).abs() < 1e-5);
+        }
+
+        // Out-of-range indices rejected on Metal (both gather and scatter_add, including empty table).
+        let bad_idx = coeus_tensor::Tensor::from_slice_on([1], &[9u32], &metal).unwrap();
+        assert!(coeus_ops::embedding_on_device(&w_gpu, &bad_idx, &metal).is_err());
+
+        let go1 =
+            coeus_tensor::Tensor::from_slice_on([1, 3], &[1.0_f32, 2.0, 3.0], &metal).unwrap();
+        assert!(coeus_ops::embedding_backward_on_device(&go1, &bad_idx, 3, None, &metal).is_err());
+        let idx0 = coeus_tensor::Tensor::from_slice_on([1], &[0u32], &metal).unwrap();
+        assert!(coeus_ops::embedding_backward_on_device(&go1, &idx0, 0, None, &metal).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_cat_and_reduction_edge_cases() {
+        let metal = MetalBackend::default();
+
+        // Single-input `cat_on_device` must validate `dim`.
+        let t = coeus_tensor::Tensor::from_slice_on([2, 3], &[1.0_f32; 6], &metal).unwrap();
+        assert!(coeus_ops::cat_on_device(&[&t], 5).is_err());
+
+        // Zero-extent axis concatenation succeeds.
+        let empty = coeus_tensor::Tensor::<f32, MetalBackend>::zeros_on([2, 0, 4], &metal).unwrap();
+        let nonempty =
+            coeus_tensor::Tensor::from_slice_on([2, 3, 4], &[2.0_f32; 24], &metal).unwrap();
+        let joined = coeus_ops::cat_on_device(&[&empty, &nonempty], 1).unwrap();
+        assert_eq!(joined.shape(), &[2, 3, 4]);
+        assert!(joined
+            .to_vec()
+            .unwrap()
+            .iter()
+            .all(|&v| (v - 2.0).abs() < 1e-6));
+
+        // Non-contiguous rank-3 `sum_axis` returns typed Storage error (not UnsupportedRank).
+        let t3 = coeus_tensor::Tensor::from_slice_on(
+            [2, 3, 4],
+            &(0..24).map(|i| i as f32).collect::<Vec<_>>(),
+            &metal,
+        )
+        .unwrap();
+        let t3_perm = t3.permute(&[1, 0, 2]);
+        let err = match coeus_ops::sum_axis(&t3_perm, 2, &metal) {
+            Err(err) => err,
+            Ok(_) => panic!("expected error for non-contiguous rank-3 sum_axis"),
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("contiguous"),
+            "expected contiguous layout error for non-contiguous rank-3 sum_axis, got: {msg}"
+        );
     }
 }

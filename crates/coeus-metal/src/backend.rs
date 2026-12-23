@@ -3,4 +3,4 @@
 mod provider;
 
 pub use coeus_accelerator::HephaestusBackend;
-pub use provider::MetalProvider;
+pub use provider::{metal_device_limits, metal_supports_f16, MetalProvider};
