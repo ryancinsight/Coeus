@@ -50,6 +50,11 @@ mod tests {
             limits.max_buffer_size
         );
         assert!(
+            limits.max_storage_buffer_binding_size.unwrap_or(0) >= 256_u64 << 20,
+            "expected >= 256 MiB max_storage_buffer_binding_size, got {:?}",
+            limits.max_storage_buffer_binding_size
+        );
+        assert!(
             limits.max_storage_buffers_per_shader_stage.unwrap_or(0) >= 8,
             "expected >= 8 storage buffers per stage, got {:?}",
             limits.max_storage_buffers_per_shader_stage
@@ -351,5 +356,102 @@ mod tests {
             msg.contains("contiguous"),
             "expected contiguous layout error for non-contiguous rank-3 sum_axis, got: {msg}"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_hephaestus_040_max_neg_inf_rank3_and_padding_backward() {
+        let cpu = coeus_core::MoiraiBackend::new();
+        let metal = MetalBackend::default();
+
+        // 1. All-`-inf` max_axis preserves `-inf` on rank-2 and rank-3 (outer > 1 && inner > 1).
+        let neg_inf_2d = vec![f32::NEG_INFINITY; 6];
+        let t2 = coeus_tensor::Tensor::from_slice_on([2, 3], &neg_inf_2d, &metal).unwrap();
+        let m2 = coeus_ops::max_axis(&t2, 1, &metal).unwrap();
+        assert_eq!(m2.shape(), &[2, 1]);
+        assert!(
+            m2.to_vec().unwrap().iter().all(|&v| v == f32::NEG_INFINITY),
+            "rank-2 all-neg-inf max_axis did not preserve -inf"
+        );
+
+        let neg_inf_3d = vec![f32::NEG_INFINITY; 24];
+        let t3 = coeus_tensor::Tensor::from_slice_on([2, 3, 4], &neg_inf_3d, &metal).unwrap();
+        let m3 = coeus_ops::max_axis(&t3, 1, &metal).unwrap();
+        assert_eq!(m3.shape(), &[2, 1, 4]);
+        assert!(
+            m3.to_vec().unwrap().iter().all(|&v| v == f32::NEG_INFINITY),
+            "rank-3 all-neg-inf max_axis did not preserve -inf"
+        );
+
+        // 2. Multi-outer rank-3 and rank-5 sum_axis/mean_axis parity (single-submit reduce3/mean3).
+        let data3: Vec<f32> = (0..60)
+            .map(|i| ((i * 7) % 17) as f32 * 0.25 - 2.0)
+            .collect();
+        let r3_c = coeus_tensor::Tensor::from_slice_on([3, 4, 5], &data3, &cpu).unwrap();
+        let r3_g = coeus_tensor::Tensor::from_slice_on([3, 4, 5], &data3, &metal).unwrap();
+        let s3_c = coeus_ops::sum_axis(&r3_c, 1, &cpu).unwrap();
+        let s3_g = coeus_ops::sum_axis(&r3_g, 1, &metal).unwrap();
+        assert_eq!(s3_g.shape(), &[3, 1, 5]);
+        for (g, c) in s3_g.to_vec().unwrap().iter().zip(s3_c.as_slice().iter()) {
+            assert!(
+                (g - c).abs() < 1e-5,
+                "rank-3 sum_axis mismatch: gpu={g} cpu={c}"
+            );
+        }
+        let mu3_c = coeus_ops::mean_axis(&r3_c, 1, &cpu).unwrap();
+        let mu3_g = coeus_ops::mean_axis(&r3_g, 1, &metal).unwrap();
+        assert_eq!(mu3_g.shape(), &[3, 1, 5]);
+        for (g, c) in mu3_g.to_vec().unwrap().iter().zip(mu3_c.as_slice().iter()) {
+            assert!(
+                (g - c).abs() < 1e-5,
+                "rank-3 mean_axis mismatch: gpu={g} cpu={c}"
+            );
+        }
+
+        let data5: Vec<f32> = (0..360)
+            .map(|i| ((i * 5) % 23) as f32 * 0.1 - 1.0)
+            .collect();
+        let r5_c = coeus_tensor::Tensor::from_slice_on([2, 3, 4, 3, 5], &data5, &cpu).unwrap();
+        let r5_g = coeus_tensor::Tensor::from_slice_on([2, 3, 4, 3, 5], &data5, &metal).unwrap();
+        let s5_c = coeus_ops::sum_axis(&r5_c, 2, &cpu).unwrap();
+        let s5_g = coeus_ops::sum_axis(&r5_g, 2, &metal).unwrap();
+        assert_eq!(s5_g.shape(), &[2, 3, 1, 3, 5]);
+        for (g, c) in s5_g.to_vec().unwrap().iter().zip(s5_c.as_slice().iter()) {
+            assert!(
+                (g - c).abs() < 1e-5,
+                "rank-5 sum_axis mismatch: gpu={g} cpu={c}"
+            );
+        }
+        let mu5_c = coeus_ops::mean_axis(&r5_c, 2, &cpu).unwrap();
+        let mu5_g = coeus_ops::mean_axis(&r5_g, 2, &metal).unwrap();
+        assert_eq!(mu5_g.shape(), &[2, 3, 1, 3, 5]);
+        for (g, c) in mu5_g.to_vec().unwrap().iter().zip(mu5_c.as_slice().iter()) {
+            assert!(
+                (g - c).abs() < 1e-5,
+                "rank-5 mean_axis mismatch: gpu={g} cpu={c}"
+            );
+        }
+
+        // 3. embedding_backward_on_device with padding_idx = Some(...) matches CPU via GPU kernel.
+        let idx_data: Vec<u32> = vec![0, 3, 2, 3, 0, 4, 2, 1];
+        let go_data: Vec<f32> = (0..32).map(|i| (i as f32) * 0.2 - 1.5).collect();
+        let idx_c = coeus_tensor::Tensor::from_slice_on([2, 4], &idx_data, &cpu).unwrap();
+        let idx_g = coeus_tensor::Tensor::from_slice_on([2, 4], &idx_data, &metal).unwrap();
+        let go_c = coeus_tensor::Tensor::from_slice_on([2, 4, 4], &go_data, &cpu).unwrap();
+        let go_g = coeus_tensor::Tensor::from_slice_on([2, 4, 4], &go_data, &metal).unwrap();
+
+        let gw_c =
+            coeus_ops::embedding_backward_on_device(&go_c, &idx_c, 5, Some(3), &cpu).unwrap();
+        let gw_g =
+            coeus_ops::embedding_backward_on_device(&go_g, &idx_g, 5, Some(3), &metal).unwrap();
+        let gw_host = gw_g.to_vec().unwrap();
+        assert_eq!(gw_g.shape(), &[5, 4]);
+        for (g, c) in gw_host.iter().zip(gw_c.as_slice().iter()) {
+            assert!(
+                (g - c).abs() < 1e-5,
+                "padding_idx backward mismatch: gpu={g} cpu={c}"
+            );
+        }
+        assert_eq!(&gw_host[12..16], &[0.0, 0.0, 0.0, 0.0]);
     }
 }

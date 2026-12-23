@@ -65,6 +65,11 @@ fn metal_device_reports_apple_silicon_capabilities() {
         "expected >= 256 MiB max_buffer_size, got {}",
         limits.max_buffer_size
     );
+    assert!(
+        limits.max_storage_buffer_binding_size.unwrap_or(0) >= 256_u64 << 20,
+        "expected >= 256 MiB max_storage_buffer_binding_size, got {:?}",
+        limits.max_storage_buffer_binding_size
+    );
     let _has_f16 = metal_supports_f16().unwrap();
 }
 

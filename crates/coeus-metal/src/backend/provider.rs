@@ -26,11 +26,9 @@ static METAL_INIT_LOCK: Mutex<()> = Mutex::new(());
 pub struct MetalProvider;
 
 fn acquire_metal_device() -> hephaestus_core::Result<MetalDevice> {
-    // Progressive buffer limits so Apple Silicon hosts get large total allocations
-    // while portable hosts degrade cleanly. Note: `hephaestus_core::DeviceLimits`
-    // does not yet expose `max_storage_buffer_binding_size`, so individual shader
-    // storage-buffer bindings remain capped at WGPU's 128 MiB downlevel default
-    // until `hephaestus-core` exposes that field.
+    // Progressive buffer and storage-binding limits so Apple Silicon hosts get
+    // large allocations and single-slot shader bindings (e.g. >128 MiB LLM
+    // embedding tables) while portable hosts degrade cleanly.
     const BUFFER_TIERS: [u64; 4] = [2_u64 << 30, 1_u64 << 30, 512_u64 << 20, 256_u64 << 20];
     let optional_features = [DeviceFeature::ShaderF16];
 
@@ -44,6 +42,8 @@ fn acquire_metal_device() -> hephaestus_core::Result<MetalDevice> {
             max_compute_workgroup_storage_size: 16_352,
             max_storage_buffers_per_shader_stage: Some(8),
             max_buffers_and_acceleration_structures_per_shader_stage: None,
+            max_storage_buffer_binding_size: Some(max_buffer_size),
+            max_uniform_buffer_binding_size: None,
             max_immediate_size: 0,
         };
         if let Ok(device) = MetalDevice::try_acquire_device(
@@ -58,12 +58,8 @@ fn acquire_metal_device() -> hephaestus_core::Result<MetalDevice> {
     MetalDevice::try_default()
 }
 
-/// Return the active Metal device's enabled compute limits.
-///
-/// Note that `hephaestus_core::DeviceLimits` does not currently expose
-/// `max_storage_buffer_binding_size`, so individual shader storage-buffer
-/// bindings remain capped at WGPU's 128 MiB downlevel default even when
-/// `max_buffer_size` is larger.
+/// Return the active Metal device's enabled compute limits, including
+/// `max_storage_buffer_binding_size` and `max_uniform_buffer_binding_size`.
 ///
 /// # Errors
 ///

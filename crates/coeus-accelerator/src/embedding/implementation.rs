@@ -51,7 +51,7 @@ where
         )
         .map(|buffer| {
             // SAFETY: `embedding_scatter_add` allocates a zeroed buffer before
-            // dispatching `scatter_add_into`.
+            // dispatching `scatter_add_into_with_padding`.
             unsafe { HephaestusStorage::from_buffer(buffer) }
         })
         .map_err(|source| {

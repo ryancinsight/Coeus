@@ -127,26 +127,14 @@ where
     // Always dispatch when `num_indices > 0` (even if `num_embeddings == 0` or
     // `embedding_dim == 0`) so Pass 1 rejects out-of-range indices on empty tables.
     let ops = P::Operations::default();
-    ops.scatter_add_into(
+    ops.scatter_add_into_with_padding(
         device,
         &grad_weight,
         num_embeddings,
         embedding_dim,
         indices,
         grad_output,
+        padding_idx,
     )?;
-    if let Some(pad) = padding_idx {
-        if embedding_dim > 0 {
-            // Note: `write_sub_buffer` requires 4-byte `COPY_BUFFER_ALIGNMENT`;
-            // sub-4-byte scalar types (`f16`/`u16`/`i8`) will require a GPU row-zero kernel.
-            let zeros = vec![T::ZERO; embedding_dim];
-            let offset = pad.checked_mul(embedding_dim).ok_or_else(|| {
-                HephaestusError::InvalidConfiguration {
-                    message: "embedding padding row offset overflows usize".to_owned(),
-                }
-            })?;
-            device.write_sub_buffer(&grad_weight, offset, &zeros)?;
-        }
-    }
     Ok(grad_weight)
 }
