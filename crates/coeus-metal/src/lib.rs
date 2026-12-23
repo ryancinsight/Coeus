@@ -574,4 +574,78 @@ mod tests {
         assert_eq!(reshaped_g.shape(), &[4, 12]);
         assert_eq!(reshaped_g.to_vec().unwrap(), reshaped_c.as_slice());
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_k_zero_matmul_and_batched_matmul_zero_stale_pooled_output() {
+        use coeus_core::ComputeBackend;
+
+        let metal = MetalBackend::default();
+        coeus_accelerator::drain_buffer_pool();
+
+        // Seed the exact-length pool with a dirty 2D buffer (2 * 3 = 6).
+        let mut dirty2 = metal.allocate_zeroed::<f32>(6).unwrap();
+        metal.copy_to_device(&[99.0_f32; 6], &mut dirty2).unwrap();
+        drop(dirty2);
+
+        let a2 = coeus_tensor::Tensor::<f32, MetalBackend>::zeros_on([2, 0], &metal).unwrap();
+        let b2 = coeus_tensor::Tensor::<f32, MetalBackend>::zeros_on([0, 3], &metal).unwrap();
+        let out2 = coeus_ops::matmul(&a2, &b2, &metal).unwrap();
+        assert_eq!(out2.shape(), &[2, 3]);
+        assert_eq!(out2.to_vec().unwrap(), vec![0.0_f32; 6]);
+
+        // Seed the exact-length pool with a dirty 3D buffer (2 * 2 * 3 = 12).
+        let mut dirty3 = metal.allocate_zeroed::<f32>(12).unwrap();
+        metal.copy_to_device(&[99.0_f32; 12], &mut dirty3).unwrap();
+        drop(dirty3);
+
+        let a3 = coeus_tensor::Tensor::<f32, MetalBackend>::zeros_on([2, 2, 0], &metal).unwrap();
+        let b3 = coeus_tensor::Tensor::<f32, MetalBackend>::zeros_on([2, 0, 3], &metal).unwrap();
+        let out3 = coeus_ops::matmul(&a3, &b3, &metal).unwrap();
+        assert_eq!(out3.shape(), &[2, 2, 3]);
+        assert_eq!(out3.to_vec().unwrap(), vec![0.0_f32; 12]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_save_safetensors_handles_prefix_and_offset_device_slices() {
+        let metal = MetalBackend::default();
+        let base_data: Vec<f32> = (0..12).map(|i| (i as f32) + 1.0).collect();
+        let base = coeus_tensor::Tensor::from_slice_on([4, 3], &base_data, &metal).unwrap();
+
+        // Prefix slice: offset == 0, storage.len() == 12 > numel() == 6.
+        let prefix = base.slice(&[(0, 2), (0, 3)]);
+        // Offset slice: offset == 3, storage.len() == 12 > numel() == 6.
+        let offset = base.slice(&[(1, 3), (0, 3)]);
+
+        let mut state = coeus_tensor::StateDict::<f32, MetalBackend>::new();
+        state.insert("prefix", prefix);
+        state.insert("offset", offset);
+
+        let dir = std::env::temp_dir().join(format!(
+            "coeus_metal_safetensors_slices_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("slices.safetensors");
+
+        coeus_tensor::save_safetensors(&state, &path, None).unwrap();
+        let loaded = coeus_tensor::load_safetensors::<f32, coeus_core::MoiraiBackend>(
+            &path,
+            coeus_tensor::StateLimits::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            loaded.get("prefix").unwrap().as_slice(),
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        );
+        assert_eq!(
+            loaded.get("offset").unwrap().as_slice(),
+            &[4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

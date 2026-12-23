@@ -718,22 +718,30 @@ where
                 .tensors
                 .get(*name)
                 .ok_or_else(|| SafetensorsError::InvalidFormat(format!("missing key '{name}'")))?;
-            let owned_contig;
-            let contiguous = if tensor.is_contiguous() {
-                tensor
-            } else {
-                owned_contig = tensor
-                    .to_contiguous_on(&backend)
-                    .map_err(|e| SafetensorsError::Backend(e.to_string()))?;
-                &owned_contig
-            };
-            let values_slice: &[T] = if let Some(slice) = contiguous.storage().try_as_slice() {
-                let off = contiguous.layout().offset();
-                &slice[off..off + contiguous.numel()]
-            } else {
-                host_scratch.resize(contiguous.numel(), T::ZERO);
+            let values_slice: &[T] = if let Some(slice) = tensor.storage().try_as_slice() {
+                if tensor.is_contiguous() {
+                    let off = tensor.layout().offset();
+                    &slice[off..off + tensor.numel()]
+                } else {
+                    host_scratch = tensor
+                        .to_vec_on(&backend)
+                        .map_err(|e| SafetensorsError::Backend(e.to_string()))?;
+                    &host_scratch
+                }
+            } else if tensor.is_contiguous()
+                && tensor.layout().offset() == 0
+                && tensor.storage().len() == tensor.numel()
+            {
+                host_scratch.resize(tensor.numel(), T::ZERO);
                 backend
-                    .copy_to_host(contiguous.storage(), &mut host_scratch)
+                    .copy_to_host(tensor.storage(), &mut host_scratch)
+                    .map_err(|e| SafetensorsError::Backend(e.to_string()))?;
+                &host_scratch
+            } else {
+                // Narrowed/offset/non-contiguous device views must be compacted
+                // because `copy_to_host` reads the entire backing storage.
+                host_scratch = tensor
+                    .to_vec_on(&backend)
                     .map_err(|e| SafetensorsError::Backend(e.to_string()))?;
                 &host_scratch
             };

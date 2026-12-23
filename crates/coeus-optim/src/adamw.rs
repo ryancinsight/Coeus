@@ -337,7 +337,10 @@ impl<T: Float + coeus_core::FloatElement, B: coeus_ops::BackendOps<T> + Default>
     ///
     /// Returns a backend error if `live_vars.len()` does not match the
     /// optimizer moment buffers, a variable shape mismatches its moments, or
-    /// the backend rejects validation or execution.
+    /// the backend rejects validation or execution. A runtime failure mid-loop
+    /// (for example, OOM inside `storage_mut_and_layout`) may leave earlier
+    /// parameters and moment buffers mutated while `self.t` stays unchanged,
+    /// matching [`Optimizer::step`].
     pub fn step_external(
         &mut self,
         live_vars: &mut [&mut coeus_autograd::Var<T, B>],

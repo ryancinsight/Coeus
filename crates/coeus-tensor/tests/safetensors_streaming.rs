@@ -126,3 +126,28 @@ fn load_safetensors_reads_out_of_order_header_offsets_sequentially() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn save_safetensors_handles_prefix_and_offset_slice_views() {
+    let dir = temp_dir("slices");
+    let path = dir.join("slices.safetensors");
+    let base_data: Vec<f32> = (0..12).map(|i| (i as f32) + 1.0).collect();
+    let base = Tensor::<f32, MoiraiBackend>::from_slice([4, 3], &base_data).unwrap();
+
+    let mut state = StateDict::<f32, MoiraiBackend>::new();
+    state.insert("prefix", base.slice(&[(0, 2), (0, 3)]));
+    state.insert("offset", base.slice(&[(1, 3), (0, 3)]));
+    save_safetensors(&state, &path, None).unwrap();
+
+    let loaded = load_safetensors::<f32, MoiraiBackend>(&path, StateLimits::default()).unwrap();
+    assert_eq!(
+        loaded.get("prefix").unwrap().as_slice(),
+        &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    );
+    assert_eq!(
+        loaded.get("offset").unwrap().as_slice(),
+        &[4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -27,6 +27,7 @@ fn pool_max_bytes() -> usize {
 struct PoolKey {
     provider: TypeId,
     scalar: TypeId,
+    tier: MemoryTier,
     len: usize,
 }
 
@@ -55,7 +56,11 @@ impl BufferPool {
         }
     }
 
-    fn try_pop<P, T>(&mut self, len: usize) -> Option<<P::Device as ComputeDevice>::Buffer<T>>
+    fn try_pop<P, T>(
+        &mut self,
+        len: usize,
+        tier: MemoryTier,
+    ) -> Option<<P::Device as ComputeDevice>::Buffer<T>>
     where
         P: HephaestusProvider,
         T: eunomia::Pod,
@@ -63,6 +68,7 @@ impl BufferPool {
         let key = PoolKey {
             provider: TypeId::of::<P>(),
             scalar: TypeId::of::<T>(),
+            tier,
             len,
         };
         let bucket = self.buckets.get_mut(&key)?;
@@ -103,6 +109,7 @@ impl BufferPool {
         let key = PoolKey {
             provider: TypeId::of::<P>(),
             scalar: TypeId::of::<T>(),
+            tier: buffer.tier(),
             len,
         };
         if let Some(bucket) = self.buckets.get_mut(&key) {
@@ -146,6 +153,9 @@ impl BufferPool {
         });
         self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.live_count = self.live_count.saturating_add(1);
+        if self.fifo.len() > self.live_count.saturating_mul(4).saturating_add(256) {
+            self.compact_fifo();
+        }
     }
 
     fn compact_fifo(&mut self) {
@@ -190,12 +200,20 @@ impl BufferPool {
     }
 }
 
+/// Private wrapper for storing provider device buffers in the global pool.
+///
+/// Constructed exclusively inside [`BufferPool::push`] for `P: HephaestusProvider`
+/// buffers, whose trait safety contract guarantees cross-thread transfer and
+/// synchronized sharing safety.
 struct SendSyncBuffer<B>(B);
 
-// SAFETY: `HephaestusProvider` requires its device buffers to be safe to move
-// between threads and share across synchronized boundaries.
+// SAFETY: `SendSyncBuffer` is only constructed inside `BufferPool::push<P, T>`
+// for `P: HephaestusProvider` buffers, which are required to be safe to move
+// between threads.
 unsafe impl<B> Send for SendSyncBuffer<B> {}
-// SAFETY: pool entries are only accessed while holding the pool mutex.
+// SAFETY: `SendSyncBuffer` is only constructed inside `BufferPool::push<P, T>`
+// for `P: HephaestusProvider` buffers and is only accessed while holding the
+// global pool mutex.
 unsafe impl<B> Sync for SendSyncBuffer<B> {}
 
 fn buffer_pool() -> &'static Mutex<BufferPool> {
@@ -224,13 +242,16 @@ pub fn drain_buffer_pool_for<P: HephaestusProvider>() {
     drop(evicted);
 }
 
-fn try_pop_buffer<P, T>(len: usize) -> Option<<P::Device as ComputeDevice>::Buffer<T>>
+fn try_pop_buffer<P, T>(
+    len: usize,
+    tier: MemoryTier,
+) -> Option<<P::Device as ComputeDevice>::Buffer<T>>
 where
     P: HephaestusProvider,
     T: eunomia::Pod,
 {
     let mut pool = buffer_pool().lock().unwrap_or_else(PoisonError::into_inner);
-    pool.try_pop::<P, T>(len)
+    pool.try_pop::<P, T>(len, tier)
 }
 
 fn return_buffer_to_pool<P, T>(buffer: <P::Device as ComputeDevice>::Buffer<T>)
@@ -258,7 +279,7 @@ where
     T: eunomia::Pod,
 {
     if P::POOL_BUFFERS && len > 0 {
-        if let Some(pooled) = try_pop_buffer::<P, T>(len) {
+        if let Some(pooled) = try_pop_buffer::<P, T>(len, tier) {
             return Ok(pooled);
         }
     }
@@ -285,7 +306,7 @@ where
     T: Scalar,
 {
     if P::POOL_BUFFERS && len > 0 {
-        if let Some(mut pooled) = try_pop_buffer::<P, T>(len) {
+        if let Some(mut pooled) = try_pop_buffer::<P, T>(len, tier) {
             if let Some(res) = P::fill_zero_buffer::<T>(device, &mut pooled) {
                 res?;
                 return Ok(pooled);

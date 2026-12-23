@@ -17,7 +17,7 @@ where
         c: &mut Self::DeviceBuffer<T>,
         c_layout: &Layout,
     ) -> Result<(), Self::Error> {
-        dispatch::matmul::<HephaestusBackend<P>, T>(a, a_layout, b, b_layout, c, c_layout)
+        dispatch::matmul_on_provider::<P, T>(a, a_layout, b, b_layout, c, c_layout)
     }
 
     fn batched_matmul(
@@ -29,6 +29,6 @@ where
         c: &mut Self::DeviceBuffer<T>,
         c_layout: &Layout,
     ) -> Result<(), Self::Error> {
-        dispatch::batched_matmul::<HephaestusBackend<P>, T>(a, a_layout, b, b_layout, c, c_layout)
+        dispatch::batched_matmul_on_provider::<P, T>(a, a_layout, b, b_layout, c, c_layout)
     }
 }
