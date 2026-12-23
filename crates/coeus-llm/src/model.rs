@@ -1626,6 +1626,71 @@ impl<
         self.project_lm_head(&hidden)
     }
 
+    /// Zero-copy single-token inference fast path returning final normalized
+    /// hidden states `[1, 1, hidden_size]` by slicing row `tok` directly out of
+    /// `embed_tokens.weight` (no index upload, no `gather_into`, no blocking
+    /// error-flag download).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError::ShapeMismatch`] if `tok >= vocab_size`, or
+    /// [`ModuleError::Backend`] if called while gradient tracking is enabled or
+    /// if the forward pass fails.
+    pub fn forward_hidden_single_token(
+        &self,
+        tok: usize,
+        position_offset: usize,
+        kv_caches: Option<&mut [KvCache<T, B>]>,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>> {
+        let vocab_size = self.config.vocab_size;
+        if tok >= vocab_size {
+            return Err(ModuleError::ShapeMismatch {
+                module: "CausalLm",
+                parameter: "single-token input id",
+                expected: vec![vocab_size],
+                actual: vec![tok],
+            });
+        }
+        if coeus_autograd::is_grad_enabled() {
+            return Err(ModuleError::Backend {
+                module: "CausalLm",
+                source: coeus_core::BackendError::Storage {
+                    operation: "CausalLm::forward_hidden_single_token",
+                    reason: "zero-copy single-token decode requires no_grad_guard()".to_owned(),
+                }
+                .into(),
+            });
+        }
+        let d = self.config.hidden_size;
+        let row = self
+            .embed_tokens
+            .weight
+            .tensor
+            .slice(&[(tok, tok + 1), (0, d)])
+            .reshape([1, 1, d]);
+        let h = Var::new(row, false)?;
+        Ok(self
+            .forward_from_embeddings(h, position_offset, kv_caches, &[])?
+            .0)
+    }
+
+    /// Zero-copy single-token inference fast path returning logits
+    /// `[1, 1, vocab_size]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] if `tok >= vocab_size`, gradient tracking is
+    /// enabled, or the forward pass fails.
+    pub fn forward_logits_single_token(
+        &self,
+        tok: usize,
+        position_offset: usize,
+        kv_caches: Option<&mut [KvCache<T, B>]>,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>> {
+        let hidden = self.forward_hidden_single_token(tok, position_offset, kv_caches)?;
+        self.project_lm_head(&hidden)
+    }
+
     /// Device-resident full forward pass for `u32` token IDs returning logits
     /// `[batch, seq, vocab_size]`.
     ///
@@ -1770,6 +1835,24 @@ impl<
     /// Returns an error string if header inspection, LoRA metadata parsing,
     /// adapter injection, or tensor loading fails.
     pub fn load_adapter_safetensors(&mut self, path: &Path) -> Result<(), String> {
+        self.load_adapter_safetensors_with_grad(path, true)
+    }
+
+    /// Same as [`Self::load_adapter_safetensors`], with explicit control over
+    /// whether loaded adapter tensors allocate `GradBuffer`s (`requires_grad`).
+    ///
+    /// Pass `false` for inference (e.g. `generate --adapter` before merging) so
+    /// no unused adapter gradient buffers are allocated.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if header inspection, LoRA metadata parsing,
+    /// adapter injection, or tensor loading fails.
+    pub fn load_adapter_safetensors_with_grad(
+        &mut self,
+        path: &Path,
+        requires_grad: bool,
+    ) -> Result<(), String> {
         let header = coeus_tensor::inspect_safetensors(path, StateLimits::large_model())
             .map_err(|e| e.to_string())?;
         let is_lora = header
@@ -1890,7 +1973,7 @@ impl<
             };
             self.inject_lora(&cfg, 0)?;
         }
-        self.load_trainable_safetensors(path)
+        self.load_trainable_safetensors_with_grad(path, requires_grad)
     }
 
     /// Load trainable adapter weights from a `safetensors` file saved by [`Self::save_trainable_safetensors`].
@@ -1899,6 +1982,21 @@ impl<
     ///
     /// Returns an error string if the file cannot be read, keys are missing, or shapes mismatch.
     pub fn load_trainable_safetensors(&mut self, path: &Path) -> Result<(), String> {
+        self.load_trainable_safetensors_with_grad(path, true)
+    }
+
+    /// Load trainable adapter weights from a `safetensors` file with explicit
+    /// `requires_grad` control so inference callers can skip `GradBuffer`
+    /// allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the file cannot be read, keys are missing, or shapes mismatch.
+    pub fn load_trainable_safetensors_with_grad(
+        &mut self,
+        path: &Path,
+        requires_grad: bool,
+    ) -> Result<(), String> {
         let state = load_safetensors::<T, B>(path, StateLimits::large_model())
             .map_err(|e| e.to_string())?;
         let current = self.trainable_named_parameters();
@@ -1915,7 +2013,7 @@ impl<
                     p.var.tensor.shape()
                 ));
             }
-            let var = Var::new(t.clone(), true).map_err(|e| e.to_string())?;
+            let var = Var::new(t.clone(), requires_grad).map_err(|e| e.to_string())?;
             updated.push(Parameter::new(var, p.name));
         }
         self.load_trainable_parameters(&updated);

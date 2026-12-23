@@ -5,6 +5,36 @@ use coeus_autograd::no_grad_guard;
 use coeus_core::{FloatElement, NumericElement};
 use coeus_tensor::Tensor;
 use std::collections::HashSet;
+use std::time::Instant;
+
+/// Output tokens and timing metrics produced by [`generate_with_metrics`].
+#[derive(Debug, Clone)]
+pub struct GenerationOutput {
+    /// Newly generated token IDs (excluding the prompt).
+    pub tokens: Vec<usize>,
+    /// Wall-clock prompt prefill duration (including first-token sampling) in milliseconds.
+    pub prefill_ms: f64,
+    /// Number of incremental single-token decode steps executed.
+    pub decode_tokens: usize,
+    /// Wall-clock incremental decode duration in milliseconds.
+    pub decode_ms: f64,
+    /// Pure incremental decode throughput in tokens per second (`0.0` when `decode_ms == 0`).
+    pub tok_per_sec: f64,
+}
+
+#[inline]
+fn copy_logits_to_f32<T: NumericElement + 'static>(src: &[T], dst: &mut [f32]) {
+    let n = dst.len().min(src.len());
+    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f32>() {
+        // SAFETY: guarded by exact `TypeId` equality between `T` and `f32`.
+        let src_f32 = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<f32>(), n) };
+        dst[..n].copy_from_slice(src_f32);
+    } else {
+        for (d, &s) in dst[..n].iter_mut().zip(&src[..n]) {
+            *d = <T as NumericElement>::to_f64(s) as f32;
+        }
+    }
+}
 
 /// Sampling parameters for autoregressive decoding.
 #[derive(Debug, Clone)]
@@ -213,6 +243,31 @@ where
         + Default
         + 'static,
 {
+    generate_with_metrics(model, prompt_ids, cfg).map(|o| o.tokens)
+}
+
+/// Generate token IDs autoregressively from `prompt_ids` using KV caching,
+/// returning both the generated tokens and prefill/decode timing metrics.
+///
+/// # Errors
+///
+/// Returns an error string if `prompt_ids` is empty or model forward fails.
+pub fn generate_with_metrics<T, B>(
+    model: &CausalLm<T, B>,
+    prompt_ids: &[usize],
+    cfg: &GenerationConfig,
+) -> Result<GenerationOutput, String>
+where
+    T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar + 'static,
+    B: coeus_ops::BackendOps<T>
+        + coeus_ops::AttentionOps<T>
+        + coeus_ops::RotateHalfOps<T>
+        + coeus_ops::RandomInitOps<T>
+        + coeus_ops::CatOps<T>
+        + coeus_ops::EmbeddingOps<T>
+        + Default
+        + 'static,
+{
     if prompt_ids.is_empty() {
         return Err("prompt_ids must be non-empty".to_owned());
     }
@@ -224,7 +279,13 @@ where
         ));
     }
     if cfg.max_new_tokens == 0 {
-        return Ok(Vec::new());
+        return Ok(GenerationOutput {
+            tokens: Vec::new(),
+            prefill_ms: 0.0,
+            decode_tokens: 0,
+            decode_ms: 0.0,
+            tok_per_sec: 0.0,
+        });
     }
     let is_stop = |tok: usize| -> bool {
         cfg.stop_token_ids.contains(&tok)
@@ -242,6 +303,7 @@ where
     let mut candidates: Vec<(usize, f32)> = Vec::new();
 
     // Prefill full prompt, projecting only the final token's hidden state.
+    let prefill_start = Instant::now();
     let prompt_u32: Vec<u32> = prompt_ids
         .iter()
         .map(|&id| u32::try_from(id).map_err(|_| format!("token id {id} overflows u32")))
@@ -266,46 +328,60 @@ where
         .tensor
         .host_cow_on(&backend)
         .map_err(|e| e.to_string())?;
-    for (dst, &src) in logit_buf.iter_mut().zip(&host_logits[..v]) {
-        *dst = <T as NumericElement>::to_f64(src) as f32;
-    }
+    copy_logits_to_f32(&host_logits[..v], &mut logit_buf);
 
     let mut next_tok =
         sample_next_token_f32(&mut logit_buf, &seen_tokens, cfg, &mut rng, &mut candidates)?;
+    let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1e3;
     if is_stop(next_tok) {
-        return Ok(generated);
+        return Ok(GenerationOutput {
+            tokens: generated,
+            prefill_ms,
+            decode_tokens: 0,
+            decode_ms: 0.0,
+            tok_per_sec: 0.0,
+        });
     }
     generated.push(next_tok);
     seen_tokens.insert(next_tok);
 
-    // Incremental decode loop.
+    // Incremental decode loop using zero-copy 1-token embedding slice.
+    let decode_start = Instant::now();
+    let mut decode_tokens = 0usize;
     for _ in 1..cfg.max_new_tokens {
         let pos = caches[0].seq_len();
         if pos >= model.config.max_position_embeddings {
             break;
         }
-        let tok_u32 =
-            u32::try_from(next_tok).map_err(|_| format!("token id {next_tok} overflows u32"))?;
-        let step_tensor =
-            Tensor::from_slice_on([1, 1], &[tok_u32], &backend).map_err(|e| e.to_string())?;
         let step_logits = model
-            .forward_logits_u32(&step_tensor, pos, Some(&mut caches))
+            .forward_logits_single_token(next_tok, pos, Some(&mut caches))
             .map_err(|e| e.to_string())?;
         let step_host = step_logits
             .tensor
             .host_cow_on(&backend)
             .map_err(|e| e.to_string())?;
-        for (dst, &src) in logit_buf.iter_mut().zip(&step_host[..v]) {
-            *dst = <T as NumericElement>::to_f64(src) as f32;
-        }
+        copy_logits_to_f32(&step_host[..v], &mut logit_buf);
         next_tok =
             sample_next_token_f32(&mut logit_buf, &seen_tokens, cfg, &mut rng, &mut candidates)?;
+        decode_tokens += 1;
         if is_stop(next_tok) {
             break;
         }
         generated.push(next_tok);
         seen_tokens.insert(next_tok);
     }
+    let decode_ms = decode_start.elapsed().as_secs_f64() * 1e3;
+    let tok_per_sec = if decode_ms > 0.0 {
+        (decode_tokens as f64) / (decode_ms * 1e-3)
+    } else {
+        0.0
+    };
 
-    Ok(generated)
+    Ok(GenerationOutput {
+        tokens: generated,
+        prefill_ms,
+        decode_tokens,
+        decode_ms,
+        tok_per_sec,
+    })
 }
