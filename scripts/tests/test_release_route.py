@@ -16,13 +16,13 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = (ROOT / ".github" / "workflows" / "rust-release.yml").read_text()
 CPU_COHORT = {
-    "coeus-core": "0.16.1", "coeus-cpu": "0.22.0", "coeus-tensor": "0.22.0",
-    "coeus-sparse": "0.16.1", "coeus-ops": "0.22.0", "coeus-autograd": "0.22.0",
-    "coeus-nn": "0.22.0", "coeus-optim": "0.22.0",
+    "coeus-core": "0.16.1", "coeus-cpu": "0.23.0", "coeus-tensor": "0.23.0",
+    "coeus-sparse": "0.16.1", "coeus-ops": "0.23.0", "coeus-autograd": "0.23.0",
+    "coeus-nn": "0.23.0", "coeus-optim": "0.23.0",
 }
 CPU_PACKAGES = set(CPU_COHORT)
 # The dispatch names the batch by its release line, the highest member version.
-CPU_LINE = "0.22.0"
+CPU_LINE = "0.23.0"
 
 
 @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "needs Bash and jq")
@@ -86,7 +86,7 @@ class ReleaseRouteTests(unittest.TestCase):
 
     def test_wrong_manual_version_fails_closed(self) -> None:
         # 0.16.1 is a member's version but not the batch's line.
-        for version in ("", "0.16.0", "0.22.0-alpha.1", "0.16.1", "0.17.0", "0.18.0", "0.19.0", "0.20.0", "0.21.0", "0.22.1"):
+        for version in ("", "0.16.0", "0.23.0-alpha.1", "0.16.1", "0.17.0", "0.18.0", "0.19.0", "0.20.0", "0.21.0", "0.22.0", "0.23.1"):
             with self.subTest(version=version):
                 result, route = self.run_route("workflow_dispatch", package="coeus-cpu-cohort", version=version)
                 self.assertNotEqual(result.returncode, 0)

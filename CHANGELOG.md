@@ -1,5 +1,94 @@
 # Changelog
 
+## [0.23.0] - 2026-12-23 - Hephaestus 0.41/0.39.1 upgrade, fused LLM kernels, deferred batching, zero-readback argmax/embedding, and native F16 Metal inference
+
+### Performance
+
+- [minor] Workspace dependencies: bump `hephaestus-core` to `0.41.0`,
+  `hephaestus-{cuda,rocm,metal}` to `0.39.0`, and `hephaestus-wgpu` to
+  `0.39.1` (retaining pooled uniform buffers until after deferred command
+  encoder submit).
+
+- [minor] `coeus-metal`: request `DeviceFeature::Subgroups` in
+  `acquire_metal_device()` for subgroup-accelerated GEMV and expose
+  `metal_supports_subgroups()`.
+
+- [minor] `coeus-ops`, `coeus-accelerator`, `coeus-metal`, `coeus-wgpu`,
+  `coeus-cuda`, `coeus-llm`: add additive `BatchControlOps` (`with_batch` /
+  `flush_batch`), re-enable real deferred command-encoder batching via
+  `begin_batch()` / `guard.finish()` on `MetalProvider` and `WgpuBackend`, and
+  wrap prefill and each decode step in `generate.rs` in `with_batch(...)` with
+  combined error reporting if both closure and flush fail.
+
+- [minor] `coeus-accelerator`, `coeus-metal`, `coeus-nn`, `coeus-llm`: wire
+  fused Hephaestus `RmsNormOps`, `RotaryEmbeddingOps`, and `SwiGluOps`
+  through defaulted provider hooks and `!is_grad_enabled()` fast paths in
+  `RMSNorm::forward` (f32 accumulation protecting `F16` from overflow/underflow),
+  `RotaryEmbedding::forward_heads_first_with_offset` / `forward_with_offset`,
+  `GroupedQueryAttention` (gating prefill pre-permute+compact on
+  `RotateHalfOps::supports_fused_rope()`), `SwiGlu::forward`, and
+  `SwiGluMlp::forward`.
+
+- [minor] `coeus-ops`, `coeus-accelerator`, `coeus-llm`: add defaulted
+  `embedding_gather_unchecked_storage` (wired to
+  `EmbeddingOps::gather_into_unchecked`) and `try_argmax_last_dim_u32` (wired
+  to `ArgReduceOps::argmax_axis_into`) so prefill, bounds-checked RoPE lookups,
+  and greedy decoding (`temperature <= 1e-6 && repetition_penalty == 1.0`)
+  avoid host ID/logit readbacks.
+
+- [minor] `coeus-wgpu`, `coeus-cuda`: add 3D `batched_matmul` overrides
+  delegating to Hephaestus `batched_matmul_into` (matching `MetalBackend`).
+
+### Added
+
+- [minor] `coeus-accelerator`, `coeus-metal`, `coeus-nn`, `coeus-tensor`,
+  `coeus-llm`: add native `eunomia::F16` Metal inference support and
+  `--dtype f32|f16` (default `f32`, gated on `metal_supports_f16()`) on
+  `coeus-llm generate`, with `F16::widen_slice` logits fast path and
+  `F16`/narrow `safetensors` decode paths. Add `#[doc(hidden)]`
+  `UnsupportedF16{Conv,Pool,Window}Ops` stubs so `MetalBackend` satisfies
+  `BackendOps<F16>` without new conv/pool shaders.
+
+- [minor] `coeus-llm`: add `--repetition-penalty <f64>` (finite and `> 0.0`)
+  to `coeus-llm generate`, defaulting to `1.0` when `temperature <= 1e-6`
+  (enabling GPU greedy `argmax`) and `1.05` otherwise.
+
+### Fixed
+
+- [patch] `coeus-nn`, `coeus-llm`: compute attention `scale` with single
+  rounding (`from_f64(1.0 / sqrt(d_head))`); pre-scale `q` before `matmul` in
+  `explicit_sdp_attention`, single-tier decode (both inference and
+  grad-enabled), 2-tier decode, and `forward_attn_with_lora` chunked prefill;
+  reject `seq_k < seq_q` when `causal == true` with
+  `ModuleError::ShapeMismatch` and mask with `offset = seq_k - seq_q`.
+
+- [patch] `coeus-nn`: replace overflow-prone `a + relu(b - a)` / half-scaled
+  max in `two_segment_online_softmax_unmasked` for 2-byte floats (`F16`) with
+  exact `coeus_ops::cat_on_device` + `coeus_ops::max_axis` (bit-exact across
+  all finite and infinite `F16` pairs with zero host readback).
+
+- [patch] `coeus-nn`, `coeus-accelerator`, `coeus-llm`: validate `x` rank /
+  `d_head` / `positions.len()` and bounds-check positions before host->device
+  upload in `RotaryEmbedding::forward_with_positions`; return
+  `HephaestusError::Unsupported` (removing `unreachable!` arms) for unsupported
+  comparisons and `F16`/unimplemented unary ops; bounds-check prompt IDs and GPU
+  argmax output in `generate.rs`.
+
+### Compatibility Notes (SemVer)
+
+- [minor] `coeus-ops`: `BatchControlOps`, `RotateHalfOps::supports_fused_rope`,
+  `EmbeddingOps::embedding_gather_unchecked_storage`, and
+  `ReductionOps::try_argmax_last_dim_u32` are all additive with safe defaults.
+- [minor] `coeus-accelerator`: comparison binary ops split into
+  `BinaryComparisonDispatch` (returning `HephaestusError::Unsupported` for
+  `F16`); `F16` `ActivationUnaryOperations` returns `Unsupported` for the 12
+  `f32`-only parameterized ops.
+- [minor] `coeus-nn`: `RotaryEmbedding` retains existing `cos`/`sin` fields
+  and adds `cos_half`/`sin_half` plus `forward_heads_first_with_offset`.
+  `SdpAttentionDispatch<T>` provides additive dispatch so `f32`/`f64` keep
+  `coeus_autograd::sdp_attention` while `F16` uses explicit causal-masked
+  attention.
+
 ## [0.22.0] - 2026-12-23 - Pure-GPU unrepeated GQA decode, strided rank-3 matmul, auto-merged adapters, zero-copy decode embed, and bounded replay
 
 ### Performance
