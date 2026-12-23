@@ -6,8 +6,9 @@
 use coeus_autograd::{gradcheck, CausalMask, Var};
 use coeus_core::MoiraiBackend;
 use coeus_nn::{
-    Embedding, GroupedQueryAttention, KvCache, Linear, LoraLinear, Module, MultiHeadAttention,
-    RMSNorm, RotaryEmbedding, SwiGlu, TransformerDecoderLayer,
+    score_blocks_quest_host, score_blocks_quest_stacked_host, BlockSummary, Embedding,
+    GroupedQueryAttention, KvCache, KvCachePolicy, Linear, LoraLinear, Module, MultiHeadAttention,
+    RMSNorm, RotaryEmbedding, SinkRopeMode, SwiGlu, TransformerDecoderLayer,
 };
 use coeus_optim::{AdamW, Optimizer};
 use coeus_tensor::Tensor;
@@ -833,4 +834,146 @@ fn gqa_invalid_position_offset_does_not_mutate_kv_cache() {
         .forward_with_rope_and_cache(&x2, &rope, 0, Some(&mut cache))
         .is_err());
     assert_eq!(cache.seq_len(), 2);
+}
+
+#[test]
+fn kv_cache_all_sealed_blocks_selected_stacked_scores_and_reset() {
+    let cpu = MoiraiBackend::new();
+    let full = KvCache::<f32, MoiraiBackend>::new();
+    assert!(full.all_sealed_blocks_selected());
+
+    let swa = KvCache::<f32, MoiraiBackend>::with_policy(KvCachePolicy::SlidingWindow {
+        window_size: 128,
+        num_sink_tokens: 4,
+        rope_mode: SinkRopeMode::Absolute,
+    });
+    assert!(swa.all_sealed_blocks_selected());
+
+    let mut sparse = KvCache::<f32, MoiraiBackend>::with_policy(KvCachePolicy::BlockSparse {
+        top_k_blocks: 1,
+        num_sink_blocks: 1,
+        num_recent_blocks: 1,
+    });
+    assert!(sparse.all_sealed_blocks_selected());
+
+    let batch = 1usize;
+    let n_kv = 2usize;
+    let n_rep = 2usize;
+    let d_head = 4usize;
+    let total = 4 * 64 + 10;
+    let k_data: Vec<f32> = (0..(batch * n_kv * total * d_head))
+        .map(|i| ((i as f32) * 0.05).sin())
+        .collect();
+    let v_data: Vec<f32> = (0..(batch * n_kv * total * d_head))
+        .map(|i| ((i as f32) * 0.07).cos())
+        .collect();
+    let k_t = Tensor::from_slice_on([batch, n_kv, total, d_head], &k_data, &cpu).unwrap();
+    let v_t = Tensor::from_slice_on([batch, n_kv, total, d_head], &v_data, &cpu).unwrap();
+    sparse.append_into_tiers(&k_t, &v_t).unwrap();
+    assert_eq!(sparse.num_sealed_blocks(), 4);
+    assert!(!sparse.all_sealed_blocks_selected());
+    assert_eq!(sparse.seq_len(), total);
+    assert_eq!(
+        sparse.k.as_ref().unwrap().shape(),
+        &[batch, n_kv, 4 * 64, d_head]
+    );
+    assert_eq!(
+        sparse.v.as_ref().unwrap().shape(),
+        &[batch, n_kv, 4 * 64, d_head]
+    );
+
+    // Verify stacked Quest scoring matches unstacked `score_blocks_quest_host` exactly.
+    let q_data: Vec<f32> = (0..(batch * n_kv * n_rep * d_head))
+        .map(|i| ((i as f32) * 0.19).sin())
+        .collect();
+    let q_group = Tensor::from_slice_on([batch * n_kv, n_rep, d_head], &q_data, &cpu).unwrap();
+    let (selected, scores_stacked) = sparse
+        .select_sparse_blocks(&q_group, batch, n_kv, n_rep, d_head, &cpu)
+        .unwrap();
+    assert_eq!(selected.len(), 3);
+    assert_eq!(selected[0], 0);
+    assert_eq!(selected[2], 3);
+
+    // Build standalone summaries over the 4 blocks and compare.
+    let mut owned_sums = Vec::new();
+    for b in 0..4usize {
+        let blk = k_t.slice(&[(0, batch), (0, n_kv), (b * 64, (b + 1) * 64), (0, d_head)]);
+        let blk_c = blk.to_contiguous_on(&cpu).unwrap();
+        owned_sums.push(BlockSummary::from_keys(&blk_c, &cpu).unwrap());
+    }
+    let refs: Vec<&BlockSummary<f32, MoiraiBackend>> = owned_sums.iter().collect();
+    let scores_ref =
+        score_blocks_quest_host(&q_group, &refs, batch, n_kv, n_rep, d_head, &cpu).unwrap();
+    for (i, (&a, &b)) in scores_stacked.iter().zip(scores_ref.iter()).enumerate() {
+        assert!((a - b).abs() < 1e-6, "quest stacked[{i}]: {a} vs {b}");
+    }
+
+    // Wrong stacked summary length returns ShapeMismatch.
+    let bad = Tensor::from_slice_on(
+        [batch, n_kv, 2, d_head],
+        &vec![0.0_f32; batch * n_kv * 2 * d_head],
+        &cpu,
+    )
+    .unwrap();
+    assert!(score_blocks_quest_stacked_host(
+        &q_group, &bad, &bad, 4, batch, n_kv, n_rep, d_head, &cpu
+    )
+    .is_err());
+
+    sparse.reset();
+    assert_eq!(sparse.seq_len(), 0);
+    assert_eq!(sparse.total_seen(), 0);
+    assert_eq!(sparse.num_sealed_blocks(), 0);
+    assert!(sparse.k.is_none());
+    assert!(sparse.v.is_none());
+}
+
+#[test]
+fn kv_cache_sliding_window_absolute_syncs_committed_tier() {
+    let d_model = 16usize;
+    let gqa =
+        GroupedQueryAttention::<f32, MoiraiBackend>::new(d_model, 4, 2, 4, false, true, 1e-6, 99)
+            .unwrap();
+    let rope = RotaryEmbedding::<f32, MoiraiBackend>::new(256, 4, 10_000.0).unwrap();
+
+    for &(window_size, num_sink_tokens, total_len) in &[
+        (128usize, 4usize, 200usize),
+        (24, 4, 40),
+        (64, 0, 129),
+        (0, 4, 12),
+    ] {
+        let x_data: Vec<f32> = (0..(total_len * d_model))
+            .map(|i| ((i as f32) * 0.03 + 0.1).sin())
+            .collect();
+        let mut cache = KvCache::with_policy(KvCachePolicy::SlidingWindow {
+            window_size,
+            num_sink_tokens,
+            rope_mode: SinkRopeMode::Absolute,
+        });
+        let prefill = total_len - 3;
+        let x_pre = Var::new(
+            Tensor::from_slice([1, prefill, d_model], &x_data[..prefill * d_model]).unwrap(),
+            false,
+        )
+        .unwrap();
+        let _ = gqa
+            .forward_with_rope_and_cache(&x_pre, &rope, 0, Some(&mut cache))
+            .unwrap();
+        for pos in prefill..total_len {
+            let tok = Var::new(
+                Tensor::from_slice([1, 1, d_model], &x_data[pos * d_model..(pos + 1) * d_model])
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
+            let out = gqa
+                .forward_with_rope_and_cache(&tok, &rope, pos, Some(&mut cache))
+                .unwrap();
+            assert!(out.tensor.as_slice().iter().all(|v| v.is_finite()));
+        }
+        cache.reset();
+        assert_eq!(cache.seq_len(), 0);
+        assert!(cache.k.is_none());
+        assert!(cache.v.is_none());
+    }
 }
