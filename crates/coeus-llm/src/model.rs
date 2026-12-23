@@ -873,9 +873,8 @@ impl<
                          dim: usize,
                          eps: f64|
          -> Result<RMSNorm<T, B>, String> {
-            let mut n = RMSNorm::<T, B>::new(dim, eps).map_err(|e| e.to_string())?;
-            n.weight = take_var(state, key, &[dim])?;
-            Ok(n)
+            let weight = take_var(state, key, &[dim])?;
+            RMSNorm::<T, B>::from_parts(weight, eps).map_err(|e| e.to_string())
         };
         let make_linear = |state: &mut StateDict<T, B>,
                            w_key: &str,
@@ -1355,8 +1354,29 @@ impl<
             && kv_caches.is_none()
             && coeus_autograd::is_grad_enabled();
         let seq_q = h.tensor.shape()[1];
-        // Hoist the RoPE window slice and optional chunked-prefill causal mask once per forward.
-        let rope_win = self.build_rope_window(seq_q, position_offset)?;
+        let end = position_offset
+            .checked_add(seq_q)
+            .ok_or_else(|| ModuleError::ShapeMismatch {
+                module: "CausalLm",
+                parameter: "position_offset + seq_q overflow",
+                expected: vec![self.rope.max_len],
+                actual: vec![usize::MAX],
+            })?;
+        if end > self.rope.max_len {
+            return Err(ModuleError::ShapeMismatch {
+                module: "CausalLm",
+                parameter: "input sequence end position",
+                expected: vec![self.rope.max_len],
+                actual: vec![end],
+            });
+        }
+        // Only slice the RoPE window when KV cache is absent; cached decode passes
+        // `position_offset` directly into `self.rope`.
+        let rope_win = if kv_caches.is_none() {
+            Some(self.build_rope_window(seq_q, position_offset)?)
+        } else {
+            None
+        };
         let prebuilt_mask = if kv_caches.is_some() {
             Self::build_chunked_prefill_mask(seq_q, position_offset)?
         } else {
@@ -1367,7 +1387,10 @@ impl<
         for (i, layer) in self.layers.iter().enumerate() {
             if use_ckpt {
                 let layer_clone = layer.clone();
-                let rope_clone = rope_win.clone();
+                let rope_clone = rope_win
+                    .as_ref()
+                    .expect("invariant: use_ckpt implies kv_caches is None")
+                    .clone();
                 let track = self.lora_active;
                 h = coeus_autograd::checkpoint_with_params(&[h], track, move |inputs| {
                     layer_clone
@@ -1387,7 +1410,9 @@ impl<
                 let layer_rope = if cache.is_some() {
                     &self.rope
                 } else {
-                    &rope_win
+                    rope_win
+                        .as_ref()
+                        .expect("invariant: kv_caches is None implies rope_win is Some")
                 };
                 h = layer.forward_with_mask(
                     &h,
@@ -1661,17 +1686,58 @@ impl<
             );
         }
         if is_lora && self.lora_active {
-            if let (Some(alpha_str), Some(ref cfg)) =
-                (header.metadata.get("lora_alpha"), &self.lora_config)
-            {
-                let ckpt_alpha: f64 = alpha_str
-                    .parse()
-                    .map_err(|_| "invalid 'lora_alpha' metadata in adapter checkpoint")?;
-                if (ckpt_alpha - cfg.alpha).abs() > 1e-9 {
+            if let Some(ref cfg) = self.lora_config {
+                let ckpt_use_dora = match header.metadata.get("lora_use_dora") {
+                    Some(v) if v == "true" => true,
+                    Some(v) if v == "false" => false,
+                    Some(other) => {
+                        return Err(format!(
+                            "invalid 'lora_use_dora' metadata '{other}' in adapter checkpoint"
+                        ));
+                    }
+                    None => false,
+                };
+                if ckpt_use_dora != cfg.use_dora {
                     return Err(format!(
-                        "LoRA checkpoint alpha ({ckpt_alpha}) does not match model LoRA alpha ({})",
-                        cfg.alpha
+                        "adapter checkpoint lora_use_dora ({ckpt_use_dora}) does not match model LoRA use_dora ({})",
+                        cfg.use_dora
                     ));
+                }
+                if let Some(rank_str) = header.metadata.get("lora_rank") {
+                    let ckpt_rank: usize = rank_str
+                        .parse()
+                        .map_err(|_| "invalid 'lora_rank' metadata in adapter checkpoint")?;
+                    if ckpt_rank != cfg.rank {
+                        return Err(format!(
+                            "LoRA checkpoint rank ({ckpt_rank}) does not match model LoRA rank ({})",
+                            cfg.rank
+                        ));
+                    }
+                }
+                if let Some(alpha_str) = header.metadata.get("lora_alpha") {
+                    let ckpt_alpha: f64 = alpha_str
+                        .parse()
+                        .map_err(|_| "invalid 'lora_alpha' metadata in adapter checkpoint")?;
+                    if (ckpt_alpha - cfg.alpha).abs() > 1e-9 {
+                        return Err(format!(
+                            "LoRA checkpoint alpha ({ckpt_alpha}) does not match model LoRA alpha ({})",
+                            cfg.alpha
+                        ));
+                    }
+                }
+                if let Some(targets_raw) = header.metadata.get("lora_target_modules") {
+                    let ckpt_targets: Vec<String> = targets_raw
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    if ckpt_targets != cfg.target_modules {
+                        return Err(format!(
+                            "LoRA checkpoint target_modules ({ckpt_targets:?}) do not match model target_modules ({:?})",
+                            cfg.target_modules
+                        ));
+                    }
                 }
             }
         }

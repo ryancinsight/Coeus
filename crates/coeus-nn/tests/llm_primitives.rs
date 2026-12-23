@@ -808,3 +808,29 @@ fn rope_u32_device_positions_matches_full_sequence() {
         .forward_with_positions(&pos_in, &[32, 0, 1, 2])
         .is_err());
 }
+
+#[test]
+fn gqa_invalid_position_offset_does_not_mutate_kv_cache() {
+    let gqa = GroupedQueryAttention::<f32, MoiraiBackend>::new(16, 4, 2, 4, false, true, 1e-6, 7)
+        .unwrap();
+    let rope = RotaryEmbedding::<f32, MoiraiBackend>::new(32, 4, 10_000.0).unwrap();
+    let mut cache = KvCache::new();
+    let x2 = Var::new(Tensor::zeros([1, 2, 16]).unwrap(), false).unwrap();
+    let _ = gqa
+        .forward_with_rope_and_cache(&x2, &rope, 0, Some(&mut cache))
+        .unwrap();
+    assert_eq!(cache.seq_len(), 2);
+
+    // Wrong offset on single-token decode must fail WITHOUT appending to cache.
+    let x1 = Var::new(Tensor::zeros([1, 1, 16]).unwrap(), false).unwrap();
+    assert!(gqa
+        .forward_with_rope_and_cache(&x1, &rope, 5, Some(&mut cache))
+        .is_err());
+    assert_eq!(cache.seq_len(), 2);
+
+    // Wrong offset on chunked prefill must fail WITHOUT appending to cache.
+    assert!(gqa
+        .forward_with_rope_and_cache(&x2, &rope, 0, Some(&mut cache))
+        .is_err());
+    assert_eq!(cache.seq_len(), 2);
+}

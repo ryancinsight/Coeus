@@ -278,12 +278,13 @@ where
                 coeus_autograd::mul(&sum, &inv_active).map_err(|e| e.to_string())?
             }
             HiddenDistillKind::NormalizedMse => {
-                let mut unit_norm = RMSNorm::<T, B>::new(d_t, eps).map_err(|e| e.to_string())?;
-                unit_norm.weight = Var::new(
+                let unit_weight = Var::new(
                     Tensor::ones_on([d_t], &backend).map_err(|e| e.to_string())?,
                     false,
                 )
                 .map_err(|e| e.to_string())?;
+                let unit_norm =
+                    RMSNorm::<T, B>::from_parts(unit_weight, eps).map_err(|e| e.to_string())?;
                 let s_norm = unit_norm.forward(&s_proj).map_err(|e| e.to_string())?;
                 let t_norm = {
                     let _g = no_grad_guard();

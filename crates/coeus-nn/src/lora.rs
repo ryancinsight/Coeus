@@ -34,9 +34,17 @@ use coeus_ops::RandomInitOps;
 use coeus_tensor::Tensor;
 
 /// Numerical stabilizer added inside `sqrt(||W||_row^2 + eps)` for DoRA.
-const DORA_NORM_EPS: f64 = 1e-12;
-/// Threshold below which a DoRA magnitude entry triggers backup-weight unmerging.
-const DORA_ZERO_GUARD: f64 = 1e-12;
+///
+/// Uses a larger floor (`1e-4`) for 16-bit floats (`f16`/`bf16`) to avoid
+/// underflow/cancellation, matching `clip.rs`/`distill_device.rs`.
+#[inline]
+fn dora_eps<T>() -> f64 {
+    if std::mem::size_of::<T>() <= 2 {
+        1e-4
+    } else {
+        1e-12
+    }
+}
 
 /// Configuration for injecting LoRA / DoRA adapters into linear projections.
 #[derive(Debug, Clone, PartialEq)]
@@ -98,7 +106,7 @@ pub struct LoraLinear<
     /// Low-rank dimension `r`.
     pub rank: usize,
     /// Effective multiplier `alpha / rank`.
-    pub scaling: T,
+    scaling: T,
     /// Cached device-resident `[1]` tensor holding `scaling` to avoid per-forward uploads.
     scaling_var: Var<T, B>,
     /// Whether DoRA weight decomposition is enabled.
@@ -215,8 +223,11 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 &backend,
             )?;
             let row_sum_sq = coeus_ops::sum_axis(&w_sq, 1, &backend)?.reshape([out_features]);
-            let eps_t =
-                Tensor::full_on([1], <T as FloatElement>::from_f64(DORA_NORM_EPS), &backend)?;
+            let eps_t = Tensor::full_on(
+                [1],
+                <T as FloatElement>::from_f64(dora_eps::<T>()),
+                &backend,
+            )?;
             let norm_sq_eps = coeus_ops::add(&row_sum_sq, &eps_t, &backend)?;
             let init_mag = coeus_ops::sqrt(&norm_sq_eps, &backend)?;
             (Some(Var::new(init_mag, true)?), Some(row_sum_sq))
@@ -242,8 +253,34 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         })
     }
 
+    /// Return the effective LoRA scaling multiplier `alpha / rank`.
+    #[must_use]
+    pub fn scaling(&self) -> T {
+        self.scaling
+    }
+
+    /// Update the effective LoRA scaling multiplier, keeping the cached device
+    /// `scaling_var` tensor in sync.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error if creating the cached scalar tensor fails.
+    pub fn set_scaling(&mut self, scaling: T) -> Result<(), B::Error> {
+        let backend = B::default();
+        self.scaling_var = Var::new(Tensor::full_on([1], scaling, &backend)?, false)?;
+        self.scaling = scaling;
+        Ok(())
+    }
+
     /// Compute detached DoRA row norm denominator `sqrt(max(||W_0 + s B A||_row^2, 0) + eps)`
     /// using only `[d_out, r]` and `[r, r]` intermediates.
+    ///
+    /// Note on numerical precision: expanding `||W_0 + sBA||^2` via the Gram
+    /// identity `||W_0||^2 + 2s <W_0, BA> + s^2 <B A A^T, B>` avoids allocating
+    /// a `[d_out, d_in]` temporary matrix during forward, but can experience
+    /// catastrophic cancellation when `sBA ≈ -W_0` (especially in `f16`/`bf16`).
+    /// The `relu` clamp and dtype-aware [`dora_eps`] floor prevent negative
+    /// radicands and division by zero.
     ///
     /// Must only be called when `!self.merged` so `self.base.weight` holds `W_0`.
     fn compute_dora_denom(&self, backend: &B) -> Result<Tensor<T, B>, B::Error> {
@@ -273,7 +310,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         let nsq = coeus_ops::add(base_nsq, &term1, backend)?;
         let nsq = coeus_ops::add(&nsq, &term2, backend)?;
         let nsq_clamped = coeus_ops::relu(&nsq, backend)?;
-        let eps_t = Tensor::full_on([1], <T as FloatElement>::from_f64(DORA_NORM_EPS), backend)?;
+        let eps_t = Tensor::full_on([1], <T as FloatElement>::from_f64(dora_eps::<T>()), backend)?;
         let nsq_eps = coeus_ops::add(&nsq_clamped, &eps_t, backend)?;
         coeus_ops::sqrt(&nsq_eps, backend)
     }
@@ -313,7 +350,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 .as_ref()
                 .expect("invariant: use_dora implies lora_magnitude is Some");
             let denom = self.compute_dora_denom(&backend)?;
-            let zero_guard = <T as FloatElement>::from_f64(DORA_ZERO_GUARD);
+            let zero_guard = <T as FloatElement>::from_f64(dora_eps::<T>());
             let mag_host = mag.tensor.host_cow_on(&backend)?;
             let needs_backup = mag_host
                 .iter()
@@ -542,18 +579,48 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         }
     }
 
+    /// Load updated adapter parameters.
+    ///
+    /// If the layer is currently merged and unmerging fails, all adapter fields
+    /// and `base.weight` are left completely untouched. If re-merging after
+    /// updating fails, the previous adapter parameters and merged `base.weight`
+    /// are restored atomically.
     fn load_parameters(&mut self, params: &[Var<T, B>]) {
         let was_merged = self.merged;
         if was_merged {
-            let _ = self.unmerge_from_base();
+            let prev_w = self.base.weight.clone();
+            let prev_a = self.lora_a.clone();
+            let prev_b = self.lora_b.clone();
+            let prev_mag = self.lora_magnitude.clone();
+            let prev_denom = self.merged_denom.clone();
+            let prev_backup = self.unmerged_base_backup.clone();
+            if self.unmerge_from_base().is_err() {
+                self.base.weight = prev_w;
+                self.merged_denom = prev_denom;
+                self.unmerged_base_backup = prev_backup;
+                self.merged = true;
+                return;
+            }
+            self.lora_a = params[0].clone();
+            self.lora_b = params[1].clone();
+            if self.use_dora && params.len() > 2 {
+                self.lora_magnitude = Some(params[2].clone());
+            }
+            if self.merge_into_base().is_err() {
+                self.base.weight = prev_w;
+                self.lora_a = prev_a;
+                self.lora_b = prev_b;
+                self.lora_magnitude = prev_mag;
+                self.merged_denom = prev_denom;
+                self.unmerged_base_backup = prev_backup;
+                self.merged = true;
+            }
+            return;
         }
         self.lora_a = params[0].clone();
         self.lora_b = params[1].clone();
         if self.use_dora && params.len() > 2 {
             self.lora_magnitude = Some(params[2].clone());
-        }
-        if was_merged {
-            let _ = self.merge_into_base();
         }
     }
 

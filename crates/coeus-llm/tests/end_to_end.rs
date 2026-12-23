@@ -2382,3 +2382,137 @@ fn dora_safetensors_roundtrip_and_no_weight_decay() {
         assert!((a - b).abs() < 1e-5, "DoRA roundtrip mismatch: {a} vs {b}");
     }
 }
+
+#[test]
+fn load_adapter_safetensors_rejects_dora_rank_and_target_mismatches() {
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.max_position_embeddings = 16;
+
+    let mut dora_model = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 201).unwrap();
+    dora_model
+        .inject_lora(
+            &LoraConfig {
+                rank: 4,
+                alpha: 8.0,
+                use_dora: true,
+                ..LoraConfig::default()
+            },
+            202,
+        )
+        .unwrap();
+    let dora_path = std::env::temp_dir().join(format!(
+        "coeus_dora_mismatch_{}.safetensors",
+        std::process::id()
+    ));
+    dora_model.save_trainable_safetensors(&dora_path).unwrap();
+
+    // Loading DoRA checkpoint into active plain LoRA must fail.
+    let mut plain_model = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 201).unwrap();
+    plain_model
+        .inject_lora(
+            &LoraConfig {
+                rank: 4,
+                alpha: 8.0,
+                use_dora: false,
+                ..LoraConfig::default()
+            },
+            203,
+        )
+        .unwrap();
+    assert!(plain_model.load_adapter_safetensors(&dora_path).is_err());
+
+    // Loading plain LoRA checkpoint into active DoRA must fail.
+    let plain_path = std::env::temp_dir().join(format!(
+        "coeus_plain_mismatch_{}.safetensors",
+        std::process::id()
+    ));
+    plain_model.save_trainable_safetensors(&plain_path).unwrap();
+    assert!(dora_model.load_adapter_safetensors(&plain_path).is_err());
+
+    // Mismatched rank must fail.
+    let mut rank8_dora = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 201).unwrap();
+    rank8_dora
+        .inject_lora(
+            &LoraConfig {
+                rank: 8,
+                alpha: 8.0,
+                use_dora: true,
+                ..LoraConfig::default()
+            },
+            204,
+        )
+        .unwrap();
+    assert!(rank8_dora.load_adapter_safetensors(&dora_path).is_err());
+
+    // Mismatched target_modules must fail.
+    let mut qonly_dora = CausalLm::<f32, MoiraiBackend>::new(cfg, 201).unwrap();
+    qonly_dora
+        .inject_lora(
+            &LoraConfig {
+                rank: 4,
+                alpha: 8.0,
+                dropout: 0.0,
+                target_modules: vec!["q_proj".to_owned()],
+                use_dora: true,
+            },
+            205,
+        )
+        .unwrap();
+    assert!(qonly_dora.load_adapter_safetensors(&dora_path).is_err());
+
+    let _ = std::fs::remove_file(&dora_path);
+    let _ = std::fs::remove_file(&plain_path);
+}
+
+#[test]
+fn generate_rejects_invalid_min_p_top_p_and_cli_lskd_flag() {
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.max_position_embeddings = 16;
+    let model = CausalLm::<f32, MoiraiBackend>::new(cfg, 210).unwrap();
+    let prompt = vec![1usize, 2, 3];
+
+    for bad_min_p in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+        let res = generate(
+            &model,
+            &prompt,
+            &GenerationConfig {
+                max_new_tokens: 2,
+                temperature: 0.7,
+                min_p: bad_min_p,
+                ..GenerationConfig::default()
+            },
+        );
+        assert!(res.is_err(), "expected Err for min_p={bad_min_p}");
+    }
+    for bad_top_p in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+        let res = generate(
+            &model,
+            &prompt,
+            &GenerationConfig {
+                max_new_tokens: 2,
+                temperature: 0.7,
+                top_p: bad_top_p,
+                ..GenerationConfig::default()
+            },
+        );
+        assert!(res.is_err(), "expected Err for top_p={bad_top_p}");
+    }
+
+    // CLI `generate` must reject unknown `--lskd` flag.
+    let bin = env!("CARGO_BIN_EXE_coeus-llm");
+    let output = std::process::Command::new(bin)
+        .args(["generate", "--scratch", "--prompt", "hi", "--lskd"])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "expected `coeus-llm generate --lskd` to fail"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--lskd"),
+        "expected stderr to mention --lskd, got: {stderr}"
+    );
+}

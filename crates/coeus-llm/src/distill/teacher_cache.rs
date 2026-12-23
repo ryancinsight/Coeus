@@ -329,6 +329,7 @@ where
     let mut out_ids = Vec::with_capacity(out_cap);
     let mut out_lps = Vec::with_capacity(out_cap);
     let mut row_pairs: Vec<(u32, f64)> = Vec::with_capacity(v);
+    let mut row_scaled: Vec<f64> = Vec::with_capacity(v);
 
     let mut start = 0usize;
     while start < n {
@@ -366,6 +367,7 @@ where
             } else {
                 (0.0_f64, 1.0_f64)
             };
+            row_scaled.clear();
             let mut max_u = f64::NEG_INFINITY;
             for c in 0..v {
                 let u = (<T as NumericElement>::to_f64(host[base + c]) - mean) * inv_std * inv_t;
@@ -377,17 +379,16 @@ where
                 if u > max_u {
                     max_u = u;
                 }
+                row_scaled.push(u);
             }
             let mut sum_exp = 0.0_f64;
-            for c in 0..v {
-                let u = (<T as NumericElement>::to_f64(host[base + c]) - mean) * inv_std * inv_t;
+            for &u in &row_scaled {
                 sum_exp += (u - max_u).exp();
             }
             let lse = max_u + sum_exp.ln();
 
             row_pairs.clear();
-            for c in 0..v {
-                let u = (<T as NumericElement>::to_f64(host[base + c]) - mean) * inv_std * inv_t;
+            for (c, &u) in row_scaled.iter().enumerate() {
                 row_pairs.push((
                     u32::try_from(c).map_err(|_| format!("vocab index {c} overflows u32"))?,
                     u - lse,

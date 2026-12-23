@@ -98,12 +98,12 @@ where
     let backend = B::default();
     let mean = coeus_autograd::mean_axis(logits, 1).map_err(|e| e.to_string())?;
     let centered = coeus_autograd::sub(logits, &mean).map_err(|e| e.to_string())?;
-    let mut unit_norm = RMSNorm::<T, B>::new(v, eps).map_err(|e| e.to_string())?;
-    unit_norm.weight = Var::new(
+    let unit_weight = Var::new(
         Tensor::ones_on([v], &backend).map_err(|e| e.to_string())?,
         false,
     )
     .map_err(|e| e.to_string())?;
+    let unit_norm = RMSNorm::<T, B>::from_parts(unit_weight, eps).map_err(|e| e.to_string())?;
     unit_norm.forward(&centered).map_err(|e| e.to_string())
 }
 

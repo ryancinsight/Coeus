@@ -407,6 +407,13 @@ where
                                     ));
                                 }
                             }
+                        } else if let Some(rec_temp) = s.teacher_temperature {
+                            if (rec_temp - cfg.trainer.loss.temperature).abs() > 1e-6 {
+                                return Err(format!(
+                                    "teacher cache temperature ({rec_temp}) does not match trainer loss.temperature ({})",
+                                    cfg.trainer.loss.temperature
+                                ));
+                            }
                         }
                     }
                 }
@@ -426,6 +433,14 @@ where
 
     if let Some(ref adapter_path) = cfg.resume_adapter {
         model.load_adapter_safetensors(adapter_path)?;
+        if let (Some(ref requested), Some(ref loaded)) = (&cfg.lora, &model.lora_config) {
+            if requested.use_dora != loaded.use_dora {
+                return Err(format!(
+                    "resumed adapter use_dora ({}) does not match requested config use_dora ({})",
+                    loaded.use_dora, requested.use_dora
+                ));
+            }
+        }
     } else if let Some(ref lora_cfg) = cfg.lora {
         if !model.lora_active {
             model.inject_lora(lora_cfg, cfg.seed)?;

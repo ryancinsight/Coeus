@@ -380,7 +380,9 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
     /// # Errors
     ///
     /// Returns [`ModuleError::InvalidRank`] if `x` has rank < 3 or `positions` is
-    /// not rank-1, or [`ModuleError::ShapeMismatch`] if dimensions disagree.
+    /// not rank-1, [`ModuleError::ShapeMismatch`] if dimensions disagree, or
+    /// [`ModuleError::Backend`] if the backend gather kernel rejects an
+    /// out-of-range position index.
     pub fn forward_with_positions_u32_device(
         &self,
         x: &Var<T, B>,

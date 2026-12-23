@@ -1070,7 +1070,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut max_new_tokens = None;
             let mut temperature = None;
             let mut template = None;
-            let mut lskd = false;
             let mut device = None;
             let mut i = 2;
             let mut show_help = false;
@@ -1129,16 +1128,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             parse_template_value(take_flag_value(&args, &mut i, flag, inline)?)?,
                             flag,
                         )?;
-                    }
-                    "--lskd" => {
-                        if inline.is_some() {
-                            return Err("--lskd does not take a value".into());
-                        }
-                        if lskd {
-                            return Err("duplicate --lskd flag".into());
-                        }
-                        lskd = true;
-                        i += 1;
                     }
                     "--device" => {
                         set_once(

@@ -75,6 +75,18 @@ fn sample_next_token_f32(
             cfg.temperature
         ));
     }
+    if !cfg.min_p.is_finite() || !(0.0..=1.0).contains(&cfg.min_p) {
+        return Err(format!(
+            "min_p must be finite and in [0.0, 1.0], got {}",
+            cfg.min_p
+        ));
+    }
+    if !cfg.top_p.is_finite() || !(0.0..=1.0).contains(&cfg.top_p) {
+        return Err(format!(
+            "top_p must be finite and in [0.0, 1.0], got {}",
+            cfg.top_p
+        ));
+    }
 
     if (cfg.repetition_penalty - 1.0).abs() > 1e-9 {
         let penalty = cfg.repetition_penalty as f32;
@@ -110,9 +122,9 @@ fn sample_next_token_f32(
     }
 
     // Filter in logit space (`max + T * ln(min_p)`) before exp() or sorting.
-    let min_p_thresh = if cfg.min_p >= 1.0 && cfg.min_p.is_finite() {
+    let min_p_thresh = if cfg.min_p >= 1.0 {
         max_val
-    } else if cfg.min_p > 0.0 && cfg.min_p.is_finite() {
+    } else if cfg.min_p > 0.0 {
         max_val + (cfg.temperature * cfg.min_p.ln()) as f32
     } else {
         f32::NEG_INFINITY
@@ -150,7 +162,7 @@ fn sample_next_token_f32(
         *p *= inv_sum;
     }
 
-    if cfg.top_p > 0.0 && cfg.top_p < 1.0 && cfg.top_p.is_finite() {
+    if cfg.top_p > 0.0 && cfg.top_p < 1.0 {
         let mut cum = 0.0;
         let mut keep = 0;
         for (_, p) in &probs {

@@ -480,16 +480,26 @@ impl<
         // tail via exact online softmax without concatenating committed history.
         if seq_q == 1 {
             if let Some(cache) = kv_cache {
-                cache.append_into_tiers(&k_h.tensor, &v_h.tensor)?;
-                let seq_k = cache.seq_len();
-                if position_offset.checked_add(1) != Some(seq_k) {
+                let expected_pos = cache.seq_len();
+                let next_len =
+                    position_offset
+                        .checked_add(1)
+                        .ok_or_else(|| ModuleError::ShapeMismatch {
+                            module: "GroupedQueryAttention",
+                            parameter: "position_offset + seq_q overflow",
+                            expected: vec![expected_pos.saturating_add(1)],
+                            actual: vec![usize::MAX],
+                        })?;
+                if position_offset != expected_pos {
                     return Err(ModuleError::ShapeMismatch {
                         module: "GroupedQueryAttention",
                         parameter: "position_offset + seq_q vs seq_k",
-                        expected: vec![seq_k],
-                        actual: vec![position_offset.saturating_add(1)],
+                        expected: vec![expected_pos.saturating_add(1)],
+                        actual: vec![next_len],
                     });
                 }
+                cache.append_into_tiers(&k_h.tensor, &v_h.tensor)?;
+                let seq_k = cache.seq_len();
                 let q_flat = coeus_autograd::reshape(&q_h, [batch * self.n_heads, 1, self.d_head])?;
                 let attn_out = match (&cache.k, &cache.v, &cache.tail_k, &cache.tail_v) {
                     (Some(hk), Some(hv), Some(tk), Some(tv)) => {
@@ -531,21 +541,7 @@ impl<
                             )?,
                             &scale_t,
                         )?;
-                        // Detached global max shifts both segments equally so forward
-                        // value and backward Jacobian are exact without extra trait bounds.
-                        let m1 = coeus_ops::max_axis(&s1.tensor, 2, &backend)?;
-                        let m2 = coeus_ops::max_axis(&s2.tensor, 2, &backend)?;
-                        let m_max = Var::new(coeus_ops::maximum(&m1, &m2, &backend)?, false)?;
-                        let p1 = coeus_autograd::exp(&coeus_autograd::sub(&s1, &m_max)?)?;
-                        let p2 = coeus_autograd::exp(&coeus_autograd::sub(&s2, &m_max)?)?;
-                        let l1 = coeus_autograd::sum_axis(&p1, 2)?;
-                        let l2 = coeus_autograd::sum_axis(&p2, 2)?;
-                        let o1 = coeus_autograd::matmul(&p1, &v1f)?;
-                        let o2 = coeus_autograd::matmul(&p2, &v2f)?;
-                        coeus_autograd::div(
-                            &coeus_autograd::add(&o1, &o2)?,
-                            &coeus_autograd::add(&l1, &l2)?,
-                        )?
+                        two_segment_online_softmax_attention(&s1, &v1f, &s2, &v2f, &backend)?
                     }
                     (Some(sk_t), Some(sv_t), None, None) | (None, None, Some(sk_t), Some(sv_t)) => {
                         let k_rep = repeat_kv_tracked(&Var::new(sk_t.clone(), false)?, n_rep)?;
@@ -588,6 +584,15 @@ impl<
         }
 
         let (k_full_var, v_full_var, seq_k) = if let Some(cache) = kv_cache {
+            let expected_pos = cache.seq_len();
+            if position_offset != expected_pos || position_offset.checked_add(seq_q).is_none() {
+                return Err(ModuleError::ShapeMismatch {
+                    module: "GroupedQueryAttention",
+                    parameter: "position_offset + seq_q vs seq_k",
+                    expected: vec![expected_pos.saturating_add(seq_q)],
+                    actual: vec![position_offset.saturating_add(seq_q)],
+                });
+            }
             let (k_cat, v_cat) = cache.append(&k_h.tensor, &v_h.tensor)?;
             let sk = k_cat.shape()[2];
             (Var::new(k_cat, false)?, Var::new(v_cat, false)?, sk)
@@ -760,5 +765,183 @@ impl<
         let vars: Vec<Var<T, B>> = params.iter().map(|p| p.var.clone()).collect();
         self.load_parameters(&vars);
         Ok(())
+    }
+}
+
+/// IEEE-safe 2-segment online softmax attention merge for single-token decode.
+///
+/// Shifts each segment by its own finite max (never subtracting `-inf` or using
+/// `a + relu(b - a)`, which produces `NaN` when either segment is `-inf`) and
+/// combines segments using detached relative weights `w_i = exp(m_i - m_max)`
+/// with `w_i = 0` for all-`-inf` segments.
+fn two_segment_online_softmax_attention<
+    T: Float + FloatElement + coeus_cpu::RealScalar,
+    B: coeus_ops::BackendOps<T> + Default,
+>(
+    s1: &Var<T, B>,
+    v1: &Var<T, B>,
+    s2: &Var<T, B>,
+    v2: &Var<T, B>,
+    backend: &B,
+) -> Result<Var<T, B>, B::Error> {
+    let m1 = coeus_ops::max_axis(&s1.tensor, 2, backend)?;
+    let m2 = coeus_ops::max_axis(&s2.tensor, 2, backend)?;
+    let rows = m1.shape()[0];
+    let m1_h = m1.host_cow_on(backend)?;
+    let m2_h = m2.host_cow_on(backend)?;
+
+    let mut m1_safe = Vec::with_capacity(rows);
+    let mut m2_safe = Vec::with_capacity(rows);
+    let mut w1_vals = Vec::with_capacity(rows);
+    let mut w2_vals = Vec::with_capacity(rows);
+    let mut any_zero_denom = false;
+
+    for i in 0..rows {
+        let a = coeus_core::NumericElement::to_f64(m1_h[i]);
+        let b = coeus_core::NumericElement::to_f64(m2_h[i]);
+        let a_ok = a != f64::NEG_INFINITY && !a.is_nan();
+        let b_ok = b != f64::NEG_INFINITY && !b.is_nan();
+        if a.is_nan() || b.is_nan() {
+            m1_safe.push(T::ZERO);
+            m2_safe.push(T::ZERO);
+            w1_vals.push(<T as FloatElement>::from_f64(f64::NAN));
+            w2_vals.push(<T as FloatElement>::from_f64(f64::NAN));
+        } else if !a_ok && !b_ok {
+            m1_safe.push(T::ZERO);
+            m2_safe.push(T::ZERO);
+            w1_vals.push(T::ZERO);
+            w2_vals.push(T::ZERO);
+            any_zero_denom = true;
+        } else if a_ok && !b_ok {
+            m1_safe.push(m1_h[i]);
+            m2_safe.push(T::ZERO);
+            w1_vals.push(T::ONE);
+            w2_vals.push(T::ZERO);
+        } else if !a_ok && b_ok {
+            m1_safe.push(T::ZERO);
+            m2_safe.push(m2_h[i]);
+            w1_vals.push(T::ZERO);
+            w2_vals.push(T::ONE);
+        } else {
+            let m_max = a.max(b);
+            m1_safe.push(m1_h[i]);
+            m2_safe.push(m2_h[i]);
+            w1_vals.push(<T as FloatElement>::from_f64((a - m_max).exp()));
+            w2_vals.push(<T as FloatElement>::from_f64((b - m_max).exp()));
+        }
+    }
+
+    let m1_var = Var::new(
+        Tensor::from_slice_on([rows, 1, 1], &m1_safe, backend)?,
+        false,
+    )?;
+    let m2_var = Var::new(
+        Tensor::from_slice_on([rows, 1, 1], &m2_safe, backend)?,
+        false,
+    )?;
+    let w1_var = Var::new(
+        Tensor::from_slice_on([rows, 1, 1], &w1_vals, backend)?,
+        false,
+    )?;
+    let w2_var = Var::new(
+        Tensor::from_slice_on([rows, 1, 1], &w2_vals, backend)?,
+        false,
+    )?;
+
+    let p1 = coeus_autograd::mul(
+        &coeus_autograd::exp(&coeus_autograd::sub(s1, &m1_var)?)?,
+        &w1_var,
+    )?;
+    let p2 = coeus_autograd::mul(
+        &coeus_autograd::exp(&coeus_autograd::sub(s2, &m2_var)?)?,
+        &w2_var,
+    )?;
+    let l1 = coeus_autograd::sum_axis(&p1, 2)?;
+    let l2 = coeus_autograd::sum_axis(&p2, 2)?;
+    let o1 = coeus_autograd::matmul(&p1, v1)?;
+    let o2 = coeus_autograd::matmul(&p2, v2)?;
+    let num = coeus_autograd::add(&o1, &o2)?;
+    let mut denom = coeus_autograd::add(&l1, &l2)?;
+    if any_zero_denom {
+        let eps_fix: Vec<T> = w1_vals
+            .iter()
+            .zip(w2_vals.iter())
+            .map(|(&w1, &w2)| {
+                if w1 == T::ZERO && w2 == T::ZERO {
+                    T::ONE
+                } else {
+                    T::ZERO
+                }
+            })
+            .collect();
+        let eps_var = Var::new(
+            Tensor::from_slice_on([rows, 1, 1], &eps_fix, backend)?,
+            false,
+        )?;
+        denom = coeus_autograd::add(&denom, &eps_var)?;
+    }
+    coeus_autograd::div(&num, &denom)
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "unit test assertions surface failures immediately by design"
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_segment_online_softmax_handles_neg_inf_without_nan() {
+        let backend = MoiraiBackend;
+        let s1 = Var::new(
+            Tensor::from_slice_on([2, 1, 3], &[f32::NEG_INFINITY; 6], &backend).unwrap(),
+            false,
+        )
+        .unwrap();
+        let v1 = Var::new(
+            Tensor::from_slice_on([2, 3, 2], &[9.0_f32; 12], &backend).unwrap(),
+            false,
+        )
+        .unwrap();
+        let s2 = Var::new(
+            Tensor::from_slice_on([2, 1, 2], &[1.0_f32, 3.0, -2.0, -2.0], &backend).unwrap(),
+            false,
+        )
+        .unwrap();
+        let v2 = Var::new(
+            Tensor::from_slice_on(
+                [2, 2, 2],
+                &[1.0_f32, 2.0, 5.0, 6.0, 3.0, 4.0, 7.0, 8.0],
+                &backend,
+            )
+            .unwrap(),
+            false,
+        )
+        .unwrap();
+
+        let out = two_segment_online_softmax_attention(&s1, &v1, &s2, &v2, &backend).unwrap();
+        let expected =
+            coeus_autograd::matmul(&coeus_autograd::softmax(&s2, 2).unwrap(), &v2).unwrap();
+        for (i, (&a, &b)) in out
+            .tensor
+            .as_slice()
+            .iter()
+            .zip(expected.tensor.as_slice().iter())
+            .enumerate()
+        {
+            assert!(a.is_finite(), "output[{i}] is non-finite: {a}");
+            assert!((a - b).abs() < 1e-6, "output[{i}]: {a} vs {b}");
+        }
+
+        let s2_inf = Var::new(
+            Tensor::from_slice_on([2, 1, 2], &[f32::NEG_INFINITY; 4], &backend).unwrap(),
+            false,
+        )
+        .unwrap();
+        let z_out = two_segment_online_softmax_attention(&s1, &v1, &s2_inf, &v2, &backend).unwrap();
+        for &v in z_out.tensor.as_slice() {
+            assert_eq!(v, 0.0_f32);
+        }
     }
 }
