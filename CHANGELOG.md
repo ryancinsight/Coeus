@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.19.0] - 2026-12-23 - Hephaestus 0.40 / 0.38 upgrade, 2 GiB Metal bindings, GPU padding_idx, and single-submit rank-3 reductions
+
+### Changed
+
+- [minor] Workspace dependencies: upgrade `hephaestus-core` from `0.39.0` to
+  `0.40.0` and `hephaestus-{wgpu,cuda,rocm,metal}` from `0.37.0` to `0.38.0`
+  (preserving `default-features = false` on `hephaestus-cuda`).
+
+- [minor] `coeus-metal`: request `max_storage_buffer_binding_size: Some(max_buffer_size)`
+  (up to 2 GiB across progressive `BUFFER_TIERS`, leaving
+  `max_uniform_buffer_binding_size: None`) in `acquire_metal_device()` so
+  single-slot shader bindings accommodate >128 MiB LLM embedding tables.
+
+- [minor] `coeus-accelerator`: add `reduce3` and `mean3` to
+  `AxisReductionDispatch` and defaulted `reduce3`/`mean3` methods on
+  `ReductionProvider` backed by Hephaestus `AxisReductionOps::{reduce_axis3_into,
+  mean_axis3_into, min_axis3_into, max_axis3_into}`; dispatch contiguous
+  rank-N (`outer > 1 && inner > 1`) reductions as a single `run_rank3(..., axis = 1, ...)`
+  submission instead of looping over `outer`, while retaining contiguous layout
+  validation for rank > 2.
+
+- [minor] `coeus-accelerator`: replace `scatter_add_into` + host zero-row
+  `write_sub_buffer` in `embedding_scatter_add` with a single GPU
+  `EmbeddingOps::scatter_add_into_with_padding` call.
+
+### Fixed
+
+- [patch] Hephaestus 0.40.0 / 0.38.0: preserve `-inf` for all-`-inf`
+  `max_axis` reductions on rank-2 and rank-3 tensors.
+
+- [patch] Versions: `coeus-core` and `coeus-sparse` remain `0.16.1`,
+  `coeus-python` remains `0.12.1`, and `coeus-tensor`, `coeus-cpu`, `coeus-ops`,
+  `coeus-accelerator`, `coeus-autograd`, `coeus-nn`, `coeus-optim`,
+  `coeus-dist`, `coeus-fft`, `coeus-wgpu`, `coeus-cuda`, `coeus-rocm`,
+  `coeus-metal`, and `coeus-llm` move to `0.19.0`. The manual CPU batch in
+  `rust-release.yml` lists the updated versions under the `0.19.0` release line.
+
 ## [0.18.0] - 2026-12-22 - Coeus LLM, Metal GPU distillation, and continual learning stack
 
 ### Added

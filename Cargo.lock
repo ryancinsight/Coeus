@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-accelerator"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "aequitas",
  "coeus-core",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-autograd"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "aequitas",
  "apollo-fft",
@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-cpu"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "coeus-core",
  "leto",
@@ -471,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-cuda"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "coeus-accelerator",
  "coeus-autograd",
@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-dist"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "coeus-autograd",
  "coeus-core",
@@ -508,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-fft"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "apollo-fft",
  "coeus-autograd",
@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-llm"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "coeus-autograd",
  "coeus-core",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-metal"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "coeus-accelerator",
  "coeus-core",
@@ -557,7 +557,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-nn"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "coeus-autograd",
  "coeus-core",
@@ -576,7 +576,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-ops"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "aequitas",
  "coeus-core",
@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-optim"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "coeus-autograd",
  "coeus-core",
@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-rocm"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "coeus-accelerator",
  "coeus-core",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-tensor"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "coeus-autograd",
  "coeus-core",
@@ -679,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-wgpu"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "coeus-accelerator",
  "coeus-autograd",
