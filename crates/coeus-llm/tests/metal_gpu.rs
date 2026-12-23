@@ -6,14 +6,14 @@
 )]
 
 use coeus_autograd::DivergenceKind;
-use coeus_core::MoiraiBackend;
+use coeus_core::{MoiraiBackend, NumericElement};
 use coeus_llm::distill::{
     extract_teacher_topk_logits, DistillationTrainer, HybridDistillationConfig, TrainerConfig,
     TrainingSample,
 };
 use coeus_llm::{
-    generate, ByteTokenizer, CausalLm, CausalLmConfig, ChatRole, ChatTemplate, ChatTurn,
-    GenerationConfig, Tokenizer,
+    generate, generate_with_metrics, ByteTokenizer, CausalLm, CausalLmConfig, ChatRole,
+    ChatTemplate, ChatTurn, GenerationConfig, Tokenizer,
 };
 use coeus_metal::{metal_device_limits, metal_supports_f16, MetalBackend};
 use coeus_nn::LoraConfig;
@@ -1500,4 +1500,379 @@ fn metal_auto_merged_dora_generation_matches_unmerged_dora() {
     let out_m = generate_with_metrics(&merged, &prompt, &gen_cfg).unwrap();
     assert_eq!(out_u.tokens, out_m.tokens);
     assert!(out_m.decode_ms >= 0.0 && out_m.tok_per_sec >= 0.0);
+}
+
+#[test]
+fn metal_fused_rmsnorm_rope_swiglu_f32_and_f16_match_reference() {
+    use coeus_nn::{Module, RMSNorm, RotaryEmbedding};
+    use eunomia::F16;
+
+    let cpu = MoiraiBackend::new();
+    let metal = MetalBackend::default();
+    let _no_grad = coeus_autograd::no_grad_guard();
+
+    // 1. RMSNorm f32 parity (fused GPU vs CPU reference).
+    let x_data: Vec<f32> = (0..64).map(|i| (i as f32) * 0.25 - 8.0).collect();
+    let w_data: Vec<f32> = (0..16).map(|i| 0.5 + (i as f32) * 0.1).collect();
+    let x_c = coeus_autograd::Var::new(
+        Tensor::from_slice_on([2, 2, 16], &x_data, &cpu).unwrap(),
+        false,
+    )
+    .unwrap();
+    let w_c = coeus_autograd::Var::new(Tensor::from_slice_on([16], &w_data, &cpu).unwrap(), false)
+        .unwrap();
+    let x_g = coeus_autograd::Var::new(
+        Tensor::from_slice_on([2, 2, 16], &x_data, &metal).unwrap(),
+        false,
+    )
+    .unwrap();
+    let w_g =
+        coeus_autograd::Var::new(Tensor::from_slice_on([16], &w_data, &metal).unwrap(), false)
+            .unwrap();
+
+    let norm_c = RMSNorm::from_parts(w_c, 1e-6).unwrap();
+    let norm_g = RMSNorm::from_parts(w_g, 1e-6).unwrap();
+    let out_c = norm_c.forward(&x_c).unwrap();
+    let out_g = norm_g.forward(&x_g).unwrap();
+    assert_slice_close_f32(
+        &out_g.tensor.to_vec().unwrap(),
+        out_c.tensor.as_slice(),
+        1e-5,
+        "metal_fused_rmsnorm_f32",
+    );
+
+    // 2. RoPE f32 heads-first and seq_len==1 parity (fused GPU vs CPU reference).
+    let rope_c = RotaryEmbedding::<f32, MoiraiBackend>::new(32, 8, 10_000.0).unwrap();
+    let rope_g = RotaryEmbedding::<f32, MetalBackend>::new(32, 8, 10_000.0).unwrap();
+    let rq_data: Vec<f32> = (0..96)
+        .map(|i| ((i * 13) % 29) as f32 * 0.1 - 1.2)
+        .collect();
+    // [B=2, H=2, S=3, D=8]
+    let rq_c = coeus_autograd::Var::new(
+        Tensor::from_slice_on([2, 2, 3, 8], &rq_data, &cpu).unwrap(),
+        false,
+    )
+    .unwrap();
+    let rq_g = coeus_autograd::Var::new(
+        Tensor::from_slice_on([2, 2, 3, 8], &rq_data, &metal).unwrap(),
+        false,
+    )
+    .unwrap();
+    let r_out_c = rope_c.forward_heads_first_with_offset(&rq_c, 5).unwrap();
+    let r_out_g = rope_g.forward_heads_first_with_offset(&rq_g, 5).unwrap();
+    let r_out_c_vec = r_out_c.tensor.to_vec().unwrap();
+    assert_slice_close_f32(
+        &r_out_g.tensor.to_vec().unwrap(),
+        &r_out_c_vec,
+        1e-5,
+        "metal_fused_rope_heads_first_f32",
+    );
+    // [B=2, S=1, H=2, D=8]
+    let rs_data = &rq_data[..32];
+    let rs_c = coeus_autograd::Var::new(
+        Tensor::from_slice_on([2, 1, 2, 8], rs_data, &cpu).unwrap(),
+        false,
+    )
+    .unwrap();
+    let rs_g = coeus_autograd::Var::new(
+        Tensor::from_slice_on([2, 1, 2, 8], rs_data, &metal).unwrap(),
+        false,
+    )
+    .unwrap();
+    let rs_out_c = rope_c.forward_with_offset(&rs_c, 7).unwrap();
+    let rs_out_g = rope_g.forward_with_offset(&rs_g, 7).unwrap();
+    assert_slice_close_f32(
+        &rs_out_g.tensor.to_vec().unwrap(),
+        rs_out_c.tensor.as_slice(),
+        1e-5,
+        "metal_fused_rope_seq1_f32",
+    );
+
+    // 3. SwiGLU f32 parity via `try_swiglu_storage`.
+    let gate_data: Vec<f32> = (0..32).map(|i| (i as f32) * 0.2 - 3.0).collect();
+    let up_data: Vec<f32> = (0..32).map(|i| (i as f32) * 0.15 - 2.0).collect();
+    let g_buf = Tensor::from_slice_on([2, 16], &gate_data, &metal).unwrap();
+    let u_buf = Tensor::from_slice_on([2, 16], &up_data, &metal).unwrap();
+    let sw_buf =
+        coeus_ops::ElementwiseOps::try_swiglu_storage(&metal, g_buf.storage(), u_buf.storage(), 32)
+            .expect("Metal must provide fused SwiGLU")
+            .unwrap();
+    let sw_t: Tensor<f32, MetalBackend> =
+        Tensor::from_raw_parts(sw_buf, coeus_core::Layout::new([2, 16].into()));
+    let sw_ref: Vec<f32> = gate_data
+        .iter()
+        .zip(&up_data)
+        .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+        .collect();
+    assert_slice_close_f32(
+        &sw_t.to_vec().unwrap(),
+        &sw_ref,
+        1e-5,
+        "metal_fused_swiglu_f32",
+    );
+
+    if !coeus_metal::metal_supports_f16().unwrap_or(false) {
+        return;
+    }
+
+    // 4. F16 RMSNorm with |x| > 256 (x^2 > 65504 overflows F16 without f32 accumulation!).
+    let big_x: Vec<f32> = (0..32)
+        .map(|i| if i % 2 == 0 { 400.0 } else { -300.0 })
+        .collect();
+    let big_x_f16: Vec<F16> = big_x.iter().map(|&v| F16::from_f64(f64::from(v))).collect();
+    let w_f16: Vec<F16> = w_data
+        .iter()
+        .map(|&v| F16::from_f64(f64::from(v)))
+        .collect();
+    let bx_g = coeus_autograd::Var::new(
+        Tensor::from_slice_on([2, 16], &big_x_f16, &metal).unwrap(),
+        false,
+    )
+    .unwrap();
+    let bw_g =
+        coeus_autograd::Var::new(Tensor::from_slice_on([16], &w_f16, &metal).unwrap(), false)
+            .unwrap();
+    let bnorm_g = RMSNorm::from_parts(bw_g, 1e-6).unwrap();
+    let bout_g = bnorm_g.forward(&bx_g).unwrap().tensor.to_vec().unwrap();
+    let rms_expected = ((400.0_f64 * 400.0 + 300.0 * 300.0) * 0.5 + 1e-6).sqrt();
+    for (i, &val) in bout_g.iter().enumerate() {
+        let got = val.to_f64();
+        assert!(
+            got.is_finite(),
+            "F16 large RMSNorm produced non-finite at {i}: {got}"
+        );
+        let exp = (f64::from(big_x[i]) / rms_expected) * f64::from(w_data[i % 16]);
+        assert!(
+            (got - exp).abs() < 2e-2,
+            "F16 large RMSNorm mismatch at {i}: got={got} exp={exp}"
+        );
+    }
+
+    // 5. F16 RoPE & SwiGLU parity vs f32 reference.
+    let rq_f16: Vec<F16> = rq_data
+        .iter()
+        .map(|&v| F16::from_f64(f64::from(v)))
+        .collect();
+    let rope_g16 = RotaryEmbedding::<F16, MetalBackend>::new(32, 8, 10_000.0).unwrap();
+    let rq_g16 = coeus_autograd::Var::new(
+        Tensor::from_slice_on([2, 2, 3, 8], &rq_f16, &metal).unwrap(),
+        false,
+    )
+    .unwrap();
+    let r_out_g16: Vec<f32> = rope_g16
+        .forward_heads_first_with_offset(&rq_g16, 5)
+        .unwrap()
+        .tensor
+        .to_vec()
+        .unwrap()
+        .into_iter()
+        .map(|v| v.to_f64() as f32)
+        .collect();
+    assert_slice_close_f32(&r_out_g16, &r_out_c_vec, 2e-2, "metal_fused_rope_f16");
+
+    let gate_f16: Vec<F16> = gate_data
+        .iter()
+        .map(|&v| F16::from_f64(f64::from(v)))
+        .collect();
+    let up_f16: Vec<F16> = up_data
+        .iter()
+        .map(|&v| F16::from_f64(f64::from(v)))
+        .collect();
+    let g16_buf = Tensor::from_slice_on([2, 16], &gate_f16, &metal).unwrap();
+    let u16_buf = Tensor::from_slice_on([2, 16], &up_f16, &metal).unwrap();
+    let sw16_buf = coeus_ops::ElementwiseOps::try_swiglu_storage(
+        &metal,
+        g16_buf.storage(),
+        u16_buf.storage(),
+        32,
+    )
+    .expect("Metal must provide fused F16 SwiGLU")
+    .unwrap();
+    let sw16_t: Tensor<F16, MetalBackend> =
+        Tensor::from_raw_parts(sw16_buf, coeus_core::Layout::new([2, 16].into()));
+    let sw16_host: Vec<f32> = sw16_t
+        .to_vec()
+        .unwrap()
+        .into_iter()
+        .map(|v: F16| v.to_f64() as f32)
+        .collect();
+    assert_slice_close_f32(&sw16_host, &sw_ref, 2e-2, "metal_fused_swiglu_f16");
+}
+
+#[test]
+fn metal_argmax_unchecked_gather_and_batched_decode_match_cpu() {
+    use coeus_core::ComputeBackend;
+    use coeus_ops::{BatchControlOps, ReductionOps};
+
+    let cpu = MoiraiBackend::new();
+    let metal = MetalBackend::default();
+
+    // 1. Greedy argmax tie-breaking (lowest index wins) on f32 and F16.
+    let logits_data = vec![-2.0_f32, 3.5, 1.0, 3.5, -1.0, 0.25, 2.0, 2.0];
+    let lg = Tensor::from_slice_on([2, 4], &logits_data, &metal).unwrap();
+    let idx_buf = metal
+        .try_argmax_last_dim_u32(lg.storage(), 2, 4)
+        .expect("Metal must provide GPU argmax")
+        .unwrap();
+    let mut got_idx = [0_u32; 2];
+    metal.copy_to_host(&idx_buf, &mut got_idx).unwrap();
+    assert_eq!(got_idx, [1, 2]);
+
+    // 2. Unchecked embedding gather matches checked CPU gather.
+    let table_data: Vec<f32> = (0..24).map(|i| (i as f32) * 0.5 - 3.0).collect();
+    let indices_data: Vec<u32> = vec![0, 5, 2, 5, 1];
+    let tc = Tensor::from_slice_on([6, 4], &table_data, &cpu).unwrap();
+    let ic = Tensor::from_slice_on([5], &indices_data, &cpu).unwrap();
+    let tg = Tensor::from_slice_on([6, 4], &table_data, &metal).unwrap();
+    let ig = Tensor::from_slice_on([5], &indices_data, &metal).unwrap();
+    let out_c = coeus_ops::embedding_on_device(&tc, &ic, &cpu).unwrap();
+    let out_g = metal
+        .with_batch(|b| coeus_ops::embedding_on_device_unchecked(&tg, &ig, b))
+        .unwrap();
+    assert_slice_close_f32(
+        &out_g.to_vec().unwrap(),
+        out_c.as_slice(),
+        1e-6,
+        "metal_unchecked_gather",
+    );
+
+    // 3. Deferred batched greedy generation matches CPU exactly.
+    let cfg = tiny_config(32, false);
+    let cpu_model = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 912).unwrap();
+    let weights_file = sample_path("batched_gen");
+    cpu_model
+        .save_trainable_safetensors(&weights_file.0)
+        .unwrap();
+    let mut metal_model = CausalLm::<f32, MetalBackend>::new(cfg, 913).unwrap();
+    metal_model
+        .load_trainable_safetensors_with_grad(&weights_file.0, false)
+        .unwrap();
+    let prompt = vec![1usize, 4, 2, 7];
+    let gen_cfg = GenerationConfig {
+        max_new_tokens: 10,
+        temperature: 0.0,
+        repetition_penalty: 1.0,
+        ..GenerationConfig::default()
+    };
+    let cpu_out = generate_with_metrics(&cpu_model, &prompt, &gen_cfg).unwrap();
+    let metal_out = generate_with_metrics(&metal_model, &prompt, &gen_cfg).unwrap();
+    assert_eq!(metal_out.tokens, cpu_out.tokens);
+}
+
+#[test]
+fn metal_f16_causal_lm_prefill_decode_and_safetensors_roundtrip() {
+    if !coeus_metal::metal_supports_f16().unwrap_or(false) {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("coeus_llm_f16_rt_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let cfg = tiny_config(32, false);
+    let cfg_json = serde_json::json!({
+        "model_type": "qwen3",
+        "vocab_size": cfg.vocab_size,
+        "hidden_size": cfg.hidden_size,
+        "intermediate_size": cfg.intermediate_size,
+        "num_hidden_layers": cfg.num_hidden_layers,
+        "num_attention_heads": cfg.num_attention_heads,
+        "num_key_value_heads": cfg.num_key_value_heads,
+        "head_dim": cfg.head_dim,
+        "max_position_embeddings": cfg.max_position_embeddings,
+        "rms_norm_eps": cfg.rms_norm_eps,
+        "rope_theta": cfg.rope_theta,
+        "tie_word_embeddings": cfg.tie_word_embeddings,
+        "attention_bias": cfg.attention_bias,
+        "qk_norm": cfg.qk_norm,
+    });
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_string_pretty(&cfg_json).unwrap(),
+    )
+    .unwrap();
+
+    let cpu_model = CausalLm::<f32, MoiraiBackend>::new(cfg, 955).unwrap();
+    cpu_model
+        .save_trainable_safetensors(&dir.join("model.safetensors"))
+        .unwrap();
+
+    let metal_f16 =
+        CausalLm::<eunomia::F16, MetalBackend>::from_safetensors_dir_inference(&dir).unwrap();
+    let prompt = vec![0usize, 3, 5, 2];
+    let gen_cfg = GenerationConfig {
+        max_new_tokens: 6,
+        temperature: 0.0,
+        repetition_penalty: 1.0,
+        ..GenerationConfig::default()
+    };
+    let cpu_out = generate_with_metrics(&cpu_model, &prompt, &gen_cfg).unwrap();
+    let f16_out = generate_with_metrics(&metal_f16, &prompt, &gen_cfg).unwrap();
+    assert_eq!(f16_out.tokens.len(), cpu_out.tokens.len());
+    assert!(f16_out.prefill_ms > 0.0);
+
+    let _no_grad = coeus_autograd::no_grad_guard();
+    let cpu = MoiraiBackend::new();
+    let metal = MetalBackend::default();
+    let prompt_i32: Vec<i32> = prompt.iter().map(|&id| id as i32).collect();
+    let c_ids = Tensor::from_slice_on([1, prompt_i32.len()], &prompt_i32, &cpu).unwrap();
+    let g_ids = Tensor::from_slice_on([1, prompt_i32.len()], &prompt_i32, &metal).unwrap();
+    let mut c_cache = cpu_model.new_kv_caches();
+    let mut g_cache = metal_f16.new_kv_caches();
+    let c_logits = cpu_model
+        .forward_logits(&c_ids, 0, Some(&mut c_cache))
+        .unwrap();
+    let g_logits = metal_f16
+        .forward_logits(&g_ids, 0, Some(&mut g_cache))
+        .unwrap();
+    let g_f32: Vec<f32> = g_logits
+        .tensor
+        .to_vec()
+        .unwrap()
+        .into_iter()
+        .map(|v| v.to_f64() as f32)
+        .collect();
+    assert!(g_f32.iter().all(|v| v.is_finite()));
+    assert_slice_close_f32(
+        &g_f32,
+        c_logits.tensor.as_slice(),
+        5e-2,
+        "metal_f16_prefill_logits_vs_cpu_f32",
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn metal_subgroups_query_and_cli_dtype_f16_smoke() {
+    let _has_subgroups = coeus_metal::metal_supports_subgroups().unwrap();
+
+    // Verify `--help` documents `--dtype f32|f16` and invalid dtype fails fast.
+    let help = std::process::Command::new(env!("CARGO_BIN_EXE_coeus-llm"))
+        .args(["generate", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(stdout.contains("--dtype f32|f16"), "help output: {stdout}");
+
+    let bad = std::process::Command::new(env!("CARGO_BIN_EXE_coeus-llm"))
+        .args(["generate", "--prompt", "hi", "--scratch", "--dtype", "bf16"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+
+    let scratch_f16 = std::process::Command::new(env!("CARGO_BIN_EXE_coeus-llm"))
+        .args([
+            "generate",
+            "--prompt",
+            "hi",
+            "--scratch",
+            "--dtype",
+            "f16",
+            "--device",
+            "metal",
+        ])
+        .output()
+        .unwrap();
+    assert!(!scratch_f16.status.success());
 }

@@ -387,6 +387,7 @@ pub fn chunked_lm_head_distill_loss_and_grad<T, B>(
 where
     T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar + 'static,
     B: coeus_ops::BackendOps<T>
+        + coeus_nn::SdpAttentionDispatch<T>
         + coeus_ops::AttentionOps<T>
         + coeus_ops::RotateHalfOps<T>
         + coeus_ops::RandomInitOps<T>

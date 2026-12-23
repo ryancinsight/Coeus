@@ -76,6 +76,7 @@ pub use activation::{
 pub use attention::{
     multi_head_attention_cross, AttentionMask, CausalMask, GroupedQueryAttention, KvCache,
     MhaProjectionParams, MultiHeadAttention, NullMask, ScaledDotProductAttention,
+    SdpAttentionDispatch,
 };
 pub use bilinear::{bilinear, Bilinear};
 pub use conv::{

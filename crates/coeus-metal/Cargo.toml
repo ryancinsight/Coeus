@@ -15,8 +15,10 @@ description = "Metal backend integration for Coeus through Hephaestus."
 coeus-core = { workspace = true }
 coeus-accelerator = { version = "0.22.0", path = "../coeus-accelerator" }
 coeus-ops = { workspace = true, default-features = false }
+eunomia = { workspace = true }
 hephaestus-core = { workspace = true }
 hephaestus-metal = { workspace = true }
+leto = { workspace = true }
 leto-ops = { workspace = true }
 
 [dev-dependencies]

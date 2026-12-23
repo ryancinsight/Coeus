@@ -9,7 +9,10 @@
 
 mod backend;
 
-pub use backend::{metal_device_limits, metal_supports_f16, HephaestusBackend, MetalProvider};
+pub use backend::{
+    metal_device_limits, metal_supports_f16, metal_supports_subgroups, HephaestusBackend,
+    MetalProvider, UnsupportedF16ConvOps, UnsupportedF16PoolOps, UnsupportedF16WindowOps,
+};
 
 /// Convenient alias for the Metal-backed [`HephaestusBackend`].
 pub type MetalBackend = HephaestusBackend<MetalProvider>;
@@ -65,6 +68,20 @@ mod tests {
     #[test]
     fn backend_satisfies_embedding_and_cat_through_the_provider_seam() {
         fn require<B: coeus_ops::EmbeddingOps<f32> + coeus_ops::CatOps<f32>>() {}
+        require::<HephaestusBackend<MetalProvider>>();
+        require::<MetalBackend>();
+    }
+
+    #[test]
+    fn backend_satisfies_f16_llm_bounds_through_the_provider_seam() {
+        fn require<
+            B: coeus_ops::BackendOps<eunomia::F16>
+                + coeus_ops::RotateHalfOps<eunomia::F16>
+                + coeus_ops::EmbeddingOps<eunomia::F16>
+                + coeus_ops::CatOps<eunomia::F16>
+                + coeus_ops::BatchControlOps,
+        >() {
+        }
         require::<HephaestusBackend<MetalProvider>>();
         require::<MetalBackend>();
     }

@@ -1,20 +1,27 @@
+use super::unsupported_f16::{
+    UnsupportedF16ConvOps, UnsupportedF16PoolOps, UnsupportedF16WindowOps,
+};
 use coeus_accelerator::{
-    ActivationUnaryOperations, ArithmeticUnaryOperations, AttentionProvider, CatProvider,
+    argmax_last_dim_u32, fused_rms_norm, fused_rope, fused_swiglu, ActivationUnaryOperations,
+    ArgReduceProvider, ArithmeticUnaryOperations, AttentionProvider, CatProvider,
     ConvolutionProvider, CrossEntropyProvider, CrossProductProvider, ElementwiseProvider,
     EmbeddingProvider, HephaestusProvider, MatmulProvider, ParameterizedElementwiseProvider,
-    PoolingProvider, RandomInitProvider, ReductionProvider, RotateHalfProvider,
-    ScalarPowerProvider, StaggeredProvider, StatefulUpdateProvider, UnfoldFoldProvider,
+    PoolingProvider, RandomInitProvider, ReductionProvider, RmsNormProvider,
+    RotaryEmbeddingProvider, RotateHalfProvider, ScalarPowerProvider, StaggeredProvider,
+    StatefulUpdateProvider, SwiGluProvider, UnfoldFoldProvider,
 };
 use coeus_core::Scalar;
+use eunomia::F16;
 use hephaestus_core::{
     ComputeDeviceAcquisition, ComputeDeviceCapabilities, CrossProductOps, DeviceFeature,
-    DeviceLimits, DevicePreference, DialectScalar, PoolingOps, SlidingWindowOps, Wgsl,
+    DeviceLimits, DevicePreference, DialectScalar, Wgsl,
 };
 use hephaestus_metal::{
-    MetalAttentionOps, MetalAxisReductionOps, MetalCatOps, MetalConvolutionOps,
+    MetalArgReduceOps, MetalAttentionOps, MetalAxisReductionOps, MetalCatOps, MetalConvolutionOps,
     MetalCrossEntropyOps, MetalCrossProductOps, MetalDenseProductOps, MetalDevice,
     MetalElementwiseOps, MetalEmbeddingOps, MetalParameterizedUnaryOps, MetalPoolingOps,
-    MetalRandomOps, MetalScanOps, MetalSlidingWindowOps, MetalStaggered3DOps,
+    MetalRandomOps, MetalRmsNormOps, MetalRotaryEmbeddingOps, MetalScanOps, MetalSlidingWindowOps,
+    MetalStaggered3DOps, MetalSwiGluOps,
 };
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -30,7 +37,7 @@ fn acquire_metal_device() -> hephaestus_core::Result<MetalDevice> {
     // large allocations and single-slot shader bindings (e.g. >128 MiB LLM
     // embedding tables) while portable hosts degrade cleanly.
     const BUFFER_TIERS: [u64; 4] = [2_u64 << 30, 1_u64 << 30, 512_u64 << 20, 256_u64 << 20];
-    let optional_features = [DeviceFeature::ShaderF16];
+    let optional_features = [DeviceFeature::ShaderF16, DeviceFeature::Subgroups];
 
     for max_buffer_size in BUFFER_TIERS {
         let required_limits = DeviceLimits {
@@ -79,6 +86,16 @@ pub fn metal_supports_f16() -> hephaestus_core::Result<bool> {
     Ok(device.supports_device_feature(DeviceFeature::ShaderF16))
 }
 
+/// Return whether the active Metal device has `Subgroups` enabled.
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus acquisition error if no Metal device is available.
+pub fn metal_supports_subgroups() -> hephaestus_core::Result<bool> {
+    let device = MetalProvider::try_device()?;
+    Ok(device.supports_device_feature(DeviceFeature::Subgroups))
+}
+
 // SAFETY: Metal buffers retain the WGPU/Metal device context and WGPU queue
 // submission supplies the synchronization boundary required by the handle.
 unsafe impl HephaestusProvider for MetalProvider {
@@ -97,6 +114,24 @@ unsafe impl HephaestusProvider for MetalProvider {
             stream.fill_zero(buffer)?;
             stream.submit()
         })())
+    }
+
+    fn with_batch<R>(
+        device: &Self::Device,
+        f: impl FnOnce(&Self::Device) -> Result<R, Self::Error>,
+    ) -> Result<R, Self::Error> {
+        // WORKAROUND(hephaestus-wgpu 0.39.0): `elementwise_seam::dispatch_prepared`
+        // (and `elementwise::encode_elementwise`, `fusion::dispatch`, `reduction::dispatch`)
+        // pass `[]` to `WgpuDevice::submit_or_batch`, so pooled uniform buffers
+        // (`_meta_buffer` / `_scalar_buffer`) are recycled and overwritten by the next
+        // op's `queue.write_buffer` before the deferred command encoder submits.
+        // Re-enable `device.begin_batch()` / `guard.finish()` once hephaestus-wgpu
+        // retains prepared uniform buffers until after `queue.submit()`.
+        f(device)
+    }
+
+    fn flush_batch(device: &Self::Device) -> hephaestus_core::Result<()> {
+        device.flush_batch()
     }
 
     fn try_device() -> hephaestus_core::Result<&'static Self::Device> {
@@ -124,9 +159,19 @@ impl ConvolutionProvider<f32> for MetalProvider {
     type Operations = MetalConvolutionOps;
 }
 
+impl ConvolutionProvider<F16> for MetalProvider {
+    type Operations = UnsupportedF16ConvOps;
+}
+
 // SAFETY: `MetalDenseProductOps` fully initializes each product output before
 // returning success.
 unsafe impl MatmulProvider<f32> for MetalProvider {
+    type Operations = MetalDenseProductOps;
+}
+
+// SAFETY: `MetalDenseProductOps` fully initializes each product output before
+// returning success.
+unsafe impl MatmulProvider<F16> for MetalProvider {
     type Operations = MetalDenseProductOps;
 }
 
@@ -136,10 +181,92 @@ unsafe impl AttentionProvider<f32> for MetalProvider {
     type Operations = MetalAttentionOps;
 }
 
+impl RmsNormProvider<f32> for MetalProvider {
+    type Operations = MetalRmsNormOps;
+}
+
+impl RmsNormProvider<F16> for MetalProvider {
+    type Operations = MetalRmsNormOps;
+}
+
+impl RotaryEmbeddingProvider<f32> for MetalProvider {
+    type Operations = MetalRotaryEmbeddingOps;
+}
+
+impl RotaryEmbeddingProvider<F16> for MetalProvider {
+    type Operations = MetalRotaryEmbeddingOps;
+}
+
+impl SwiGluProvider<f32> for MetalProvider {
+    type Operations = MetalSwiGluOps;
+}
+
+impl SwiGluProvider<F16> for MetalProvider {
+    type Operations = MetalSwiGluOps;
+}
+
+impl ArgReduceProvider<f32> for MetalProvider {
+    type Operations = MetalArgReduceOps;
+}
+
+impl ArgReduceProvider<F16> for MetalProvider {
+    type Operations = MetalArgReduceOps;
+}
+
 // SAFETY: Provider kernels overwrite every logical output on success without reading prior contents.
 unsafe impl ElementwiseProvider<f32> for MetalProvider {
     type Operations = MetalElementwiseOps;
     type UnaryOperations = ActivationUnaryOperations;
+
+    fn try_rms_norm(
+        x: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        weight: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_rms_norm::<Self, f32>(x, weight, rows, hidden, eps))
+    }
+
+    fn try_swiglu(
+        gate: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        up: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        len: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_swiglu::<Self, f32>(gate, up, len))
+    }
+}
+
+// SAFETY: Provider kernels overwrite every logical output on success without reading prior contents.
+unsafe impl ElementwiseProvider<F16> for MetalProvider {
+    type Operations = MetalElementwiseOps;
+    type UnaryOperations = ActivationUnaryOperations;
+
+    fn try_rms_norm(
+        x: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        weight: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>>,
+    > {
+        Some(fused_rms_norm::<Self, F16>(x, weight, rows, hidden, eps))
+    }
+
+    fn try_swiglu(
+        gate: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        up: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        len: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>>,
+    > {
+        Some(fused_swiglu::<Self, F16>(gate, up, len))
+    }
 }
 
 // SAFETY: Provider kernels overwrite every logical output on success without reading prior contents.
@@ -160,9 +287,40 @@ unsafe impl ScalarPowerProvider<f32> for MetalProvider {
 }
 
 // SAFETY: Provider kernels overwrite every logical output on success without reading prior contents.
+unsafe impl ScalarPowerProvider<F16> for MetalProvider {
+    type Operations = MetalElementwiseOps;
+}
+
+// SAFETY: Provider kernels overwrite every logical output on success without reading prior contents.
 unsafe impl ReductionProvider<f32> for MetalProvider {
     type AxisOperations = MetalAxisReductionOps;
     type ScanOperations = MetalScanOps;
+
+    fn try_argmax_last_dim_u32(
+        input: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        rows: usize,
+        cols: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>>,
+    > {
+        Some(argmax_last_dim_u32::<Self, f32>(input, rows, cols))
+    }
+}
+
+// SAFETY: Provider kernels overwrite every logical output on success without reading prior contents.
+unsafe impl ReductionProvider<F16> for MetalProvider {
+    type AxisOperations = MetalAxisReductionOps;
+    type ScanOperations = MetalScanOps;
+
+    fn try_argmax_last_dim_u32(
+        input: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        rows: usize,
+        cols: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>>,
+    > {
+        Some(argmax_last_dim_u32::<Self, F16>(input, rows, cols))
+    }
 }
 
 // SAFETY: Provider kernels overwrite every logical output on success without reading prior contents.
@@ -187,15 +345,65 @@ impl RandomInitProvider<f32> for MetalProvider {
     type Operations = MetalRandomOps;
 }
 
+impl RandomInitProvider<F16> for MetalProvider {
+    type Operations = MetalRandomOps;
+}
+
 impl RotateHalfProvider<f32> for MetalProvider {
     type Operations = MetalElementwiseOps;
+
+    fn try_rope(
+        x: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        cos: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        sin: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        batch: usize,
+        heads: usize,
+        seq_len: usize,
+        head_dim: usize,
+        pos_offset: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_rope::<Self, f32>(
+            x, cos, sin, batch, heads, seq_len, head_dim, pos_offset,
+        ))
+    }
+}
+
+impl RotateHalfProvider<F16> for MetalProvider {
+    type Operations = MetalElementwiseOps;
+
+    fn try_rope(
+        x: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        cos: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        sin: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        batch: usize,
+        heads: usize,
+        seq_len: usize,
+        head_dim: usize,
+        pos_offset: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>>,
+    > {
+        Some(fused_rope::<Self, F16>(
+            x, cos, sin, batch, heads, seq_len, head_dim, pos_offset,
+        ))
+    }
 }
 
 impl EmbeddingProvider<f32> for MetalProvider {
     type Operations = MetalEmbeddingOps;
 }
 
+impl EmbeddingProvider<F16> for MetalProvider {
+    type Operations = MetalEmbeddingOps;
+}
+
 impl CatProvider<f32> for MetalProvider {
+    type Operations = MetalCatOps;
+}
+
+impl CatProvider<F16> for MetalProvider {
     type Operations = MetalCatOps;
 }
 
@@ -211,24 +419,36 @@ impl StaggeredProvider for MetalProvider {
     type Operations = MetalStaggered3DOps;
 }
 
-// SAFETY: `MetalPoolingOps` initializes forward outputs and only accumulates
-// backward gradients into initialized destinations.
-unsafe impl<T> PoolingProvider<T> for MetalProvider
-where
-    T: Scalar + leto_ops::Scalar,
-    MetalPoolingOps: PoolingOps<MetalDevice, T>,
-{
-    type Operations = MetalPoolingOps;
+macro_rules! impl_metal_window_providers {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            // SAFETY: `MetalPoolingOps` initializes forward outputs and only accumulates
+            // backward gradients into initialized destinations.
+            unsafe impl PoolingProvider<$ty> for MetalProvider {
+                type Operations = MetalPoolingOps;
+            }
+
+            // SAFETY: `MetalSlidingWindowOps` initializes unfold outputs and clears fold
+            // outputs before accumulating, as required by the Hephaestus contract.
+            unsafe impl UnfoldFoldProvider<$ty> for MetalProvider {
+                type Operations = MetalSlidingWindowOps;
+            }
+        )+
+    };
 }
 
-// SAFETY: `MetalSlidingWindowOps` initializes unfold outputs and clears fold
-// outputs before accumulating, as required by the Hephaestus contract.
-unsafe impl<T> UnfoldFoldProvider<T> for MetalProvider
-where
-    T: Scalar + leto_ops::Scalar,
-    MetalSlidingWindowOps: SlidingWindowOps<MetalDevice, T>,
-{
-    type Operations = MetalSlidingWindowOps;
+impl_metal_window_providers!(f32, f64, i32, u32);
+
+// SAFETY: `UnsupportedF16PoolOps` always returns `Err(HephaestusError::Unsupported)`
+// without touching output storage.
+unsafe impl PoolingProvider<F16> for MetalProvider {
+    type Operations = UnsupportedF16PoolOps;
+}
+
+// SAFETY: `UnsupportedF16WindowOps` always returns `Err(HephaestusError::Unsupported)`
+// without touching output storage.
+unsafe impl UnfoldFoldProvider<F16> for MetalProvider {
+    type Operations = UnsupportedF16WindowOps;
 }
 
 impl<T> CrossProductProvider<T> for MetalProvider

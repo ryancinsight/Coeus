@@ -197,6 +197,7 @@ pub struct StepMetrics {
 pub struct DistillationTrainer<
     T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar + 'static,
     B: coeus_ops::BackendOps<T>
+        + coeus_nn::SdpAttentionDispatch<T>
         + coeus_ops::AttentionOps<T>
         + coeus_ops::RotateHalfOps<T>
         + coeus_ops::RandomInitOps<T>
@@ -224,6 +225,7 @@ pub struct DistillationTrainer<
 impl<
         T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar + 'static,
         B: coeus_ops::BackendOps<T>
+            + coeus_nn::SdpAttentionDispatch<T>
             + coeus_ops::AttentionOps<T>
             + coeus_ops::RotateHalfOps<T>
             + coeus_ops::RandomInitOps<T>

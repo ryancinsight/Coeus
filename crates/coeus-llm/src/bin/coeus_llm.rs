@@ -120,6 +120,7 @@ where
         + coeus_ops::OptimizerOps<f32>
         + coeus_ops::CatOps<f32>
         + coeus_ops::EmbeddingOps<f32>
+        + coeus_ops::BatchControlOps
         + Default
         + 'static,
 {
@@ -216,6 +217,23 @@ where
 enum DeviceKind {
     Cpu,
     Metal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DtypeKind {
+    F32,
+    F16,
+}
+
+fn parse_dtype_value(val: &str) -> Result<DtypeKind, String> {
+    match val {
+        "f32" => Ok(DtypeKind::F32),
+        "f16" => Ok(DtypeKind::F16),
+        "" => Err("missing value for --dtype (expected 'f32' or 'f16')".to_owned()),
+        other => Err(format!(
+            "unsupported dtype '{other}' (expected 'f32' or 'f16')"
+        )),
+    }
 }
 
 fn parse_device_value(val: &str) -> Result<DeviceKind, String> {
@@ -405,6 +423,7 @@ where
         + coeus_ops::RandomInitOps<f32>
         + coeus_ops::CatOps<f32>
         + coeus_ops::EmbeddingOps<f32>
+        + coeus_ops::BatchControlOps
         + Default
         + 'static,
 {
@@ -700,6 +719,7 @@ where
         + coeus_ops::OptimizerOps<f32>
         + coeus_ops::CatOps<f32>
         + coeus_ops::EmbeddingOps<f32>
+        + coeus_ops::BatchControlOps
         + Default
         + 'static,
 {
@@ -801,37 +821,26 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_generate_on<B>(
+fn run_generate_with_model<T, B>(
+    model: CausalLm<T, B>,
+    tokenizer: &coeus_llm::pipeline::LoadedTokenizer,
     prompt_text: &str,
-    model_dir: Option<&Path>,
-    adapter: Option<&Path>,
-    merge_adapter: bool,
     max_new_tokens: usize,
     temperature: f64,
     template: ChatTemplate,
     device_label: &str,
+    dtype_label: &str,
 ) -> Result<(), String>
 where
-    B: coeus_ops::BackendOps<f32>
-        + coeus_ops::AttentionOps<f32>
-        + coeus_ops::RotateHalfOps<f32>
-        + coeus_ops::RandomInitOps<f32>
-        + coeus_ops::CatOps<f32>
-        + coeus_ops::EmbeddingOps<f32>
+    T: coeus_core::Float + coeus_core::FloatElement + coeus_cpu::RealScalar + 'static,
+    B: coeus_nn::SdpAttentionDispatch<T>
+        + coeus_ops::RotateHalfOps<T>
+        + coeus_ops::CatOps<T>
+        + coeus_ops::EmbeddingOps<T>
+        + coeus_ops::BatchControlOps
         + Default
         + 'static,
 {
-    let tokenizer = load_tokenizer(model_dir)?;
-    let mut model = match model_dir {
-        Some(dir) => CausalLm::<f32, B>::from_safetensors_dir_inference(dir)?,
-        None => CausalLm::<f32, B>::new(CausalLmConfig::tiny_scratch(tokenizer.vocab_size()), 42)?,
-    };
-    if let Some(ad_path) = adapter {
-        model.load_adapter_safetensors_with_grad(ad_path, false)?;
-        if merge_adapter {
-            model.merge_adapters().map_err(|e| e.to_string())?;
-        }
-    }
     let mut prompt_ids = Vec::new();
     match template {
         ChatTemplate::Plain => {
@@ -873,7 +882,7 @@ where
         },
     )?;
     write_line(&format!(
-        "Generated (device={device_label}, tokens={}, prefill_ms={:.1}, decode_tokens={}, decode_ms={:.1}, tok_per_sec={:.2}): {:?}",
+        "Generated (device={device_label}, dtype={dtype_label}, tokens={}, prefill_ms={:.1}, decode_tokens={}, decode_ms={:.1}, tok_per_sec={:.2}): {:?}",
         out.tokens.len(),
         out.prefill_ms,
         out.decode_tokens,
@@ -882,6 +891,88 @@ where
         tokenizer.decode(&out.tokens)
     ))
     .map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_generate_on<B>(
+    prompt_text: &str,
+    model_dir: Option<&Path>,
+    adapter: Option<&Path>,
+    merge_adapter: bool,
+    max_new_tokens: usize,
+    temperature: f64,
+    template: ChatTemplate,
+    dtype: DtypeKind,
+    device_label: &str,
+) -> Result<(), String>
+where
+    B: coeus_nn::SdpAttentionDispatch<f32>
+        + coeus_nn::SdpAttentionDispatch<eunomia::F16>
+        + coeus_ops::AttentionOps<f32>
+        + coeus_ops::RotateHalfOps<f32>
+        + coeus_ops::RotateHalfOps<eunomia::F16>
+        + coeus_ops::RandomInitOps<f32>
+        + coeus_ops::CatOps<f32>
+        + coeus_ops::CatOps<eunomia::F16>
+        + coeus_ops::EmbeddingOps<f32>
+        + coeus_ops::EmbeddingOps<eunomia::F16>
+        + coeus_ops::BatchControlOps
+        + Default
+        + 'static,
+{
+    let tokenizer = load_tokenizer(model_dir)?;
+    match dtype {
+        DtypeKind::F32 => {
+            let mut model = match model_dir {
+                Some(dir) => CausalLm::<f32, B>::from_safetensors_dir_inference(dir)?,
+                None => CausalLm::<f32, B>::new(
+                    CausalLmConfig::tiny_scratch(tokenizer.vocab_size()),
+                    42,
+                )?,
+            };
+            if let Some(ad_path) = adapter {
+                model.load_adapter_safetensors_with_grad(ad_path, false)?;
+                if merge_adapter {
+                    model.merge_adapters().map_err(|e| e.to_string())?;
+                }
+            }
+            run_generate_with_model(
+                model,
+                &tokenizer,
+                prompt_text,
+                max_new_tokens,
+                temperature,
+                template,
+                device_label,
+                "f32",
+            )
+        }
+        DtypeKind::F16 => {
+            if adapter.is_some() {
+                return Err(
+                    "--adapter requires --dtype f32; merge the adapter into a checkpoint before --dtype f16 inference"
+                        .to_owned(),
+                );
+            }
+            let Some(dir) = model_dir else {
+                return Err(
+                    "--scratch requires --dtype f32; pass --model-dir <dir> for --dtype f16"
+                        .to_owned(),
+                );
+            };
+            let model = CausalLm::<eunomia::F16, B>::from_safetensors_dir_inference(dir)?;
+            run_generate_with_model(
+                model,
+                &tokenizer,
+                prompt_text,
+                max_new_tokens,
+                temperature,
+                template,
+                device_label,
+                "f16",
+            )
+        }
+    }
 }
 
 macro_rules! dispatch_device {
@@ -1081,6 +1172,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut max_new_tokens = None;
             let mut temperature = None;
             let mut template = None;
+            let mut dtype = None;
             let mut device = None;
             let mut i = 2;
             let mut show_help = false;
@@ -1150,6 +1242,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             flag,
                         )?;
                     }
+                    "--dtype" => {
+                        set_once(
+                            &mut dtype,
+                            parse_dtype_value(take_flag_value(&args, &mut i, flag, inline)?)?,
+                            flag,
+                        )?;
+                    }
                     "--device" => {
                         set_once(
                             &mut device,
@@ -1161,7 +1260,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             if show_help {
-                write_line("usage: coeus-llm generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--template plain|chatml|llama3] [--device cpu|metal]")
+                write_line("usage: coeus-llm generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--template plain|chatml|llama3] [--dtype f32|f16] [--device cpu|metal]")
                     .map_err(|e| e.to_string())
             } else if model_dir.is_some() && scratch {
                 Err("cannot specify both --model-dir and --scratch".to_owned())
@@ -1169,8 +1268,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Err("generate requires either --model-dir <dir> or --scratch".to_owned())
             } else {
                 let prompt = prompt.ok_or("missing required --prompt <text>")?;
+                let dev = device.unwrap_or(DeviceKind::Cpu);
+                let dt = dtype.unwrap_or(DtypeKind::F32);
+                #[cfg(feature = "metal")]
+                if dev == DeviceKind::Metal && dt == DtypeKind::F16 {
+                    match coeus_metal::metal_supports_f16() {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err("Metal device does not support ShaderF16; use --dtype f32"
+                                .to_owned()
+                                .into());
+                        }
+                        Err(err) => {
+                            return Err(
+                                format!("failed to query Metal ShaderF16 capability: {err}").into(),
+                            );
+                        }
+                    }
+                }
                 dispatch_device!(
-                    device.unwrap_or(DeviceKind::Cpu),
+                    dev,
                     run_generate_on,
                     &prompt,
                     model_dir.as_deref(),
@@ -1179,6 +1296,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     max_new_tokens.unwrap_or(32),
                     temperature.unwrap_or(0.0),
                     template.unwrap_or(ChatTemplate::Plain),
+                    dt,
                 )
             }
         }
@@ -1189,7 +1307,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => Err(err),
         },
         "help" | "--help" | "-h" => write_line(
-            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--template plain|chatml|llama3] [--device cpu|metal]",
+            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--template plain|chatml|llama3] [--dtype f32|f16] [--device cpu|metal]",
         )
         .map_err(|e| e.to_string()),
         other => Err(format!(

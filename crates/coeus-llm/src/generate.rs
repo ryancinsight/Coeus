@@ -2,7 +2,7 @@
 
 use crate::model::CausalLm;
 use coeus_autograd::no_grad_guard;
-use coeus_core::{FloatElement, NumericElement};
+use coeus_core::{Float, FloatElement, NumericElement, Storage};
 use coeus_tensor::Tensor;
 use std::collections::HashSet;
 use std::time::Instant;
@@ -29,6 +29,10 @@ fn copy_logits_to_f32<T: NumericElement + 'static>(src: &[T], dst: &mut [f32]) {
         // SAFETY: guarded by exact `TypeId` equality between `T` and `f32`.
         let src_f32 = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<f32>(), n) };
         dst[..n].copy_from_slice(src_f32);
+    } else if std::any::TypeId::of::<T>() == std::any::TypeId::of::<eunomia::F16>() {
+        // SAFETY: guarded by exact `TypeId` equality between `T` and `eunomia::F16`.
+        let src_f16 = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<eunomia::F16>(), n) };
+        eunomia::F16::widen_slice(src_f16, &mut dst[..n]);
     } else {
         for (d, &s) in dst[..n].iter_mut().zip(&src[..n]) {
             *d = <T as NumericElement>::to_f64(s) as f32;
@@ -86,13 +90,7 @@ impl SplitMix64 {
     }
 }
 
-fn sample_next_token_f32(
-    logits: &mut [f32],
-    seen_tokens: &HashSet<usize>,
-    cfg: &GenerationConfig,
-    rng: &mut SplitMix64,
-    candidates: &mut Vec<(usize, f32)>,
-) -> Result<usize, String> {
+fn validate_generation_config(cfg: &GenerationConfig) -> Result<(), String> {
     if !cfg.repetition_penalty.is_finite() || cfg.repetition_penalty <= 0.0 {
         return Err(format!(
             "repetition_penalty must be finite and > 0, got {}",
@@ -117,6 +115,80 @@ fn sample_next_token_f32(
             cfg.top_p
         ));
     }
+    Ok(())
+}
+
+fn run_in_batch<B, R>(backend: &B, f: impl FnOnce() -> Result<R, String>) -> Result<R, String>
+where
+    B: coeus_ops::BatchControlOps,
+{
+    let mut inner_err: Option<String> = None;
+    let batch_res = backend.with_batch(|_| match f() {
+        Ok(value) => Ok(Some(value)),
+        Err(err) => {
+            inner_err = Some(err);
+            Ok(None)
+        }
+    });
+    if let Some(err) = inner_err {
+        return Err(err);
+    }
+    batch_res
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "deferred batch exited without result or error".to_owned())
+}
+
+enum StepOutput<T: coeus_core::Scalar, B: coeus_core::ComputeBackend> {
+    Argmax(B::DeviceBuffer<u32>),
+    Logits(Tensor<T, B>),
+}
+
+fn format_err_chain(err: &dyn std::error::Error) -> String {
+    let mut msg = err.to_string();
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        msg.push_str(": ");
+        msg.push_str(&src.to_string());
+        cur = src.source();
+    }
+    msg
+}
+
+fn maybe_dispatch_gpu_greedy<T, B>(
+    logits: Tensor<T, B>,
+    vocab_size: usize,
+    use_gpu_greedy: bool,
+    backend: &B,
+) -> Result<StepOutput<T, B>, String>
+where
+    T: coeus_core::Scalar,
+    B: coeus_ops::ReductionOps<T>,
+{
+    // GPU greedy fast-path returns the lowest-index max (matching
+    // `hephaestus_core::ArgReduceOps` tie-break semantics) and downloads only
+    // 4 bytes (`u32`) instead of the full `[vocab_size]` logit vector. Unlike
+    // the CPU path it does not inspect non-winning logits for NaN/+Inf.
+    // Falls back cleanly to CPU only when `try_argmax_last_dim_u32` returns `None`.
+    if use_gpu_greedy
+        && logits.is_contiguous()
+        && logits.layout().offset() == 0
+        && logits.storage().len() == vocab_size
+    {
+        if let Some(res) = backend.try_argmax_last_dim_u32(logits.storage(), 1, vocab_size) {
+            return Ok(StepOutput::Argmax(res.map_err(|e| e.to_string())?));
+        }
+    }
+    Ok(StepOutput::Logits(logits))
+}
+
+fn sample_next_token_f32(
+    logits: &mut [f32],
+    seen_tokens: &HashSet<usize>,
+    cfg: &GenerationConfig,
+    rng: &mut SplitMix64,
+    candidates: &mut Vec<(usize, f32)>,
+) -> Result<usize, String> {
+    validate_generation_config(cfg)?;
 
     if (cfg.repetition_penalty - 1.0).abs() > 1e-9 {
         let penalty = cfg.repetition_penalty as f32;
@@ -233,13 +305,12 @@ pub fn generate<T, B>(
     cfg: &GenerationConfig,
 ) -> Result<Vec<usize>, String>
 where
-    T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar + 'static,
-    B: coeus_ops::BackendOps<T>
-        + coeus_ops::AttentionOps<T>
+    T: Float + FloatElement + coeus_cpu::RealScalar + 'static,
+    B: coeus_nn::SdpAttentionDispatch<T>
         + coeus_ops::RotateHalfOps<T>
-        + coeus_ops::RandomInitOps<T>
         + coeus_ops::CatOps<T>
         + coeus_ops::EmbeddingOps<T>
+        + coeus_ops::BatchControlOps
         + Default
         + 'static,
 {
@@ -258,13 +329,12 @@ pub fn generate_with_metrics<T, B>(
     cfg: &GenerationConfig,
 ) -> Result<GenerationOutput, String>
 where
-    T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar + 'static,
-    B: coeus_ops::BackendOps<T>
-        + coeus_ops::AttentionOps<T>
+    T: Float + FloatElement + coeus_cpu::RealScalar + 'static,
+    B: coeus_nn::SdpAttentionDispatch<T>
         + coeus_ops::RotateHalfOps<T>
-        + coeus_ops::RandomInitOps<T>
         + coeus_ops::CatOps<T>
         + coeus_ops::EmbeddingOps<T>
+        + coeus_ops::BatchControlOps
         + Default
         + 'static,
 {
@@ -278,6 +348,7 @@ where
             model.config.max_position_embeddings
         ));
     }
+    validate_generation_config(cfg)?;
     if cfg.max_new_tokens == 0 {
         return Ok(GenerationOutput {
             tokens: Vec::new(),
@@ -292,6 +363,7 @@ where
             || model.config.eos_token_id == Some(tok)
             || model.config.eos_token_ids.contains(&tok)
     };
+    let use_gpu_greedy = cfg.temperature <= 1e-6 && (cfg.repetition_penalty - 1.0).abs() <= 1e-9;
     let _guard = no_grad_guard();
     let backend = B::default();
     let mut caches = model.new_kv_caches();
@@ -299,39 +371,78 @@ where
     let mut seen_tokens: HashSet<usize> = prompt_ids.iter().copied().collect();
     let mut generated = Vec::with_capacity(cfg.max_new_tokens);
     let v = model.config.vocab_size;
-    let mut logit_buf = vec![0.0_f32; v];
+    let mut logit_buf = if use_gpu_greedy {
+        Vec::new()
+    } else {
+        vec![0.0_f32; v]
+    };
     let mut candidates: Vec<(usize, f32)> = Vec::new();
+
+    // Validate prompt token IDs on the host so prefill can use zero-readback
+    // `gather_into_unchecked` inside the deferred command-encoder batch.
+    let prompt_u32: Vec<u32> = prompt_ids
+        .iter()
+        .map(|&id| {
+            if id >= v {
+                return Err(format!("prompt token id {id} >= vocab_size {v}"));
+            }
+            u32::try_from(id).map_err(|_| format!("token id {id} overflows u32"))
+        })
+        .collect::<Result<_, _>>()?;
+
+    let resolve_next_token = |step: StepOutput<T, B>,
+                              seen: &HashSet<usize>,
+                              logit_buf: &mut Vec<f32>,
+                              rng: &mut SplitMix64,
+                              candidates: &mut Vec<(usize, f32)>|
+     -> Result<usize, String> {
+        match step {
+            StepOutput::Argmax(idx_buf) => {
+                let mut out = [0_u32; 1];
+                backend
+                    .copy_to_host(&idx_buf, &mut out)
+                    .map_err(|e| e.to_string())?;
+                Ok(out[0] as usize)
+            }
+            StepOutput::Logits(logits) => {
+                if logit_buf.len() != v {
+                    logit_buf.resize(v, 0.0);
+                }
+                let host_logits = logits.host_cow_on(&backend).map_err(|e| e.to_string())?;
+                copy_logits_to_f32(&host_logits[..v], logit_buf);
+                sample_next_token_f32(logit_buf, seen, cfg, rng, candidates)
+            }
+        }
+    };
 
     // Prefill full prompt, projecting only the final token's hidden state.
     let prefill_start = Instant::now();
-    let prompt_u32: Vec<u32> = prompt_ids
-        .iter()
-        .map(|&id| u32::try_from(id).map_err(|_| format!("token id {id} overflows u32")))
-        .collect::<Result<_, _>>()?;
     let prompt_tensor = Tensor::from_slice_on([1, prompt_u32.len()], &prompt_u32, &backend)
-        .map_err(|e| e.to_string())?;
-    let hidden_var = model
-        .forward_hidden_u32(&prompt_tensor, 0, Some(&mut caches))
         .map_err(|e| e.to_string())?;
     let last_pos = prompt_ids.len() - 1;
     let d = model.config.hidden_size;
-    let last_hidden_slice =
-        hidden_var
-            .tensor
-            .slice(&[(0, 1), (last_pos, prompt_ids.len()), (0, d)]);
-    let last_hidden =
-        coeus_autograd::Var::new(last_hidden_slice, false).map_err(|e| e.to_string())?;
-    let logits_var = model
-        .project_lm_head(&last_hidden)
-        .map_err(|e| e.to_string())?;
-    let host_logits = logits_var
-        .tensor
-        .host_cow_on(&backend)
-        .map_err(|e| e.to_string())?;
-    copy_logits_to_f32(&host_logits[..v], &mut logit_buf);
-
-    let mut next_tok =
-        sample_next_token_f32(&mut logit_buf, &seen_tokens, cfg, &mut rng, &mut candidates)?;
+    let prefill_step = run_in_batch(&backend, || {
+        let hidden_var = model
+            .forward_hidden_u32_unchecked(&prompt_tensor, 0, Some(&mut caches))
+            .map_err(|e| format_err_chain(&e))?;
+        let last_hidden_slice =
+            hidden_var
+                .tensor
+                .slice(&[(0, 1), (last_pos, prompt_ids.len()), (0, d)]);
+        let last_hidden =
+            coeus_autograd::Var::new(last_hidden_slice, false).map_err(|e| e.to_string())?;
+        let logits_var = model
+            .project_lm_head(&last_hidden)
+            .map_err(|e| e.to_string())?;
+        maybe_dispatch_gpu_greedy(logits_var.tensor, v, use_gpu_greedy, &backend)
+    })?;
+    let mut next_tok = resolve_next_token(
+        prefill_step,
+        &seen_tokens,
+        &mut logit_buf,
+        &mut rng,
+        &mut candidates,
+    )?;
     let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1e3;
     if is_stop(next_tok) {
         return Ok(GenerationOutput {
@@ -345,7 +456,8 @@ where
     generated.push(next_tok);
     seen_tokens.insert(next_tok);
 
-    // Incremental decode loop using zero-copy 1-token embedding slice.
+    // Incremental decode loop using zero-copy 1-token embedding slice and
+    // deferred command-encoder batching per step (flushing before readback).
     let decode_start = Instant::now();
     let mut decode_tokens = 0usize;
     for _ in 1..cfg.max_new_tokens {
@@ -353,16 +465,19 @@ where
         if pos >= model.config.max_position_embeddings {
             break;
         }
-        let step_logits = model
-            .forward_logits_single_token(next_tok, pos, Some(&mut caches))
-            .map_err(|e| e.to_string())?;
-        let step_host = step_logits
-            .tensor
-            .host_cow_on(&backend)
-            .map_err(|e| e.to_string())?;
-        copy_logits_to_f32(&step_host[..v], &mut logit_buf);
-        next_tok =
-            sample_next_token_f32(&mut logit_buf, &seen_tokens, cfg, &mut rng, &mut candidates)?;
+        let step_out = run_in_batch(&backend, || {
+            let step_logits = model
+                .forward_logits_single_token(next_tok, pos, Some(&mut caches))
+                .map_err(|e| format_err_chain(&e))?;
+            maybe_dispatch_gpu_greedy(step_logits.tensor, v, use_gpu_greedy, &backend)
+        })?;
+        next_tok = resolve_next_token(
+            step_out,
+            &seen_tokens,
+            &mut logit_buf,
+            &mut rng,
+            &mut candidates,
+        )?;
         decode_tokens += 1;
         if is_stop(next_tok) {
             break;
