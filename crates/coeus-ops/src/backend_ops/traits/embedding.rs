@@ -24,6 +24,26 @@ pub trait EmbeddingOps<T: Scalar>: ComputeBackend {
         num_indices: usize,
     ) -> Result<Self::DeviceBuffer<T>, Self::Error>;
 
+    /// Gather `output[i] = table[indices[i]]` for `i in 0..num_indices` without
+    /// device-to-host out-of-range index readback.
+    ///
+    /// Callers must guarantee every index in `indices` is `< num_embeddings`.
+    /// The default implementation delegates to [`Self::embedding_gather_storage`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed backend error if buffer lengths disagree or dispatch fails.
+    fn embedding_gather_unchecked_storage(
+        &self,
+        table: &Self::DeviceBuffer<T>,
+        num_embeddings: usize,
+        embedding_dim: usize,
+        indices: &Self::DeviceBuffer<u32>,
+        num_indices: usize,
+    ) -> Result<Self::DeviceBuffer<T>, Self::Error> {
+        self.embedding_gather_storage(table, num_embeddings, embedding_dim, indices, num_indices)
+    }
+
     /// Scatter-add `grad_output` (`[num_indices, embedding_dim]`) into a fresh
     /// zero-initialized `[num_embeddings, embedding_dim]` gradient buffer,
     /// zeroing `padding_idx` when provided.

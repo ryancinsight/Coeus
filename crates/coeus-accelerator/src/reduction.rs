@@ -291,6 +291,18 @@ where
     ) -> hephaestus_core::Result<()> {
         Self::ScanOperations::scan(device, input, axis, operation, direction, output)
     }
+
+    /// Optional on-device rank-2 argmax along the last axis (`axis = 1`),
+    /// returning a compact `u32` buffer of length `rows`.
+    ///
+    /// Returning `None` directs callers to fall back to the host path.
+    fn try_argmax_last_dim_u32(
+        _input: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _rows: usize,
+        _cols: usize,
+    ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<u32>>> {
+        None
+    }
 }
 
 struct ScanRequest<'a, P, T>
@@ -450,6 +462,22 @@ where
             output: c,
             output_layout: c_layout,
             operation: "suffix_prod",
+        })
+    }
+
+    fn try_argmax_last_dim_u32(
+        &self,
+        input: &Self::DeviceBuffer<T>,
+        rows: usize,
+        cols: usize,
+    ) -> Option<Result<Self::DeviceBuffer<u32>, Self::Error>> {
+        P::try_argmax_last_dim_u32(input.buffer(), rows, cols).map(|res| {
+            res.map(|buffer| {
+                // SAFETY: `argmax_axis_into` initializes all `rows` output
+                // entries (or allocates zeroed length 0).
+                unsafe { HephaestusStorage::from_buffer(buffer) }
+            })
+            .map_err(|source| P::Error::from(HephaestusBackendError::device("argmax", source)))
         })
     }
 }

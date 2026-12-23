@@ -81,6 +81,107 @@ where
     }
 }
 
+/// Provider-neutral comparison binary dispatch (`Eq`, `Ne`, `Lt`, `Gt`, `Le`, `Ge`).
+///
+/// Split from [`BinaryElementwiseDispatch`] so scalar types without
+/// [`TypedBinaryExpr`] implementations (such as `eunomia::F16`) still dispatch
+/// arithmetic binary ops (`Add`, `Sub`, `Mul`, `Div`) and return a typed
+/// [`hephaestus_core::HephaestusError::Unsupported`] error for comparisons.
+pub trait BinaryComparisonDispatch<D: ComputeDevice, T: eunomia::Pod> {
+    /// Execute one Coeus comparison binary operation over ranked strided views.
+    fn comparison<const N: usize>(
+        &self,
+        device: &D,
+        operation: BinaryOp,
+        lhs: StridedView<'_, D::Buffer<T>, N>,
+        rhs: StridedView<'_, D::Buffer<T>, N>,
+        output: StridedView<'_, D::Buffer<T>, N>,
+    ) -> hephaestus_core::Result<()>;
+}
+
+macro_rules! impl_binary_comparison_dispatch {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl<D, E> BinaryComparisonDispatch<D, $ty> for E
+            where
+                D: ComputeDevice,
+                $ty: DialectScalar<E::Dialect>,
+                E: HephaestusElementwiseOps<D, $ty>,
+                hephaestus_core::EqOp: TypedBinaryExpr<E::Dialect, $ty>,
+                hephaestus_core::NeOp: TypedBinaryExpr<E::Dialect, $ty>,
+                hephaestus_core::LtOp: TypedBinaryExpr<E::Dialect, $ty>,
+                hephaestus_core::GtOp: TypedBinaryExpr<E::Dialect, $ty>,
+                hephaestus_core::LeOp: TypedBinaryExpr<E::Dialect, $ty>,
+                hephaestus_core::GeOp: TypedBinaryExpr<E::Dialect, $ty>,
+            {
+                fn comparison<const N: usize>(
+                    &self,
+                    device: &D,
+                    operation: BinaryOp,
+                    lhs: StridedView<'_, D::Buffer<$ty>, N>,
+                    rhs: StridedView<'_, D::Buffer<$ty>, N>,
+                    output: StridedView<'_, D::Buffer<$ty>, N>,
+                ) -> hephaestus_core::Result<()> {
+                    match operation {
+                        BinaryOp::Eq => {
+                            self.typed_binary_into::<hephaestus_core::EqOp, N>(
+                                device, lhs, rhs, output,
+                            )
+                        }
+                        BinaryOp::Ne => {
+                            self.typed_binary_into::<hephaestus_core::NeOp, N>(
+                                device, lhs, rhs, output,
+                            )
+                        }
+                        BinaryOp::Lt => {
+                            self.typed_binary_into::<hephaestus_core::LtOp, N>(
+                                device, lhs, rhs, output,
+                            )
+                        }
+                        BinaryOp::Gt => {
+                            self.typed_binary_into::<hephaestus_core::GtOp, N>(
+                                device, lhs, rhs, output,
+                            )
+                        }
+                        BinaryOp::Le => {
+                            self.typed_binary_into::<hephaestus_core::LeOp, N>(
+                                device, lhs, rhs, output,
+                            )
+                        }
+                        BinaryOp::Ge => {
+                            self.typed_binary_into::<hephaestus_core::GeOp, N>(
+                                device, lhs, rhs, output,
+                            )
+                        }
+                        _ => unreachable!("handled by arithmetic binary dispatch"),
+                    }
+                }
+            }
+        )+
+    };
+}
+
+impl_binary_comparison_dispatch!(f32, f64, u32, i32);
+
+impl<D, E> BinaryComparisonDispatch<D, eunomia::F16> for E
+where
+    D: ComputeDevice,
+    E: HephaestusElementwiseOps<D, eunomia::F16>,
+{
+    fn comparison<const N: usize>(
+        &self,
+        _device: &D,
+        operation: BinaryOp,
+        _lhs: StridedView<'_, D::Buffer<eunomia::F16>, N>,
+        _rhs: StridedView<'_, D::Buffer<eunomia::F16>, N>,
+        _output: StridedView<'_, D::Buffer<eunomia::F16>, N>,
+    ) -> hephaestus_core::Result<()> {
+        Err(hephaestus_core::HephaestusError::Unsupported {
+            message: format!("binary comparison operation {operation:?} is not supported for F16"),
+        })
+    }
+}
+
 /// Provider-neutral binary operation dispatch over a Hephaestus elementwise
 /// seam.
 pub trait BinaryElementwiseDispatch<D: ComputeDevice, T: eunomia::Pod> {
@@ -98,17 +199,11 @@ impl<D, T, E> BinaryElementwiseDispatch<D, T> for E
 where
     D: ComputeDevice,
     T: eunomia::Pod + DialectScalar<E::Dialect>,
-    E: HephaestusElementwiseOps<D, T> + Default,
+    E: HephaestusElementwiseOps<D, T> + BinaryComparisonDispatch<D, T> + Default,
     hephaestus_core::AddOp: BinaryExpr<E::Dialect>,
     hephaestus_core::SubOp: BinaryExpr<E::Dialect>,
     hephaestus_core::MulOp: BinaryExpr<E::Dialect>,
     hephaestus_core::DivOp: BinaryExpr<E::Dialect>,
-    hephaestus_core::EqOp: TypedBinaryExpr<E::Dialect, T>,
-    hephaestus_core::NeOp: TypedBinaryExpr<E::Dialect, T>,
-    hephaestus_core::LtOp: TypedBinaryExpr<E::Dialect, T>,
-    hephaestus_core::GtOp: TypedBinaryExpr<E::Dialect, T>,
-    hephaestus_core::LeOp: TypedBinaryExpr<E::Dialect, T>,
-    hephaestus_core::GeOp: TypedBinaryExpr<E::Dialect, T>,
 {
     fn binary<const N: usize>(
         device: &D,
@@ -134,24 +229,12 @@ where
             BinaryOp::Div => {
                 operations.binary_into::<hephaestus_core::DivOp, N>(device, lhs, rhs, output)
             }
-            BinaryOp::Eq => {
-                operations.typed_binary_into::<hephaestus_core::EqOp, N>(device, lhs, rhs, output)
-            }
-            BinaryOp::Ne => {
-                operations.typed_binary_into::<hephaestus_core::NeOp, N>(device, lhs, rhs, output)
-            }
-            BinaryOp::Lt => {
-                operations.typed_binary_into::<hephaestus_core::LtOp, N>(device, lhs, rhs, output)
-            }
-            BinaryOp::Gt => {
-                operations.typed_binary_into::<hephaestus_core::GtOp, N>(device, lhs, rhs, output)
-            }
-            BinaryOp::Le => {
-                operations.typed_binary_into::<hephaestus_core::LeOp, N>(device, lhs, rhs, output)
-            }
-            BinaryOp::Ge => {
-                operations.typed_binary_into::<hephaestus_core::GeOp, N>(device, lhs, rhs, output)
-            }
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Gt
+            | BinaryOp::Le
+            | BinaryOp::Ge => operations.comparison(device, operation, lhs, rhs, output),
         }
     }
 }
@@ -433,5 +516,144 @@ where
             | UnaryOp::Recip => unreachable!("handled by core unary dispatch"),
             _ => Err(unsupported_unary_operation(operation)),
         }
+    }
+}
+
+impl<P, E> UnaryElementwiseDispatch<P, eunomia::F16, E> for ActivationUnaryOperations
+where
+    P: HephaestusProvider,
+    E: HephaestusElementwiseOps<P::Device, eunomia::F16> + Default,
+    eunomia::F16: DialectScalar<E::Dialect>,
+    hephaestus_core::SinOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::CosOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::ExpOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::LnOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::NegOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::AbsOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::SqrtOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::RecipOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::ReluOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::ReluGradOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::SigmoidOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::SigmoidGradOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::TanhOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::TanhGradOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::GeluOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::GeluGradOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::GeluTanhOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::GeluTanhGradOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::SiluOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::SiluGradOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::SoftplusOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::SoftplusGradOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::MishOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::MishGradOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::EluOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::EluGradOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::TanOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::AsinOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::AcosOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::AtanOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::SinhOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::CoshOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::Log2Op: UnaryExpr<E::Dialect>,
+    hephaestus_core::Log10Op: UnaryExpr<E::Dialect>,
+    hephaestus_core::Exp2Op: UnaryExpr<E::Dialect>,
+    hephaestus_core::AtanhOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::AsinhOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::AcoshOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::Expm1Op: UnaryExpr<E::Dialect>,
+    hephaestus_core::Log1pOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::SignOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::FloorOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::CeilOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::RoundOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::TruncOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::ErfOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::ErfcOp: UnaryExpr<E::Dialect>,
+    hephaestus_core::LgammaOp: UnaryExpr<E::Dialect>,
+    HardsigmoidOp: UnaryExpr<E::Dialect>,
+    HardsigmoidGradOp: UnaryExpr<E::Dialect>,
+    HardswishOp: UnaryExpr<E::Dialect>,
+    HardswishGradOp: UnaryExpr<E::Dialect>,
+    SoftsignOp: UnaryExpr<E::Dialect>,
+    SoftsignGradOp: UnaryExpr<E::Dialect>,
+{
+    fn unary<const N: usize>(
+        device: &P::Device,
+        operation: UnaryOp,
+        input: RankedOperand<'_, <P::Device as ComputeDevice>::Buffer<eunomia::F16>, N>,
+        output: RankedOperand<'_, <P::Device as ComputeDevice>::Buffer<eunomia::F16>, N>,
+    ) -> hephaestus_core::Result<()> {
+        let input_view = StridedView::new(input.buffer, input.layout);
+        let output_view = StridedView::new(output.buffer, output.layout);
+        let operations = E::default();
+        if let Some(result) = dispatch_core_unary_operations::<P::Device, E, eunomia::F16, N>(
+            &operations,
+            device,
+            operation,
+            input_view,
+            output_view,
+        ) {
+            return result;
+        }
+        if let Some(result) = dispatch_unary_into!(
+            operation,
+            operations,
+            device,
+            input_view,
+            output_view,
+            {
+                UnaryOp::Relu => hephaestus_core::ReluOp,
+                UnaryOp::ReluGrad => hephaestus_core::ReluGradOp,
+                UnaryOp::Sigmoid => hephaestus_core::SigmoidOp,
+                UnaryOp::SigmoidGrad => hephaestus_core::SigmoidGradOp,
+                UnaryOp::Tanh => hephaestus_core::TanhOp,
+                UnaryOp::TanhGrad => hephaestus_core::TanhGradOp,
+                UnaryOp::Gelu => hephaestus_core::GeluOp,
+                UnaryOp::GeluGrad => hephaestus_core::GeluGradOp,
+                UnaryOp::GeluTanh => hephaestus_core::GeluTanhOp,
+                UnaryOp::GeluTanhGrad => hephaestus_core::GeluTanhGradOp,
+                UnaryOp::Silu => hephaestus_core::SiluOp,
+                UnaryOp::SiluGrad => hephaestus_core::SiluGradOp,
+                UnaryOp::Softplus => hephaestus_core::SoftplusOp,
+                UnaryOp::SoftplusGrad => hephaestus_core::SoftplusGradOp,
+                UnaryOp::Mish => hephaestus_core::MishOp,
+                UnaryOp::MishGrad => hephaestus_core::MishGradOp,
+                UnaryOp::Elu => hephaestus_core::EluOp,
+                UnaryOp::EluGrad => hephaestus_core::EluGradOp,
+                UnaryOp::Hardsigmoid => HardsigmoidOp,
+                UnaryOp::HardsigmoidGrad => HardsigmoidGradOp,
+                UnaryOp::Hardswish => HardswishOp,
+                UnaryOp::HardswishGrad => HardswishGradOp,
+                UnaryOp::Softsign => SoftsignOp,
+                UnaryOp::SoftsignGrad => SoftsignGradOp,
+                UnaryOp::Tan => hephaestus_core::TanOp,
+                UnaryOp::Asin => hephaestus_core::AsinOp,
+                UnaryOp::Acos => hephaestus_core::AcosOp,
+                UnaryOp::Atan => hephaestus_core::AtanOp,
+                UnaryOp::Sinh => hephaestus_core::SinhOp,
+                UnaryOp::Cosh => hephaestus_core::CoshOp,
+                UnaryOp::Log2 => hephaestus_core::Log2Op,
+                UnaryOp::Log10 => hephaestus_core::Log10Op,
+                UnaryOp::Exp2 => hephaestus_core::Exp2Op,
+                UnaryOp::Atanh => hephaestus_core::AtanhOp,
+                UnaryOp::Asinh => hephaestus_core::AsinhOp,
+                UnaryOp::Acosh => hephaestus_core::AcoshOp,
+                UnaryOp::Expm1 => hephaestus_core::Expm1Op,
+                UnaryOp::Log1p => hephaestus_core::Log1pOp,
+                UnaryOp::Sign => hephaestus_core::SignOp,
+                UnaryOp::Floor => hephaestus_core::FloorOp,
+                UnaryOp::Ceil => hephaestus_core::CeilOp,
+                UnaryOp::Round => hephaestus_core::RoundOp,
+                UnaryOp::Trunc => hephaestus_core::TruncOp,
+                UnaryOp::Erf => hephaestus_core::ErfOp,
+                UnaryOp::Erfc => hephaestus_core::ErfcOp,
+                UnaryOp::Lgamma => hephaestus_core::LgammaOp
+            }
+        ) {
+            return result;
+        }
+        Err(unsupported_unary_operation(operation))
     }
 }

@@ -9,7 +9,7 @@
 
 use crate::module::{Module, ModuleError};
 use coeus_autograd::Var;
-use coeus_core::{Float, FloatElement, MoiraiBackend, Scalar};
+use coeus_core::{Float, FloatElement, MoiraiBackend, Scalar, Storage};
 use coeus_tensor::Tensor;
 
 /// Frequency scaling configuration for Rotary Positional Embeddings (RoPE).
@@ -62,6 +62,10 @@ pub struct RotaryEmbedding<T: Scalar, B: coeus_ops::BackendOps<T> + Default = Mo
     pub cos: Tensor<T, B>,
     /// Precomputed sin table: `[max_len, d_head]`.
     pub sin: Tensor<T, B>,
+    /// Precomputed half-width cos table: `[max_len, d_head / 2]` for fused RoPE kernels.
+    pub cos_half: Tensor<T, B>,
+    /// Precomputed half-width sin table: `[max_len, d_head / 2]` for fused RoPE kernels.
+    pub sin_half: Tensor<T, B>,
     /// Maximum sequence length supported by the precomputed tables.
     pub max_len: usize,
     /// Dimension per attention head (must be even).
@@ -229,6 +233,8 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
 
         let mut cos_values = vec![T::ZERO; max_len * d_head];
         let mut sin_values = vec![T::ZERO; max_len * d_head];
+        let mut cos_half_values = vec![T::ZERO; max_len * half_dim];
+        let mut sin_half_values = vec![T::ZERO; max_len * half_dim];
         let d_f64 = <f64 as FloatElement>::from_count(d_head);
 
         for i in 0..half_dim {
@@ -272,14 +278,22 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
                 cos_values[pos * d_head + i + half_dim] = c;
                 sin_values[pos * d_head + i] = s;
                 sin_values[pos * d_head + i + half_dim] = s;
+                cos_half_values[pos * half_dim + i] = c;
+                sin_half_values[pos * half_dim + i] = s;
             }
         }
         let cos_table = Tensor::from_slice_on([max_len, d_head], &cos_values, &backend)?;
         let sin_table = Tensor::from_slice_on([max_len, d_head], &sin_values, &backend)?;
+        let cos_half_table =
+            Tensor::from_slice_on([max_len, half_dim], &cos_half_values, &backend)?;
+        let sin_half_table =
+            Tensor::from_slice_on([max_len, half_dim], &sin_half_values, &backend)?;
 
         Ok(Self {
             cos: cos_table,
             sin: sin_table,
+            cos_half: cos_half_table,
+            sin_half: sin_half_table,
             max_len,
             d_head,
             scaling,
@@ -351,6 +365,19 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
             });
         }
 
+        // Fast fused path for single-token `[B, 1, H, D]`, whose contiguous layout
+        // matches heads-first `[B, H, 1, D]`.
+        if !coeus_autograd::is_grad_enabled() && ndim == 4 && seq_len == 1 {
+            let batch = shape[0];
+            let heads = shape[2];
+            if let Some(out) =
+                self.try_fused_rope_heads_first(&x.tensor, batch, heads, 1, position_offset)?
+            {
+                let out = out.reshape([batch, 1, heads, d_head]);
+                return Ok(Var::new(out, false)?);
+            }
+        }
+
         let cos_slice = extract_pe_slice(&self.cos, position_offset, end, self.d_head);
         let sin_slice = extract_pe_slice(&self.sin, position_offset, end, self.d_head);
 
@@ -369,6 +396,132 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
         let rx_sin = coeus_autograd::mul(&rx, &sin_var)?;
 
         Ok(coeus_autograd::add(&x_cos, &rx_sin)?)
+    }
+
+    /// Attempt fused NeoX half-rotated RoPE on a heads-first `[batch, heads, seq_len, d_head]`
+    /// tensor when `x`, `cos_half`, and `sin_half` are compact zero-offset buffers.
+    fn try_fused_rope_heads_first(
+        &self,
+        x: &Tensor<T, B>,
+        batch: usize,
+        heads: usize,
+        seq_len: usize,
+        position_offset: usize,
+    ) -> Result<Option<Tensor<T, B>>, ModuleError<B::Error>>
+    where
+        B: coeus_ops::RotateHalfOps<T>,
+    {
+        let half = self.d_head / 2;
+        let min_table = position_offset
+            .checked_add(seq_len)
+            .and_then(|end| end.checked_mul(half));
+        let Some(min_table) = min_table else {
+            return Ok(None);
+        };
+        let x_ok = x.is_contiguous() && x.layout().offset() == 0 && x.storage().len() == x.numel();
+        let cos_ok = self.cos_half.is_contiguous()
+            && self.cos_half.layout().offset() == 0
+            && self.cos_half.storage().len() >= min_table;
+        let sin_ok = self.sin_half.is_contiguous()
+            && self.sin_half.layout().offset() == 0
+            && self.sin_half.storage().len() == self.cos_half.storage().len();
+        if !(x_ok && cos_ok && sin_ok) {
+            return Ok(None);
+        }
+        let backend = B::default();
+        let Some(res) = backend.try_rope_storage(
+            x.storage(),
+            self.cos_half.storage(),
+            self.sin_half.storage(),
+            batch,
+            heads,
+            seq_len,
+            self.d_head,
+            position_offset,
+        ) else {
+            return Ok(None);
+        };
+        let out_buf = res.map_err(|source| ModuleError::Backend {
+            module: "RotaryEmbedding",
+            source,
+        })?;
+        let out_layout = coeus_core::Layout::new(coeus_core::Shape::from(vec![
+            batch,
+            heads,
+            seq_len,
+            self.d_head,
+        ]));
+        Ok(Some(Tensor::from_raw_parts(out_buf, out_layout)))
+    }
+
+    /// Forward pass applying RoPE to heads-first `[batch, heads, seq_len, d_head]`
+    /// starting at `position_offset`.
+    ///
+    /// Uses the fused `try_rope_storage` kernel when gradients are disabled and
+    /// buffers are compact zero-offset; otherwise permutes to `[batch, seq_len, heads, d_head]`,
+    /// delegates to [`Self::forward_with_offset`], and permutes back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError::InvalidRank`] if rank != 4, or
+    /// [`ModuleError::ShapeMismatch`] if `d_head` differs or
+    /// `position_offset + seq_len > self.max_len`.
+    pub fn forward_heads_first_with_offset(
+        &self,
+        x: &Var<T, B>,
+        position_offset: usize,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>>
+    where
+        B: coeus_ops::RotateHalfOps<T>,
+        T: coeus_cpu::RealScalar,
+    {
+        let shape = x.tensor.shape();
+        if shape.len() != 4 {
+            return Err(ModuleError::InvalidRank {
+                module: "RotaryEmbedding",
+                expected: "4 (heads-first)",
+                actual: shape.len(),
+            });
+        }
+        let batch = shape[0];
+        let heads = shape[1];
+        let seq_len = shape[2];
+        let d_head = shape[3];
+        if d_head != self.d_head {
+            return Err(ModuleError::ShapeMismatch {
+                module: "RotaryEmbedding",
+                parameter: "input last dimension",
+                expected: vec![self.d_head],
+                actual: vec![d_head],
+            });
+        }
+        let end =
+            position_offset
+                .checked_add(seq_len)
+                .ok_or_else(|| ModuleError::ShapeMismatch {
+                    module: "RotaryEmbedding",
+                    parameter: "position_offset + seq_len overflow",
+                    expected: vec![self.max_len],
+                    actual: vec![usize::MAX],
+                })?;
+        if end > self.max_len {
+            return Err(ModuleError::ShapeMismatch {
+                module: "RotaryEmbedding",
+                parameter: "input sequence end position",
+                expected: vec![self.max_len],
+                actual: vec![end],
+            });
+        }
+        if !coeus_autograd::is_grad_enabled() {
+            if let Some(out) =
+                self.try_fused_rope_heads_first(&x.tensor, batch, heads, seq_len, position_offset)?
+            {
+                return Ok(Var::new(out, false)?);
+            }
+        }
+        let seq_first = coeus_autograd::permute(x, &[0, 2, 1, 3])?;
+        let rotated = self.forward_with_offset(&seq_first, position_offset)?;
+        Ok(coeus_autograd::permute(&rotated, &[0, 2, 1, 3])?)
     }
 
     /// Forward pass applying RoPE using device-resident `u32` position indices.
@@ -489,7 +642,55 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
         }
         let backend = B::default();
         let pos_tensor = Tensor::from_slice_on([pos_u32.len()], &pos_u32, &backend)?;
-        self.forward_with_positions_u32_device(x, &pos_tensor)
+        // Positions were bounds-checked against `self.max_len` above.
+        let cos_gathered =
+            coeus_ops::embedding_on_device_unchecked(&self.cos, &pos_tensor, &backend)?;
+        let sin_gathered =
+            coeus_ops::embedding_on_device_unchecked(&self.sin, &pos_tensor, &backend)?;
+
+        let shape = x.tensor.shape();
+        let ndim = shape.len();
+        if ndim < 3 {
+            return Err(ModuleError::InvalidRank {
+                module: "RotaryEmbedding",
+                expected: "at least 3",
+                actual: ndim,
+            });
+        }
+        let seq_len = shape[1];
+        let d_head = shape[ndim - 1];
+        if d_head != self.d_head {
+            return Err(ModuleError::ShapeMismatch {
+                module: "RotaryEmbedding",
+                parameter: "input last dimension",
+                expected: vec![self.d_head],
+                actual: vec![d_head],
+            });
+        }
+        if pos_u32.len() != seq_len {
+            return Err(ModuleError::ShapeMismatch {
+                module: "RotaryEmbedding",
+                parameter: "positions length",
+                expected: vec![seq_len],
+                actual: vec![pos_u32.len()],
+            });
+        }
+
+        let mut broadcast_shape = vec![1; ndim];
+        broadcast_shape[1] = seq_len;
+        broadcast_shape[ndim - 1] = d_head;
+
+        let cos_var = Var::new(cos_gathered.reshape(broadcast_shape.clone()), false)?;
+        let sin_var = Var::new(sin_gathered.reshape(broadcast_shape), false)?;
+
+        let x_cos = coeus_autograd::mul(x, &cos_var)?;
+        let rx = coeus_autograd::rotate_half(x).map_err(|source| ModuleError::Backend {
+            module: "RotaryEmbedding",
+            source,
+        })?;
+        let rx_sin = coeus_autograd::mul(&rx, &sin_var)?;
+
+        Ok(coeus_autograd::add(&x_cos, &rx_sin)?)
     }
 }
 

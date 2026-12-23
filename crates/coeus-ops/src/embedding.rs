@@ -281,6 +281,42 @@ where
     B: ComputeBackend + crate::EmbeddingOps<T> + Default,
     B::Error: From<coeus_core::BackendError>,
 {
+    embedding_on_device_impl(weight, indices, backend, false)
+}
+
+/// Device-resident embedding lookup skipping device-to-host bounds readback.
+///
+/// Callers must guarantee every index in `indices` is `< weight.shape()[0]`.
+/// Suitable for deferred command-encoder batching when indices were already
+/// validated on the host.
+///
+/// # Errors
+///
+/// Returns a typed backend error if `weight` is not rank-2 or dispatch fails.
+pub fn embedding_on_device_unchecked<T, B>(
+    weight: &Tensor<T, B>,
+    indices: &Tensor<u32, B>,
+    backend: &B,
+) -> Result<Tensor<T, B>, B::Error>
+where
+    T: Scalar,
+    B: ComputeBackend + crate::EmbeddingOps<T> + Default,
+    B::Error: From<coeus_core::BackendError>,
+{
+    embedding_on_device_impl(weight, indices, backend, true)
+}
+
+fn embedding_on_device_impl<T, B>(
+    weight: &Tensor<T, B>,
+    indices: &Tensor<u32, B>,
+    backend: &B,
+    unchecked: bool,
+) -> Result<Tensor<T, B>, B::Error>
+where
+    T: Scalar,
+    B: ComputeBackend + crate::EmbeddingOps<T> + Default,
+    B::Error: From<coeus_core::BackendError>,
+{
     let w_shape = weight.shape();
     if w_shape.len() != 2 {
         return Err(coeus_core::BackendError::UnsupportedRank {
@@ -295,13 +331,23 @@ where
     let w_contig = compact_contiguous(weight, backend)?;
     let idx_contig = compact_contiguous(indices, backend)?;
     let num_indices = idx_contig.numel();
-    let out_buf = backend.embedding_gather_storage(
-        w_contig.storage(),
-        num_embeddings,
-        embedding_dim,
-        idx_contig.storage(),
-        num_indices,
-    )?;
+    let out_buf = if unchecked {
+        backend.embedding_gather_unchecked_storage(
+            w_contig.storage(),
+            num_embeddings,
+            embedding_dim,
+            idx_contig.storage(),
+            num_indices,
+        )?
+    } else {
+        backend.embedding_gather_storage(
+            w_contig.storage(),
+            num_embeddings,
+            embedding_dim,
+            idx_contig.storage(),
+            num_indices,
+        )?
+    };
     let mut out_shape = indices.shape().to_vec();
     out_shape.push(embedding_dim);
     let out_layout = coeus_core::Layout::new(coeus_core::Shape::from(out_shape));

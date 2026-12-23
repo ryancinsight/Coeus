@@ -207,4 +207,18 @@ pub unsafe trait ReductionOps<T: Scalar>: ComputeBackend {
     ) -> Result<(), Self::Error>
     where
         T: leto_ops::Scalar;
+
+    /// Optional on-device rank-2 argmax along the last axis (`axis = 1`),
+    /// returning a compact `u32` buffer of length `rows` (ties break to the
+    /// lowest index).
+    ///
+    /// Returning `None` directs callers to use the host fallback.
+    fn try_argmax_last_dim_u32(
+        &self,
+        _input: &Self::DeviceBuffer<T>,
+        _rows: usize,
+        _cols: usize,
+    ) -> Option<Result<Self::DeviceBuffer<u32>, Self::Error>> {
+        None
+    }
 }

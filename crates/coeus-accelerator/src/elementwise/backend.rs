@@ -465,6 +465,40 @@ where
     ) -> Result<(), Self::Error> {
         self.dispatch_unary(operation, input, input_layout, output, output_layout)
     }
+
+    fn try_rms_norm_storage(
+        &self,
+        x: &Self::DeviceBuffer<T>,
+        weight: &Self::DeviceBuffer<T>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        P::try_rms_norm(x.buffer(), weight.buffer(), rows, hidden, eps).map(|res| {
+            res.map(|buffer| {
+                // SAFETY: `rms_norm_into` initializes all `rows * hidden`
+                // output elements (or allocates zeroed length 0).
+                unsafe { HephaestusStorage::from_buffer(buffer) }
+            })
+            .map_err(|source| P::Error::from(HephaestusBackendError::device("rms_norm", source)))
+        })
+    }
+
+    fn try_swiglu_storage(
+        &self,
+        gate: &Self::DeviceBuffer<T>,
+        up: &Self::DeviceBuffer<T>,
+        len: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        P::try_swiglu(gate.buffer(), up.buffer(), len).map(|res| {
+            res.map(|buffer| {
+                // SAFETY: `swiglu_into` initializes all `len` output elements
+                // (or allocates zeroed length 0).
+                unsafe { HephaestusStorage::from_buffer(buffer) }
+            })
+            .map_err(|source| P::Error::from(HephaestusBackendError::device("swiglu", source)))
+        })
+    }
 }
 
 #[cfg(test)]

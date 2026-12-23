@@ -10,7 +10,7 @@ use crate::activation::silu;
 use crate::linear::Linear;
 use crate::module::{prefixed_parameters, Module, ModuleError};
 use coeus_autograd::Var;
-use coeus_core::{Float, MoiraiBackend};
+use coeus_core::{Float, MoiraiBackend, Storage};
 
 /// SwiGLU gated linear unit projecting `d_input -> d_output`.
 ///
@@ -65,8 +65,35 @@ impl<T: Float + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T> + Default> Mo
     }
 
     fn forward(&self, input: &Var<T, B>) -> Result<Var<T, B>, ModuleError<B::Error>> {
-        let gated = silu(&self.linear_inner.forward(input)?)?;
+        let gate_lin = self.linear_inner.forward(input)?;
         let outer = self.linear_outer.forward(input)?;
+        if !coeus_autograd::is_grad_enabled() {
+            let g_ok = gate_lin.tensor.is_contiguous()
+                && gate_lin.tensor.layout().offset() == 0
+                && gate_lin.tensor.storage().len() == gate_lin.tensor.numel();
+            let u_ok = outer.tensor.is_contiguous()
+                && outer.tensor.layout().offset() == 0
+                && outer.tensor.storage().len() == outer.tensor.numel();
+            if g_ok && u_ok && gate_lin.tensor.shape() == outer.tensor.shape() {
+                let backend = B::default();
+                if let Some(res) = backend.try_swiglu_storage(
+                    gate_lin.tensor.storage(),
+                    outer.tensor.storage(),
+                    gate_lin.tensor.numel(),
+                ) {
+                    let out_buf = res.map_err(|source| ModuleError::Backend {
+                        module: "SwiGlu",
+                        source,
+                    })?;
+                    let out_layout = coeus_core::Layout::new(gate_lin.tensor.shape_cloned());
+                    return Ok(Var::new(
+                        coeus_tensor::Tensor::from_raw_parts(out_buf, out_layout),
+                        false,
+                    )?);
+                }
+            }
+        }
+        let gated = silu(&gate_lin)?;
         Ok(coeus_autograd::mul(&gated, &outer)?)
     }
 

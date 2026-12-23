@@ -54,6 +54,32 @@ where
             device, operation, input, output,
         )
     }
+
+    /// Optional fused RMS normalization hook returning a newly allocated
+    /// compact output buffer.
+    ///
+    /// Returning `None` directs callers to fall back to the unfused composition.
+    fn try_rms_norm(
+        _x: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _weight: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _rows: usize,
+        _hidden: usize,
+        _eps: f32,
+    ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<T>>> {
+        None
+    }
+
+    /// Optional fused SwiGLU hook returning a newly allocated compact output
+    /// buffer.
+    ///
+    /// Returning `None` directs callers to fall back to the unfused composition.
+    fn try_swiglu(
+        _gate: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _up: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _len: usize,
+    ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<T>>> {
+        None
+    }
 }
 
 /// Provider implementation of scalar exponentiation over strided views.

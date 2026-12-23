@@ -12,6 +12,7 @@
 //! all 36 methods.
 //!
 //! Sub-traits and their concerns:
+//! - [`BatchControlOps`] — optional deferred command-encoder batching control
 //! - [`ElementwiseOps`] — binary and unary element-wise ops
 //! - [`FiniteDifference3DOps`] — 3-D first-derivative stencils, fixed schemes
 //!   and the arbitrary-order staggered gradient/divergence pair
@@ -36,6 +37,7 @@
 )]
 
 pub mod attention;
+pub mod batch;
 /// Device-resident n-D concatenation capability.
 pub mod cat;
 pub mod conv;
@@ -59,6 +61,7 @@ pub mod rotate_half;
 pub mod unfold_fold;
 
 pub use attention::{AttentionOps, AttentionScalar};
+pub use batch::BatchControlOps;
 pub use cat::CatOps;
 pub use conv::{ConvOps, ConvolutionBackward, ConvolutionForward};
 pub use cross::CrossOps;

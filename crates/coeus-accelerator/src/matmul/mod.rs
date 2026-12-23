@@ -4,5 +4,5 @@ mod dispatch;
 mod implementation;
 mod provider;
 
-pub use dispatch::matmul;
+pub use dispatch::{batched_matmul, matmul};
 pub use provider::{MatmulBackend, MatmulProvider};

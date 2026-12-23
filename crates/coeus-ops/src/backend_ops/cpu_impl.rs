@@ -6,6 +6,7 @@
 
 use coeus_core::{Backend, BackendError};
 
+mod batch;
 mod cat;
 mod convolution;
 mod cross;

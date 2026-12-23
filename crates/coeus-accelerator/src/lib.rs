@@ -20,6 +20,7 @@ mod error;
 mod fused_reduction;
 mod fusion;
 mod layout;
+mod llm_ops;
 mod matmul;
 mod pooling;
 mod random_init;
@@ -50,14 +51,21 @@ pub use cross_product::{
 };
 pub use elementwise::{
     parameterized_unary, ActivationUnaryOperations, ArithmeticUnaryOperations,
-    BinaryElementwiseDispatch, ElementwiseProvider, ParameterizedElementwiseProvider,
-    ScalarPowerDispatch, ScalarPowerProvider, UnaryElementwiseDispatch,
+    BinaryComparisonDispatch, BinaryElementwiseDispatch, ElementwiseProvider,
+    ParameterizedElementwiseProvider, ScalarPowerDispatch, ScalarPowerProvider,
+    UnaryElementwiseDispatch,
 };
-pub use embedding::{embedding_gather, embedding_scatter_add, EmbeddingProvider};
+pub use embedding::{
+    embedding_gather, embedding_gather_unchecked, embedding_scatter_add, EmbeddingProvider,
+};
 pub use error::HephaestusBackendError;
 pub use fused_reduction::fused_selector;
 pub use fusion::{dispatch_fused, dispatch_fused_reduce, FusionBackend};
-pub use matmul::{matmul, MatmulBackend, MatmulProvider};
+pub use llm_ops::{
+    argmax_last_dim_u32, rms_norm as fused_rms_norm, rope as fused_rope, swiglu as fused_swiglu,
+    ArgReduceProvider, RmsNormProvider, RotaryEmbeddingProvider, SwiGluProvider,
+};
+pub use matmul::{batched_matmul, matmul, MatmulBackend, MatmulProvider};
 pub use pooling::{pooling_backward, pooling_forward, PoolingBackend, PoolingProvider};
 pub use random_init::{normal as random_normal, uniform as random_uniform, RandomInitProvider};
 pub use reduction::{

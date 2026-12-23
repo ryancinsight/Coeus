@@ -52,6 +52,29 @@ pub unsafe trait HephaestusProvider: Send + Sync + Clone + Copy + Default + 'sta
         None
     }
 
+    /// Execute `f` inside a deferred command-encoder batching scope on `device`
+    /// when supported by the provider.
+    ///
+    /// Defaults to calling `f(device)` immediately.
+    #[inline]
+    fn with_batch<R>(
+        device: &Self::Device,
+        f: impl FnOnce(&Self::Device) -> Result<R, Self::Error>,
+    ) -> Result<R, Self::Error> {
+        f(device)
+    }
+
+    /// Flush any pending deferred command-encoder batch on `device` without
+    /// closing active batch scopes.
+    ///
+    /// # Errors
+    ///
+    /// Returns any backend submission or validation error raised by the flush.
+    #[inline]
+    fn flush_batch(_device: &Self::Device) -> hephaestus_core::Result<()> {
+        Ok(())
+    }
+
     /// Acquire the provider device, reporting acquisition failures.
     ///
     /// There is no infallible accessor: every caller propagates the typed
@@ -186,5 +209,28 @@ where
             .map_err(|source| {
                 P::Error::from(HephaestusBackendError::device("copy_to_host", source))
             })
+    }
+}
+
+impl<P> coeus_ops::BatchControlOps for HephaestusBackend<P>
+where
+    P: HephaestusProvider,
+{
+    fn with_batch<R>(
+        &self,
+        f: impl FnOnce(&Self) -> Result<R, Self::Error>,
+    ) -> Result<R, Self::Error> {
+        let device = P::try_device().map_err(|source| {
+            P::Error::from(HephaestusBackendError::device("with_batch", source))
+        })?;
+        P::with_batch(device, |_| f(self))
+    }
+
+    fn flush_batch(&self) -> Result<(), Self::Error> {
+        let device = P::try_device().map_err(|source| {
+            P::Error::from(HephaestusBackendError::device("flush_batch", source))
+        })?;
+        P::flush_batch(device)
+            .map_err(|source| P::Error::from(HephaestusBackendError::device("flush_batch", source)))
     }
 }
