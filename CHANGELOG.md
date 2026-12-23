@@ -4,8 +4,9 @@
 
 ### Performance
 
-- [minor] Workspace dependencies: bump `hephaestus-core` to `0.42.0` and
-  `hephaestus-{wgpu,metal,cuda,rocm}` to `0.40.0`, adopting coalesced
+- [minor] Workspace dependencies: bump `hephaestus-core` to `0.42.0`,
+  `hephaestus-wgpu` to `0.40.1` (adding `BatchUniformArena`), and
+  `hephaestus-{metal,cuda,rocm}` to `0.40.0`, adopting coalesced
   `ComputePass` encoding, `BATCH_AUTO_FLUSH_OPS = 2048`,
   `UNIFORM_POOL_MAX_BUFFERS = 8192`, packed 96-byte matmul uniforms, direct
   `WgpuElementwiseOps`, 16-byte `F16` GEMV, 2-stage multi-workgroup `argmax`,
@@ -76,8 +77,8 @@
 
 ### Breaking / SemVer Notes
 
-- [major] Workspace dependencies now require `hephaestus-core = "0.42.0"` and
-  `hephaestus-{wgpu,metal,cuda,rocm} = "0.40.0"`.
+- [major] Workspace dependencies now require `hephaestus-core = "0.42.0"`,
+  `hephaestus-wgpu = "0.40.1"`, and `hephaestus-{metal,cuda,rocm} = "0.40.0"`.
 - [major] `CausalLmConfig` adds `#[serde(default)]` fields
   (`sliding_window`, `num_sink_tokens`, `kv_sparse_top_k`,
   `cache_relative_rope`); exhaustive struct literals must update.
