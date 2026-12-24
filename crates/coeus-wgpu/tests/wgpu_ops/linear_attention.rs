@@ -14,7 +14,12 @@ fn make_strict_lower_batch(batch: usize, n: usize, scale: f32) -> Vec<f32> {
                 data[idx] = if c < r {
                     seed * scale
                 } else {
-                    42.0 + seed * 5.0
+                    match idx % 4 {
+                        0 => f32::NAN,
+                        1 => f32::INFINITY,
+                        2 => f32::NEG_INFINITY,
+                        _ => 42.0 + seed * 5.0,
+                    }
                 };
             }
         }
@@ -22,12 +27,28 @@ fn make_strict_lower_batch(batch: usize, n: usize, scale: f32) -> Vec<f32> {
     data
 }
 
-fn max_identity_error(a: &[f32], t: &[f32], batch: usize, n: usize) -> f64 {
+fn verify_unit_lower_and_max_identity_error(a: &[f32], t: &[f32], batch: usize, n: usize) -> f64 {
     let mut max_err = 0.0_f64;
     for b in 0..batch {
         let base = b * n * n;
         for r in 0..n {
             for c in 0..n {
+                let tv = t[base + r * n + c];
+                assert!(
+                    tv.is_finite(),
+                    "non-finite output at (b={b}, r={r}, c={c}): {tv}"
+                );
+                if c == r {
+                    assert_eq!(
+                        tv, 1.0,
+                        "expected exact unit diagonal at (b={b}, r={r}), got {tv}"
+                    );
+                } else if c > r {
+                    assert_eq!(
+                        tv, 0.0,
+                        "expected exact zero strict-upper at (b={b}, r={r}, c={c}), got {tv}"
+                    );
+                }
                 let mut acc = 0.0_f64;
                 for k in 0..n {
                     let l_rk = if r == k {
@@ -39,6 +60,10 @@ fn max_identity_error(a: &[f32], t: &[f32], batch: usize, n: usize) -> f64 {
                     };
                     acc += l_rk * f64::from(t[base + k * n + c]);
                 }
+                assert!(
+                    acc.is_finite(),
+                    "non-finite L*T product at (b={b}, r={r}, c={c}): {acc}"
+                );
                 let expected = if r == c { 1.0_f64 } else { 0.0_f64 };
                 max_err = max_err.max((acc - expected).abs());
             }
@@ -51,7 +76,13 @@ fn max_identity_error(a: &[f32], t: &[f32], batch: usize, n: usize) -> f64 {
 fn wgpu_invert_unit_lower_tri_f32_parity_and_boundaries() {
     let backend = WgpuBackend::new();
 
-    for (batch, n, tol) in [(2, 4, 1e-5), (2, 17, 1e-4), (1, 64, 5e-4)] {
+    for (batch, n, tol) in [
+        (2, 1, 1e-6),
+        (2, 4, 1e-5),
+        (2, 17, 1e-4),
+        (2, 32, 1e-4),
+        (1, 64, 5e-4),
+    ] {
         let host_a = make_strict_lower_batch(batch, n, 0.12);
         // SAFETY: `copy_to_device` initializes every element before read.
         let mut dev_a = unsafe { backend.allocate::<f32>(host_a.len()) }
@@ -70,7 +101,7 @@ fn wgpu_invert_unit_lower_tri_f32_parity_and_boundaries() {
             .copy_to_host(&dev_t, &mut host_t)
             .expect("download f32 output");
 
-        let err = max_identity_error(&host_a, &host_t, batch, n);
+        let err = verify_unit_lower_and_max_identity_error(&host_a, &host_t, batch, n);
         assert!(
             err < tol,
             "WGPU f32 L*T != I for batch={batch}, n={n}: max_err={err} >= tol={tol}"
@@ -80,12 +111,37 @@ fn wgpu_invert_unit_lower_tri_f32_parity_and_boundaries() {
     // Zero-dim cases must return empty Ok buffer.
     // SAFETY: zero-length buffer requires no initialization.
     let empty = unsafe { backend.allocate::<f32>(0) }.expect("allocate empty f32 buffer");
-    for (batch, n) in [(0, 4), (3, 0)] {
+    for (batch, n) in [(0, 4), (3, 0), (0, 0)] {
         let out = backend
             .try_invert_unit_lower_tri_storage(&empty, batch, n)
             .expect("WgpuBackend must expose hook")
             .expect("zero-dim inversion must succeed");
         assert_eq!(out.len(), 0);
+    }
+
+    // (batch=0, n=65) rejected before zero-dim early return.
+    assert!(matches!(
+        backend
+            .try_invert_unit_lower_tri_storage(&empty, 0, 65)
+            .expect("WgpuBackend must expose hook"),
+        Err(ref err) if err.to_string().contains("64")
+    ));
+
+    // Non-empty buffer with batch=0, n=0, or mismatched length rejected.
+    // SAFETY: `copy_to_device` initializes every element before read.
+    let mut non_empty =
+        unsafe { backend.allocate::<f32>(15) }.expect("allocate non-empty f32 buffer");
+    backend
+        .copy_to_device(&[0.0_f32; 15], &mut non_empty)
+        .expect("upload non-empty f32");
+    for (batch, n) in [(0, 4), (3, 0), (1, 4)] {
+        assert!(
+            backend
+                .try_invert_unit_lower_tri_storage(&non_empty, batch, n)
+                .expect("WgpuBackend must expose hook")
+                .is_err(),
+            "expected length-mismatch error for a.len()=15, batch={batch}, n={n}"
+        );
     }
 
     // n = 65 must return Err.

@@ -1,5 +1,6 @@
 //! Provider-owned fused LLM kernels (`RmsNormOps`, `RotaryEmbeddingOps`,
-//! `SwiGluOps`) and on-device rank-2 greedy argmax (`ArgReduceOps`).
+//! `SwiGluOps`, `FlashAttentionDecodeOps`, `LinearAttentionOps`) and on-device
+//! rank-2 greedy argmax (`ArgReduceOps`).
 
 use crate::{storage, HephaestusProvider};
 use coeus_core::Scalar;

@@ -529,6 +529,10 @@ where
 /// Internal integration-test hook for verifying fused `UnitLowerTriInvNode`
 /// forward and backward parity against [`invert_unit_lower_tri_block_for_test`].
 ///
+/// Dispatches through the backend's fused kernel (`UnitLowerTriInvNode`) when
+/// available and `len <= 64`, and falls back to recursive 2×2 block inversion
+/// when `len > 64` or the backend returns `None`.
+///
 /// # Errors
 ///
 /// Returns a backend error if mask construction or inversion fails.
@@ -898,6 +902,13 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         let mut outs = Vec::with_capacity(num_full + usize::from(rem > 0));
 
         if num_full > 0 {
+            let owned_full;
+            let masks = if c == self.full_masks.causal_t.tensor.shape()[0] {
+                &self.full_masks
+            } else {
+                owned_full = ChunkMasks::<T, B>::build(c, &backend)?;
+                &owned_full
+            };
             let n_chunks = num_full * bh;
             let qc_all = batch_full_chunks(&q_h, bh, num_full, rem, c, self.d_k)?;
             let kc_all = batch_full_chunks(&k_h, bh, num_full, rem, c, self.d_k)?;
@@ -908,7 +919,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 gamma,
                 decay_strict: _,
                 decay_causal,
-            } = compute_gamma_and_decays(&gc_all, &self.full_masks, n_chunks, c)?;
+            } = compute_gamma_and_decays(&gc_all, masks, n_chunks, c)?;
             let exp_gamma = coeus_autograd::exp(&gamma)?;
             let qk =
                 coeus_autograd::matmul(&qc_all, &coeus_autograd::permute(&kc_all, &[0, 2, 1])?)?;
@@ -1373,6 +1384,13 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         let mut outs = Vec::with_capacity(num_full + usize::from(rem > 0));
 
         if num_full > 0 {
+            let owned_full;
+            let masks = if c == self.full_masks.causal_t.tensor.shape()[0] {
+                &self.full_masks
+            } else {
+                owned_full = ChunkMasks::<T, B>::build(c, &backend)?;
+                &owned_full
+            };
             let n_chunks = num_full * bh;
             let qc_all = batch_full_chunks(&q_h, bh, num_full, rem, c, self.d_k)?;
             let kc_all = batch_full_chunks(&k_h, bh, num_full, rem, c, self.d_k)?;
@@ -1384,13 +1402,13 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 gamma,
                 decay_strict,
                 decay_causal,
-            } = compute_gamma_and_decays(&gc_all, &self.full_masks, n_chunks, c)?;
+            } = compute_gamma_and_decays(&gc_all, masks, n_chunks, c)?;
             let kc_t_all = coeus_autograd::permute(&kc_all, &[0, 2, 1])?;
             let kk = coeus_autograd::matmul(&kc_all, &kc_t_all)?;
             let a_mat = coeus_autograd::mul(&coeus_autograd::mul(&bc_all, &decay_strict)?, &kk)?;
             let t_inv = invert_unit_lower_tri_tracked(
                 &a_mat,
-                &self.full_masks.strict_lower,
+                &masks.strict_lower,
                 &self.one_t,
                 n_chunks,
                 c,
@@ -2085,5 +2103,127 @@ mod tests {
                 .fold(0.0_f32, f32::max);
             assert!(max_ns < 1e-4, "CPU GDN seq={seq} no-state max_diff={max_ns}");
         }
+    }
+
+    #[test]
+    fn cpu_dynamic_chunk_size_asymmetric_dims_and_no_state_backward() {
+        let backend = MoiraiBackend;
+        let d_model = 12usize;
+        let n_heads = 2usize;
+        let d_k = 4usize;
+        let d_v = 6usize;
+        let batch = 2usize;
+        let seq = 19usize;
+
+        // Mutate pub chunk_size after construction (32 -> 8) for both GLA and GDN.
+        let mut gla =
+            GatedLinearAttention::<f32, MoiraiBackend>::new(d_model, n_heads, d_k, d_v, 32, 1e-6, 5)
+                .unwrap();
+        gla.chunk_size = 8;
+        let mut gdn =
+            GatedDeltaNet::<f32, MoiraiBackend>::new(d_model, n_heads, d_k, d_v, 32, 1e-6, 7)
+                .unwrap();
+        gdn.chunk_size = 8;
+
+        let x_data: Vec<f32> = (0..batch * seq * d_model)
+            .map(|i| (((i * 17 + 5) % 83) as f32 - 41.0) * 0.03)
+            .collect();
+        let u_data: Vec<f32> = (0..batch * seq * d_model)
+            .map(|i| (((i * 29 + 3) % 71) as f32 - 35.0) * 0.02)
+            .collect();
+        let u = Var::new(
+            Tensor::from_slice_on([batch, seq, d_model], &u_data, &backend).unwrap(),
+            false,
+        )
+        .unwrap();
+
+        for (label, use_gdn) in [("GLA", false), ("GDN", true)] {
+            let x_r = Var::new(
+                Tensor::from_slice_on([batch, seq, d_model], &x_data, &backend).unwrap(),
+                true,
+            )
+            .unwrap();
+            let x_c = Var::new(
+                Tensor::from_slice_on([batch, seq, d_model], &x_data, &backend).unwrap(),
+                true,
+            )
+            .unwrap();
+            let yr = if use_gdn {
+                gdn.forward_recurrent(&x_r, None).unwrap()
+            } else {
+                gla.forward_recurrent(&x_r, None).unwrap()
+            };
+            let yc = if use_gdn {
+                gdn.forward_chunkwise(&x_c, None).unwrap()
+            } else {
+                gla.forward_chunkwise(&x_c, None).unwrap()
+            };
+            let max_out = yr
+                .tensor
+                .as_slice()
+                .iter()
+                .zip(yc.tensor.as_slice().iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(max_out < 1e-4, "{label} dynamic chunk_size fwd max_diff={max_out}");
+            coeus_autograd::sum(&coeus_autograd::mul(&yr, &u).unwrap())
+                .unwrap()
+                .backward()
+                .unwrap();
+            coeus_autograd::sum(&coeus_autograd::mul(&yc, &u).unwrap())
+                .unwrap()
+                .backward()
+                .unwrap();
+            let max_g = x_r
+                .grad()
+                .unwrap()
+                .as_slice()
+                .iter()
+                .zip(x_c.grad().unwrap().as_slice().iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(max_g < 2e-4, "{label} dynamic chunk_size bwd max_diff={max_g}");
+        }
+
+        // Single full chunk with state=None exercises !need_any_state_upd in backward.
+        let gdn_single =
+            GatedDeltaNet::<f32, MoiraiBackend>::new(d_model, n_heads, d_k, d_v, 8, 1e-6, 9)
+                .unwrap();
+        let x8: Vec<f32> = x_data[..batch * 8 * d_model].to_vec();
+        let u8 = Var::new(
+            Tensor::from_slice_on([batch, 8, d_model], &u_data[..batch * 8 * d_model], &backend)
+                .unwrap(),
+            false,
+        )
+        .unwrap();
+        let x_r = Var::new(
+            Tensor::from_slice_on([batch, 8, d_model], &x8, &backend).unwrap(),
+            true,
+        )
+        .unwrap();
+        let x_c = Var::new(
+            Tensor::from_slice_on([batch, 8, d_model], &x8, &backend).unwrap(),
+            true,
+        )
+        .unwrap();
+        let yr = gdn_single.forward_recurrent(&x_r, None).unwrap();
+        let yc = gdn_single.forward_chunkwise(&x_c, None).unwrap();
+        coeus_autograd::sum(&coeus_autograd::mul(&yr, &u8).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        coeus_autograd::sum(&coeus_autograd::mul(&yc, &u8).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        let max_g = x_r
+            .grad()
+            .unwrap()
+            .as_slice()
+            .iter()
+            .zip(x_c.grad().unwrap().as_slice().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_g < 2e-4, "GDN single-chunk no-state bwd max_diff={max_g}");
     }
 }
