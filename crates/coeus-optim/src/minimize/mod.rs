@@ -24,6 +24,7 @@ mod evaluate;
 mod line;
 mod line_search_descent;
 mod observer;
+mod powell;
 mod regular_step;
 mod report;
 mod window;
@@ -33,5 +34,6 @@ mod tests;
 
 pub use line_search_descent::GradientDescentLineSearch;
 pub use observer::{IterationEvent, Minimizer, NoObserver, Observer};
+pub use powell::Powell;
 pub use regular_step::RegularStepGradientDescent;
 pub use report::{ConfigError, MinimizerError, MinimizerReport, StopReason};
