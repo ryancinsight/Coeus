@@ -3,9 +3,9 @@
 use crate::backend::{WgpuBackend, WgpuScalar};
 use coeus_accelerator::{
     fused_flash_decode, fused_flash_decode_paged, fused_flash_decode_paged_two_tier,
-    fused_flash_decode_two_tier, fused_rms_norm_offset, ActivationUnaryOperations,
-    ArithmeticUnaryOperations, ElementwiseProvider, FlashDecodeProvider, HephaestusBackend,
-    ParameterizedElementwiseProvider, RmsNormProvider, ScalarPowerProvider,
+    fused_flash_decode_two_tier, fused_quest_select_blocks, fused_rms_norm_offset,
+    ActivationUnaryOperations, ArithmeticUnaryOperations, ElementwiseProvider, FlashDecodeProvider,
+    HephaestusBackend, ParameterizedElementwiseProvider, RmsNormProvider, ScalarPowerProvider,
 };
 use coeus_core::Layout;
 use hephaestus_core::DialectScalar;
@@ -128,6 +128,17 @@ unsafe impl ElementwiseProvider<f32> for WgpuBackend {
             tail_stride,
             tail_len,
         ))
+    }
+
+    fn try_quest_select_blocks(
+        q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        k_min: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        k_max: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        cfg: hephaestus_core::QuestSelectConfig,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>>,
+    > {
+        Some(fused_quest_select_blocks::<Self, f32>(q, k_min, k_max, cfg))
     }
 }
 
@@ -289,6 +300,18 @@ where
             tail_stride,
             tail_len,
         )
+    }
+
+    #[inline]
+    fn try_quest_select_blocks_storage(
+        &self,
+        q: &Self::DeviceBuffer<T>,
+        k_min: &Self::DeviceBuffer<T>,
+        k_max: &Self::DeviceBuffer<T>,
+        params: coeus_ops::QuestSelectParams,
+    ) -> Option<Result<Self::DeviceBuffer<u32>, Self::Error>> {
+        HephaestusBackend::<WgpuBackend>::new()
+            .try_quest_select_blocks_storage(q, k_min, k_max, params)
     }
 }
 

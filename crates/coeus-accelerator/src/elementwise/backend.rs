@@ -700,6 +700,40 @@ where
             })
         })
     }
+
+    fn try_quest_select_blocks_storage(
+        &self,
+        q: &Self::DeviceBuffer<T>,
+        k_min: &Self::DeviceBuffer<T>,
+        k_max: &Self::DeviceBuffer<T>,
+        params: coeus_ops::QuestSelectParams,
+    ) -> Option<Result<Self::DeviceBuffer<u32>, Self::Error>> {
+        let cfg = hephaestus_core::QuestSelectConfig {
+            batch: params.batch,
+            n_q: params.n_q,
+            n_kv: params.n_kv,
+            d_head: params.d_head,
+            num_blocks: params.num_blocks,
+            top_k_blocks: params.top_k_blocks,
+            num_sink_blocks: params.num_sink_blocks,
+            num_recent_blocks: params.num_recent_blocks,
+            per_kv_head: params.per_kv_head,
+        };
+        P::try_quest_select_blocks(q.buffer(), k_min.buffer(), k_max.buffer(), cfg).map(|res| {
+            res.map(|buffer| {
+                // SAFETY: `quest_select_blocks_into` initializes all
+                // `batch * n_kv * cfg.blocks_per_head()` output indices (or
+                // allocates zeroed length 0).
+                unsafe { HephaestusStorage::from_buffer(buffer) }
+            })
+            .map_err(|source| {
+                P::Error::from(HephaestusBackendError::device(
+                    "quest_select_blocks",
+                    source,
+                ))
+            })
+        })
+    }
 }
 
 #[cfg(test)]

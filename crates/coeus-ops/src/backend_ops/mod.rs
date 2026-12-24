@@ -27,6 +27,6 @@ pub use traits::{
     ConvolutionForward, CrossEntropyOps, CrossOps, CtcBatch, CtcOps, DigammaOps, ElementwiseOps,
     EmbeddingOps, FiniteDifference3DOps, FiniteDifference3DScheme, FlashDecodeParams, MatmulOps,
     OptimizerOps, OptimizerStateRef, OptimizerStepRule, OptimizerStepValidation, PoolOps,
-    RandomInitOps, ReductionOps, RotateHalfOps, ScalarPowerOps, Spacing3, StaggeredPairOps,
-    UnfoldFoldOps,
+    QuestSelectParams, RandomInitOps, ReductionOps, RotateHalfOps, ScalarPowerOps, Spacing3,
+    StaggeredPairOps, UnfoldFoldOps,
 };

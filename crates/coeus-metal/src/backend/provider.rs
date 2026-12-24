@@ -3,14 +3,14 @@ use super::unsupported_f16::{
 };
 use coeus_accelerator::{
     argmax_last_dim_u32, fused_flash_decode, fused_flash_decode_paged,
-    fused_flash_decode_paged_two_tier, fused_flash_decode_two_tier, fused_rms_norm,
-    fused_rms_norm_offset, fused_rope, fused_swiglu, ActivationUnaryOperations, ArgReduceProvider,
-    ArithmeticUnaryOperations, AttentionProvider, CatProvider, ConvolutionProvider,
-    CrossEntropyProvider, CrossProductProvider, ElementwiseProvider, EmbeddingProvider,
-    FlashDecodeProvider, HephaestusProvider, MatmulProvider, ParameterizedElementwiseProvider,
-    PoolingProvider, RandomInitProvider, ReductionProvider, RmsNormProvider,
-    RotaryEmbeddingProvider, RotateHalfProvider, ScalarPowerProvider, StaggeredProvider,
-    StatefulUpdateProvider, SwiGluProvider, UnfoldFoldProvider,
+    fused_flash_decode_paged_two_tier, fused_flash_decode_two_tier, fused_quest_select_blocks,
+    fused_rms_norm, fused_rms_norm_offset, fused_rope, fused_swiglu, ActivationUnaryOperations,
+    ArgReduceProvider, ArithmeticUnaryOperations, AttentionProvider, CatProvider,
+    ConvolutionProvider, CrossEntropyProvider, CrossProductProvider, ElementwiseProvider,
+    EmbeddingProvider, FlashDecodeProvider, HephaestusProvider, MatmulProvider,
+    ParameterizedElementwiseProvider, PoolingProvider, RandomInitProvider, ReductionProvider,
+    RmsNormProvider, RotaryEmbeddingProvider, RotateHalfProvider, ScalarPowerProvider,
+    StaggeredProvider, StatefulUpdateProvider, SwiGluProvider, UnfoldFoldProvider,
 };
 use coeus_core::Scalar;
 use eunomia::F16;
@@ -127,7 +127,7 @@ pub fn drain_metal_storage_pool() -> hephaestus_core::Result<()> {
 /// Return a snapshot of the active Metal device's bind-group cache telemetry.
 ///
 /// Cached dynamic-offset bind groups retain strong `wgpu::Buffer` handles (up to
-/// 2,048 entries). Call [`clear_metal_bind_group_cache`] at model or phase
+/// 8,192 entries). Call [`clear_metal_bind_group_cache`] at model or phase
 /// boundaries to release memory eagerly; [`drain_metal_storage_pool`] also
 /// clears this cache automatically.
 ///
@@ -143,7 +143,7 @@ pub fn metal_bind_group_cache_stats() -> hephaestus_core::Result<BindGroupCacheS
 ///
 /// Safe to call at model or phase boundaries to eagerly release strong
 /// `wgpu::Buffer` handles retained by cached dynamic-offset bind groups (up to
-/// 2,048 entries); subsequent dispatches rebuild entries lazily. Also invoked
+/// 8,192 entries); subsequent dispatches rebuild entries lazily. Also invoked
 /// automatically by [`drain_metal_storage_pool`].
 ///
 /// # Errors
@@ -432,6 +432,17 @@ unsafe impl ElementwiseProvider<f32> for MetalProvider {
             tail_len,
         ))
     }
+
+    fn try_quest_select_blocks(
+        q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        k_min: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        k_max: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        cfg: hephaestus_core::QuestSelectConfig,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>>,
+    > {
+        Some(fused_quest_select_blocks::<Self, f32>(q, k_min, k_max, cfg))
+    }
 }
 
 // SAFETY: Provider kernels overwrite every logical output on success without reading prior contents.
@@ -558,6 +569,17 @@ unsafe impl ElementwiseProvider<F16> for MetalProvider {
             tail_stride,
             tail_len,
         ))
+    }
+
+    fn try_quest_select_blocks(
+        q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        k_min: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        k_max: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        cfg: hephaestus_core::QuestSelectConfig,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>>,
+    > {
+        Some(fused_quest_select_blocks::<Self, F16>(q, k_min, k_max, cfg))
     }
 }
 
