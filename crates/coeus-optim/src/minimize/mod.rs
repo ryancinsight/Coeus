@@ -25,6 +25,9 @@ mod observer;
 mod regular_step;
 mod report;
 
+#[cfg(test)]
+mod tests;
+
 pub use observer::{IterationEvent, Minimizer, NoObserver, Observer};
 pub use regular_step::RegularStepGradientDescent;
 pub use report::{ConfigError, MinimizerError, MinimizerReport, StopReason};
