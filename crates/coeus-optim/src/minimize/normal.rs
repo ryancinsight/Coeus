@@ -39,4 +39,13 @@ impl NormalVariates {
             }
         }
     }
+
+    /// The next uniform sign, `+1` or `-1`, each with probability one half.
+    pub(crate) fn sign(&mut self) -> f64 {
+        if self.uniform.next_unit_f64() < 0.5 {
+            -1.0
+        } else {
+            1.0
+        }
+    }
 }

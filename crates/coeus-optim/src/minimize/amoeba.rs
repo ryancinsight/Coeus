@@ -4,6 +4,7 @@ use coeus_core::FloatElement;
 
 use super::coefficients::Coefficients;
 use super::evaluate::{non_negative, positive, prepare, Counted};
+use super::normal::NormalVariates;
 use super::observer::{Minimizer, Observer};
 use super::report::{ConfigError, MinimizerError, MinimizerReport, StopReason};
 use super::simplex::Simplex;
@@ -21,8 +22,11 @@ use crate::objective::{Objective, ObjectiveScalar};
 /// simplex offsets `x̃ⱼ` by [`Self::initial_simplex_delta`]`[j]`, or by ITK's
 /// automatic 5 % of `x̃ⱼ` (`0.00025` where `|x̃ⱼ| ≤ 0.00025`). The run stops
 /// once every vertex is within the parameter tolerance of the best (scaled
-/// infinity norm) and every value within the function tolerance. An
-/// iteration is one simplex step; the observer sees the best vertex with the
+/// infinity norm) and every value within the function tolerance. With
+/// [`Self::restarts`] it then restarts from the best vertex with ITK's
+/// shrinking, randomly signed offsets until a restart moves neither the best
+/// point nor its value beyond the tolerances. An iteration is one simplex
+/// step, shared across restarts; the observer sees the best vertex with the
 /// simplex size as [`IterationEvent::step`](super::IterationEvent::step).
 #[derive(Clone, Debug)]
 pub struct Amoeba<T> {
@@ -32,17 +36,23 @@ pub struct Amoeba<T> {
     pub parameters_convergence_tolerance: T,
     /// Largest value spread across the simplex at convergence.
     pub function_convergence_tolerance: T,
-    /// Simplex-step cap.
+    /// Simplex-step cap, shared across restarts.
     pub max_iterations: usize,
     /// Reflection, expansion, contraction and shrink coefficients.
     pub coefficients: Coefficients<T>,
+    /// Restart from the best vertex after convergence, as ITK's
+    /// `OptimizeWithRestarts`.
+    pub restarts: bool,
+    /// Seed of the restart offsets' random sign.
+    pub seed: u64,
     /// Per-parameter scales multiplying the search coordinates.
     pub scales: Option<Vec<T>>,
 }
 
 impl<T: ObjectiveScalar> Default for Amoeba<T> {
     /// ITK's defaults: automatic simplex, parameter tolerance `10⁻⁸`, function
-    /// tolerance `10⁻⁴`, 500 iterations; the standard coefficients.
+    /// tolerance `10⁻⁴`, 500 iterations, no restarts; the standard
+    /// coefficients; seed 1.
     fn default() -> Self {
         Self {
             initial_simplex_delta: None,
@@ -50,6 +60,8 @@ impl<T: ObjectiveScalar> Default for Amoeba<T> {
             function_convergence_tolerance: <T as FloatElement>::from_f64(1e-4),
             max_iterations: 500,
             coefficients: Coefficients::standard(),
+            restarts: false,
+            seed: 1,
             scales: None,
         }
     }
@@ -117,13 +129,38 @@ where
         self.validate()?;
         let scales = prepare(problem, initial, self.scales.as_deref())?;
         let start: Vec<T> = initial.iter().zip(&scales).map(|(p, s)| *p * *s).collect();
-        let delta = self.initial_delta(&start)?;
+        let mut delta = self.initial_delta(&start)?;
         let mut counted = Counted::new(problem);
         let mut simplex = Simplex::new(&start, &scales);
         let mut iteration = 0;
 
-        let converged = simplex.run(self, &delta, &mut counted, &mut iteration, observer)?;
-        let (best, best_value) = (simplex.best().to_vec(), simplex.best_value());
+        let mut converged = simplex.run(self, &delta, &mut counted, &mut iteration, observer)?;
+        let (mut best, mut best_value) = (simplex.best().to_vec(), simplex.best_value());
+        if self.restarts && converged == Some(true) {
+            let mut signs = NormalVariates::new(self.seed);
+            let mut halvings = 1_i32;
+            loop {
+                let factor = <T as FloatElement>::from_f64(signs.sign() / 2_f64.powi(halvings));
+                for offset in &mut delta {
+                    *offset *= factor;
+                }
+                simplex = Simplex::new(&best, &scales);
+                converged = simplex.run(self, &delta, &mut counted, &mut iteration, observer)?;
+                let stayed = simplex.best().iter().zip(&best).all(|(now, then)| {
+                    (*now - *then).abs_val() < self.parameters_convergence_tolerance
+                });
+                let settled = (simplex.best_value() - best_value).abs_val()
+                    < self.function_convergence_tolerance;
+                if simplex.best_value() < best_value {
+                    best.copy_from_slice(simplex.best());
+                    best_value = simplex.best_value();
+                }
+                if converged != Some(true) || (stayed && settled) {
+                    break;
+                }
+                halvings += 1;
+            }
+        }
 
         let stop_reason = match converged {
             Some(true) => StopReason::SimplexTolerance,
