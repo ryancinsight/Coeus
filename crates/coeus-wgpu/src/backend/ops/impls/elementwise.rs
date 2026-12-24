@@ -3,15 +3,16 @@
 use crate::backend::{WgpuBackend, WgpuScalar};
 use coeus_accelerator::{
     fused_flash_decode, fused_flash_decode_paged, fused_flash_decode_paged_two_tier,
-    fused_flash_decode_two_tier, fused_quest_select_blocks, fused_rms_norm_offset,
-    ActivationUnaryOperations, ArithmeticUnaryOperations, ElementwiseProvider, FlashDecodeProvider,
-    HephaestusBackend, ParameterizedElementwiseProvider, RmsNormProvider, ScalarPowerProvider,
+    fused_flash_decode_two_tier, fused_invert_unit_lower_tri, fused_quest_select_blocks,
+    fused_rms_norm_offset, ActivationUnaryOperations, ArithmeticUnaryOperations,
+    ElementwiseProvider, FlashDecodeProvider, HephaestusBackend, LinearAttentionProvider,
+    ParameterizedElementwiseProvider, RmsNormProvider, ScalarPowerProvider,
 };
 use coeus_core::Layout;
 use hephaestus_core::DialectScalar;
 use hephaestus_wgpu::{
-    WgpuElementwiseOps, WgpuFlashAttentionDecodeOps, WgpuParameterizedUnaryOps, WgpuRmsNormOps,
-    Wgsl,
+    WgpuElementwiseOps, WgpuFlashAttentionDecodeOps, WgpuLinearAttentionOps,
+    WgpuParameterizedUnaryOps, WgpuRmsNormOps, Wgsl,
 };
 
 impl ParameterizedElementwiseProvider for WgpuBackend {
@@ -24,6 +25,10 @@ impl RmsNormProvider<f32> for WgpuBackend {
 
 impl FlashDecodeProvider<f32> for WgpuBackend {
     type Operations = WgpuFlashAttentionDecodeOps;
+}
+
+impl LinearAttentionProvider<f32> for WgpuBackend {
+    type Operations = WgpuLinearAttentionOps;
 }
 
 // SAFETY: Provider kernels overwrite every logical output on success without reading prior contents.
@@ -139,6 +144,16 @@ unsafe impl ElementwiseProvider<f32> for WgpuBackend {
         hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>>,
     > {
         Some(fused_quest_select_blocks::<Self, f32>(q, k_min, k_max, cfg))
+    }
+
+    fn try_invert_unit_lower_tri(
+        a: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        batch: usize,
+        n: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_invert_unit_lower_tri::<Self, f32>(a, batch, n))
     }
 }
 
@@ -312,6 +327,16 @@ where
     ) -> Option<Result<Self::DeviceBuffer<u32>, Self::Error>> {
         HephaestusBackend::<WgpuBackend>::new()
             .try_quest_select_blocks_storage(q, k_min, k_max, params)
+    }
+
+    #[inline]
+    fn try_invert_unit_lower_tri_storage(
+        &self,
+        a: &Self::DeviceBuffer<T>,
+        batch: usize,
+        n: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        HephaestusBackend::<WgpuBackend>::new().try_invert_unit_lower_tri_storage(a, batch, n)
     }
 }
 

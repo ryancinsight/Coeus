@@ -362,6 +362,22 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
     ) -> Option<Result<Self::DeviceBuffer<u32>, Self::Error>> {
         None
     }
+
+    /// Optional fused GPU unit-lower-triangular inversion
+    /// `(I + strict_lower(a))^{-1}` over a compact zero-offset `[batch, n, n]`
+    /// buffer (`n <= 64`).
+    ///
+    /// Returning `None` directs callers to fall back to the unfused block
+    /// recursion. When `Some`, validates shape (`n <= 64`) before returning
+    /// zeroed output on empty dimensions.
+    fn try_invert_unit_lower_tri_storage(
+        &self,
+        _a: &Self::DeviceBuffer<T>,
+        _batch: usize,
+        _n: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        None
+    }
 }
 
 /// Provider-owned scalar exponentiation.

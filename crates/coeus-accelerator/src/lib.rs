@@ -67,10 +67,11 @@ pub use llm_ops::{
     flash_decode_paged as fused_flash_decode_paged,
     flash_decode_paged_two_tier as fused_flash_decode_paged_two_tier,
     flash_decode_two_tier as fused_flash_decode_two_tier,
+    invert_unit_lower_tri as fused_invert_unit_lower_tri,
     quest_select_blocks as fused_quest_select_blocks, rms_norm as fused_rms_norm,
     rms_norm_offset as fused_rms_norm_offset, rope as fused_rope, swiglu as fused_swiglu,
-    ArgReduceProvider, FlashDecodeProvider, RmsNormProvider, RotaryEmbeddingProvider,
-    SwiGluProvider,
+    ArgReduceProvider, FlashDecodeProvider, LinearAttentionProvider, RmsNormProvider,
+    RotaryEmbeddingProvider, SwiGluProvider,
 };
 pub use matmul::{batched_matmul, matmul, MatmulBackend, MatmulProvider};
 pub use pooling::{pooling_backward, pooling_forward, PoolingBackend, PoolingProvider};

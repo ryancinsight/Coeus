@@ -3,14 +3,15 @@ use super::unsupported_f16::{
 };
 use coeus_accelerator::{
     argmax_last_dim_u32, fused_flash_decode, fused_flash_decode_paged,
-    fused_flash_decode_paged_two_tier, fused_flash_decode_two_tier, fused_quest_select_blocks,
-    fused_rms_norm, fused_rms_norm_offset, fused_rope, fused_swiglu, ActivationUnaryOperations,
-    ArgReduceProvider, ArithmeticUnaryOperations, AttentionProvider, CatProvider,
-    ConvolutionProvider, CrossEntropyProvider, CrossProductProvider, ElementwiseProvider,
-    EmbeddingProvider, FlashDecodeProvider, HephaestusProvider, MatmulProvider,
-    ParameterizedElementwiseProvider, PoolingProvider, RandomInitProvider, ReductionProvider,
-    RmsNormProvider, RotaryEmbeddingProvider, RotateHalfProvider, ScalarPowerProvider,
-    StaggeredProvider, StatefulUpdateProvider, SwiGluProvider, UnfoldFoldProvider,
+    fused_flash_decode_paged_two_tier, fused_flash_decode_two_tier, fused_invert_unit_lower_tri,
+    fused_quest_select_blocks, fused_rms_norm, fused_rms_norm_offset, fused_rope, fused_swiglu,
+    ActivationUnaryOperations, ArgReduceProvider, ArithmeticUnaryOperations, AttentionProvider,
+    CatProvider, ConvolutionProvider, CrossEntropyProvider, CrossProductProvider,
+    ElementwiseProvider, EmbeddingProvider, FlashDecodeProvider, HephaestusProvider,
+    LinearAttentionProvider, MatmulProvider, ParameterizedElementwiseProvider, PoolingProvider,
+    RandomInitProvider, ReductionProvider, RmsNormProvider, RotaryEmbeddingProvider,
+    RotateHalfProvider, ScalarPowerProvider, StaggeredProvider, StatefulUpdateProvider,
+    SwiGluProvider, UnfoldFoldProvider,
 };
 use coeus_core::Scalar;
 use eunomia::F16;
@@ -21,7 +22,7 @@ use hephaestus_core::{
 use hephaestus_metal::{
     MetalArgReduceOps, MetalAttentionOps, MetalAxisReductionOps, MetalCatOps, MetalConvolutionOps,
     MetalCrossEntropyOps, MetalCrossProductOps, MetalDenseProductOps, MetalDevice,
-    MetalElementwiseOps, MetalEmbeddingOps, MetalFlashAttentionDecodeOps,
+    MetalElementwiseOps, MetalEmbeddingOps, MetalFlashAttentionDecodeOps, MetalLinearAttentionOps,
     MetalParameterizedUnaryOps, MetalPoolingOps, MetalRandomOps, MetalRmsNormOps,
     MetalRotaryEmbeddingOps, MetalScanOps, MetalSlidingWindowOps, MetalStaggered3DOps,
     MetalSwiGluOps, StoragePoolStats,
@@ -307,6 +308,14 @@ impl FlashDecodeProvider<F16> for MetalProvider {
     type Operations = MetalFlashAttentionDecodeOps;
 }
 
+impl LinearAttentionProvider<f32> for MetalProvider {
+    type Operations = MetalLinearAttentionOps;
+}
+
+impl LinearAttentionProvider<F16> for MetalProvider {
+    type Operations = MetalLinearAttentionOps;
+}
+
 // SAFETY: Provider kernels overwrite every logical output on success without reading prior contents.
 unsafe impl ElementwiseProvider<f32> for MetalProvider {
     type Operations = MetalElementwiseOps;
@@ -442,6 +451,16 @@ unsafe impl ElementwiseProvider<f32> for MetalProvider {
         hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>>,
     > {
         Some(fused_quest_select_blocks::<Self, f32>(q, k_min, k_max, cfg))
+    }
+
+    fn try_invert_unit_lower_tri(
+        a: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        batch: usize,
+        n: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_invert_unit_lower_tri::<Self, f32>(a, batch, n))
     }
 }
 
@@ -580,6 +599,16 @@ unsafe impl ElementwiseProvider<F16> for MetalProvider {
         hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>>,
     > {
         Some(fused_quest_select_blocks::<Self, F16>(q, k_min, k_max, cfg))
+    }
+
+    fn try_invert_unit_lower_tri(
+        a: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        batch: usize,
+        n: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>>,
+    > {
+        Some(fused_invert_unit_lower_tri::<Self, F16>(a, batch, n))
     }
 }
 
