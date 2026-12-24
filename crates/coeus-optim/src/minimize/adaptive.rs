@@ -26,7 +26,7 @@ use crate::objective::{ObjectiveScalar, SmoothObjective};
 /// The problem's [`SmoothObjective::value_and_gradient`] is the stochastic
 /// gradient: a registration metric draws a fresh sample set on every call.
 /// `a`, `α` and the sigmoid are set directly or by elastix's automatic
-/// parameter estimation (`with_estimated_parameters`). elastix
+/// parameter estimation, [`Self::with_estimated_parameters`]. elastix
 /// has no convergence test, so neither does this: the run stops at the
 /// iteration cap or the observer. Scales follow this family's ITK v4
 /// convention (the gradient is divided by the scale), so an elastix scale

@@ -184,3 +184,12 @@ pub(crate) fn within<T: ObjectiveScalar>(
         })
     }
 }
+
+/// `count` must be at least one.
+pub(crate) fn nonzero(field: &'static str, count: usize) -> Result<(), ConfigError> {
+    if count == 0 {
+        Err(ConfigError::ZeroCount { field })
+    } else {
+        Ok(())
+    }
+}

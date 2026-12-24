@@ -23,6 +23,7 @@
 mod adaptive;
 mod amoeba;
 mod coefficients;
+mod estimation;
 mod evaluate;
 mod evolutionary;
 mod line;
@@ -41,6 +42,7 @@ mod tests;
 pub use adaptive::AdaptiveStochasticGradientDescent;
 pub use amoeba::Amoeba;
 pub use coefficients::Coefficients;
+pub use estimation::{sample_gradient_statistics, GradientStatistics, JacobianTerms};
 pub use evolutionary::OnePlusOneEvolutionary;
 pub use line_search_descent::GradientDescentLineSearch;
 pub use observer::{IterationEvent, Minimizer, NoObserver, Observer};
