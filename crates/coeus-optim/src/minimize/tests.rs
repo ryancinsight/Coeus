@@ -9,6 +9,7 @@
 
 mod adaptive;
 mod amoeba;
+mod estimation;
 mod evolutionary;
 mod fixtures;
 mod line_search_descent;
