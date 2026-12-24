@@ -1,14 +1,12 @@
 //! Limited-memory BFGS for small dense smooth problems.
 
-use coeus_core::{FloatElement, Scalar};
-
 use super::config::{LbfgsConfig, LbfgsReport, LbfgsTermination};
-use super::problem::{ObjectiveError, SmoothObjective};
 use super::search::{backtrack, Ray};
 use super::vector::{
     axpy, check_finite, check_finite_value, dot, euclidean_norm, euclidean_norm_of_scaled,
     infinity_norm, negate_in_place, report, scale_in_place,
 };
+use crate::objective::{ObjectiveError, ObjectiveScalar, SmoothObjective};
 
 /// Failure modes of the solver itself, as distinct from the problem's.
 #[derive(Debug, thiserror::Error)]
@@ -48,15 +46,6 @@ pub enum LbfgsError {
     },
 }
 
-/// Scalars this solver operates on.
-///
-/// The solver's arithmetic is coeus's throughout — the two-loop recursion and
-/// the backtracking search are dense vector operations on host slices, with no
-/// leto factorization needed.
-pub trait LbfgsScalar: Scalar + FloatElement {}
-
-impl<T: Scalar + FloatElement> LbfgsScalar for T {}
-
 /// Solve `min f(p)` by limited-memory BFGS from `initial_parameters`.
 ///
 /// Each iteration forms the search direction with the two-loop recursion over
@@ -79,7 +68,7 @@ pub fn lbfgs<T, P>(
     config: &LbfgsConfig<T>,
 ) -> Result<LbfgsReport<T>, LbfgsError>
 where
-    T: LbfgsScalar,
+    T: ObjectiveScalar,
     P: SmoothObjective<T>,
 {
     let parameter_count = problem.parameter_count();
@@ -225,7 +214,11 @@ impl<T> History<T> {
 /// gradient step would take along the latest curvature — or the identity
 /// before the first update. With an empty history the direction is plain
 /// steepest descent, which is exactly the correct first iteration.
-fn two_loop_direction<T: LbfgsScalar>(gradient: &[T], history: &History<T>, direction: &mut [T]) {
+fn two_loop_direction<T: ObjectiveScalar>(
+    gradient: &[T],
+    history: &History<T>,
+    direction: &mut [T],
+) {
     direction.copy_from_slice(gradient);
     if history.len == 0 {
         negate_in_place(direction);
@@ -289,7 +282,7 @@ fn two_loop_direction<T: LbfgsScalar>(gradient: &[T], history: &History<T>, dire
 /// product means the objective curved the wrong way along the step (numerical
 /// noise or non-convexity at this scale), and retaining it would poison every
 /// subsequent direction.
-fn update_history<T: LbfgsScalar>(
+fn update_history<T: ObjectiveScalar>(
     direction: &[T],
     step_length: T,
     new_gradient: &[T],

@@ -7,11 +7,10 @@
 //! successive gradients and decides step acceptance by re-evaluating the
 //! objective, rather than consuming a gradient someone else accumulated.
 //!
-//! This module owns that shape. Define a [`SmoothObjective`] and solve it
-//! with [`lbfgs`].
+//! This module owns that shape. Define a
+//! [`SmoothObjective`](crate::SmoothObjective) and solve it with [`lbfgs`].
 
 mod config;
-mod problem;
 mod search;
 mod solver;
 mod vector;
@@ -20,5 +19,4 @@ mod vector;
 mod tests;
 
 pub use config::{LbfgsConfig, LbfgsReport, LbfgsTermination};
-pub use problem::{ObjectiveError, SmoothObjective};
-pub use solver::{lbfgs, LbfgsError, LbfgsScalar};
+pub use solver::{lbfgs, LbfgsError};

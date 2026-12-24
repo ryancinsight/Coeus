@@ -20,6 +20,10 @@
 //! - [`mod@lbfgs`] — limited-memory BFGS for smooth value-and-gradient problems
 //!   ([`SmoothObjective`]), with a Wolfe line search; entry point [`lbfgs()`].
 //!
+//! The objective-driven solvers share one problem contract in [`objective`]:
+//! [`Objective`] for the value alone and [`SmoothObjective`] for the value
+//! with its gradient.
+//!
 //! # Utilities
 //! - [`clip_grad_norm`] — global gradient norm clipping.
 //! - [`scheduler`] — [`LrScheduler`] implementations: [`StepDecay`], [`CosineAnneal`], [`LinearWarmup`], [`WarmupCosine`].
@@ -31,8 +35,10 @@ mod adam;
 mod adamw;
 /// Gradient-clipping utilities.
 pub mod clip;
+mod dense;
 pub mod lbfgs;
 pub mod least_squares;
+pub mod objective;
 mod rmsprop;
 /// Learning-rate schedulers and schedule strategies.
 pub mod scheduler;
@@ -44,15 +50,13 @@ pub use adagrad::AdaGrad;
 pub use adam::Adam;
 pub use adamw::{AdamW, AdamWParamGroup};
 pub use clip::clip_grad_norm;
-pub use lbfgs::{
-    lbfgs, LbfgsConfig, LbfgsError, LbfgsReport, LbfgsScalar, LbfgsTermination, ObjectiveError,
-    SmoothObjective,
-};
+pub use lbfgs::{lbfgs, LbfgsConfig, LbfgsError, LbfgsReport, LbfgsTermination};
 pub use least_squares::{
     batched_levenberg_marquardt, levenberg_marquardt, BatchedLeastSquaresProblem,
     BatchedSolverError, LeastSquaresProblem, LeastSquaresReport, LeastSquaresScalar,
     LevenbergMarquardtConfig, ProblemError, SolverError, Termination,
 };
+pub use objective::{Objective, ObjectiveError, ObjectiveScalar, SmoothObjective};
 pub use rmsprop::RMSProp;
 pub use scheduler::{
     CosineAnneal, LinearWarmup, LrScheduler, SchedulerStrategy, StepDecay, WarmupCosine,

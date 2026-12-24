@@ -2,6 +2,8 @@
 
 use coeus_core::{FloatElement, Scalar};
 
+use crate::dense::machine_epsilon;
+
 /// Why the solver stopped.
 ///
 /// Every variant except [`Self::IterationLimit`] is a derived criterion — a
@@ -79,25 +81,9 @@ pub struct LbfgsConfig<T> {
     pub min_step: T,
 }
 
-impl<T: Scalar + FloatElement> LbfgsConfig<T> {
-    /// Machine epsilon of `T`, obtained through the scalar's own round-trip.
-    ///
-    /// `Scalar` exposes no epsilon associated constant, so this derives it by
-    /// bisection on the round-tripped value — exact for IEEE binary formats and
-    /// evaluated once per construction, not per iteration.
-    fn epsilon() -> T {
-        let mut epsilon = T::ONE;
-        let two = <T as FloatElement>::from_f64(2.0);
-        while T::ONE + epsilon / two > T::ONE {
-            epsilon = epsilon / two;
-        }
-        epsilon
-    }
-}
-
 impl<T: Scalar + FloatElement> Default for LbfgsConfig<T> {
     fn default() -> Self {
-        let sqrt_epsilon = Self::epsilon().sqrt_val();
+        let sqrt_epsilon = machine_epsilon::<T>().sqrt_val();
         Self {
             gradient_tolerance: sqrt_epsilon,
             step_tolerance: sqrt_epsilon,

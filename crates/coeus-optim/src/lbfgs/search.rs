@@ -2,7 +2,7 @@
 //!
 //! Phase one doubles the trial step until it brackets a point satisfying the
 //! strong Wolfe conditions; phase two (`zoom`) bisects the bracket. A
-//! [`ObjectiveError::Domain`](super::problem::ObjectiveError) at a trial
+//! [`ObjectiveError::Domain`] at a trial
 //! point is treated exactly like a Wolfe violation. When no bracket ever
 //! forms, plain Armijo backtracking takes over from the last trial, so a
 //! merely non-Wolfe ray still makes progress.
@@ -10,9 +10,9 @@
 use coeus_core::{FloatElement, Scalar};
 
 use super::config::LbfgsConfig;
-use super::problem::{ObjectiveError, SmoothObjective};
-use super::solver::{LbfgsError, LbfgsScalar};
+use super::solver::LbfgsError;
 use super::vector::{dot, is_finite};
+use crate::objective::{ObjectiveError, ObjectiveScalar, SmoothObjective};
 
 /// Bracketing is abandoned past this many doublings; beyond it the ray
 /// descends monotonically without ever flattening, and the Armijo fallback
@@ -55,7 +55,7 @@ pub(crate) struct Ray<'a, T, P> {
 /// Returns the accepted cost and step length, or `None` when the bracket
 /// collapses below [`LbfgsConfig::min_step`] without satisfying the
 /// conditions.
-pub(crate) fn backtrack<T: LbfgsScalar, P: SmoothObjective<T>>(
+pub(crate) fn backtrack<T: ObjectiveScalar, P: SmoothObjective<T>>(
     ray: &Ray<'_, T, P>,
     trial_parameters: &mut [T],
     trial_gradient: &mut [T],
@@ -147,7 +147,7 @@ pub(crate) fn backtrack<T: LbfgsScalar, P: SmoothObjective<T>>(
 /// keeps the half that still brackets. Returns the first point satisfying the
 /// strong Wolfe conditions, or `None` when the interval collapses below
 /// [`LbfgsConfig::min_step`].
-fn zoom<T: LbfgsScalar, P: SmoothObjective<T>>(
+fn zoom<T: ObjectiveScalar, P: SmoothObjective<T>>(
     ray: &Ray<'_, T, P>,
     mut step_low: T,
     mut step_high: T,
@@ -232,7 +232,7 @@ fn zoom<T: LbfgsScalar, P: SmoothObjective<T>>(
 /// ray that descends monotonically without ever flattening. Shrinks by
 /// [`LbfgsConfig::backtrack_factor`] until sufficient decrease holds or the
 /// step drops below [`LbfgsConfig::min_step`].
-fn armijo_backtrack<T: LbfgsScalar, P: SmoothObjective<T>>(
+fn armijo_backtrack<T: ObjectiveScalar, P: SmoothObjective<T>>(
     ray: &Ray<'_, T, P>,
     mut step_length: T,
     trial_parameters: &mut [T],

@@ -1,27 +1,15 @@
-//! Dense vector primitives for the L-BFGS solver.
+//! Dense vector primitives specific to the L-BFGS solver.
 //!
-//! Host-slice arithmetic with no provider surface: dot products, scaled
-//! accumulation, norms, finiteness guards, and the report constructor. Kept
-//! in one leaf so the solver and the line search share exactly one
-//! implementation of each.
+//! The primitives every objective-driven solver shares live in
+//! `crate::dense` and are re-exported here; this leaf adds the in-place
+//! updates, the solver's finiteness guards, and the report constructor, so
+//! the solver and the line search share exactly one implementation of each.
 
 use coeus_core::{FloatElement, Scalar};
 
 use super::config::{LbfgsReport, LbfgsTermination};
 use super::solver::LbfgsError;
-
-pub(crate) fn dot<T: Scalar>(left: &[T], right: &[T]) -> T {
-    left.iter()
-        .zip(right.iter())
-        .fold(T::ZERO, |sum, (a, b)| sum + *a * *b)
-}
-
-/// `target += scale * source`.
-pub(crate) fn axpy<T: Scalar>(scale: T, source: &[T], target: &mut [T]) {
-    for (slot, value) in target.iter_mut().zip(source.iter()) {
-        *slot += scale * *value;
-    }
-}
+pub(crate) use crate::dense::{axpy, dot, euclidean_norm, infinity_norm, is_finite};
 
 pub(crate) fn negate_in_place<T: Scalar>(values: &mut [T]) {
     for value in values.iter_mut() {
@@ -35,13 +23,6 @@ pub(crate) fn scale_in_place<T: Scalar>(values: &mut [T], scale: T) {
     }
 }
 
-pub(crate) fn euclidean_norm<T: Scalar>(values: &[T]) -> T {
-    values
-        .iter()
-        .fold(T::ZERO, |sum, value| sum + *value * *value)
-        .sqrt_val()
-}
-
 pub(crate) fn euclidean_norm_of_scaled<T: Scalar>(direction: &[T], step_length: T) -> T {
     direction
         .iter()
@@ -50,26 +31,6 @@ pub(crate) fn euclidean_norm_of_scaled<T: Scalar>(direction: &[T], step_length: 
             sum + scaled * scaled
         })
         .sqrt_val()
-}
-
-pub(crate) fn infinity_norm<T: Scalar>(values: &[T]) -> T {
-    values.iter().fold(T::ZERO, |best, value| {
-        let magnitude = value.abs_val();
-        if magnitude > best {
-            magnitude
-        } else {
-            best
-        }
-    })
-}
-
-/// Whether `value` is finite, using only the ordering `Scalar` guarantees.
-///
-/// NaN fails every comparison, and an infinity fails the bound against the
-/// largest finite magnitude the type round-trips.
-pub(crate) fn is_finite<T: Scalar + FloatElement>(value: T) -> bool {
-    let magnitude = value.abs_val();
-    magnitude >= T::ZERO && magnitude <= <T as FloatElement>::from_f64(f64::MAX)
 }
 
 pub(crate) fn check_finite<T: Scalar + FloatElement>(
