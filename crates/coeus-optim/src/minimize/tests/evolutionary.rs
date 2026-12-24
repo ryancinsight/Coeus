@@ -2,10 +2,12 @@
 
 use coeus_core::{FloatElement, NumericElement};
 
-use super::fixtures::{assert_near, ItkQuadratic, Rosenbrock, ScaledBowl};
+use super::fixtures::{assert_near, Analytic, ItkQuadratic, Rosenbrock, ScaledBowl};
 use super::{config_error, observed, stopped_at};
+use crate::minimize::normal::NormalVariates;
 use crate::minimize::{
-    ConfigError, Minimizer, MinimizerError, NoObserver, OnePlusOneEvolutionary, StopReason,
+    ConfigError, IterationEvent, Minimizer, MinimizerError, NoObserver, OnePlusOneEvolutionary,
+    StopReason,
 };
 use crate::ObjectiveScalar;
 
@@ -185,4 +187,72 @@ fn validation<T: ObjectiveScalar>() {
 fn rejects_invalid_configuration() {
     validation::<f32>();
     validation::<f64>();
+}
+
+/// ITK's 1+1 ES on its quadratic, replayed in `f64` from the same deviates:
+/// `A = diag(r/s)`, child `p + Az`, and after each generation the rank-one
+/// update `A += α(Az)zᵀ` with `α = (c − 1)/‖z‖²`. Returns `‖A‖_F` as each
+/// generation's observer sees it, before its update.
+fn replayed_norms(scales: [f64; 2], generations: usize) -> Vec<f64> {
+    let mut deviates = NormalVariates::new(1);
+    let mut search = [[1.01 / scales[0], 0.0], [0.0, 1.01 / scales[1]]];
+    let mut parent = [100.0, -100.0];
+    let mut gradient = [0.0; 2];
+    let mut value = ItkQuadratic
+        .evaluate(&parent, &mut gradient)
+        .unwrap_or(f64::NAN);
+    let mut norms = Vec::new();
+    for _ in 0..generations {
+        let draw = [deviates.next(), deviates.next()];
+        let delta = search.map(|row| row[0] * draw[0] + row[1] * draw[1]);
+        let child = [parent[0] + delta[0], parent[1] + delta[1]];
+        let child_value = ItkQuadratic
+            .evaluate(&child, &mut gradient)
+            .unwrap_or(f64::NAN);
+        let adjust = if child_value < value {
+            (parent, value) = (child, child_value);
+            1.05
+        } else {
+            1.05_f64.powf(-0.25)
+        };
+        norms.push(search.iter().flatten().map(|a| a * a).sum::<f64>().sqrt());
+        let alpha = (adjust - 1.0) / (draw[0] * draw[0] + draw[1] * draw[1]);
+        for (row, change) in search.iter_mut().zip(delta) {
+            for (entry, component) in row.iter_mut().zip(draw) {
+                *entry += alpha * change * component;
+            }
+        }
+    }
+    norms
+}
+
+fn rank_one_update<T: ObjectiveScalar>() {
+    let scales = [1.0, 4.0];
+    let optimizer = OnePlusOneEvolutionary::<T> {
+        max_iterations: 12,
+        scales: Some(scales.map(of).to_vec()),
+        ..OnePlusOneEvolutionary::default()
+    };
+    let mut norms = Vec::new();
+    let mut observer = |event: &IterationEvent<'_, T>| {
+        norms.push(NumericElement::to_f64(event.step));
+        std::ops::ControlFlow::Continue(())
+    };
+    optimizer
+        .minimize(&ItkQuadratic, &[of(100.0), of(-100.0)], &mut observer)
+        .expect("solvable");
+    let expected = replayed_norms(scales, 12);
+    assert_eq!(norms.len(), expected.len());
+    for (generation, (actual, wanted)) in norms.iter().zip(&expected).enumerate() {
+        assert!(
+            (actual - wanted).abs() <= 1e-5 * wanted,
+            "generation {generation}: expected ‖A‖ {wanted}, got {actual}"
+        );
+    }
+}
+
+#[test]
+fn adapts_the_search_matrix_by_itks_rank_one_update() {
+    rank_one_update::<f32>();
+    rank_one_update::<f64>();
 }

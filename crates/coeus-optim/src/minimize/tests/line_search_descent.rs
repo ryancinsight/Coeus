@@ -178,6 +178,25 @@ fn golden<T: ObjectiveScalar>() {
     )
     .expect("finite");
     assert!((NumericElement::to_f64(found) - 2.0).abs() < 1e-3);
+
+    // ITK counts a probe before testing `iterations > maximum`, so a cap of
+    // 3 takes 4 probes, plus one evaluation of the unknown middle.
+    for (middle_value, calls) in [(None, 5), (Some(of(4.0)), 4)] {
+        let mut count = 0;
+        let mut counting = |x: T| {
+            count += 1;
+            Ok((x - of(3.0)) * (x - of(3.0)))
+        };
+        golden_section(
+            [T::ZERO, of(5.0), of(10.0)],
+            middle_value,
+            T::ZERO,
+            3,
+            &mut counting,
+        )
+        .expect("finite");
+        assert_eq!(count, calls);
+    }
 }
 
 #[test]
