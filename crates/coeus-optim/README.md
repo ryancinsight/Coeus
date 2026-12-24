@@ -12,7 +12,17 @@ Optimizers implement a common `Optimizer` trait and update
 - **Gradient clipping** — `clip_grad_norm`.
 - **Learning-rate schedulers** — `StepDecay`, `CosineAnneal`, `LinearWarmup`,
   `WarmupCosine`.
-- **`least_squares`** — a direct linear least-squares solve.
+- **`least_squares`** — Levenberg–Marquardt for residual/Jacobian problems.
+- **`lbfgs`** — limited-memory BFGS for smooth value-and-gradient problems.
+- **`minimize`** — named optimizers over a parameter vector, mirroring ITK v4's
+  `Optimizersv4` behind one `Minimizer` surface with shared reports, stop
+  reasons, per-parameter scales and per-iteration observers:
+  `RegularStepGradientDescent`, `GradientDescentLineSearch`, `Powell`,
+  `OnePlusOneEvolutionary`, `Amoeba` (Nelder–Mead) and elastix's
+  `AdaptiveStochasticGradientDescent` with its parameter estimation.
+
+The solvers share one problem contract in `objective`: `Objective` for the
+value alone, `SmoothObjective` for the value with its gradient.
 
 ## Documentation
 

@@ -1,5 +1,36 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- [minor] `coeus-optim`: add `minimize`, a family of named optimizers over a
+  parameter vector mirroring ITK v4's `Optimizersv4` for ritk's registration
+  framework (ryancinsight/ritk#1610): `RegularStepGradientDescent`,
+  `GradientDescentLineSearch` (with ITK's window convergence monitor),
+  `Powell` (ITK's bracket and Brent line search, shared with the
+  golden-section search), `OnePlusOneEvolutionary` (seeded through Leto's
+  `Xorshift64`, no new dependency), `Amoeba` (Lagarias et al. Nelder–Mead
+  under ITK's contract, Gao–Han coefficients, ITK restarts) and elastix's
+  `AdaptiveStochasticGradientDescent` with its automatic parameter estimation
+  (`JacobianTerms`, `sample_gradient_statistics`,
+  `with_estimated_parameters`). Every optimizer's config type implements
+  `Minimizer`, validates into `ConfigError`, takes ITK v4 per-parameter
+  scales, returns one `MinimizerReport` with a `#[non_exhaustive]`
+  `StopReason`, and reports each iteration to an `Observer` that can stop the
+  run. Domain errors and `+∞` rank a trial point worst, so a caller fences
+  off infeasible regions without bounds in the optimizer.
+
+### Breaking / SemVer Notes
+
+- [major] `coeus-optim`: the objective contract moves to
+  `coeus_optim::objective` and splits into `Objective` (`parameter_count`,
+  `value`) and `SmoothObjective: Objective` (`value_and_gradient`).
+  `SmoothObjective` implementors move `parameter_count` into an `Objective`
+  impl and add `value`. `coeus_optim::lbfgs::{SmoothObjective,
+  ObjectiveError}` are now `coeus_optim::{SmoothObjective, ObjectiveError}`,
+  and `LbfgsScalar` is `ObjectiveScalar`. L-BFGS behaviour is unchanged.
+
 ## [0.26.0] - 2026-12-24 - Zero-D2H GPU Quest, sharded BindGroupCache, coalesced prefill/materialize, and HybridCausalLm Metal distillation
 
 ### Performance
