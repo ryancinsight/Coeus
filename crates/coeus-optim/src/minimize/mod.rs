@@ -21,13 +21,17 @@
 //! without the optimizer knowing about bounds.
 
 mod evaluate;
+mod line;
+mod line_search_descent;
 mod observer;
 mod regular_step;
 mod report;
+mod window;
 
 #[cfg(test)]
 mod tests;
 
+pub use line_search_descent::GradientDescentLineSearch;
 pub use observer::{IterationEvent, Minimizer, NoObserver, Observer};
 pub use regular_step::RegularStepGradientDescent;
 pub use report::{ConfigError, MinimizerError, MinimizerReport, StopReason};
