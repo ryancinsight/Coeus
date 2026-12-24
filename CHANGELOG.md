@@ -1,5 +1,50 @@
 # Changelog
 
+## [0.26.0] - 2026-12-24 - Zero-D2H GPU Quest, sharded BindGroupCache, coalesced prefill/materialize, and HybridCausalLm Metal distillation
+
+### Performance
+
+- [minor] Workspace dependencies: bump `hephaestus-core` to `0.44.0` and
+  `hephaestus-{wgpu,metal,cuda,rocm}` to `0.42.0` (Hephaestus PR #648),
+  adopting the 8-shard 8,192-entry `BindGroupCache` and zero-D2H GPU Quest
+  block selection (`FlashAttentionDecodeOps::quest_select_blocks_into`).
+
+- [minor] `coeus-ops`, `coeus-accelerator`, `coeus-metal`, `coeus-wgpu`: add
+  `QuestSelectParams` and `ElementwiseOps::try_quest_select_blocks_storage`,
+  `quest_select_blocks` / `fused_quest_select_blocks` in `coeus-accelerator`,
+  `f32` and `F16` Metal implementations, `f32` WGPU implementation, and update
+  `metal_bind_group_cache_stats` / `clear_metal_bind_group_cache` documentation
+  to reflect the 8,192-entry cap.
+
+- [minor] `coeus-nn`, `coeus-llm`:
+  - Add `unmasked_gpu_quest_attention` chaining `try_quest_select_blocks_storage`
+    (`per_kv_head: false`, zero D2H/H2D) directly into paged / paged-plus-tail
+    fused Flash-Decoding for true-sparse `!grad_enabled` `BlockSparse` decode,
+    with full bounds/grid/`u32`/`middle_avail <= 65_535` guards and clean host
+    fallback.
+  - Coalesce `KvCache::materialize()` for `BlockSparse` and `SlidingWindow`
+    (`SinkRopeMode::Absolute`) to operate over `(self.k, self.v)` plus hot tail
+    instead of re-concatenating every 64-token block (`CacheRelative` unchanged).
+  - Skip redundant `materialize()` on fresh non-`SlidingWindow` multi-token
+    prefill (`seq_q > 1 && seq_len() == 0 && total_seen() == 0`) by calling
+    `append_into_tiers` and attending directly over detached `(k_h, v_h)`.
+  - Unconditionally compact `seal_k`/`seal_v` on exact-multiple-of-64 seals in
+    `Full` and `BlockSparse` arms so decode hits `FlashDecode` directly.
+  - Add end-to-end 3:1 `HybridCausalLm` (`3 × GatedDeltaNet + 1 × FullAttention`)
+    Metal joint CE+KL+hidden distillation test and zero-D2H GPU Quest parity
+    tests (`f32`/`F16`, `batch=1,2`, `tail=0,17`).
+
+### Reliability & Correctness
+
+- [minor] `coeus-accelerator`: zero-initialize `quest_select_blocks` output
+  via `alloc_pooled_zeroed` whenever `out_len == 0 || cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0`
+  so zero-dim no-op calls never expose uninitialized/stale slab bytes.
+
+### Breaking / SemVer Notes
+
+- [major] Workspace dependencies now require `hephaestus-core = "0.44.0"` and
+  `hephaestus-{wgpu,metal,cuda,rocm} = "0.42.0"`.
+
 ## [0.25.0] - 2026-12-23 - BindGroupCache, 2-tier & paged-tail Flash-Decoding, and zero-gather Quest
 
 ### Performance
