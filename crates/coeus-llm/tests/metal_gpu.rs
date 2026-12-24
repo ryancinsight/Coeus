@@ -4592,3 +4592,386 @@ fn metal_hybrid_3_to_1_distillation_end_to_end() {
         );
     }
 }
+
+#[test]
+fn metal_unit_lower_tri_inv_node_parity_and_gradcheck() {
+    use coeus_autograd::Var;
+    use coeus_nn::attention::linear::{
+        invert_unit_lower_tri_block_for_test, invert_unit_lower_tri_for_test,
+    };
+    use eunomia::F16;
+
+    let metal = MetalBackend::default();
+    let batch = 2usize;
+
+    // 1. Forward + backward parity vs recursive 2x2 block inversion across len = 4, 17, 32, 64.
+    for len in [4usize, 17, 32, 64] {
+        let mut a_vals = vec![0.0_f32; batch * len * len];
+        let mut g_vals = vec![0.0_f32; batch * len * len];
+        for b in 0..batch {
+            for r in 0..len {
+                for c in 0..len {
+                    let idx = (b * len + r) * len + c;
+                    let s = ((b * 97 + r * 31 + c * 17) as f32 * 0.23).sin();
+                    a_vals[idx] = if c < r { s * 0.12 } else { 0.0 };
+                    g_vals[idx] = ((b * 53 + r * 19 + c * 13) as f32 * 0.19).cos() * 0.2;
+                }
+            }
+        }
+        let u = Var::new(
+            Tensor::from_slice_on([batch, len, len], &g_vals, &metal).unwrap(),
+            false,
+        )
+        .unwrap();
+        let a_fused = Var::new(
+            Tensor::from_slice_on([batch, len, len], &a_vals, &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+        let a_block = Var::new(
+            Tensor::from_slice_on([batch, len, len], &a_vals, &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+
+        let t_fused = invert_unit_lower_tri_for_test(&a_fused, batch, len).unwrap();
+        let t_block = invert_unit_lower_tri_block_for_test(&a_block, batch, len).unwrap();
+        assert_slice_close_f32(
+            &t_fused.tensor.to_vec().unwrap(),
+            &t_block.tensor.to_vec().unwrap(),
+            5e-4,
+            &format!("metal_trinv_fwd_len_{len}"),
+        );
+
+        coeus_autograd::sum(&coeus_autograd::mul(&t_fused, &u).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        coeus_autograd::sum(&coeus_autograd::mul(&t_block, &u).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        let grad_fused = a_fused.grad().unwrap().to_vec().unwrap();
+        let grad_block = a_block.grad().unwrap().to_vec().unwrap();
+        // Compare strictly lower-triangular entries (block base case `len <= 4` does not
+        // mask diagonal/upper entries of `a` in `(I - a)(I + a^2)`, whereas the fused kernel
+        // and `UnitLowerTriInvNode` strictly ignore diagonal and upper triangle).
+        for b in 0..batch {
+            for r in 0..len {
+                for c in 0..r {
+                    let idx = (b * len + r) * len + c;
+                    let diff = (grad_fused[idx] - grad_block[idx]).abs();
+                    assert!(
+                        diff <= 5e-4,
+                        "metal_trinv_bwd_len_{len} (b={b}, r={r}, c={c}): fused={}, block={}, diff={diff}",
+                        grad_fused[idx],
+                        grad_block[idx]
+                    );
+                }
+            }
+        }
+
+        // 2. Finite-difference gradcheck on strict-lower entries (and verify diag/upper = 0).
+        let grad_an = grad_fused;
+        for b in 0..batch {
+            for r in 0..len {
+                for c in r..len {
+                    let idx = (b * len + r) * len + c;
+                    assert_eq!(
+                        grad_an[idx], 0.0,
+                        "expected zero grad on diag/upper (len={len}, b={b}, r={r}, c={c})"
+                    );
+                }
+            }
+        }
+        let eps = 1e-3_f32;
+        let probes: Vec<(usize, usize, usize)> = vec![
+            (0, 1, 0),
+            (batch - 1, len - 1, 0),
+            (0, len - 1, len - 2),
+            (1, len / 2, (len / 2).saturating_sub(1)),
+        ];
+        for (b, r, c) in probes {
+            let idx = (b * len + r) * len + c;
+            let mut ap = a_vals.clone();
+            let mut am = a_vals.clone();
+            ap[idx] += eps;
+            am[idx] -= eps;
+            let lp = {
+                let _g = coeus_autograd::no_grad_guard();
+                let tp = invert_unit_lower_tri_for_test(
+                    &Var::new(
+                        Tensor::from_slice_on([batch, len, len], &ap, &metal).unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    batch,
+                    len,
+                )
+                .unwrap();
+                coeus_autograd::sum(&coeus_autograd::mul(&tp, &u).unwrap())
+                    .unwrap()
+                    .tensor
+                    .to_vec()
+                    .unwrap()[0]
+            };
+            let lm = {
+                let _g = coeus_autograd::no_grad_guard();
+                let tm = invert_unit_lower_tri_for_test(
+                    &Var::new(
+                        Tensor::from_slice_on([batch, len, len], &am, &metal).unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    batch,
+                    len,
+                )
+                .unwrap();
+                coeus_autograd::sum(&coeus_autograd::mul(&tm, &u).unwrap())
+                    .unwrap()
+                    .tensor
+                    .to_vec()
+                    .unwrap()[0]
+            };
+            let fd = (lp - lm) / (2.0 * eps);
+            let an = grad_an[idx];
+            let err = (an - fd).abs();
+            assert!(
+                err < 2e-2,
+                "metal trinv gradcheck failed (len={len}, b={b}, r={r}, c={c}): an={an} fd={fd} err={err}"
+            );
+        }
+    }
+
+    // 3. Collinear stress test (all strict-lower entries = 0.99) + backward parity at len = 32.
+    {
+        let len = 32usize;
+        let mut a_vals = vec![0.0_f32; batch * len * len];
+        let mut g_vals = vec![0.0_f32; batch * len * len];
+        for b in 0..batch {
+            for r in 0..len {
+                for c in 0..len {
+                    let idx = (b * len + r) * len + c;
+                    if c < r {
+                        a_vals[idx] = 0.99;
+                    }
+                    g_vals[idx] = ((b * 41 + r * 11 + c * 7) as f32 * 0.21).sin() * 0.05;
+                }
+            }
+        }
+        let u = Var::new(
+            Tensor::from_slice_on([batch, len, len], &g_vals, &metal).unwrap(),
+            false,
+        )
+        .unwrap();
+        let a_fused = Var::new(
+            Tensor::from_slice_on([batch, len, len], &a_vals, &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+        let a_block = Var::new(
+            Tensor::from_slice_on([batch, len, len], &a_vals, &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+        let t_fused = invert_unit_lower_tri_for_test(&a_fused, batch, len).unwrap();
+        let t_block = invert_unit_lower_tri_block_for_test(&a_block, batch, len).unwrap();
+        let tf = t_fused.tensor.to_vec().unwrap();
+        assert!(tf.iter().all(|v| v.is_finite()));
+        assert_slice_close_f32(&tf, &t_block.tensor.to_vec().unwrap(), 1e-3, "metal_trinv_collinear_099_fwd");
+
+        coeus_autograd::sum(&coeus_autograd::mul(&t_fused, &u).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        coeus_autograd::sum(&coeus_autograd::mul(&t_block, &u).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        let gf = a_fused.grad().unwrap().to_vec().unwrap();
+        let gb = a_block.grad().unwrap().to_vec().unwrap();
+        assert!(gf.iter().all(|v| v.is_finite()));
+        for b in 0..batch {
+            for r in 0..len {
+                for c in 0..len {
+                    let idx = (b * len + r) * len + c;
+                    if c < r {
+                        let diff = (gf[idx] - gb[idx]).abs();
+                        assert!(
+                            diff <= 1e-2,
+                            "metal_trinv_collinear_099_bwd (b={b}, r={r}, c={c}): fused={}, block={}, diff={diff}",
+                            gf[idx],
+                            gb[idx]
+                        );
+                    } else {
+                        assert_eq!(gf[idx], 0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. F16 forward parity on Metal at len = 17, 32.
+    for len in [17usize, 32] {
+        let mut a_f16 = vec![F16::from_f32(0.0); batch * len * len];
+        for b in 0..batch {
+            for r in 0..len {
+                for c in 0..len {
+                    if c < r {
+                        let s = ((b * 73 + r * 29 + c * 13) as f32 * 0.19).sin() * 0.08;
+                        a_f16[(b * len + r) * len + c] = F16::from_f32(s);
+                    }
+                }
+            }
+        }
+        let a_var = Var::new(
+            Tensor::from_slice_on([batch, len, len], &a_f16, &metal).unwrap(),
+            false,
+        )
+        .unwrap();
+        let t_fused = invert_unit_lower_tri_for_test(&a_var, batch, len).unwrap();
+        let t_block = invert_unit_lower_tri_block_for_test(&a_var, batch, len).unwrap();
+        let tf: Vec<f32> = t_fused.tensor.to_vec().unwrap().into_iter().map(|v| v.to_f32()).collect();
+        let tb: Vec<f32> = t_block.tensor.to_vec().unwrap().into_iter().map(|v| v.to_f32()).collect();
+        assert!(tf.iter().all(|v| v.is_finite()));
+        assert_slice_close_f32(&tf, &tb, 5e-2, &format!("metal_trinv_f16_fwd_len_{len}"));
+    }
+}
+
+#[test]
+fn metal_batched_chunkwise_gla_and_gdn_parity_all_lengths() {
+    use coeus_autograd::Var;
+    use coeus_nn::{GatedDeltaNet, GatedLinearAttention, RecurrentState};
+
+    let metal = MetalBackend::default();
+    let d_model = 12usize;
+    let n_heads = 2usize;
+    let d_k = 4usize;
+    let d_v = 4usize;
+    let batch = 2usize;
+    let chunk_size = 32usize;
+    let gla = GatedLinearAttention::<f32, MetalBackend>::new(
+        d_model, n_heads, d_k, d_v, chunk_size, 1e-6, 31,
+    )
+    .unwrap();
+    let gdn =
+        GatedDeltaNet::<f32, MetalBackend>::new(d_model, n_heads, d_k, d_v, chunk_size, 1e-6, 37)
+            .unwrap();
+
+    for seq in [1usize, 17, 32, 64, 71, 135] {
+        let x_data: Vec<f32> = (0..batch * seq * d_model)
+            .map(|i| (((i * 19 + 13) % 97) as f32 - 48.0) * 0.03)
+            .collect();
+        let u_data: Vec<f32> = (0..batch * seq * d_model)
+            .map(|i| (((i * 23 + 7) % 67) as f32 - 33.0) * 0.02)
+            .collect();
+        let u = Var::new(
+            Tensor::from_slice_on([batch, seq, d_model], &u_data, &metal).unwrap(),
+            false,
+        )
+        .unwrap();
+
+        // GLA forward + backward parity (with state) and forward parity (without state).
+        let x_r = Var::new(
+            Tensor::from_slice_on([batch, seq, d_model], &x_data, &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+        let x_c = Var::new(
+            Tensor::from_slice_on([batch, seq, d_model], &x_data, &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+        let mut sr = RecurrentState::new();
+        let mut sc = RecurrentState::new();
+        let yr = gla.forward_recurrent(&x_r, Some(&mut sr)).unwrap();
+        let yc = gla.forward_chunkwise(&x_c, Some(&mut sc)).unwrap();
+        assert_slice_close_f32(
+            &yc.tensor.to_vec().unwrap(),
+            &yr.tensor.to_vec().unwrap(),
+            2e-4,
+            &format!("metal_gla_seq_{seq}_fwd"),
+        );
+        assert_slice_close_f32(
+            &sc.state.as_ref().unwrap().to_vec().unwrap(),
+            &sr.state.as_ref().unwrap().to_vec().unwrap(),
+            2e-4,
+            &format!("metal_gla_seq_{seq}_state"),
+        );
+        coeus_autograd::sum(&coeus_autograd::mul(&yr, &u).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        coeus_autograd::sum(&coeus_autograd::mul(&yc, &u).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        assert_slice_close_f32(
+            &x_c.grad().unwrap().to_vec().unwrap(),
+            &x_r.grad().unwrap().to_vec().unwrap(),
+            5e-4,
+            &format!("metal_gla_seq_{seq}_bwd"),
+        );
+        let x_ns = Var::new(
+            Tensor::from_slice_on([batch, seq, d_model], &x_data, &metal).unwrap(),
+            false,
+        )
+        .unwrap();
+        let yc_ns = gla.forward_chunkwise(&x_ns, None).unwrap();
+        assert_slice_close_f32(
+            &yc_ns.tensor.to_vec().unwrap(),
+            &yr.tensor.to_vec().unwrap(),
+            2e-4,
+            &format!("metal_gla_seq_{seq}_no_state"),
+        );
+
+        // GDN forward + backward parity (with state) and forward parity (without state).
+        let x_r = Var::new(
+            Tensor::from_slice_on([batch, seq, d_model], &x_data, &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+        let x_c = Var::new(
+            Tensor::from_slice_on([batch, seq, d_model], &x_data, &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+        let mut sr = RecurrentState::new();
+        let mut sc = RecurrentState::new();
+        let yr = gdn.forward_recurrent(&x_r, Some(&mut sr)).unwrap();
+        let yc = gdn.forward_chunkwise(&x_c, Some(&mut sc)).unwrap();
+        assert_slice_close_f32(
+            &yc.tensor.to_vec().unwrap(),
+            &yr.tensor.to_vec().unwrap(),
+            2e-4,
+            &format!("metal_gdn_seq_{seq}_fwd"),
+        );
+        assert_slice_close_f32(
+            &sc.state.as_ref().unwrap().to_vec().unwrap(),
+            &sr.state.as_ref().unwrap().to_vec().unwrap(),
+            2e-4,
+            &format!("metal_gdn_seq_{seq}_state"),
+        );
+        coeus_autograd::sum(&coeus_autograd::mul(&yr, &u).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        coeus_autograd::sum(&coeus_autograd::mul(&yc, &u).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        assert_slice_close_f32(
+            &x_c.grad().unwrap().to_vec().unwrap(),
+            &x_r.grad().unwrap().to_vec().unwrap(),
+            5e-4,
+            &format!("metal_gdn_seq_{seq}_bwd"),
+        );
+        let yc_ns = gdn.forward_chunkwise(&x_ns, None).unwrap();
+        assert_slice_close_f32(
+            &yc_ns.tensor.to_vec().unwrap(),
+            &yr.tensor.to_vec().unwrap(),
+            2e-4,
+            &format!("metal_gdn_seq_{seq}_no_state"),
+        );
+    }
+}
