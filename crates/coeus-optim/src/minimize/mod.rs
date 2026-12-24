@@ -1,0 +1,27 @@
+//! Named single-valued optimizers over a parameter vector.
+//!
+//! The family mirrors ITK v4's `Optimizersv4` set, so an image-registration
+//! method can compose, swap and observe its optimizer the way ITK's
+//! `ImageRegistrationMethodv4` does. Every member shares one surface:
+//!
+//! - the problem is an [`Objective`](crate::Objective) (derivative-free
+//!   members) or a [`SmoothObjective`](crate::SmoothObjective) (gradient
+//!   members);
+//! - each optimizer's configuration type implements [`Minimizer`], validates
+//!   itself into a [`ConfigError`], and takes optional per-parameter scales
+//!   with ITK v4 semantics;
+//! - every run returns one [`MinimizerReport`] with one [`StopReason`]
+//!   vocabulary, and reports each iteration to an [`Observer`] that may stop
+//!   it, as ITK's `IterationEvent` observers do.
+//!
+//! A trial point where the objective reports
+//! [`ObjectiveError::Domain`](crate::ObjectiveError::Domain), or returns
+//! `+∞`, ranks worse than every defined point, so a caller fences off an
+//! infeasible region (a bounded rigid search, a transform outside the image)
+//! without the optimizer knowing about bounds.
+
+mod observer;
+mod report;
+
+pub use observer::{IterationEvent, Minimizer, NoObserver, Observer};
+pub use report::{ConfigError, MinimizerError, MinimizerReport, StopReason};

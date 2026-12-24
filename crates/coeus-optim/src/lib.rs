@@ -20,6 +20,10 @@
 //! - [`mod@lbfgs`] — limited-memory BFGS for smooth value-and-gradient problems
 //!   ([`SmoothObjective`]), with a Wolfe line search; entry point [`lbfgs()`].
 //!
+//! - [`minimize`] — the named optimizer family mirroring ITK v4's
+//!   `Optimizersv4`, behind one [`Minimizer`](minimize::Minimizer) surface
+//!   with shared reports, stop reasons and per-iteration observers.
+//!
 //! The objective-driven solvers share one problem contract in [`objective`]:
 //! [`Objective`] for the value alone and [`SmoothObjective`] for the value
 //! with its gradient.
@@ -38,6 +42,7 @@ pub mod clip;
 mod dense;
 pub mod lbfgs;
 pub mod least_squares;
+pub mod minimize;
 pub mod objective;
 mod rmsprop;
 /// Learning-rate schedulers and schedule strategies.

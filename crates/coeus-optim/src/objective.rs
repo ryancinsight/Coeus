@@ -13,7 +13,7 @@
 //!   Nelder–Mead, the (1+1) evolution strategy) need nothing more, and a
 //!   line search along a fixed ray evaluates only values.
 //! - [`SmoothObjective`] — the value with its gradient at the same point, for
-//!   L-BFGS and the gradient-descent family.
+//!   L-BFGS and the gradient-descent members of [`crate::minimize`].
 //!
 //! A smooth objective is an objective, so every derivative-free method also
 //! accepts a smooth problem, and calls only its cheaper value path.
