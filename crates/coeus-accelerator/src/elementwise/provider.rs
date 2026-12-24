@@ -167,6 +167,19 @@ where
     ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<T>>> {
         None
     }
+
+    /// Optional zero-D2H GPU Quest sparse KV-block selection hook returning a
+    /// newly allocated compact `u32` block-index table.
+    ///
+    /// Returning `None` directs callers to fall back to host-side selection.
+    fn try_quest_select_blocks(
+        _q: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _k_min: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _k_max: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _cfg: hephaestus_core::QuestSelectConfig,
+    ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<u32>>> {
+        None
+    }
 }
 
 /// Provider implementation of scalar exponentiation over strided views.

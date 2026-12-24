@@ -6,9 +6,10 @@ use coeus_core::Scalar;
 use hephaestus_core::{
     validate_arg_reduce_shape, validate_flash_decode_config, validate_flash_decode_paged_config,
     validate_flash_decode_paged_two_tier_config, validate_flash_decode_two_tier_config,
-    validate_rms_norm_shape, validate_rope_shape, validate_swiglu_shape, ArgReduceOps,
-    ComputeDevice, DeviceBuffer, FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError,
-    RmsNormOps, RotaryEmbeddingOps, StridedView, SwiGluOps,
+    validate_quest_select_config, validate_rms_norm_shape, validate_rope_shape,
+    validate_swiglu_shape, ArgReduceOps, ComputeDevice, DeviceBuffer, FlashAttentionDecodeOps,
+    FlashDecodeConfig, HephaestusError, QuestSelectConfig, RmsNormOps, RotaryEmbeddingOps,
+    StridedView, SwiGluOps,
 };
 use leto::Layout as LetoLayout;
 use themis::MemoryTier;
@@ -368,6 +369,42 @@ where
         tail_stride,
         tail_len,
     )?;
+    Ok(out)
+}
+
+/// Dispatch zero-D2H GPU Quest sparse KV-block selection over compact
+/// zero-offset `q`, `k_min`, and `k_max` buffers, returning a device-resident
+/// `u32` block-index table of length
+/// `cfg.batch * cfg.n_kv * cfg.blocks_per_head()`.
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus error on shape mismatch, overflow, allocation
+/// failure, or dispatch failure.
+pub fn quest_select_blocks<P, T>(
+    q: &DeviceBuf<P, T>,
+    k_min: &DeviceBuf<P, T>,
+    k_max: &DeviceBuf<P, T>,
+    cfg: QuestSelectConfig,
+) -> hephaestus_core::Result<DeviceBuf<P, u32>>
+where
+    P: FlashDecodeProvider<T>,
+    T: Scalar,
+{
+    let out_len = cfg
+        .batch
+        .checked_mul(cfg.n_kv)
+        .and_then(|val| val.checked_mul(cfg.blocks_per_head()))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "quest_select_blocks output dimensions overflow usize".to_owned(),
+        })?;
+    validate_quest_select_config(q.len(), k_min.len(), k_max.len(), out_len, cfg)?;
+    let device = P::try_device()?;
+    if out_len == 0 || cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0 {
+        return storage::alloc_pooled_zeroed::<P, u32>(device, out_len, MemoryTier::Device);
+    }
+    let out = storage::alloc_pooled_uninitialized::<P, u32>(device, out_len, MemoryTier::Device)?;
+    P::Operations::default().quest_select_blocks_into(device, q, k_min, k_max, &out, cfg)?;
     Ok(out)
 }
 

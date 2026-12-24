@@ -32,6 +32,46 @@ pub struct FlashDecodeParams {
     pub num_sink_tokens: usize,
 }
 
+/// Backend-neutral parameters for GPU Quest sparse KV-block selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuestSelectParams {
+    /// Batch size `B`.
+    pub batch: usize,
+    /// Number of query heads `n_q` (must be a positive multiple of `n_kv`).
+    pub n_q: usize,
+    /// Number of key/value heads `n_kv`.
+    pub n_kv: usize,
+    /// Per-head embedding dimension `d_head` (`<= 256`).
+    pub d_head: usize,
+    /// Total number of logical KV blocks per `(batch, kv_head)`.
+    pub num_blocks: usize,
+    /// Maximum number of non-pinned middle blocks to select.
+    pub top_k_blocks: usize,
+    /// Number of leading sink blocks always retained.
+    pub num_sink_blocks: usize,
+    /// Number of trailing recent blocks always retained.
+    pub num_recent_blocks: usize,
+    /// When `true`, select blocks independently for each `(batch, kv_head)`.
+    /// When `false`, sum per-KV-head block scores across all `batch * n_kv`
+    /// heads and replicate the winning sorted block indices to every row.
+    pub per_kv_head: bool,
+}
+
+impl QuestSelectParams {
+    /// Total number of block indices written per `(batch, kv_head)` row:
+    /// `sink_end + top_k_blocks.min(recent_start - sink_end) + (num_blocks - recent_start)`.
+    #[must_use]
+    pub fn blocks_per_head(&self) -> usize {
+        let sink_end = self.num_sink_blocks.min(self.num_blocks);
+        let recent_start = self
+            .num_blocks
+            .saturating_sub(self.num_recent_blocks)
+            .max(sink_end);
+        let middle_avail = recent_start - sink_end;
+        sink_end + self.top_k_blocks.min(middle_avail) + (self.num_blocks - recent_start)
+    }
+}
+
 /// Element-wise binary and unary operations.
 ///
 /// This sub-trait is one of the concerns that compose
@@ -307,6 +347,21 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
     ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
         None
     }
+
+    /// Optional zero-D2H GPU Quest sparse KV-block selection returning a
+    /// device-resident `u32` block-index table of length
+    /// `params.batch * params.n_kv * params.blocks_per_head()`.
+    ///
+    /// Returning `None` directs callers to fall back to host-side selection.
+    fn try_quest_select_blocks_storage(
+        &self,
+        _q: &Self::DeviceBuffer<T>,
+        _k_min: &Self::DeviceBuffer<T>,
+        _k_max: &Self::DeviceBuffer<T>,
+        _params: QuestSelectParams,
+    ) -> Option<Result<Self::DeviceBuffer<u32>, Self::Error>> {
+        None
+    }
 }
 
 /// Provider-owned scalar exponentiation.
@@ -327,4 +382,80 @@ pub unsafe trait ScalarPowerOps<T: Float>: ComputeBackend {
         output: &mut Self::DeviceBuffer<T>,
         output_layout: &Layout,
     ) -> Result<(), Self::Error>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::QuestSelectParams;
+
+    #[test]
+    fn quest_select_params_blocks_per_head_edge_cases() {
+        let base = QuestSelectParams {
+            batch: 1,
+            n_q: 4,
+            n_kv: 2,
+            d_head: 16,
+            num_blocks: 0,
+            top_k_blocks: 2,
+            num_sink_blocks: 1,
+            num_recent_blocks: 1,
+            per_kv_head: false,
+        };
+        assert_eq!(base.blocks_per_head(), 0);
+        assert_eq!(
+            QuestSelectParams {
+                num_blocks: 4,
+                num_sink_blocks: 10,
+                num_recent_blocks: 1,
+                top_k_blocks: 2,
+                ..base
+            }
+            .blocks_per_head(),
+            4
+        );
+        assert_eq!(
+            QuestSelectParams {
+                num_blocks: 4,
+                num_sink_blocks: 1,
+                num_recent_blocks: 10,
+                top_k_blocks: 2,
+                ..base
+            }
+            .blocks_per_head(),
+            4
+        );
+        assert_eq!(
+            QuestSelectParams {
+                num_blocks: 4,
+                num_sink_blocks: usize::MAX,
+                num_recent_blocks: usize::MAX,
+                top_k_blocks: usize::MAX,
+                ..base
+            }
+            .blocks_per_head(),
+            4
+        );
+        assert_eq!(
+            QuestSelectParams {
+                num_blocks: 8,
+                num_sink_blocks: 1,
+                num_recent_blocks: 2,
+                top_k_blocks: 100,
+                ..base
+            }
+            .blocks_per_head(),
+            8
+        );
+        assert_eq!(
+            QuestSelectParams {
+                num_blocks: 8,
+                num_sink_blocks: 1,
+                num_recent_blocks: 2,
+                top_k_blocks: 2,
+                ..base
+            }
+            .blocks_per_head(),
+            5
+        );
+    }
 }
