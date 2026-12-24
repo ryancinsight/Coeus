@@ -174,3 +174,27 @@ impl Analytic for TwoParabolas {
         }
     }
 }
+
+/// [`ScaledBowl`] seen through a noisy gradient: each call adds independent
+/// `N(0, noise²)` to every component, as a metric on a fresh random sample
+/// set does. The value stays exact.
+pub(super) struct NoisyBowl {
+    pub(super) bowl: ScaledBowl,
+    pub(super) noise: f64,
+    pub(super) deviates: std::cell::RefCell<crate::minimize::normal::NormalVariates>,
+}
+
+impl Analytic for NoisyBowl {
+    fn count(&self) -> usize {
+        self.bowl.count()
+    }
+
+    fn evaluate(&self, p: &[f64], gradient: &mut [f64]) -> Result<f64, ObjectiveError> {
+        let value = self.bowl.evaluate(p, gradient)?;
+        let mut deviates = self.deviates.borrow_mut();
+        for component in gradient.iter_mut() {
+            *component += self.noise * deviates.next();
+        }
+        Ok(value)
+    }
+}

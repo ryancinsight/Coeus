@@ -7,6 +7,7 @@
 //! iteration count is asserted: ITK's tests print their counts rather than
 //! pin them. Every generic case runs at `f32` and `f64`.
 
+mod adaptive;
 mod amoeba;
 mod evolutionary;
 mod fixtures;
