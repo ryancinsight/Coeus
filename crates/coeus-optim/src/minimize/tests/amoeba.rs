@@ -5,7 +5,8 @@ use coeus_core::{FloatElement, NumericElement};
 use super::fixtures::{assert_near, Fenced, ItkQuadratic, Rosenbrock, ScaledBowl, TwoParabolas};
 use super::{config_error, observed, stopped_at};
 use crate::minimize::{
-    Amoeba, Coefficients, ConfigError, Minimizer, MinimizerError, NoObserver, StopReason,
+    Amoeba, Coefficients, ConfigError, Minimizer, MinimizerError, NoObserver, SimplexRule,
+    StopReason,
 };
 use crate::ObjectiveScalar;
 
@@ -16,12 +17,13 @@ fn of<T: ObjectiveScalar>(value: f64) -> T {
 /// ITK `itkAmoebaOptimizerv4Test.cxx`, test 1: automatic simplex, parameter
 /// tolerance 0.01 and function tolerance 0.001 from `(100, −100)`, 10
 /// evaluations, then 100 more from where that stopped; accepted within 0.01
-/// of `(2, −2)` with a final value within 0.01 of −9.99998.
-fn itk_quadratic<T: ObjectiveScalar>() {
+/// of `(2, −2)` with a final value within 0.01 of −9.99998. Under both rules.
+fn itk_quadratic<T: ObjectiveScalar>(rule: SimplexRule) {
     let first = Amoeba::<T> {
         parameters_convergence_tolerance: of(0.01),
         function_convergence_tolerance: of(0.001),
         max_evaluations: 10,
+        rule,
         ..Amoeba::default()
     };
     let (report, events) = observed(&first, &ItkQuadratic, &[of(100.0), of(-100.0)]);
@@ -41,13 +43,14 @@ fn itk_quadratic<T: ObjectiveScalar>() {
 /// ITK `itkAmoebaOptimizerv4Test.cxx`, test 2: the two-parabola metric from
 /// −100 with simplex delta 10, 100 iterations and the same tolerances; a
 /// plain run stops in the local minimum −2 and a run with restarts reaches
-/// the global minimum 2, both within 0.01.
-fn itk_two_parabolas<T: ObjectiveScalar>() {
+/// the global minimum 2, both within 0.01. Under both rules.
+fn itk_two_parabolas<T: ObjectiveScalar>(rule: SimplexRule) {
     let optimizer = Amoeba::<T> {
         initial_simplex_delta: Some(vec![of(10.0)]),
         parameters_convergence_tolerance: of(0.01),
         function_convergence_tolerance: of(0.001),
         max_evaluations: 100,
+        rule,
         ..Amoeba::default()
     };
     let report = optimizer
@@ -70,10 +73,12 @@ fn itk_two_parabolas<T: ObjectiveScalar>() {
 
 #[test]
 fn reproduces_the_itk_cases() {
-    itk_quadratic::<f32>();
-    itk_quadratic::<f64>();
-    itk_two_parabolas::<f32>();
-    itk_two_parabolas::<f64>();
+    for rule in [SimplexRule::Lagarias, SimplexRule::Vnl] {
+        itk_quadratic::<f32>(rule);
+        itk_quadratic::<f64>(rule);
+        itk_two_parabolas::<f32>(rule);
+        itk_two_parabolas::<f64>(rule);
+    }
 }
 
 fn analytic_minima<T: ObjectiveScalar>() {

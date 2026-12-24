@@ -2,7 +2,7 @@
 
 use coeus_core::FloatElement;
 
-use super::coefficients::Coefficients;
+use super::coefficients::{Coefficients, SimplexRule};
 use super::evaluate::{non_negative, positive, prepare, Counted};
 use super::normal::NormalVariates;
 use super::observer::{Minimizer, Observer};
@@ -14,10 +14,9 @@ use crate::objective::{Objective, ObjectiveScalar};
 ///
 /// ITK `AmoebaOptimizerv4`'s contract (scaled search space, automatic initial
 /// simplex, `vnl_amoeba`'s tolerances and evaluation budget, restarts) over
-/// the standard iteration of Lagarias et al. 1998 (SIAM J. Optim. 9(1)
-/// 112–147), as MATLAB's `fminsearch` runs it. ITK's `vnl_amoeba` accepts a
-/// contraction only when it beats the best vertex, and so shrinks far more
-/// often.
+/// the step [`Self::rule`] selects: by default the standard iteration of
+/// Lagarias et al. 1998, as MATLAB's `fminsearch` runs it, or
+/// [`SimplexRule::Vnl`] for ITK's own `vnl_amoeba` step.
 ///
 /// The search runs on `x̃ⱼ = pⱼ · scaleⱼ`. Vertex `j + 1` of the initial
 /// simplex offsets `x̃ⱼ` by [`Self::initial_simplex_delta`]`[j]`, or by ITK's
@@ -47,6 +46,8 @@ pub struct Amoeba<T> {
     /// Function-evaluation budget, ITK `NumberOfIterations` (vnl `maxiter`),
     /// shared across restarts.
     pub max_evaluations: usize,
+    /// The step's acceptance rule.
+    pub rule: SimplexRule,
     /// Reflection, expansion, contraction and shrink coefficients.
     pub coefficients: Coefficients<T>,
     /// Restart from the best vertex after convergence, as ITK's
@@ -61,13 +62,14 @@ pub struct Amoeba<T> {
 impl<T: ObjectiveScalar> Default for Amoeba<T> {
     /// ITK's defaults: automatic simplex, parameter tolerance `10⁻⁸`, function
     /// tolerance `10⁻⁴`, 500 evaluations, no restarts; the standard
-    /// coefficients; seed 1.
+    /// coefficients with the Lagarias step; seed 1.
     fn default() -> Self {
         Self {
             initial_simplex_delta: None,
             parameters_convergence_tolerance: <T as FloatElement>::from_f64(1e-8),
             function_convergence_tolerance: <T as FloatElement>::from_f64(1e-4),
             max_evaluations: 500,
+            rule: SimplexRule::Lagarias,
             coefficients: Coefficients::standard(),
             restarts: false,
             seed: 1,

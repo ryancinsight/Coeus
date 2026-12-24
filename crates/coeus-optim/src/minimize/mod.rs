@@ -41,7 +41,7 @@ mod tests;
 
 pub use adaptive::AdaptiveStochasticGradientDescent;
 pub use amoeba::Amoeba;
-pub use coefficients::Coefficients;
+pub use coefficients::{Coefficients, SimplexRule};
 pub use estimation::{sample_gradient_statistics, GradientStatistics, JacobianTerms};
 pub use evolutionary::OnePlusOneEvolutionary;
 pub use line_search_descent::GradientDescentLineSearch;

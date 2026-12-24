@@ -1,16 +1,64 @@
-//! `Amoeba` under `vnl_amoeba`'s tolerance test and ITK's evaluation
-//! budget, traced by hand.
+//! `Amoeba`'s two step rules and `vnl_amoeba`'s tolerance test, traced by
+//! hand on one-dimensional simplices `{1, 2}` whose reflection is 0.
 
 use std::ops::ControlFlow;
 
 use coeus_core::{FloatElement, NumericElement};
 
 use super::fixtures::{Analytic, ScaledBowl, TwoParabolas};
-use crate::minimize::{Amoeba, IterationEvent, Minimizer};
+use super::stopped_at;
+use crate::minimize::{Amoeba, IterationEvent, Minimizer, SimplexRule};
 use crate::{ObjectiveError, ObjectiveScalar};
 
 fn of<T: ObjectiveScalar>(value: f64) -> T {
     <T as FloatElement>::from_f64(value)
+}
+
+/// `(x − centre)²` from the simplex `{1, 2}`, never converging.
+fn one_step<T: ObjectiveScalar>(rule: SimplexRule, centre: f64) -> (f64, usize) {
+    let parabola = ScaledBowl {
+        weights: vec![1.0],
+        centre: vec![centre],
+    };
+    let optimizer = Amoeba::<T> {
+        initial_simplex_delta: Some(vec![T::ONE]),
+        parameters_convergence_tolerance: T::ZERO,
+        function_convergence_tolerance: T::ZERO,
+        rule,
+        ..Amoeba::default()
+    };
+    let report = stopped_at(&optimizer, &parabola, &[T::ONE], 0);
+    (
+        NumericElement::to_f64(report.parameters[0]),
+        report.evaluations,
+    )
+}
+
+fn steps<T: ObjectiveScalar>() {
+    use SimplexRule::{Lagarias, Vnl};
+    // Centre 0.7: f(1) = 0.09 ≤ f(r = 0) = 0.49 < f(2) = 1.69. Lagarias
+    // contracts outside to 0.5 (f = 0.04 ≤ f(r)); so does vnl, toward the
+    // better of r and the worst vertex. An inside contraction would give 1.5.
+    for rule in [Lagarias, Vnl] {
+        assert_eq!(one_step::<T>(rule, 0.7), (0.5, 4));
+    }
+    // Centre 1.1: f(r = 0) = 1.21 ≥ f(2) = 0.81. Lagarias accepts the
+    // inside contraction 1.5 (f = 0.16 < f(2)) in 4 evaluations; vnl keeps a
+    // contraction only below the best value f(1) = 0.01, so it shrinks
+    // instead, spending a fifth.
+    assert_eq!(one_step::<T>(Lagarias, 1.1), (1.0, 4));
+    assert_eq!(one_step::<T>(Vnl, 1.1), (1.0, 5));
+    // Centre −0.25: f(r = 0) = 0.0625 beats f(1) = 1.5625, and the expansion
+    // −1 (f = 0.5625) beats f(1) but not f(r): Lagarias keeps the reflection,
+    // vnl the expansion.
+    assert_eq!(one_step::<T>(Lagarias, -0.25), (0.0, 4));
+    assert_eq!(one_step::<T>(Vnl, -0.25), (-1.0, 4));
+}
+
+#[test]
+fn each_rule_contracts_expands_and_shrinks_as_published() {
+    steps::<f32>();
+    steps::<f64>();
 }
 
 /// `(x − 3)² + 4(y + 1)² + xy`, on which the two simplex sizes part.

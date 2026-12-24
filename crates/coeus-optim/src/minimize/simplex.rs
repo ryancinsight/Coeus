@@ -3,7 +3,7 @@
 use coeus_core::FloatElement;
 
 use super::amoeba::Amoeba;
-use super::coefficients::Coefficients;
+use super::coefficients::{Coefficients, SimplexRule};
 use super::evaluate::Counted;
 use super::observer::{IterationEvent, Observer};
 use super::report::MinimizerError;
@@ -153,7 +153,7 @@ impl<'s, T: ObjectiveScalar> Simplex<'s, T> {
         }
     }
 
-    /// One Lagarias et al. step: reflect, then expand, contract or shrink.
+    /// One step: reflect, then expand, contract or shrink under the rule.
     fn step<P: Objective<T> + ?Sized>(
         &mut self,
         optimizer: &Amoeba<T>,
@@ -175,7 +175,10 @@ impl<'s, T: ObjectiveScalar> Simplex<'s, T> {
             T::ZERO - coefficients.reflection,
         );
         let reflected = self.trial_value(Trial::First, counted, iteration)?;
-        let accepted = self.lagarias(coefficients, reflected, counted, iteration)?;
+        let accepted = match optimizer.rule {
+            SimplexRule::Lagarias => self.lagarias(coefficients, reflected, counted, iteration)?,
+            SimplexRule::Vnl => self.vnl(coefficients, reflected, counted, iteration)?,
+        };
         if let Some((trial, value)) = accepted {
             let point = match trial {
                 Trial::First => &self.first,
@@ -229,6 +232,34 @@ impl<'s, T: ObjectiveScalar> Simplex<'s, T> {
             let inside = self.contraction(coefficients, Toward::Worst, counted, iteration)?;
             (inside < worst).then_some((Trial::Second, inside))
         })
+    }
+
+    /// `vnl_amoeba`'s choice after the reflection; `None` shrinks.
+    fn vnl<P: Objective<T> + ?Sized>(
+        &mut self,
+        coefficients: &Coefficients<T>,
+        reflected: T,
+        counted: &mut Counted<'_, P>,
+        iteration: usize,
+    ) -> Result<Option<(Trial, T)>, MinimizerError> {
+        let n = self.n;
+        let best = self.values[0];
+        if n > 0 && reflected < self.values[n - 1] {
+            if reflected < best {
+                let expanded = self.expansion(coefficients, counted, iteration)?;
+                if expanded < best {
+                    return Ok(Some((Trial::Second, expanded)));
+                }
+            }
+            return Ok(Some((Trial::First, reflected)));
+        }
+        let toward = if reflected < self.values[n] {
+            Toward::Reflection
+        } else {
+            Toward::Worst
+        };
+        let contracted = self.contraction(coefficients, toward, counted, iteration)?;
+        Ok((contracted < best).then_some((Trial::Second, contracted)))
     }
 
     /// `f` at the expansion `c + χ(r − c)` of the reflection, held in the
