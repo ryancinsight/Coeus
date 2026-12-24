@@ -20,8 +20,11 @@
 //! infeasible region (a bounded rigid search, a transform outside the image)
 //! without the optimizer knowing about bounds.
 
+mod evaluate;
 mod observer;
+mod regular_step;
 mod report;
 
 pub use observer::{IterationEvent, Minimizer, NoObserver, Observer};
+pub use regular_step::RegularStepGradientDescent;
 pub use report::{ConfigError, MinimizerError, MinimizerReport, StopReason};
