@@ -2,7 +2,7 @@
 
 use coeus_core::{FloatElement, NumericElement};
 
-use super::fixtures::{assert_near, ItkQuadratic, Runaway};
+use super::fixtures::{assert_near, ItkQuadratic, Rosenbrock, Runaway, ScaledBowl};
 use super::{config_error, observed, stopped_at};
 use crate::minimize::{
     ConfigError, Minimizer, MinimizerError, NoObserver, RegularStepGradientDescent, StopReason,
@@ -42,6 +42,59 @@ fn itk_quadratic<T: ObjectiveScalar>() {
 fn reproduces_the_itk_quadratic_case() {
     itk_quadratic::<f32>();
     itk_quadratic::<f64>();
+}
+
+fn rosenbrock<T: ObjectiveScalar>() {
+    let optimizer = RegularStepGradientDescent::<T> {
+        learning_rate: of(0.5),
+        relaxation_factor: of(0.8),
+        minimum_step_length: of(1e-7),
+        gradient_magnitude_tolerance: of(1e-7),
+        max_iterations: 20_000,
+        ..RegularStepGradientDescent::default()
+    };
+    let report = optimizer
+        .minimize(&Rosenbrock, &[of(-1.2), T::ONE], &mut NoObserver)
+        .expect("solvable");
+    assert_near(&report.parameters, &[1.0, 1.0], 2e-2);
+}
+
+#[test]
+fn descends_the_rosenbrock_valley() {
+    rosenbrock::<f32>();
+    rosenbrock::<f64>();
+}
+
+fn scaled_bowl<T: ObjectiveScalar>() {
+    // Curvature 1 against 10⁴: unit scales leave the stiff axis to dominate the
+    // normalized step; scales matching the curvature equalize the axes.
+    let bowl = ScaledBowl {
+        weights: vec![1.0, 1e4],
+        centre: vec![30.0, 0.25],
+    };
+    let optimizer = RegularStepGradientDescent::<T> {
+        learning_rate: of(10.0),
+        minimum_step_length: of(1e-6),
+        gradient_magnitude_tolerance: of(1e-8),
+        max_iterations: 2_000,
+        scales: Some(vec![T::ONE, of(1e4)]),
+        ..RegularStepGradientDescent::default()
+    };
+    let report = optimizer
+        .minimize(&bowl, &[T::ZERO, T::ZERO], &mut NoObserver)
+        .expect("solvable");
+    assert_near(&report.parameters, &[30.0, 0.25], 1e-3);
+    assert!(
+        report.stop_reason.is_converged(),
+        "{:?}",
+        report.stop_reason
+    );
+}
+
+#[test]
+fn per_parameter_scales_reach_an_anisotropic_minimum() {
+    scaled_bowl::<f32>();
+    scaled_bowl::<f64>();
 }
 
 fn stop_reasons<T: ObjectiveScalar>() {

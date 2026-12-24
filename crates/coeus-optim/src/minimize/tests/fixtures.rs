@@ -78,6 +78,47 @@ impl Analytic for ItkQuadratic {
     }
 }
 
+/// Rosenbrock's valley `(1 − x)² + 100(y − x²)²`, minimum `f(1, 1) = 0`.
+pub(super) struct Rosenbrock;
+
+impl Analytic for Rosenbrock {
+    fn count(&self) -> usize {
+        2
+    }
+
+    fn evaluate(&self, p: &[f64], gradient: &mut [f64]) -> Result<f64, ObjectiveError> {
+        let (x, y) = (p[0], p[1]);
+        let gap = y - x * x;
+        gradient[0] = -2.0 * (1.0 - x) - 400.0 * x * gap;
+        gradient[1] = 200.0 * gap;
+        Ok((1.0 - x) * (1.0 - x) + 100.0 * gap * gap)
+    }
+}
+
+/// A separable bowl `Σ wⱼ(pⱼ − cⱼ)²` whose axes differ in curvature by the
+/// ratio a rotation (radians) and a translation (millimetres) do in a rigid
+/// registration, so per-parameter scales matter.
+pub(super) struct ScaledBowl {
+    pub(super) weights: Vec<f64>,
+    pub(super) centre: Vec<f64>,
+}
+
+impl Analytic for ScaledBowl {
+    fn count(&self) -> usize {
+        self.centre.len()
+    }
+
+    fn evaluate(&self, p: &[f64], gradient: &mut [f64]) -> Result<f64, ObjectiveError> {
+        let mut value = 0.0;
+        for (j, slot) in gradient.iter_mut().enumerate() {
+            let offset = p[j] - self.centre[j];
+            *slot = 2.0 * self.weights[j] * offset;
+            value += self.weights[j] * offset * offset;
+        }
+        Ok(value)
+    }
+}
+
 /// `f = exp(−p)`: descending forever, stationary nowhere.
 pub(super) struct Runaway;
 
