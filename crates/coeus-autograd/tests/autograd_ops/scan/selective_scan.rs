@@ -280,3 +280,22 @@ fn permuted_inputs_scan_in_logical_order() {
     let output = selective_scan(&a, &u).expect("invariant: test operation succeeds");
     assert_eq!(output.tensor.as_slice(), h);
 }
+
+#[test]
+fn a_gradient_of_another_shape_is_refused_and_nothing_is_written() {
+    let shape = [2, 5, 6];
+    for installed in [vec![2, 6, 5], vec![60], vec![1, 5, 6], vec![2, 2, 5, 6]] {
+        let a = Var::new(tensor(shape, &values(60, 3)), true).expect("invariant: valid fixture");
+        let u = Var::new(tensor(shape, &values(60, 5)), true).expect("invariant: valid fixture");
+        let output = selective_scan(&a, &u).expect("invariant: test operation succeeds");
+        u.set_grad(
+            Tensor::zeros_on(installed.clone(), &MoiraiBackend)
+                .expect("invariant: test backend operation succeeds"),
+        );
+        output
+            .backward_with_seed(tensor(shape, &values(60, 7)))
+            .expect_err("the installed gradient has the wrong shape");
+        let grad_a = a.grad().expect("tracked gradient");
+        assert!(grad_a.as_slice().iter().all(|&g| g == 0.0), "{installed:?}");
+    }
+}

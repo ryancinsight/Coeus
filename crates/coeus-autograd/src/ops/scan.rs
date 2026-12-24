@@ -1,7 +1,7 @@
 //! Differentiable selective scan — the Mamba/S6 linear state-space recurrence.
 
 use crate::{grad_buffer::GradBuffer, node::BackwardNode, var::Var};
-use coeus_core::{Backend, CpuAddressableStorage, CpuAddressableStorageMut};
+use coeus_core::{Backend, BackendError, CpuAddressableStorage, CpuAddressableStorageMut};
 use coeus_tensor::Tensor;
 use std::sync::Arc;
 
@@ -124,7 +124,8 @@ where
 /// saved transition and the saved forward output `h`.
 ///
 /// One row of scratch is the only allocation. The buffers are written in
-/// place, and an input that needs no gradient costs nothing.
+/// place, and an input that needs no gradient costs nothing. Both buffers are
+/// checked before either is written.
 fn selective_scan_backward<B>(
     a_bar: &Tensor<f32, B>,
     h: &Tensor<f32, B>,
@@ -144,8 +145,13 @@ where
     let a_bar = a_bar.to_contiguous()?;
     let h = h.to_contiguous()?;
     let grad_output = grad_output.to_contiguous()?;
-    let mut grad_a = grad_a.map(contiguous_values_mut).transpose()?;
-    let mut grad_u = grad_u.map(contiguous_values_mut).transpose()?;
+    let shape = a_bar.shape();
+    let mut grad_a = grad_a
+        .map(|gradient| contiguous_values_mut(gradient, shape))
+        .transpose()?;
+    let mut grad_u = grad_u
+        .map(|gradient| contiguous_values_mut(gradient, shape))
+        .transpose()?;
 
     let mut state = vec![0.0f32; inner];
     let entries = a_bar
@@ -171,11 +177,26 @@ where
 
 /// A gradient's values in logical order, made contiguous first if a caller
 /// installed a strided tensor.
-fn contiguous_values_mut<B>(gradient: &mut Tensor<f32, B>) -> Result<&mut [f32], B::Error>
+///
+/// # Errors
+/// If the gradient's shape differs from `shape`. `Var::set_grad` accepts any
+/// shape, and the flat loops could not tell.
+fn contiguous_values_mut<'a, B>(
+    gradient: &'a mut Tensor<f32, B>,
+    shape: &[usize],
+) -> Result<&'a mut [f32], B::Error>
 where
     B: Backend + Default,
     B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
 {
+    if gradient.shape() != shape {
+        return Err(BackendError::IncompatibleBroadcast {
+            operation: "selective_scan gradient",
+            from: shape.to_vec(),
+            to: gradient.shape().to_vec(),
+        }
+        .into());
+    }
     gradient.make_contiguous()?;
     gradient.as_mut_slice()
 }
