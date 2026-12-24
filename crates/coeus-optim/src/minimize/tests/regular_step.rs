@@ -2,10 +2,11 @@
 
 use coeus_core::{FloatElement, NumericElement};
 
-use super::fixtures::{assert_near, ItkQuadratic, Rosenbrock, Runaway, ScaledBowl};
+use super::fixtures::{assert_near, ItkQuadratic, Rosenbrock, Runaway, ScaledBowl, Scripted};
 use super::{config_error, observed, stopped_at};
 use crate::minimize::{
-    ConfigError, Minimizer, MinimizerError, NoObserver, RegularStepGradientDescent, StopReason,
+    ConfigError, Minimizer, MinimizerError, NoObserver, RegularStepGradientDescent,
+    ReversalProduct, StopReason,
 };
 use crate::ObjectiveScalar;
 
@@ -145,6 +146,54 @@ fn stop_reasons<T: ObjectiveScalar>() {
 fn reports_each_stop_reason() {
     stop_reasons::<f32>();
     stop_reasons::<f64>();
+}
+
+/// The step length after two iterations whose raw gradients are `(6, 1)`
+/// then `(1, −1)` under scales `(1, ½)`: `Σ gᵢg′ᵢ/sᵢ² = 6 − 4 > 0` but
+/// `Σ gᵢg′ᵢ/sᵢ³ = 6 − 8 < 0`, so only ITK v4's product sees a reversal.
+fn step_after_reversal<T: ObjectiveScalar>(
+    reversal_product: ReversalProduct,
+    scales: [f64; 2],
+) -> f64 {
+    let script = Scripted {
+        gradients: vec![vec![6.0, 1.0], vec![1.0, -1.0]],
+        calls: std::cell::Cell::new(0),
+    };
+    let optimizer = RegularStepGradientDescent::<T> {
+        max_iterations: 2,
+        scales: Some(scales.map(of).to_vec()),
+        reversal_product,
+        ..RegularStepGradientDescent::default()
+    };
+    let report = optimizer
+        .minimize(&script, &[T::ZERO, T::ZERO], &mut NoObserver)
+        .expect("solvable");
+    NumericElement::to_f64(report.step)
+}
+
+fn reversal_products<T: ObjectiveScalar>() {
+    assert_eq!(
+        RegularStepGradientDescent::<T>::default().reversal_product,
+        ReversalProduct::ItkV4
+    );
+    assert_eq!(
+        step_after_reversal::<T>(ReversalProduct::ItkV4, [1.0, 0.5]),
+        0.5
+    );
+    assert_eq!(
+        step_after_reversal::<T>(ReversalProduct::ItkV3, [1.0, 0.5]),
+        1.0
+    );
+    // Equal scales: 6 − 1 > 0 under either product.
+    for product in [ReversalProduct::ItkV4, ReversalProduct::ItkV3] {
+        assert_eq!(step_after_reversal::<T>(product, [2.0, 2.0]), 1.0);
+    }
+}
+
+#[test]
+fn detects_reversals_with_itk_v4_scaling_by_default() {
+    reversal_products::<f32>();
+    reversal_products::<f64>();
 }
 
 fn best_parameters<T: ObjectiveScalar>() {

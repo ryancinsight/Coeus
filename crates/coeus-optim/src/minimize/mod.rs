@@ -47,5 +47,5 @@ pub use evolutionary::OnePlusOneEvolutionary;
 pub use line_search_descent::GradientDescentLineSearch;
 pub use observer::{IterationEvent, Minimizer, NoObserver, Observer};
 pub use powell::Powell;
-pub use regular_step::RegularStepGradientDescent;
+pub use regular_step::{RegularStepGradientDescent, ReversalProduct};
 pub use report::{ConfigError, MinimizerError, MinimizerReport, StopReason};

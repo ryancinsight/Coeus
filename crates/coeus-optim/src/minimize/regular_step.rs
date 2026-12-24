@@ -15,7 +15,8 @@ use crate::objective::{ObjectiveScalar, SmoothObjective};
 /// the gradient by the scales, stops if its magnitude is under
 /// [`Self::gradient_magnitude_tolerance`], multiplies the current relaxation by
 /// [`Self::relaxation_factor`] when the scaled gradient's inner product with the
-/// previous one is negative (the iterate stepped over a minimum), and moves
+/// previous one is negative (the iterate stepped over a minimum; see
+/// [`ReversalProduct`] for which product), and moves
 /// `relaxation · learning_rate` along `−g/‖g‖`, stopping instead when that
 /// length is under [`Self::minimum_step_length`].
 ///
@@ -30,6 +31,8 @@ use crate::objective::{ObjectiveScalar, SmoothObjective};
 /// step exists without a gradient.
 #[derive(Clone, Debug)]
 pub struct RegularStepGradientDescent<T> {
+    /// The inner product whose sign detects a direction reversal.
+    pub reversal_product: ReversalProduct,
     /// The initial (and largest) step length. ITK `LearningRate`.
     pub learning_rate: T,
     /// Factor in `(0, 1)` the step length shrinks by on a direction reversal.
@@ -58,6 +61,40 @@ impl<T: ObjectiveScalar> Default for RegularStepGradientDescent<T> {
             max_iterations: 100,
             scales: None,
             return_best_parameters: false,
+            reversal_product: ReversalProduct::ItkV4,
+        }
+    }
+}
+
+/// Which inner product of successive gradients `g` (current) and `g′`
+/// (previous), with scales `s`, signals a direction reversal. The two agree
+/// whenever every scale is equal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReversalProduct {
+    /// `Σ gᵢg′ᵢ/sᵢ³`, ITK v4's (`RegularStepGradientDescentOptimizerv4`):
+    /// `ModifyGradientByScalesOverSubRange` divides both the current and the
+    /// previous gradient by the scales each step, and the previous one was
+    /// already divided (and multiplied by the positive step length) the step
+    /// before. The default, for parity with ITK v4 and SimpleITK.
+    #[default]
+    ItkV4,
+    /// `Σ gᵢg′ᵢ/sᵢ²`, ITK v3's (`RegularStepGradientDescentBaseOptimizer`):
+    /// the product of the two scaled gradients, each divided once.
+    ItkV3,
+}
+
+impl ReversalProduct {
+    /// The product from the scaled gradients `gᵢ/sᵢ` and `g′ᵢ/sᵢ`.
+    fn of<T: ObjectiveScalar>(self, gradient: &[T], previous: &[T], scales: &[T]) -> T {
+        match self {
+            Self::ItkV4 => gradient
+                .iter()
+                .zip(previous.iter())
+                .zip(scales.iter())
+                .fold(T::ZERO, |sum, ((now, before), scale)| {
+                    sum + *now * (*before / *scale)
+                }),
+            Self::ItkV3 => dot(gradient, previous),
         }
     }
 }
@@ -127,7 +164,7 @@ where
             if magnitude < self.gradient_magnitude_tolerance {
                 break (Some(value), StopReason::GradientMagnitudeTolerance);
             }
-            if dot(&gradient, &previous) < T::ZERO {
+            if self.reversal_product.of(&gradient, &previous, &scales) < T::ZERO {
                 relaxation *= self.relaxation_factor;
             }
             step = relaxation * self.learning_rate;

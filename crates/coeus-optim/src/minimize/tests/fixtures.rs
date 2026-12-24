@@ -198,3 +198,26 @@ impl Analytic for NoisyBowl {
         Ok(value)
     }
 }
+
+/// Replays a fixed gradient sequence, one entry per evaluation, holding the
+/// last; the value is zero everywhere.
+pub(super) struct Scripted {
+    pub(super) gradients: Vec<Vec<f64>>,
+    pub(super) calls: std::cell::Cell<usize>,
+}
+
+impl Analytic for Scripted {
+    fn count(&self) -> usize {
+        self.gradients.first().map_or(0, Vec::len)
+    }
+
+    fn evaluate(&self, _: &[f64], gradient: &mut [f64]) -> Result<f64, ObjectiveError> {
+        let call = self.calls.get();
+        self.calls.set(call + 1);
+        let last = self.gradients.len().saturating_sub(1);
+        if let Some(entry) = self.gradients.get(call.min(last)) {
+            gradient.copy_from_slice(entry);
+        }
+        Ok(0.0)
+    }
+}
