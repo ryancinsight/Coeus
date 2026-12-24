@@ -14,18 +14,24 @@ fn of<T: ObjectiveScalar>(value: f64) -> T {
 }
 
 /// ITK `itkAmoebaOptimizerv4Test.cxx`, test 1: automatic simplex, parameter
-/// tolerance 0.01 and function tolerance 0.001 from `(100, −100)`; accepted
-/// within 0.01 of `(2, −2)` with a final value within 0.01 of −9.99998. (ITK
-/// runs 10 evaluations, then resumes for 100 more; one run with a step cap
-/// covers both.)
+/// tolerance 0.01 and function tolerance 0.001 from `(100, −100)`, 10
+/// evaluations, then 100 more from where that stopped; accepted within 0.01
+/// of `(2, −2)` with a final value within 0.01 of −9.99998.
 fn itk_quadratic<T: ObjectiveScalar>() {
-    let optimizer = Amoeba::<T> {
+    let first = Amoeba::<T> {
         parameters_convergence_tolerance: of(0.01),
         function_convergence_tolerance: of(0.001),
-        max_iterations: 200,
+        max_evaluations: 10,
         ..Amoeba::default()
     };
-    let (report, events) = observed(&optimizer, &ItkQuadratic, &[of(100.0), of(-100.0)]);
+    let (report, events) = observed(&first, &ItkQuadratic, &[of(100.0), of(-100.0)]);
+    assert_eq!(report.stop_reason, StopReason::IterationLimit);
+    assert_eq!(events, report.iterations);
+    let resumed = Amoeba {
+        max_evaluations: 100,
+        ..first
+    };
+    let (report, events) = observed(&resumed, &ItkQuadratic, &report.parameters);
     assert_near(&report.parameters, &[2.0, -2.0], 1e-2);
     assert!((NumericElement::to_f64(report.value) + 9.99998).abs() < 1e-2);
     assert_eq!(report.stop_reason, StopReason::SimplexTolerance);
@@ -41,7 +47,7 @@ fn itk_two_parabolas<T: ObjectiveScalar>() {
         initial_simplex_delta: Some(vec![of(10.0)]),
         parameters_convergence_tolerance: of(0.01),
         function_convergence_tolerance: of(0.001),
-        max_iterations: 100,
+        max_evaluations: 100,
         ..Amoeba::default()
     };
     let report = optimizer
@@ -74,7 +80,7 @@ fn analytic_minima<T: ObjectiveScalar>() {
     let tight = Amoeba::<T> {
         parameters_convergence_tolerance: of(1e-6),
         function_convergence_tolerance: of(1e-10),
-        max_iterations: 2_000,
+        max_evaluations: 4_000,
         ..Amoeba::default()
     };
     let report = tight
@@ -116,7 +122,7 @@ fn analytic_minima<T: ObjectiveScalar>() {
     let adaptive = Amoeba {
         coefficients: Coefficients::adaptive(8),
         initial_simplex_delta: Some(vec![T::ONE; 8]),
-        max_iterations: 20_000,
+        max_evaluations: 40_000,
         ..tight
     };
     let report = adaptive
@@ -132,17 +138,21 @@ fn reaches_analytic_scaled_fenced_and_wide_minima() {
 }
 
 fn stop_reasons<T: ObjectiveScalar>() {
+    // vnl's budget: steps run while they have spent fewer than 6
+    // evaluations; the 3 initial vertices are free and the last step (at
+    // most a reflection, a contraction and 2 shrink points) may overrun.
     let capped = Amoeba::<T> {
-        max_iterations: 6,
+        max_evaluations: 6,
         ..Amoeba::default()
     };
     let (report, events) = observed(&capped, &Rosenbrock, &[of(-1.2), T::ONE]);
     assert_eq!(report.stop_reason, StopReason::IterationLimit);
-    assert_eq!((report.iterations, events), (6, 6));
+    assert_eq!(events, report.iterations);
+    assert!((3 + 6..3 + 6 + 4).contains(&report.evaluations));
 
-    let report = stopped_at(&capped, &Rosenbrock, &[of(-1.2), T::ONE], 3);
+    let report = stopped_at(&capped, &Rosenbrock, &[of(-1.2), T::ONE], 1);
     assert_eq!(report.stop_reason, StopReason::ObserverStopped);
-    assert_eq!(report.iterations, 4);
+    assert_eq!(report.iterations, 2);
 }
 
 #[test]

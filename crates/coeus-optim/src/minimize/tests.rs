@@ -10,6 +10,7 @@
 mod adaptive;
 mod adaptive_clock;
 mod amoeba;
+mod amoeba_rules;
 mod estimation;
 mod evolutionary;
 mod fixtures;

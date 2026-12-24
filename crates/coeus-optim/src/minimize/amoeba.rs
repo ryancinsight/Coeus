@@ -13,21 +13,29 @@ use crate::objective::{Objective, ObjectiveScalar};
 /// Derivative-free minimization by the Nelder–Mead downhill simplex.
 ///
 /// ITK `AmoebaOptimizerv4`'s contract (scaled search space, automatic initial
-/// simplex, parameter and function tolerances) over the standard iteration of
-/// Lagarias et al. 1998 (SIAM J. Optim. 9(1) 112–147), as MATLAB's
-/// `fminsearch` runs it. ITK's `vnl_amoeba` accepts a contraction only when it
-/// beats the best vertex, and so shrinks far more often.
+/// simplex, `vnl_amoeba`'s tolerances and evaluation budget, restarts) over
+/// the standard iteration of Lagarias et al. 1998 (SIAM J. Optim. 9(1)
+/// 112–147), as MATLAB's `fminsearch` runs it. ITK's `vnl_amoeba` accepts a
+/// contraction only when it beats the best vertex, and so shrinks far more
+/// often.
 ///
 /// The search runs on `x̃ⱼ = pⱼ · scaleⱼ`. Vertex `j + 1` of the initial
 /// simplex offsets `x̃ⱼ` by [`Self::initial_simplex_delta`]`[j]`, or by ITK's
-/// automatic 5 % of `x̃ⱼ` (`0.00025` where `|x̃ⱼ| ≤ 0.00025`). The run stops
-/// once every vertex is within the parameter tolerance of the best (scaled
-/// infinity norm) and every value within the function tolerance. With
-/// [`Self::restarts`] it then restarts from the best vertex with ITK's
+/// automatic 5 % of `x̃ⱼ` (`0.00025` where `|x̃ⱼ| ≤ 0.00025`). As in
+/// `vnl_amoeba`, a run stops once the simplex diameter (the largest scaled
+/// infinity-norm gap between vertices adjacent in value order) is strictly
+/// under the parameter tolerance and the value spread strictly under the
+/// function tolerance, or before a step once its steps have spent
+/// [`Self::max_evaluations`] evaluations (vnl's `maxiter`: the initial
+/// simplex is not charged, and a step that crosses the budget finishes).
+/// With [`Self::restarts`] it then restarts from the best vertex with ITK's
 /// shrinking, randomly signed offsets until a restart moves neither the best
-/// point nor its value beyond the tolerances. An iteration is one simplex
-/// step, shared across restarts; the observer sees the best vertex with the
-/// simplex size as [`IterationEvent::step`](super::IterationEvent::step).
+/// point nor its value by the tolerances or more, each restart's budget being
+/// what remains of [`Self::max_evaluations`] after every evaluation so far
+/// (ITK's `m_CurrentIteration`, which also charges one re-evaluation of each
+/// run's result; that evaluation is charged here but not repeated).
+/// Iterations count simplex steps; the observer sees the best vertex with
+/// the simplex diameter as [`IterationEvent::step`](super::IterationEvent::step).
 #[derive(Clone, Debug)]
 pub struct Amoeba<T> {
     /// Initial simplex offsets in scaled units; `None` is ITK's automatic one.
@@ -36,8 +44,9 @@ pub struct Amoeba<T> {
     pub parameters_convergence_tolerance: T,
     /// Largest value spread across the simplex at convergence.
     pub function_convergence_tolerance: T,
-    /// Simplex-step cap, shared across restarts.
-    pub max_iterations: usize,
+    /// Function-evaluation budget, ITK `NumberOfIterations` (vnl `maxiter`),
+    /// shared across restarts.
+    pub max_evaluations: usize,
     /// Reflection, expansion, contraction and shrink coefficients.
     pub coefficients: Coefficients<T>,
     /// Restart from the best vertex after convergence, as ITK's
@@ -51,14 +60,14 @@ pub struct Amoeba<T> {
 
 impl<T: ObjectiveScalar> Default for Amoeba<T> {
     /// ITK's defaults: automatic simplex, parameter tolerance `10⁻⁸`, function
-    /// tolerance `10⁻⁴`, 500 iterations, no restarts; the standard
+    /// tolerance `10⁻⁴`, 500 evaluations, no restarts; the standard
     /// coefficients; seed 1.
     fn default() -> Self {
         Self {
             initial_simplex_delta: None,
             parameters_convergence_tolerance: <T as FloatElement>::from_f64(1e-8),
             function_convergence_tolerance: <T as FloatElement>::from_f64(1e-4),
-            max_iterations: 500,
+            max_evaluations: 500,
             coefficients: Coefficients::standard(),
             restarts: false,
             seed: 1,
@@ -134,18 +143,35 @@ where
         let mut simplex = Simplex::new(&start, &scales);
         let mut iteration = 0;
 
-        let mut converged = simplex.run(self, &delta, &mut counted, &mut iteration, observer)?;
+        let mut converged = simplex.run(
+            self,
+            &delta,
+            (&mut counted, self.max_evaluations),
+            &mut iteration,
+            observer,
+        )?;
         let (mut best, mut best_value) = (simplex.best().to_vec(), simplex.best_value());
+        // ITK charges a re-evaluation of each run's result to the budget.
+        let mut runs = 1;
+        let spent = |counted: &Counted<'_, P>, runs: usize| counted.evaluations + runs;
         if self.restarts && converged == Some(true) {
             let mut signs = NormalVariates::new(self.seed);
             let mut halvings = 1_i32;
-            loop {
+            while spent(&counted, runs) < self.max_evaluations {
                 let factor = <T as FloatElement>::from_f64(signs.sign() / 2_f64.powi(halvings));
                 for offset in &mut delta {
                     *offset *= factor;
                 }
+                let budget = self.max_evaluations - spent(&counted, runs);
                 simplex = Simplex::new(&best, &scales);
-                converged = simplex.run(self, &delta, &mut counted, &mut iteration, observer)?;
+                converged = simplex.run(
+                    self,
+                    &delta,
+                    (&mut counted, budget),
+                    &mut iteration,
+                    observer,
+                )?;
+                runs += 1;
                 let stayed = simplex.best().iter().zip(&best).all(|(now, then)| {
                     (*now - *then).abs_val() < self.parameters_convergence_tolerance
                 });

@@ -39,6 +39,15 @@ enum Trial {
     Second,
 }
 
+/// Which point a contraction pulls the centroid toward.
+#[derive(Clone, Copy)]
+enum Toward {
+    /// The reflection (an outside contraction).
+    Reflection,
+    /// The worst vertex (an inside contraction).
+    Worst,
+}
+
 /// `n + 1` vertices in scaled coordinates, row `i` at `i * n..(i + 1) * n`,
 /// kept sorted by value so row 0 is the best.
 pub(crate) struct Simplex<'s, T> {
@@ -76,26 +85,29 @@ impl<'s, T: ObjectiveScalar> Simplex<'s, T> {
         self.values[0]
     }
 
-    /// The largest scaled infinity-norm distance from the best vertex.
+    /// `vnl_amoeba`'s simplex diameter: the largest scaled infinity-norm gap
+    /// between vertices adjacent in value order.
     pub(crate) fn size(&self) -> T {
-        let (best, rest) = self.vertices.split_at(self.n);
-        rest.chunks_exact(self.n.max(1))
-            .flat_map(|row| row.iter().zip(best))
-            .map(|(x, b)| (*x - *b).abs_val())
+        let n = self.n.max(1);
+        self.vertices
+            .chunks_exact(n)
+            .zip(self.vertices.chunks_exact(n).skip(1))
+            .flat_map(|(row, next)| row.iter().zip(next))
+            .map(|(x, y)| (*x - *y).abs_val())
             .fold(
                 T::ZERO,
                 |largest, gap| if gap > largest { gap } else { largest },
             )
     }
 
-    /// Run from the stored start with `delta` until a tolerance, the shared
-    /// iteration cap or the observer stops it: `Some(true)` converged,
-    /// `Some(false)` capped, `None` stopped by the observer.
+    /// Run from the stored start with `delta` until a tolerance, `budget`
+    /// step evaluations or the observer stops it: `Some(true)` converged,
+    /// `Some(false)` out of budget, `None` stopped by the observer.
     pub(crate) fn run<P, O>(
         &mut self,
         optimizer: &Amoeba<T>,
         delta: &[T],
-        counted: &mut Counted<'_, P>,
+        (counted, budget): (&mut Counted<'_, P>, usize),
         iteration: &mut usize,
         observer: &mut O,
     ) -> Result<Option<bool>, MinimizerError>
@@ -116,17 +128,18 @@ impl<'s, T: ObjectiveScalar> Simplex<'s, T> {
             )?;
         }
         self.sort_from(1);
+        let charged_from = counted.evaluations;
         loop {
             let spread = self.values[n] - self.values[0];
-            if self.size() <= optimizer.parameters_convergence_tolerance
-                && spread <= optimizer.function_convergence_tolerance
+            if self.size() < optimizer.parameters_convergence_tolerance
+                && spread < optimizer.function_convergence_tolerance
             {
                 return Ok(Some(true));
             }
-            if *iteration >= optimizer.max_iterations {
+            if counted.evaluations - charged_from >= budget {
                 return Ok(Some(false));
             }
-            self.step(&optimizer.coefficients, counted, *iteration)?;
+            self.step(optimizer, counted, *iteration)?;
             let event = IterationEvent {
                 iteration: *iteration,
                 value: self.values[0],
@@ -143,60 +156,26 @@ impl<'s, T: ObjectiveScalar> Simplex<'s, T> {
     /// One Lagarias et al. step: reflect, then expand, contract or shrink.
     fn step<P: Objective<T> + ?Sized>(
         &mut self,
-        coefficients: &Coefficients<T>,
+        optimizer: &Amoeba<T>,
         counted: &mut Counted<'_, P>,
         iteration: usize,
     ) -> Result<(), MinimizerError> {
         let n = self.n;
+        let coefficients = &optimizer.coefficients;
         let count = <T as FloatElement>::from_f64(n as f64);
         for j in 0..n {
             self.centroid[j] =
                 (0..n).fold(T::ZERO, |sum, row| sum + self.vertices[row * n + j]) / count;
         }
-        let worst = self.values[n];
-        let (centroid, worst_vertex) = (&self.centroid, &self.vertices[n * n..]);
+        let worst_vertex = &self.vertices[n * n..];
         blend(
             &mut self.first,
-            centroid,
+            &self.centroid,
             worst_vertex,
             T::ZERO - coefficients.reflection,
         );
         let reflected = self.trial_value(Trial::First, counted, iteration)?;
-        let accepted = if reflected < self.values[0] {
-            blend(
-                &mut self.second,
-                &self.centroid,
-                &self.first,
-                coefficients.expansion,
-            );
-            let expanded = self.trial_value(Trial::Second, counted, iteration)?;
-            if expanded < reflected {
-                Some((Trial::Second, expanded))
-            } else {
-                Some((Trial::First, reflected))
-            }
-        } else if n > 0 && reflected < self.values[n - 1] {
-            Some((Trial::First, reflected))
-        } else if reflected < worst {
-            blend(
-                &mut self.second,
-                &self.centroid,
-                &self.first,
-                coefficients.contraction,
-            );
-            let outside = self.trial_value(Trial::Second, counted, iteration)?;
-            (outside <= reflected).then_some((Trial::Second, outside))
-        } else {
-            let (centroid, worst_vertex) = (&self.centroid, &self.vertices[n * n..]);
-            blend(
-                &mut self.second,
-                centroid,
-                worst_vertex,
-                coefficients.contraction,
-            );
-            let inside = self.trial_value(Trial::Second, counted, iteration)?;
-            (inside < worst).then_some((Trial::Second, inside))
-        };
+        let accepted = self.lagarias(coefficients, reflected, counted, iteration)?;
         if let Some((trial, value)) = accepted {
             let point = match trial {
                 Trial::First => &self.first,
@@ -222,6 +201,74 @@ impl<'s, T: ObjectiveScalar> Simplex<'s, T> {
         }
         self.sort_from(1);
         Ok(())
+    }
+
+    /// Lagarias et al.'s choice after the reflection; `None` shrinks.
+    fn lagarias<P: Objective<T> + ?Sized>(
+        &mut self,
+        coefficients: &Coefficients<T>,
+        reflected: T,
+        counted: &mut Counted<'_, P>,
+        iteration: usize,
+    ) -> Result<Option<(Trial, T)>, MinimizerError> {
+        let n = self.n;
+        let worst = self.values[n];
+        Ok(if reflected < self.values[0] {
+            let expanded = self.expansion(coefficients, counted, iteration)?;
+            if expanded < reflected {
+                Some((Trial::Second, expanded))
+            } else {
+                Some((Trial::First, reflected))
+            }
+        } else if n > 0 && reflected < self.values[n - 1] {
+            Some((Trial::First, reflected))
+        } else if reflected < worst {
+            let outside = self.contraction(coefficients, Toward::Reflection, counted, iteration)?;
+            (outside <= reflected).then_some((Trial::Second, outside))
+        } else {
+            let inside = self.contraction(coefficients, Toward::Worst, counted, iteration)?;
+            (inside < worst).then_some((Trial::Second, inside))
+        })
+    }
+
+    /// `f` at the expansion `c + χ(r − c)` of the reflection, held in the
+    /// second trial.
+    fn expansion<P: Objective<T> + ?Sized>(
+        &mut self,
+        coefficients: &Coefficients<T>,
+        counted: &mut Counted<'_, P>,
+        iteration: usize,
+    ) -> Result<T, MinimizerError> {
+        blend(
+            &mut self.second,
+            &self.centroid,
+            &self.first,
+            coefficients.expansion,
+        );
+        self.trial_value(Trial::Second, counted, iteration)
+    }
+
+    /// `f` at the contraction `c + γ(v − c)` toward `toward`, held in the
+    /// second trial.
+    fn contraction<P: Objective<T> + ?Sized>(
+        &mut self,
+        coefficients: &Coefficients<T>,
+        toward: Toward,
+        counted: &mut Counted<'_, P>,
+        iteration: usize,
+    ) -> Result<T, MinimizerError> {
+        let n = self.n;
+        let target = match toward {
+            Toward::Reflection => &self.first,
+            Toward::Worst => &self.vertices[n * n..],
+        };
+        blend(
+            &mut self.second,
+            &self.centroid,
+            target,
+            coefficients.contraction,
+        );
+        self.trial_value(Trial::Second, counted, iteration)
     }
 
     fn trial_value<P: Objective<T> + ?Sized>(
