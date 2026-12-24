@@ -1,6 +1,6 @@
 //! Analytical problem fixtures for the L-BFGS verification.
 
-use super::super::*;
+use crate::{Objective, ObjectiveError, SmoothObjective};
 use coeus_core::{FloatElement, NumericElement, Scalar};
 
 /// `sqrt(ε)` for `T`, the accuracy floor of a first-order criterion.
@@ -24,11 +24,18 @@ pub(super) struct QuadraticProblem<T> {
     pub(super) target: Vec<T>,
 }
 
-impl<T: Scalar + FloatElement> SmoothObjective<T> for QuadraticProblem<T> {
+impl<T: Scalar + FloatElement> Objective<T> for QuadraticProblem<T> {
     fn parameter_count(&self) -> usize {
         self.target.len()
     }
 
+    fn value(&self, parameters: &[T]) -> Result<T, ObjectiveError> {
+        let mut gradient = vec![T::ZERO; parameters.len()];
+        self.value_and_gradient(parameters, &mut gradient)
+    }
+}
+
+impl<T: Scalar + FloatElement> SmoothObjective<T> for QuadraticProblem<T> {
     fn value_and_gradient(
         &self,
         parameters: &[T],
@@ -57,11 +64,18 @@ impl<T: Scalar + FloatElement> SmoothObjective<T> for QuadraticProblem<T> {
 /// iterations here, L-BFGS needs dozens.
 pub(super) struct RosenbrockObjective;
 
-impl<T: Scalar + FloatElement> SmoothObjective<T> for RosenbrockObjective {
+impl<T: Scalar + FloatElement> Objective<T> for RosenbrockObjective {
     fn parameter_count(&self) -> usize {
         2
     }
 
+    fn value(&self, parameters: &[T]) -> Result<T, ObjectiveError> {
+        let mut gradient = vec![T::ZERO; parameters.len()];
+        self.value_and_gradient(parameters, &mut gradient)
+    }
+}
+
+impl<T: Scalar + FloatElement> SmoothObjective<T> for RosenbrockObjective {
     fn value_and_gradient(
         &self,
         parameters: &[T],
@@ -87,11 +101,18 @@ impl<T: Scalar + FloatElement> SmoothObjective<T> for RosenbrockObjective {
 /// domain error.
 pub(super) struct DomainLimitedObjective;
 
-impl<T: Scalar + FloatElement> SmoothObjective<T> for DomainLimitedObjective {
+impl<T: Scalar + FloatElement> Objective<T> for DomainLimitedObjective {
     fn parameter_count(&self) -> usize {
         1
     }
 
+    fn value(&self, parameters: &[T]) -> Result<T, ObjectiveError> {
+        let mut gradient = vec![T::ZERO; parameters.len()];
+        self.value_and_gradient(parameters, &mut gradient)
+    }
+}
+
+impl<T: Scalar + FloatElement> SmoothObjective<T> for DomainLimitedObjective {
     fn value_and_gradient(
         &self,
         parameters: &[T],
@@ -122,11 +143,18 @@ impl<T: Scalar + FloatElement> SmoothObjective<T> for DomainLimitedObjective {
 /// any convergence criterion.
 pub(super) struct RunawayObjective;
 
-impl<T: Scalar + FloatElement> SmoothObjective<T> for RunawayObjective {
+impl<T: Scalar + FloatElement> Objective<T> for RunawayObjective {
     fn parameter_count(&self) -> usize {
         1
     }
 
+    fn value(&self, parameters: &[T]) -> Result<T, ObjectiveError> {
+        let mut gradient = vec![T::ZERO; parameters.len()];
+        self.value_and_gradient(parameters, &mut gradient)
+    }
+}
+
+impl<T: Scalar + FloatElement> SmoothObjective<T> for RunawayObjective {
     fn value_and_gradient(
         &self,
         parameters: &[T],

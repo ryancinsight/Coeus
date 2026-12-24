@@ -4,6 +4,8 @@ use coeus_core::{FloatElement, Scalar};
 use leto::{Array1, Array2};
 use leto_ops::{cholesky_solve, RealScalar};
 
+use crate::dense::{dot, euclidean_norm, infinity_norm, is_finite};
+
 use super::config::{LeastSquaresReport, LevenbergMarquardtConfig, Termination};
 use super::problem::{LeastSquaresProblem, ProblemError};
 
@@ -301,37 +303,7 @@ fn jacobian_transpose_times<T: Scalar>(
 }
 
 fn half_sum_of_squares<T: Scalar + FloatElement>(values: &[T]) -> T {
-    let sum = values
-        .iter()
-        .fold(T::ZERO, |accumulator, value| accumulator + *value * *value);
-    sum / <T as FloatElement>::from_f64(2.0)
-}
-
-fn euclidean_norm<T: Scalar>(values: &[T]) -> T {
-    values
-        .iter()
-        .fold(T::ZERO, |accumulator, value| accumulator + *value * *value)
-        .sqrt_val()
-}
-
-fn infinity_norm<T: Scalar>(values: &[T]) -> T {
-    values.iter().fold(T::ZERO, |accumulator, value| {
-        let magnitude = value.abs_val();
-        if magnitude > accumulator {
-            magnitude
-        } else {
-            accumulator
-        }
-    })
-}
-
-/// Whether `value` is finite, using only the ordering `Scalar` guarantees.
-///
-/// NaN fails every comparison, and an infinity fails the bound against the
-/// largest finite magnitude the type round-trips.
-fn is_finite<T: Scalar + FloatElement>(value: T) -> bool {
-    let magnitude = value.abs_val();
-    magnitude >= T::ZERO && magnitude <= <T as FloatElement>::from_f64(f64::MAX)
+    dot(values, values) / <T as FloatElement>::from_f64(2.0)
 }
 
 fn check_finite<T: Scalar + FloatElement>(

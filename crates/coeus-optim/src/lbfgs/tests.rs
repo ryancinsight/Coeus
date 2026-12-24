@@ -12,9 +12,10 @@ use self::fixtures::{
     sqrt_epsilon, DomainLimitedObjective, QuadraticProblem, RosenbrockObjective, RunawayObjective,
 };
 use super::*;
+use crate::ObjectiveScalar;
 use coeus_core::{FloatElement, NumericElement};
 
-fn quadratic_converges_to_target<T: LbfgsScalar>() {
+fn quadratic_converges_to_target<T: ObjectiveScalar>() {
     let target = [3.0, -2.0, 1.5].map(<T as FloatElement>::from_f64).to_vec();
     let problem = QuadraticProblem {
         target: target.clone(),
@@ -41,7 +42,7 @@ fn quadratic_converges_to_target<T: LbfgsScalar>() {
     );
 }
 
-fn rosenbrock_reaches_its_published_minimum<T: LbfgsScalar>() {
+fn rosenbrock_reaches_its_published_minimum<T: ObjectiveScalar>() {
     let report = lbfgs(
         &RosenbrockObjective,
         &[<T as FloatElement>::from_f64(-1.2), T::ONE],
@@ -59,7 +60,7 @@ fn rosenbrock_reaches_its_published_minimum<T: LbfgsScalar>() {
     );
 }
 
-fn domain_rejection_does_not_abort_the_solve<T: LbfgsScalar>() {
+fn domain_rejection_does_not_abort_the_solve<T: ObjectiveScalar>() {
     // Starting near zero with a steep gradient drives the first trial steps
     // negative, where the model is undefined. The line search must shrink past
     // them and recover rather than propagate the domain error.
@@ -78,7 +79,7 @@ fn domain_rejection_does_not_abort_the_solve<T: LbfgsScalar>() {
     );
 }
 
-fn gradient_criterion_reports_stationarity<T: LbfgsScalar>() {
+fn gradient_criterion_reports_stationarity<T: ObjectiveScalar>() {
     // Started at the solution, the very first gradient test must fire, before
     // any step is taken.
     let target = [<T as FloatElement>::from_f64(3.0)];
@@ -99,7 +100,7 @@ fn gradient_criterion_reports_stationarity<T: LbfgsScalar>() {
     );
 }
 
-fn iteration_limit_is_reported_as_unconverged<T: LbfgsScalar>() {
+fn iteration_limit_is_reported_as_unconverged<T: ObjectiveScalar>() {
     // The exponential never reaches stationarity, so any finite budget must
     // report the cap rather than a convergence criterion.
     let config = LbfgsConfig::<T> {
@@ -115,7 +116,7 @@ fn iteration_limit_is_reported_as_unconverged<T: LbfgsScalar>() {
     );
 }
 
-fn parameter_count_mismatch_is_rejected<T: LbfgsScalar>() {
+fn parameter_count_mismatch_is_rejected<T: ObjectiveScalar>() {
     let problem = QuadraticProblem {
         target: [<T as FloatElement>::from_f64(1.0)].to_vec(),
     };
