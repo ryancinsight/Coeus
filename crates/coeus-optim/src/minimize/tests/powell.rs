@@ -2,11 +2,11 @@
 
 use coeus_core::{FloatElement, NumericElement};
 
-use super::fixtures::{assert_near, Fenced, ItkQuadratic, Rosenbrock, ScaledBowl};
+use super::fixtures::{assert_near, Analytic, Fenced, ItkQuadratic, Rosenbrock, ScaledBowl};
 use super::{config_error, observed, stopped_at};
 use crate::minimize::line::{bracket_minimum, brent};
 use crate::minimize::{ConfigError, Minimizer, MinimizerError, NoObserver, Powell, StopReason};
-use crate::ObjectiveScalar;
+use crate::{ObjectiveError, ObjectiveScalar};
 
 fn of<T: ObjectiveScalar>(value: f64) -> T {
     <T as FloatElement>::from_f64(value)
@@ -27,7 +27,8 @@ fn itk_quadratic<T: ObjectiveScalar>() {
     let (report, events) = observed(&optimizer, &ItkQuadratic, &[of(100.0), of(-100.0)]);
     assert_near(&report.parameters, &[2.0, -2.0], 1e-2);
     assert_eq!(report.stop_reason, StopReason::ValueTolerance);
-    assert_eq!(events, report.iterations);
+    // ITK fires no IterationEvent on the sweep that meets the tolerance.
+    assert_eq!(events + 1, report.iterations);
 }
 
 #[test]
@@ -77,22 +78,19 @@ fn reaches_analytic_and_fenced_minima() {
 }
 
 fn stop_reasons<T: ObjectiveScalar>() {
-    let single = Powell::<T> {
-        max_iterations: 1,
-        value_tolerance: T::ZERO,
-        ..Powell::default()
-    };
-    let (report, events) = observed(&single, &Rosenbrock, &[of(-1.2), T::ONE]);
-    assert_eq!(report.stop_reason, StopReason::IterationLimit);
-    assert_eq!((report.iterations, events), (1, 1));
-
-    let none = Powell::<T> {
-        max_iterations: 0,
-        ..Powell::default()
-    };
-    let report = observed(&none, &Rosenbrock, &[of(-1.2), T::ONE]).0;
-    assert_eq!((report.iterations, report.evaluations), (0, 1));
-    assert!((NumericElement::to_f64(report.value) - 24.2).abs() < 1e-4);
+    // ITK's `m_CurrentIteration <= m_MaximumIteration`: sweeps 0 through the
+    // cap run, each observed.
+    for (cap, sweeps) in [(0, 1), (1, 2)] {
+        let capped = Powell::<T> {
+            max_iterations: cap,
+            value_tolerance: T::ZERO,
+            ..Powell::default()
+        };
+        let (report, events) = observed(&capped, &Rosenbrock, &[of(-1.2), T::ONE]);
+        assert_eq!(report.stop_reason, StopReason::IterationLimit);
+        assert_eq!((report.iterations, events), (sweeps, sweeps));
+        assert!(NumericElement::to_f64(report.value) < 24.2);
+    }
 
     let report = stopped_at(&Powell::<T>::default(), &Rosenbrock, &[of(-1.2), T::ONE], 2);
     assert_eq!(report.stop_reason, StopReason::ObserverStopped);
@@ -103,6 +101,64 @@ fn stop_reasons<T: ObjectiveScalar>() {
 fn reports_each_stop_reason() {
     stop_reasons::<f32>();
     stop_reasons::<f64>();
+}
+
+/// `f(x / scales)`: ITK's quadratic in the coordinates Powell searches when
+/// given `scales`.
+struct Rescaled {
+    scales: [f64; 2],
+}
+
+impl Analytic for Rescaled {
+    fn count(&self) -> usize {
+        2
+    }
+
+    fn evaluate(&self, x: &[f64], gradient: &mut [f64]) -> Result<f64, ObjectiveError> {
+        let p = [x[0] / self.scales[0], x[1] / self.scales[1]];
+        let value = ItkQuadratic.evaluate(&p, gradient)?;
+        for (slot, scale) in gradient.iter_mut().zip(self.scales) {
+            *slot /= scale;
+        }
+        Ok(value)
+    }
+}
+
+fn scale_invariance<T: ObjectiveScalar>() {
+    // Every direction lives in scaled space, so a scaled run is the unit-scale
+    // run on f(x / s), point for point. Power-of-two scales make that exact,
+    // through two sweeps of conjugate-direction updates.
+    let scales = [4.0, 0.5];
+    let unit = Powell::<T> {
+        max_iterations: 1,
+        value_tolerance: T::ZERO,
+        ..Powell::default()
+    };
+    let scaled = Powell {
+        scales: Some(scales.map(of).to_vec()),
+        ..unit.clone()
+    };
+    let start = [of(3.0), of(1.0)];
+    let report = scaled
+        .minimize(&ItkQuadratic, &start, &mut NoObserver)
+        .expect("solvable");
+    let reference = unit
+        .minimize(&Rescaled { scales }, &[of(12.0), of(0.5)], &mut NoObserver)
+        .expect("solvable");
+    let mapped: Vec<f64> = reference
+        .parameters
+        .iter()
+        .zip(scales)
+        .map(|(x, s)| NumericElement::to_f64(*x) / s)
+        .collect();
+    assert_near(&report.parameters, &mapped, 0.0);
+    assert_eq!(report.evaluations, reference.evaluations);
+}
+
+#[test]
+fn a_scaled_run_is_the_unit_run_in_scaled_coordinates() {
+    scale_invariance::<f32>();
+    scale_invariance::<f64>();
 }
 
 fn validation<T: ObjectiveScalar>() {

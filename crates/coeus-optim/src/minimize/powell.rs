@@ -24,8 +24,11 @@ use crate::objective::{Objective, ObjectiveScalar};
 /// Directions start as the coordinate axes and live in scaled space: the line
 /// abscissa along axis `j` moves parameter `j` by `x / scale[j]`, so the step
 /// length and step tolerance are in scaled units, as in ITK. An iteration is
-/// one sweep; the observer sees the iterate after each sweep with the sweep's
-/// Euclidean displacement as [`IterationEvent::step`].
+/// one sweep. As in ITK, sweeps `0` through [`Self::max_iterations`] run
+/// (`max_iterations + 1` in all), and the observer is called where ITK fires
+/// `IterationEvent`: after the direction update of each sweep that did not
+/// meet the value tolerance, with the iterate and its Euclidean displacement
+/// over that sweep as [`IterationEvent::step`].
 #[derive(Clone, Debug)]
 pub struct Powell<T> {
     /// Initial trial step of each line bracket, in scaled units.
@@ -34,7 +37,8 @@ pub struct Powell<T> {
     pub step_tolerance: T,
     /// Relative value change per sweep below which the run stops.
     pub value_tolerance: T,
-    /// Sweep cap; zero evaluates the start and returns it.
+    /// Last sweep index, ITK `MaximumIteration`: `max_iterations + 1` sweeps
+    /// run at most.
     pub max_iterations: usize,
     /// Evaluation cap of each Brent refinement.
     pub max_line_iterations: usize,
@@ -115,6 +119,14 @@ where
     Ok((abscissa, value))
 }
 
+/// `‖now − then‖₂`.
+fn displacement<T: ObjectiveScalar>(now: &[T], then: &[T]) -> T {
+    now.iter()
+        .zip(then.iter())
+        .fold(T::ZERO, |sum, (a, b)| sum + (*a - *b) * (*a - *b))
+        .sqrt_val()
+}
+
 impl<T, P> Minimizer<T, P> for Powell<T>
 where
     T: ObjectiveScalar,
@@ -136,6 +148,7 @@ where
             directions[axis * n + axis] = T::ONE;
         }
         let mut position = initial.to_vec();
+        let mut origin = initial.to_vec();
         let mut sweep_start = initial.to_vec();
         let mut extrapolated = vec![T::ZERO; n];
         let mut direction = vec![T::ZERO; n];
@@ -145,9 +158,10 @@ where
 
         let mut iteration = 0;
         let stop_reason = loop {
-            if iteration >= self.max_iterations {
+            if iteration > self.max_iterations {
                 break StopReason::IterationLimit;
             }
+            origin.copy_from_slice(&position);
             let start_value = value;
             let (mut largest, mut largest_decrease) = (0, T::ZERO);
             for index in 0..n {
@@ -171,26 +185,11 @@ where
                     largest = index;
                 }
             }
-            step = position
-                .iter()
-                .zip(sweep_start.iter())
-                .fold(T::ZERO, |sum, (now, then)| {
-                    sum + (*now - *then) * (*now - *then)
-                })
-                .sqrt_val();
-            let event = IterationEvent {
-                iteration,
-                value,
-                parameters: &position,
-                step,
-            };
             iteration += 1;
-            if observer.observe(&event).is_break() {
-                break StopReason::ObserverStopped;
-            }
             if two * (start_value - value).abs_val()
                 <= self.value_tolerance * (start_value.abs_val() + value.abs_val())
             {
+                step = displacement(&position, &origin);
                 break StopReason::ValueTolerance;
             }
 
@@ -199,7 +198,7 @@ where
                 direction[j] = (position[j] - sweep_start[j]) * scales[j];
                 sweep_start[j] = position[j];
             }
-            let extrapolated_value = counted.value(&extrapolated, iteration)?;
+            let extrapolated_value = counted.value(&extrapolated, iteration - 1)?;
             if extrapolated_value < start_value {
                 let sweep_gap = start_value - value - largest_decrease;
                 let curvature =
@@ -219,7 +218,7 @@ where
                         &ray,
                         &mut position,
                         &mut trial,
-                        (value, T::ONE, iteration),
+                        (value, T::ONE, iteration - 1),
                     )?;
                     for (slot, axis) in directions[largest * n..(largest + 1) * n]
                         .iter_mut()
@@ -228,6 +227,16 @@ where
                         *slot = abscissa * *axis;
                     }
                 }
+            }
+            step = displacement(&position, &origin);
+            let event = IterationEvent {
+                iteration: iteration - 1,
+                value,
+                parameters: &position,
+                step,
+            };
+            if observer.observe(&event).is_break() {
+                break StopReason::ObserverStopped;
             }
         };
 
