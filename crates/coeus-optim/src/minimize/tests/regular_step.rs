@@ -224,7 +224,8 @@ fn validation<T: ObjectiveScalar>() {
     };
     assert!(matches!(
         config_error(&short_scales, &ItkQuadratic, &start),
-        MinimizerError::Config(ConfigError::ScaleCount {
+        MinimizerError::Config(ConfigError::LengthMismatch {
+            field: "scales",
             expected: 2,
             actual: 1
         })

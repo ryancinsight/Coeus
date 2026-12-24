@@ -106,12 +106,15 @@ pub enum ConfigError {
         /// The offending field.
         field: &'static str,
     },
-    /// The per-parameter scales do not match the parameter count.
-    #[error("expected {expected} parameter scales, got {actual}")]
-    ScaleCount {
+    /// A per-parameter vector (scales, simplex offsets) does not match the
+    /// parameter count.
+    #[error("{field} needs {expected} entries, got {actual}")]
+    LengthMismatch {
+        /// The offending field.
+        field: &'static str,
         /// The problem's parameter count.
         expected: usize,
-        /// The number of scales supplied.
+        /// The number of entries supplied.
         actual: usize,
     },
     /// A per-parameter scale is not finite and positive.

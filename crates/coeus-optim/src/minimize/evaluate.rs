@@ -110,7 +110,8 @@ where
         return Ok(vec![T::ONE; expected]);
     };
     if scales.len() != expected {
-        return Err(ConfigError::ScaleCount {
+        return Err(ConfigError::LengthMismatch {
+            field: "scales",
             expected,
             actual: scales.len(),
         }

@@ -20,6 +20,7 @@
 //! infeasible region (a bounded rigid search, a transform outside the image)
 //! without the optimizer knowing about bounds.
 
+mod coefficients;
 mod evaluate;
 mod evolutionary;
 mod line;
@@ -34,6 +35,7 @@ mod window;
 #[cfg(test)]
 mod tests;
 
+pub use coefficients::Coefficients;
 pub use evolutionary::OnePlusOneEvolutionary;
 pub use line_search_descent::GradientDescentLineSearch;
 pub use observer::{IterationEvent, Minimizer, NoObserver, Observer};
