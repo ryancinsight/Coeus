@@ -5,7 +5,6 @@ use coeus_core::{FloatElement, NumericElement};
 use super::evaluate::{non_negative, positive, prepare, within, Counted};
 use super::observer::{IterationEvent, Minimizer, Observer};
 use super::report::{ConfigError, MinimizerError, MinimizerReport, StopReason};
-use crate::dense::dot;
 use crate::objective::{ObjectiveScalar, SmoothObjective};
 
 /// Stochastic gradient descent whose gain decays on an adaptive clock.
@@ -30,7 +29,10 @@ use crate::objective::{ObjectiveScalar, SmoothObjective};
 /// has no convergence test, so neither does this: the run stops at the
 /// iteration cap or the observer. Scales follow this family's ITK v4
 /// convention (the gradient is divided by the scale), so an elastix scale
-/// `sₑ` corresponds to a scale `sₑ²` here.
+/// `sₑ` corresponds to a scale `s = sₑ²` here. The clock takes its inner
+/// product where elastix does, between the gradients with respect to
+/// elastix's scaled parameters `p·sₑ`: `Σ gᵢg′ᵢ/sᵢ`, the same space the
+/// automatic parameter estimation measures `ω` in.
 ///
 /// Iterations count gradient evaluations; the observer sees each iterate with
 /// the gain about to be applied as [`IterationEvent::step`].
@@ -62,14 +64,21 @@ pub struct AdaptiveStochasticGradientDescent<T> {
 }
 
 impl<T: ObjectiveScalar> Default for AdaptiveStochasticGradientDescent<T> {
-    /// elastix's defaults without estimation: `a = 1`, `A = 20`, `α = 1`,
-    /// adaptive steps with sigmoid `(1, −0.8, 10⁻⁸)`, `t₀ = 0`, 500
-    /// iterations.
+    /// elastix's defaults when `AutomaticParameterEstimation` is off:
+    /// `SP_a = 400`, `SP_A = 20`, `SP_alpha = 0.602`, adaptive steps with
+    /// sigmoid `(SigmoidMax, SigmoidMin, SigmoidScale) = (1, −0.8, 10⁻⁸)`,
+    /// `SigmoidInitialTime = 0`, 500 iterations, no constant step. Source:
+    /// `elxAdaptiveStochasticGradientDescent.hxx` `BeforeEachResolution`
+    /// (SuperElastix/elastix 0590b636). `SP_A = 50` is the default of
+    /// elastix's separate `StandardGradientDescent` component, not this one.
+    /// `SP_a = 400` is elastix's own "arbitrary guess"; it assumes image
+    /// registration magnitudes, so set `step_gain` or use
+    /// [`Self::with_estimated_parameters`] for other problems.
     fn default() -> Self {
         Self {
-            step_gain: T::ONE,
+            step_gain: <T as FloatElement>::from_f64(400.0),
             gain_offset: <T as FloatElement>::from_f64(20.0),
-            gain_decay: T::ONE,
+            gain_decay: <T as FloatElement>::from_f64(0.602),
             adaptive_step_sizes: true,
             constant_step: false,
             sigmoid_max: T::ONE,
@@ -103,6 +112,18 @@ impl<T: ObjectiveScalar> AdaptiveStochasticGradientDescent<T> {
         let [a, offset, decay] =
             [self.step_gain, self.gain_offset, self.gain_decay].map(NumericElement::to_f64);
         <T as FloatElement>::from_f64(a / (offset + time + 1.0).powf(decay))
+    }
+
+    /// elastix's clock inner product `Σ gᵢg′ᵢ/sᵢ` from the family's scaled
+    /// gradients `gᵢ/sᵢ`: the product of the gradients with respect to
+    /// elastix's scaled parameters `p·√s`.
+    fn clock_product(previous: &[T], gradient: &[T], scales: &[T]) -> f64 {
+        previous
+            .iter()
+            .zip(gradient.iter())
+            .zip(scales.iter())
+            .map(|((before, now), scale)| NumericElement::to_f64(*before * *now * *scale))
+            .sum()
     }
 
     /// The sigmoid `f(x)` with `f(0) = 0`.
@@ -159,7 +180,7 @@ where
             }
             if self.adaptive_step_sizes {
                 if iteration > 0 {
-                    let product = NumericElement::to_f64(dot(&previous, &gradient));
+                    let product = Self::clock_product(&previous, &gradient, &scales);
                     time = (time + self.sigmoid(-product)).max(0.0);
                 }
                 previous.copy_from_slice(&gradient);

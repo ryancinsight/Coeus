@@ -15,10 +15,21 @@ fn of<T: ObjectiveScalar>(value: f64) -> T {
     <T as FloatElement>::from_f64(value)
 }
 
+/// Klein et al.'s unit gain `γ(t) = 1/(20 + t + 1)` on the elastix sigmoid,
+/// sized for these unit-magnitude fixtures (elastix's `SP_a = 400` assumes
+/// image-registration magnitudes).
+fn unit_gain<T: ObjectiveScalar>() -> AdaptiveStochasticGradientDescent<T> {
+    AdaptiveStochasticGradientDescent {
+        step_gain: T::ONE,
+        gain_decay: T::ONE,
+        ..AdaptiveStochasticGradientDescent::default()
+    }
+}
+
 fn exact_gradients<T: ObjectiveScalar>() {
     // Aligned successive gradients hold the clock at zero, so on an exact
     // gradient the gain stays γ(0) = a/(A + 1) and the descent is linear.
-    let optimizer = AdaptiveStochasticGradientDescent::<T>::default();
+    let optimizer = unit_gain::<T>();
     let (report, events) = observed(&optimizer, &ItkQuadratic, &[of(100.0), of(-100.0)]);
     assert_near(&report.parameters, &[2.0, -2.0], 1e-3);
     assert_eq!(report.stop_reason, StopReason::IterationLimit);
@@ -27,7 +38,7 @@ fn exact_gradients<T: ObjectiveScalar>() {
     let rosenbrock = AdaptiveStochasticGradientDescent::<T> {
         step_gain: of(0.04),
         max_iterations: 20_000,
-        ..AdaptiveStochasticGradientDescent::default()
+        ..unit_gain()
     };
     let report = rosenbrock
         .minimize(&Rosenbrock, &[of(-1.2), T::ONE], &mut NoObserver)
@@ -42,7 +53,7 @@ fn exact_gradients<T: ObjectiveScalar>() {
     };
     let scaled = AdaptiveStochasticGradientDescent {
         scales: Some(vec![of(1e4), T::ONE]),
-        ..AdaptiveStochasticGradientDescent::default()
+        ..unit_gain()
     };
     let report = scaled
         .minimize(&bowl, &[T::ZERO, T::ZERO], &mut NoObserver)
@@ -68,7 +79,7 @@ fn noisy_gradients<T: ObjectiveScalar>() {
     let adaptive = AdaptiveStochasticGradientDescent::<T> {
         step_gain: of(2.0),
         max_iterations: 2_000,
-        ..AdaptiveStochasticGradientDescent::default()
+        ..unit_gain()
     };
     let report = adaptive
         .minimize(&noisy(), &[T::ZERO, T::ZERO], &mut NoObserver)
@@ -95,7 +106,7 @@ fn decays_its_gain_on_noisy_gradients() {
 }
 
 fn stop_reasons<T: ObjectiveScalar>() {
-    let base = AdaptiveStochasticGradientDescent::<T>::default();
+    let base = unit_gain::<T>();
     let report = stopped_at(&base, &ItkQuadratic, &[of(100.0), of(-100.0)], 4);
     assert_eq!(report.stop_reason, StopReason::ObserverStopped);
     assert_eq!(report.iterations, 4);

@@ -8,6 +8,7 @@
 //! pin them. Every generic case runs at `f32` and `f64`.
 
 mod adaptive;
+mod adaptive_clock;
 mod amoeba;
 mod estimation;
 mod evolutionary;
