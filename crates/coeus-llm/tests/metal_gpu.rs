@@ -3876,3 +3876,598 @@ fn metal_two_tier_full_swa_and_paged_sparse_flash_decode_parity() {
         }
     }
 }
+
+#[test]
+fn metal_zero_d2h_gpu_quest_select_and_decode_parity() {
+    use coeus_autograd::Var;
+    use coeus_core::NumericElement;
+    use coeus_nn::{
+        quest_upper_bound_dot, GroupedQueryAttention, KvCache, KvCachePolicy, RotaryEmbedding,
+    };
+    use coeus_ops::{ElementwiseOps, QuestSelectParams};
+    use eunomia::F16;
+
+    let cpu = MoiraiBackend::new();
+    let metal = MetalBackend::default();
+
+    // 1. Direct `try_quest_select_blocks_storage` check for both `per_kv_head = true` and `false`
+    //    (f32 and F16 when supported).
+    let batch = 2usize;
+    let n_q = 4usize;
+    let n_kv = 2usize;
+    let n_rep = n_q / n_kv;
+    let d_head = 16usize;
+    let num_blocks = 8usize;
+    let top_k_blocks = 2usize;
+    let num_sink_blocks = 1usize;
+    let num_recent_blocks = 1usize;
+
+    let q_data: Vec<f32> = (0..(batch * n_q * d_head))
+        .map(|i| (((i * 11 + 3) % 29) as f32 - 14.0) * 0.08)
+        .collect();
+    let kmin_data: Vec<f32> = (0..(batch * n_kv * num_blocks * d_head))
+        .map(|i| (((i * 7 + 5) % 23) as f32 - 15.0) * 0.05)
+        .collect();
+    let kmax_data: Vec<f32> = kmin_data
+        .iter()
+        .enumerate()
+        .map(|(i, &lo)| lo + (((i * 13 + 1) % 17) as f32 + 1.0) * 0.04)
+        .collect();
+
+    // Compute exact host reference block indices.
+    let host_select = |per_kv_head: bool| -> Vec<u32> {
+        let sink_end = num_sink_blocks.min(num_blocks);
+        let recent_start = num_blocks.saturating_sub(num_recent_blocks).max(sink_end);
+        let mut head_scores = vec![vec![0.0_f64; num_blocks]; batch * n_kv];
+        for b in 0..batch {
+            for h in 0..n_kv {
+                let row = b * n_kv + h;
+                for (blk, slot) in head_scores[row]
+                    .iter_mut()
+                    .enumerate()
+                    .take(recent_start)
+                    .skip(sink_end)
+                {
+                    let base = (row * num_blocks + blk) * d_head;
+                    let lo: Vec<f64> = (0..d_head)
+                        .map(|d| f64::from(kmin_data[base + d]))
+                        .collect();
+                    let hi: Vec<f64> = (0..d_head)
+                        .map(|d| f64::from(kmax_data[base + d]))
+                        .collect();
+                    let mut best = f64::NEG_INFINITY;
+                    for r in 0..n_rep {
+                        let q_base = (b * n_q + h * n_rep + r) * d_head;
+                        let qv: Vec<f64> =
+                            (0..d_head).map(|d| f64::from(q_data[q_base + d])).collect();
+                        best = best.max(quest_upper_bound_dot(&qv, &lo, &hi));
+                    }
+                    *slot = best;
+                }
+            }
+        }
+        let pick_from_scores = |scores: &[f64]| -> Vec<u32> {
+            let mut out = Vec::new();
+            for i in 0..sink_end {
+                out.push(i as u32);
+            }
+            let mut mid: Vec<(usize, f64)> = (sink_end..recent_start)
+                .map(|blk| (blk, scores[blk]))
+                .collect();
+            mid.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut picked: Vec<usize> = mid.into_iter().take(top_k_blocks).map(|p| p.0).collect();
+            picked.sort_unstable();
+            for blk in picked {
+                out.push(blk as u32);
+            }
+            for i in recent_start..num_blocks {
+                out.push(i as u32);
+            }
+            out
+        };
+        let mut all = Vec::new();
+        if per_kv_head {
+            for row_s in &head_scores {
+                all.extend(pick_from_scores(row_s));
+            }
+        } else {
+            let mut sum_scores = vec![0.0_f64; num_blocks];
+            for row_s in &head_scores {
+                for blk in sink_end..recent_start {
+                    sum_scores[blk] += row_s[blk];
+                }
+            }
+            let shared = pick_from_scores(&sum_scores);
+            for _ in 0..(batch * n_kv) {
+                all.extend_from_slice(&shared);
+            }
+        }
+        all
+    };
+
+    let q_g = Tensor::from_slice_on([batch * n_kv, n_rep, d_head], &q_data, &metal).unwrap();
+    let kmin_g =
+        Tensor::from_slice_on([batch, n_kv, num_blocks, d_head], &kmin_data, &metal).unwrap();
+    let kmax_g =
+        Tensor::from_slice_on([batch, n_kv, num_blocks, d_head], &kmax_data, &metal).unwrap();
+
+    for per_kv_head in [false, true] {
+        let params = QuestSelectParams {
+            batch,
+            n_q,
+            n_kv,
+            d_head,
+            num_blocks,
+            top_k_blocks,
+            num_sink_blocks,
+            num_recent_blocks,
+            per_kv_head,
+        };
+        let bph = params.blocks_per_head();
+        let out_buf = metal
+            .try_quest_select_blocks_storage(
+                q_g.storage(),
+                kmin_g.storage(),
+                kmax_g.storage(),
+                params,
+            )
+            .expect("MetalBackend must expose try_quest_select_blocks_storage for f32")
+            .unwrap();
+        let out_t = Tensor::<u32, MetalBackend>::from_raw_parts(
+            out_buf,
+            coeus_core::Layout::new([batch * n_kv * bph].into()),
+        );
+        let got = out_t.to_vec().unwrap();
+        let expected = host_select(per_kv_head);
+        assert_eq!(
+            got, expected,
+            "f32 quest_select_blocks mismatch (per_kv_head={per_kv_head})"
+        );
+    }
+
+    if coeus_metal::metal_supports_f16().unwrap_or(false) {
+        let to_f16 =
+            |s: &[f32]| -> Vec<F16> { s.iter().map(|&v| F16::from_f64(f64::from(v))).collect() };
+        let q_g16 =
+            Tensor::from_slice_on([batch * n_kv, n_rep, d_head], &to_f16(&q_data), &metal).unwrap();
+        let kmin_g16 = Tensor::from_slice_on(
+            [batch, n_kv, num_blocks, d_head],
+            &to_f16(&kmin_data),
+            &metal,
+        )
+        .unwrap();
+        let kmax_g16 = Tensor::from_slice_on(
+            [batch, n_kv, num_blocks, d_head],
+            &to_f16(&kmax_data),
+            &metal,
+        )
+        .unwrap();
+        for per_kv_head in [false, true] {
+            let params = QuestSelectParams {
+                batch,
+                n_q,
+                n_kv,
+                d_head,
+                num_blocks,
+                top_k_blocks,
+                num_sink_blocks,
+                num_recent_blocks,
+                per_kv_head,
+            };
+            let bph = params.blocks_per_head();
+            let out_buf = metal
+                .try_quest_select_blocks_storage(
+                    q_g16.storage(),
+                    kmin_g16.storage(),
+                    kmax_g16.storage(),
+                    params,
+                )
+                .expect("MetalBackend must expose try_quest_select_blocks_storage for F16")
+                .unwrap();
+            let out_t = Tensor::<u32, MetalBackend>::from_raw_parts(
+                out_buf,
+                coeus_core::Layout::new([batch * n_kv * bph].into()),
+            );
+            let got = out_t.to_vec().unwrap();
+            let expected = host_select(per_kv_head);
+            assert_eq!(
+                got, expected,
+                "F16 quest_select_blocks mismatch (per_kv_head={per_kv_head})"
+            );
+        }
+    }
+
+    // 2. End-to-end BlockSparse GQA decode parity (routes through zero-D2H GPU Quest).
+    let d_model = 32usize;
+    let gqa_cpu = GroupedQueryAttention::<f32, MoiraiBackend>::new(
+        d_model, n_q, n_kv, d_head, false, true, 1e-6, 41,
+    )
+    .unwrap();
+    let gqa_gpu = GroupedQueryAttention::<f32, MetalBackend>::new(
+        d_model, n_q, n_kv, d_head, false, true, 1e-6, 41,
+    )
+    .unwrap();
+    let rope_cpu = RotaryEmbedding::<f32, MoiraiBackend>::new(1024, d_head, 10_000.0).unwrap();
+    let rope_gpu = RotaryEmbedding::<f32, MetalBackend>::new(1024, d_head, 10_000.0).unwrap();
+    let policy = KvCachePolicy::BlockSparse {
+        top_k_blocks: 2,
+        num_sink_blocks: 1,
+        num_recent_blocks: 1,
+    };
+
+    for &(bs, total_len, label) in &[
+        (1usize, 6 * 64 + 17, "quest_f32_b1_tail17"),
+        (1, 6 * 64, "quest_f32_b1_tail0"),
+        (2, 6 * 64 + 17, "quest_f32_b2_tail17"),
+        (2, 6 * 64, "quest_f32_b2_tail0"),
+    ] {
+        let prompt_len = total_len - 1;
+        let x_data: Vec<f32> = (0..(bs * total_len * d_model))
+            .map(|i| (((i * 17 + 9) % 41) as f32 - 20.0) * 0.02)
+            .collect();
+        let stride_t = prompt_len * d_model;
+        let mut xp = Vec::with_capacity(bs * stride_t);
+        let mut xt = Vec::with_capacity(bs * d_model);
+        for b in 0..bs {
+            let base = b * total_len * d_model;
+            xp.extend_from_slice(&x_data[base..base + stride_t]);
+            xt.extend_from_slice(&x_data[base + stride_t..base + total_len * d_model]);
+        }
+        let mut cc = KvCache::with_policy(policy);
+        let mut cg = KvCache::with_policy(policy);
+        let _ = gqa_cpu
+            .forward_with_rope_and_cache(
+                &Var::new(
+                    Tensor::from_slice_on([bs, prompt_len, d_model], &xp, &cpu).unwrap(),
+                    false,
+                )
+                .unwrap(),
+                &rope_cpu,
+                0,
+                Some(&mut cc),
+            )
+            .unwrap();
+        let _ = gqa_gpu
+            .forward_with_rope_and_cache(
+                &Var::new(
+                    Tensor::from_slice_on([bs, prompt_len, d_model], &xp, &metal).unwrap(),
+                    false,
+                )
+                .unwrap(),
+                &rope_gpu,
+                0,
+                Some(&mut cg),
+            )
+            .unwrap();
+        let yc = gqa_cpu
+            .forward_with_rope_and_cache(
+                &Var::new(
+                    Tensor::from_slice_on([bs, 1, d_model], &xt, &cpu).unwrap(),
+                    false,
+                )
+                .unwrap(),
+                &rope_cpu,
+                prompt_len,
+                Some(&mut cc),
+            )
+            .unwrap();
+        let yg = gqa_gpu
+            .forward_with_rope_and_cache(
+                &Var::new(
+                    Tensor::from_slice_on([bs, 1, d_model], &xt, &metal).unwrap(),
+                    false,
+                )
+                .unwrap(),
+                &rope_gpu,
+                prompt_len,
+                Some(&mut cg),
+            )
+            .unwrap();
+        assert_slice_close_f32(
+            &yg.tensor.to_vec().unwrap(),
+            yc.tensor.as_slice(),
+            2e-4,
+            label,
+        );
+    }
+
+    if coeus_metal::metal_supports_f16().unwrap_or(false) {
+        let to_f16_lin = |lin: &coeus_nn::Linear<f32, MetalBackend>| {
+            let w_f32 = lin.weight.tensor.to_vec().unwrap();
+            let shape = lin.weight.tensor.shape().to_vec();
+            let w_f16: Vec<F16> = w_f32.iter().map(|&v| F16::from_f64(f64::from(v))).collect();
+            coeus_nn::Linear {
+                weight: Var::new(
+                    Tensor::from_slice_on([shape[0], shape[1]], &w_f16, &metal).unwrap(),
+                    false,
+                )
+                .unwrap(),
+                bias: None,
+            }
+        };
+        let gqa_f16 = GroupedQueryAttention::<F16, MetalBackend>::from_parts_general(
+            to_f16_lin(&gqa_gpu.q_proj),
+            to_f16_lin(&gqa_gpu.k_proj),
+            to_f16_lin(&gqa_gpu.v_proj),
+            to_f16_lin(&gqa_gpu.o_proj),
+            None,
+            None,
+            d_model,
+            n_q,
+            n_kv,
+            d_head,
+        )
+        .unwrap();
+        let gqa_cpu_no_qk = GroupedQueryAttention::<f32, MoiraiBackend>::from_parts_general(
+            coeus_nn::Linear {
+                weight: gqa_cpu.q_proj.weight.clone(),
+                bias: None,
+            },
+            coeus_nn::Linear {
+                weight: gqa_cpu.k_proj.weight.clone(),
+                bias: None,
+            },
+            coeus_nn::Linear {
+                weight: gqa_cpu.v_proj.weight.clone(),
+                bias: None,
+            },
+            coeus_nn::Linear {
+                weight: gqa_cpu.o_proj.weight.clone(),
+                bias: None,
+            },
+            None,
+            None,
+            d_model,
+            n_q,
+            n_kv,
+            d_head,
+        )
+        .unwrap();
+        let rope_f16 = RotaryEmbedding::<F16, MetalBackend>::new(1024, d_head, 10_000.0).unwrap();
+
+        for &(bs, total_len, label) in &[
+            (1usize, 6 * 64 + 17, "quest_f16_b1_tail17"),
+            (1, 6 * 64, "quest_f16_b1_tail0"),
+            (2, 6 * 64 + 17, "quest_f16_b2_tail17"),
+            (2, 6 * 64, "quest_f16_b2_tail0"),
+        ] {
+            let prompt_len = total_len - 1;
+            let x_data: Vec<f32> = (0..(bs * total_len * d_model))
+                .map(|i| (((i * 23 + 7) % 37) as f32 - 18.0) * 0.02)
+                .collect();
+            let stride_t = prompt_len * d_model;
+            let mut xp = Vec::with_capacity(bs * stride_t);
+            let mut xt = Vec::with_capacity(bs * d_model);
+            for b in 0..bs {
+                let base = b * total_len * d_model;
+                xp.extend_from_slice(&x_data[base..base + stride_t]);
+                xt.extend_from_slice(&x_data[base + stride_t..base + total_len * d_model]);
+            }
+            let xp_f16: Vec<F16> = xp.iter().map(|&v| F16::from_f64(f64::from(v))).collect();
+            let xt_f16: Vec<F16> = xt.iter().map(|&v| F16::from_f64(f64::from(v))).collect();
+            let mut cc = KvCache::with_policy(policy);
+            let mut cg = KvCache::with_policy(policy);
+            let _ = gqa_cpu_no_qk
+                .forward_with_rope_cache_and_mask_dispatched(
+                    &Var::new(
+                        Tensor::from_slice_on([bs, prompt_len, d_model], &xp, &cpu).unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    &rope_cpu,
+                    0,
+                    Some(&mut cc),
+                    None,
+                )
+                .unwrap();
+            let _ = gqa_f16
+                .forward_with_rope_cache_and_mask_dispatched(
+                    &Var::new(
+                        Tensor::from_slice_on([bs, prompt_len, d_model], &xp_f16, &metal).unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    &rope_f16,
+                    0,
+                    Some(&mut cg),
+                    None,
+                )
+                .unwrap();
+            let yc = gqa_cpu_no_qk
+                .forward_with_rope_cache_and_mask_dispatched(
+                    &Var::new(
+                        Tensor::from_slice_on([bs, 1, d_model], &xt, &cpu).unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    &rope_cpu,
+                    prompt_len,
+                    Some(&mut cc),
+                    None,
+                )
+                .unwrap();
+            let yg = gqa_f16
+                .forward_with_rope_cache_and_mask_dispatched(
+                    &Var::new(
+                        Tensor::from_slice_on([bs, 1, d_model], &xt_f16, &metal).unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    &rope_f16,
+                    prompt_len,
+                    Some(&mut cg),
+                    None,
+                )
+                .unwrap();
+            let yg_f32: Vec<f32> = yg
+                .tensor
+                .to_vec()
+                .unwrap()
+                .into_iter()
+                .map(|v| v.to_f64() as f32)
+                .collect();
+            assert_slice_close_f32(&yg_f32, yc.tensor.as_slice(), 2e-2, label);
+        }
+    }
+}
+
+#[test]
+fn metal_hybrid_3_to_1_distillation_end_to_end() {
+    use coeus_autograd::{
+        distillation_kl_loss_dense, masked_cross_entropy_loss, no_grad_guard, DivergenceKind, Var,
+    };
+    use coeus_llm::distill::hidden::{
+        compute_hidden_distill_loss, HiddenDistillKind, HiddenDistillProjectors,
+    };
+    use coeus_llm::{CausalLm, HybridCausalLm, HybridConfig, LayerKind};
+    use coeus_nn::Module;
+    use coeus_ops::BatchControlOps;
+    use coeus_optim::AdamW;
+
+    let metal = MetalBackend::default();
+    let vocab = 32usize;
+    let hidden = 32usize;
+    let inter = 64usize;
+    let seq_len = 8usize;
+
+    let mut t_cfg = tiny_config(vocab, false);
+    t_cfg.num_hidden_layers = 4;
+    let teacher = CausalLm::<f32, MetalBackend>::new(t_cfg, 101).unwrap();
+
+    let s_cfg = HybridConfig::three_to_one(vocab, hidden, inter, 1, 4, 2, 8);
+    assert_eq!(
+        s_cfg.layer_kinds,
+        vec![
+            LayerKind::GatedDeltaNet,
+            LayerKind::GatedDeltaNet,
+            LayerKind::GatedDeltaNet,
+            LayerKind::FullAttention,
+        ]
+    );
+    let mut student = HybridCausalLm::<f32, MetalBackend>::new(s_cfg, 202).unwrap();
+
+    let input_ids =
+        Tensor::from_slice_on([1, seq_len], &[1_u32, 3, 5, 7, 9, 11, 13, 15], &metal).unwrap();
+    let targets: Vec<usize> = vec![3, 5, 7, 9, 11, 13, 15, 2];
+    let mask = vec![true; seq_len];
+
+    // Precompute teacher logits and hidden taps detached under `no_grad_guard`.
+    let (teacher_logits_2d, teacher_taps) = {
+        let _ng = no_grad_guard();
+        let (t_hidden, t_taps) = teacher
+            .forward_hidden_with_taps_u32(&input_ids, 0, &[1, 3])
+            .unwrap();
+        let t_logits = teacher.project_lm_head(&t_hidden).unwrap();
+        let t_logits_2d = t_logits.tensor.reshape([seq_len, vocab]);
+        let taps: Vec<Tensor<f32, MetalBackend>> = t_taps.into_iter().map(|v| v.tensor).collect();
+        (t_logits_2d, taps)
+    };
+
+    let proj = HiddenDistillProjectors::<f32, MetalBackend>::new(2, hidden, hidden, 7).unwrap();
+    let named_init = student.named_parameters();
+    let mut optimizer = AdamW::new(named_init.clone(), 0.02_f32, 0.9, 0.999, 1e-8, 0.0).unwrap();
+
+    let mut losses = Vec::with_capacity(5);
+    for step in 0..5usize {
+        let step_loss = metal
+            .with_batch(|_| {
+                let mut vars = student.parameters();
+                for v in &vars {
+                    v.zero_grad()?;
+                }
+
+                let (s_hidden, s_taps) = student
+                    .forward_hidden_with_taps(&input_ids, 0, None, &[1, 3])
+                    .map_err(|e| coeus_core::BackendError::Storage {
+                        operation: "hybrid_distill_fwd",
+                        reason: e.to_string(),
+                    })?;
+                let s_logits = student.lm_head.forward(&s_hidden).map_err(|e| {
+                    coeus_core::BackendError::Storage {
+                        operation: "hybrid_distill_head",
+                        reason: e.to_string(),
+                    }
+                })?;
+                let s_logits_2d = coeus_autograd::reshape(&s_logits, [seq_len, vocab])?;
+
+                let ce = masked_cross_entropy_loss(&s_logits_2d, &targets, usize::MAX)?;
+                let kl = distillation_kl_loss_dense(
+                    &s_logits_2d,
+                    &teacher_logits_2d,
+                    2.0,
+                    DivergenceKind::ForwardKl,
+                    None,
+                )?;
+                let h_loss = compute_hidden_distill_loss(
+                    &s_taps,
+                    &teacher_taps,
+                    &mask,
+                    &proj,
+                    HiddenDistillKind::Cosine,
+                    1e-6,
+                )
+                .map_err(|e| coeus_core::BackendError::Storage {
+                    operation: "hybrid_hidden_loss",
+                    reason: e,
+                })?;
+
+                let total = coeus_autograd::add(&coeus_autograd::add(&ce, &kl)?, &h_loss)?;
+                let loss_val = total.tensor.to_vec()?[0];
+                assert!(
+                    loss_val.is_finite(),
+                    "step {step} loss is not finite: {loss_val}"
+                );
+                total.backward()?;
+
+                if step == 0 {
+                    let named_now = student.named_parameters();
+                    let mut saw_gdn_grad = false;
+                    let mut saw_attn_grad = false;
+                    for p in &named_now {
+                        if let Some(g) = p.var.grad() {
+                            let gv = g.to_vec()?;
+                            assert!(
+                                gv.iter().all(|x| x.is_finite()),
+                                "non-finite grad on {}",
+                                p.name
+                            );
+                            let max_abs = gv.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
+                            if p.name.starts_with("model.layers.0.")
+                                || p.name.starts_with("model.layers.1.")
+                                || p.name.starts_with("model.layers.2.")
+                            {
+                                if max_abs > 1e-7 {
+                                    saw_gdn_grad = true;
+                                }
+                            } else if p.name.starts_with("model.layers.3.") && max_abs > 1e-7 {
+                                saw_attn_grad = true;
+                            }
+                        }
+                    }
+                    assert!(
+                        saw_gdn_grad,
+                        "expected non-zero finite grad on GatedDeltaNet layers"
+                    );
+                    assert!(
+                        saw_attn_grad,
+                        "expected non-zero finite grad on GroupedQueryAttention layer"
+                    );
+                }
+
+                let mut live_refs: Vec<&mut Var<f32, MetalBackend>> = vars.iter_mut().collect();
+                optimizer.step_external(&mut live_refs)?;
+                drop(live_refs);
+                student.load_parameters(&vars);
+                Ok(loss_val)
+            })
+            .unwrap();
+        losses.push(step_loss);
+    }
+
+    for w in losses.windows(2) {
+        assert!(
+            w[1] < w[0],
+            "expected strictly decreasing hybrid distillation loss across 5 steps, got {losses:?}"
+        );
+    }
+}
