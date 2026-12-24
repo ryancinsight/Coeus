@@ -20,6 +20,7 @@
 //! infeasible region (a bounded rigid search, a transform outside the image)
 //! without the optimizer knowing about bounds.
 
+mod adaptive;
 mod amoeba;
 mod coefficients;
 mod evaluate;
@@ -37,6 +38,7 @@ mod window;
 #[cfg(test)]
 mod tests;
 
+pub use adaptive::AdaptiveStochasticGradientDescent;
 pub use amoeba::Amoeba;
 pub use coefficients::Coefficients;
 pub use evolutionary::OnePlusOneEvolutionary;
