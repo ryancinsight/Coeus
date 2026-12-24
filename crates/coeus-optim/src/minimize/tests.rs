@@ -8,6 +8,7 @@
 //! pin them. Every generic case runs at `f32` and `f64`.
 
 mod fixtures;
+mod line_search_descent;
 mod regular_step;
 
 use std::ops::ControlFlow;
