@@ -9,6 +9,7 @@
 
 mod fixtures;
 mod line_search_descent;
+mod powell;
 mod regular_step;
 
 use std::ops::ControlFlow;

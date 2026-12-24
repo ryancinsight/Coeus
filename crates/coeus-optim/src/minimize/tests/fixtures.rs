@@ -133,3 +133,23 @@ impl Analytic for Runaway {
         Ok(value)
     }
 }
+
+/// `(p − 3)²` fenced to `p ≤ 2` by a domain error: the constrained minimum
+/// is the fence itself.
+pub(super) struct Fenced;
+
+impl Analytic for Fenced {
+    fn count(&self) -> usize {
+        1
+    }
+
+    fn evaluate(&self, p: &[f64], gradient: &mut [f64]) -> Result<f64, ObjectiveError> {
+        if p[0] > 2.0 {
+            return Err(ObjectiveError::Domain {
+                reason: "outside the fence".to_owned(),
+            });
+        }
+        gradient[0] = 2.0 * (p[0] - 3.0);
+        Ok((p[0] - 3.0) * (p[0] - 3.0))
+    }
+}
