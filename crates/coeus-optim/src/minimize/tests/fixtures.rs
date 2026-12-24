@@ -153,3 +153,24 @@ impl Analytic for Fenced {
         Ok((p[0] - 3.0) * (p[0] - 3.0))
     }
 }
+
+/// ITK's Amoeba test metric 2: `x² + 4x` for `x < 0`, `2x² − 8x` otherwise,
+/// with a local minimum `f(−2) = −4` and the global `f(2) = −8`.
+pub(super) struct TwoParabolas;
+
+impl Analytic for TwoParabolas {
+    fn count(&self) -> usize {
+        1
+    }
+
+    fn evaluate(&self, p: &[f64], gradient: &mut [f64]) -> Result<f64, ObjectiveError> {
+        let x = p[0];
+        if x < 0.0 {
+            gradient[0] = 2.0 * x + 4.0;
+            Ok(x * x + 4.0 * x)
+        } else {
+            gradient[0] = 4.0 * x - 8.0;
+            Ok(2.0 * x * x - 8.0 * x)
+        }
+    }
+}
