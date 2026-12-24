@@ -383,3 +383,79 @@ pub unsafe trait ScalarPowerOps<T: Float>: ComputeBackend {
         output_layout: &Layout,
     ) -> Result<(), Self::Error>;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::QuestSelectParams;
+
+    #[test]
+    fn quest_select_params_blocks_per_head_edge_cases() {
+        let base = QuestSelectParams {
+            batch: 1,
+            n_q: 4,
+            n_kv: 2,
+            d_head: 16,
+            num_blocks: 0,
+            top_k_blocks: 2,
+            num_sink_blocks: 1,
+            num_recent_blocks: 1,
+            per_kv_head: false,
+        };
+        assert_eq!(base.blocks_per_head(), 0);
+        assert_eq!(
+            QuestSelectParams {
+                num_blocks: 4,
+                num_sink_blocks: 10,
+                num_recent_blocks: 1,
+                top_k_blocks: 2,
+                ..base
+            }
+            .blocks_per_head(),
+            4
+        );
+        assert_eq!(
+            QuestSelectParams {
+                num_blocks: 4,
+                num_sink_blocks: 1,
+                num_recent_blocks: 10,
+                top_k_blocks: 2,
+                ..base
+            }
+            .blocks_per_head(),
+            4
+        );
+        assert_eq!(
+            QuestSelectParams {
+                num_blocks: 4,
+                num_sink_blocks: usize::MAX,
+                num_recent_blocks: usize::MAX,
+                top_k_blocks: usize::MAX,
+                ..base
+            }
+            .blocks_per_head(),
+            4
+        );
+        assert_eq!(
+            QuestSelectParams {
+                num_blocks: 8,
+                num_sink_blocks: 1,
+                num_recent_blocks: 2,
+                top_k_blocks: 100,
+                ..base
+            }
+            .blocks_per_head(),
+            8
+        );
+        assert_eq!(
+            QuestSelectParams {
+                num_blocks: 8,
+                num_sink_blocks: 1,
+                num_recent_blocks: 2,
+                top_k_blocks: 2,
+                ..base
+            }
+            .blocks_per_head(),
+            5
+        );
+    }
+}

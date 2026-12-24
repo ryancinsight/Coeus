@@ -722,8 +722,10 @@ where
         P::try_quest_select_blocks(q.buffer(), k_min.buffer(), k_max.buffer(), cfg).map(|res| {
             res.map(|buffer| {
                 // SAFETY: `quest_select_blocks_into` initializes all
-                // `batch * n_kv * cfg.blocks_per_head()` output indices (or
-                // allocates zeroed length 0).
+                // `batch * n_kv * cfg.blocks_per_head()` output indices; empty
+                // or zero-dimension no-op calls (`out_len == 0`, `batch == 0`,
+                // `n_q == 0`, `n_kv == 0`, or `d_head == 0`) are zero-initialized
+                // via `alloc_pooled_zeroed`.
                 unsafe { HephaestusStorage::from_buffer(buffer) }
             })
             .map_err(|source| {

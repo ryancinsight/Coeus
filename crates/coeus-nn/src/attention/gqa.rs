@@ -460,22 +460,14 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                         });
                         pos = end;
                     }
-                    let seal_k = if seal_end == total_tail {
-                        tail_k.clone()
-                    } else {
-                        compact_dim2_if_needed(
-                            &tail_k.slice(&[(0, batch), (0, n_kv), (0, seal_end), (0, d_head)]),
-                            &backend,
-                        )?
-                    };
-                    let seal_v = if seal_end == total_tail {
-                        tail_v.clone()
-                    } else {
-                        compact_dim2_if_needed(
-                            &tail_v.slice(&[(0, batch), (0, n_kv), (0, seal_end), (0, d_head)]),
-                            &backend,
-                        )?
-                    };
+                    let seal_k = compact_dim2_if_needed(
+                        &tail_k.slice(&[(0, batch), (0, n_kv), (0, seal_end), (0, d_head)]),
+                        &backend,
+                    )?;
+                    let seal_v = compact_dim2_if_needed(
+                        &tail_v.slice(&[(0, batch), (0, n_kv), (0, seal_end), (0, d_head)]),
+                        &backend,
+                    )?;
                     let (hist_k, hist_v) = match (&self.k, &self.v) {
                         (Some(hk), Some(hv)) => {
                             (concat_dim2(hk, &seal_k)?, concat_dim2(hv, &seal_v)?)
@@ -720,22 +712,14 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                     pos = end;
                 }
                 if pos > 0 {
-                    let seal_k = if pos == total_tail {
-                        tail_k.clone()
-                    } else {
-                        compact_dim2_if_needed(
-                            &tail_k.slice(&[(0, batch), (0, n_kv), (0, pos), (0, d_head)]),
-                            &backend,
-                        )?
-                    };
-                    let seal_v = if pos == total_tail {
-                        tail_v.clone()
-                    } else {
-                        compact_dim2_if_needed(
-                            &tail_v.slice(&[(0, batch), (0, n_kv), (0, pos), (0, d_head)]),
-                            &backend,
-                        )?
-                    };
+                    let seal_k = compact_dim2_if_needed(
+                        &tail_k.slice(&[(0, batch), (0, n_kv), (0, pos), (0, d_head)]),
+                        &backend,
+                    )?;
+                    let seal_v = compact_dim2_if_needed(
+                        &tail_v.slice(&[(0, batch), (0, n_kv), (0, pos), (0, d_head)]),
+                        &backend,
+                    )?;
                     let (hist_k, hist_v) = match (&self.k, &self.v) {
                         (Some(hk), Some(hv)) => {
                             (concat_dim2(hk, &seal_k)?, concat_dim2(hv, &seal_v)?)
@@ -1597,7 +1581,14 @@ where
         per_kv_head: false,
     };
     let blocks_per_head = select_params.blocks_per_head();
+    let sink_end = num_sink_blocks.min(num_blocks);
+    let recent_start = num_blocks.saturating_sub(num_recent_blocks).max(sink_end);
+    let middle_avail = recent_start - sink_end;
     let total_paged_tokens = blocks_per_head.checked_mul(KV_BLOCK_SIZE)?;
+    let q_elems = batch.checked_mul(n_q)?.checked_mul(d_head)?;
+    let pool_elems = bh.checked_mul(pool_len)?.checked_mul(d_head)?;
+    let sum_elems = bh.checked_mul(num_blocks)?.checked_mul(d_head)?;
+    let out_elems = bh.checked_mul(blocks_per_head)?;
     let scale_f32 = (1.0_f64 / (d_head as f64).sqrt()) as f32;
 
     if n_kv == 0
@@ -1607,11 +1598,16 @@ where
         || d_head > 256
         || num_blocks == 0
         || blocks_per_head == 0
+        || middle_avail > 65_535
         || bh > 65_535
         || n_q > 65_535
         || u32::try_from(num_blocks).is_err()
         || u32::try_from(pool_len).is_err()
         || u32::try_from(total_paged_tokens).is_err()
+        || u32::try_from(q_elems).is_err()
+        || u32::try_from(pool_elems).is_err()
+        || u32::try_from(sum_elems).is_err()
+        || u32::try_from(out_elems).is_err()
         || !scale_f32.is_finite()
         || q.shape().len() != 3
         || q.shape()[0] != bh
@@ -1635,12 +1631,14 @@ where
 
     if let Some((kt, vt)) = tail_kv {
         let tail_len = kt.shape()[1];
+        let tail_elems = bh.checked_mul(tail_len)?.checked_mul(d_head)?;
         if tail_len == 0
             || kt.shape() != vt.shape()
             || kt.shape().len() != 3
             || kt.shape()[0] != bh
             || kt.shape()[2] != d_head
             || u32::try_from(tail_len).is_err()
+            || u32::try_from(tail_elems).is_err()
             || total_paged_tokens
                 .checked_add(tail_len)
                 .and_then(|s| u32::try_from(s).ok())

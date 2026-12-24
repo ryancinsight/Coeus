@@ -3334,6 +3334,7 @@ fn metal_two_tier_full_swa_and_paged_sparse_flash_decode_parity() {
     use coeus_nn::{GroupedQueryAttention, KvCache, KvCachePolicy, RotaryEmbedding, SinkRopeMode};
     use eunomia::F16;
 
+    let _ng = coeus_autograd::no_grad_guard();
     let cpu = MoiraiBackend::new();
     let metal = MetalBackend::default();
     let batch = 1usize;
@@ -4078,6 +4079,11 @@ fn metal_zero_d2h_gpu_quest_select_and_decode_parity() {
     }
 
     // 2. End-to-end BlockSparse GQA decode parity (routes through zero-D2H GPU Quest).
+    let _ng = coeus_autograd::no_grad_guard();
+    assert!(
+        !coeus_autograd::is_grad_enabled(),
+        "no_grad_guard must disable grad tracking for GPU Quest decode"
+    );
     let d_model = 32usize;
     let gqa_cpu = GroupedQueryAttention::<f32, MoiraiBackend>::new(
         d_model, n_q, n_kv, d_head, false, true, 1e-6, 41,
@@ -4094,6 +4100,120 @@ fn metal_zero_d2h_gpu_quest_select_and_decode_parity() {
         num_sink_blocks: 1,
         num_recent_blocks: 1,
     };
+
+    // Verify `d_head == 0 && out_len > 0` returns all-zero u32s (not stale slab bytes)
+    // and overflow returns `Err`.
+    {
+        let poisoned = Tensor::from_slice_on([8], &[0xDEAD_BEEF_u32; 8], &metal).unwrap();
+        let _ = poisoned.to_vec().unwrap();
+        drop(poisoned);
+
+        let q_empty = Tensor::<f32, MetalBackend>::zeros_on([0], &metal).unwrap();
+        let k_empty = Tensor::<f32, MetalBackend>::zeros_on([0], &metal).unwrap();
+        let zero_params = QuestSelectParams {
+            batch: 1,
+            n_q: 2,
+            n_kv: 2,
+            d_head: 0,
+            num_blocks: 4,
+            top_k_blocks: 2,
+            num_sink_blocks: 1,
+            num_recent_blocks: 1,
+            per_kv_head: false,
+        };
+        let z_len = zero_params.batch * zero_params.n_kv * zero_params.blocks_per_head();
+        assert!(z_len > 0);
+        let z_buf = metal
+            .try_quest_select_blocks_storage(
+                q_empty.storage(),
+                k_empty.storage(),
+                k_empty.storage(),
+                zero_params,
+            )
+            .expect("MetalBackend must expose try_quest_select_blocks_storage")
+            .unwrap();
+        let z_t = Tensor::<u32, MetalBackend>::from_raw_parts(
+            z_buf,
+            coeus_core::Layout::new([z_len].into()),
+        );
+        assert_eq!(z_t.to_vec().unwrap(), vec![0_u32; z_len]);
+
+        let overflow_params = QuestSelectParams {
+            batch: usize::MAX,
+            n_q: 4,
+            n_kv: 2,
+            d_head: 16,
+            num_blocks: 4,
+            top_k_blocks: 2,
+            num_sink_blocks: 1,
+            num_recent_blocks: 1,
+            per_kv_head: false,
+        };
+        assert!(metal
+            .try_quest_select_blocks_storage(
+                q_empty.storage(),
+                k_empty.storage(),
+                k_empty.storage(),
+                overflow_params,
+            )
+            .expect("MetalBackend must expose try_quest_select_blocks_storage")
+            .is_err());
+    }
+
+    // Confirm zero-D2H GPU Quest dispatches hit the dynamic-offset bind-group cache
+    // across consecutive batched decode steps.
+    {
+        use coeus_metal::{clear_metal_bind_group_cache, metal_bind_group_cache_stats};
+        use coeus_ops::BatchControlOps;
+
+        clear_metal_bind_group_cache().unwrap();
+        let mut cg = KvCache::with_policy(policy);
+        let pre_len = 6 * 64 + 10;
+        let x_pre: Vec<f32> = (0..(pre_len * d_model))
+            .map(|i| ((i as f32) * 0.03).sin())
+            .collect();
+        let _ = gqa_gpu
+            .forward_with_rope_and_cache(
+                &Var::new(
+                    Tensor::from_slice_on([1, pre_len, d_model], &x_pre, &metal).unwrap(),
+                    false,
+                )
+                .unwrap(),
+                &rope_gpu,
+                0,
+                Some(&mut cg),
+            )
+            .unwrap();
+        let before = metal_bind_group_cache_stats().unwrap();
+        let tok: Vec<f32> = (0..d_model).map(|i| ((i as f32) * 0.07).cos()).collect();
+        let tok_var = Var::new(
+            Tensor::from_slice_on([1, 1, d_model], &tok, &metal).unwrap(),
+            false,
+        )
+        .unwrap();
+        for step in 0..2usize {
+            let _ = metal
+                .with_batch(|_| {
+                    gqa_gpu
+                        .forward_with_rope_and_cache(
+                            &tok_var,
+                            &rope_gpu,
+                            pre_len + step,
+                            Some(&mut cg),
+                        )
+                        .map_err(|e| match e {
+                            coeus_nn::ModuleError::Backend { source, .. } => source,
+                            other => panic!("unexpected module error in GPU Quest decode: {other}"),
+                        })
+                })
+                .unwrap();
+        }
+        let after = metal_bind_group_cache_stats().unwrap();
+        assert!(
+            after.hits > before.hits && after.hits + after.misses > before.hits + before.misses,
+            "expected Metal bind-group cache activity/hits during batched GPU Quest decode: before={before:?}, after={after:?}"
+        );
+    }
 
     for &(bs, total_len, label) in &[
         (1usize, 6 * 64 + 17, "quest_f32_b1_tail17"),
@@ -4421,7 +4541,7 @@ fn metal_hybrid_3_to_1_distillation_end_to_end() {
 
                 if step == 0 {
                     let named_now = student.named_parameters();
-                    let mut saw_gdn_grad = false;
+                    let mut saw_gdn_grad = [false; 3];
                     let mut saw_attn_grad = false;
                     for p in &named_now {
                         if let Some(g) = p.var.grad() {
@@ -4432,21 +4552,22 @@ fn metal_hybrid_3_to_1_distillation_end_to_end() {
                                 p.name
                             );
                             let max_abs = gv.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
-                            if p.name.starts_with("model.layers.0.")
-                                || p.name.starts_with("model.layers.1.")
-                                || p.name.starts_with("model.layers.2.")
-                            {
-                                if max_abs > 1e-7 {
-                                    saw_gdn_grad = true;
+                            if max_abs > 1e-7 {
+                                if p.name.starts_with("model.layers.0.") {
+                                    saw_gdn_grad[0] = true;
+                                } else if p.name.starts_with("model.layers.1.") {
+                                    saw_gdn_grad[1] = true;
+                                } else if p.name.starts_with("model.layers.2.") {
+                                    saw_gdn_grad[2] = true;
+                                } else if p.name.starts_with("model.layers.3.") {
+                                    saw_attn_grad = true;
                                 }
-                            } else if p.name.starts_with("model.layers.3.") && max_abs > 1e-7 {
-                                saw_attn_grad = true;
                             }
                         }
                     }
                     assert!(
-                        saw_gdn_grad,
-                        "expected non-zero finite grad on GatedDeltaNet layers"
+                        saw_gdn_grad.into_iter().all(|s| s),
+                        "expected non-zero finite grad on ALL three GatedDeltaNet layers: {saw_gdn_grad:?}"
                     );
                     assert!(
                         saw_attn_grad,

@@ -1063,52 +1063,73 @@ fn gqa_fresh_prefill_150_matches_no_cache_across_policies() {
         GroupedQueryAttention::<f32, MoiraiBackend>::new(d_model, 4, 2, 4, false, true, 1e-6, 91)
             .unwrap();
     let rope = RotaryEmbedding::<f32, MoiraiBackend>::new(256, 4, 10_000.0).unwrap();
-    let x_data: Vec<f32> = (0..(2 * 150 * d_model))
-        .map(|i| (((i * 13 + 5) % 37) as f32 - 18.0) * 0.03)
-        .collect();
-    let x_pre = Var::new(
-        Tensor::from_slice([2, 150, d_model], &x_data).unwrap(),
-        false,
-    )
-    .unwrap();
 
-    // Uncached causal prefill reference.
-    let y_ref = gqa
-        .forward_with_rope_and_cache(&x_pre, &rope, 0, None)
+    for &seq_q in &[40usize, 128, 150] {
+        let x_data: Vec<f32> = (0..(2 * seq_q * d_model))
+            .map(|i| (((i * 13 + 5) % 37) as f32 - 18.0) * 0.03)
+            .collect();
+        let x_pre = Var::new(
+            Tensor::from_slice([2, seq_q, d_model], &x_data).unwrap(),
+            false,
+        )
         .unwrap();
 
-    for &(label, policy) in &[
-        ("full", KvCachePolicy::Full),
-        (
-            "sparse",
-            KvCachePolicy::BlockSparse {
-                top_k_blocks: 1,
-                num_sink_blocks: 0,
-                num_recent_blocks: 1,
-            },
-        ),
-        (
-            "swa_abs_w128_s4",
-            KvCachePolicy::SlidingWindow {
-                window_size: 128,
-                num_sink_tokens: 4,
-                rope_mode: SinkRopeMode::Absolute,
-            },
-        ),
-    ] {
-        let mut cache = KvCache::with_policy(policy);
-        let y_pre = gqa
-            .forward_with_rope_and_cache(&x_pre, &rope, 0, Some(&mut cache))
+        // Uncached causal prefill reference.
+        let y_ref = gqa
+            .forward_with_rope_and_cache(&x_pre, &rope, 0, None)
             .unwrap();
-        assert_eq!(cache.total_seen(), 150, "{label} total_seen");
-        for (i, (&a, &b)) in y_pre
-            .tensor
-            .as_slice()
-            .iter()
-            .zip(y_ref.tensor.as_slice().iter())
-            .enumerate()
-        {
-            assert!((a - b).abs() < 1e-5, "{label} prefill[{i}]: {a} vs {b}");
+
+        for &(label, policy) in &[
+            ("full", KvCachePolicy::Full),
+            (
+                "sparse",
+                KvCachePolicy::BlockSparse {
+                    top_k_blocks: 1,
+                    num_sink_blocks: 0,
+                    num_recent_blocks: 1,
+                },
+            ),
+            (
+                "swa_abs_w128_s4",
+                KvCachePolicy::SlidingWindow {
+                    window_size: 128,
+                    num_sink_tokens: 4,
+                    rope_mode: SinkRopeMode::Absolute,
+                },
+            ),
+        ] {
+            let mut cache = KvCache::with_policy(policy);
+            let y_pre = gqa
+                .forward_with_rope_and_cache(&x_pre, &rope, 0, Some(&mut cache))
+                .unwrap();
+            assert_eq!(cache.total_seen(), seq_q, "{label}_s{seq_q} total_seen");
+            if seq_q == 128
+                && matches!(
+                    policy,
+                    KvCachePolicy::Full | KvCachePolicy::BlockSparse { .. }
+                )
+            {
+                let vk = cache
+                    .v
+                    .as_ref()
+                    .expect("sealed v must be present for seq_q=128");
+                assert!(
+                    vk.is_contiguous() && vk.layout().offset() == 0,
+                    "{label}_s{seq_q} cache.v must be contiguous zero-offset after exact-multiple seal"
+                );
+            }
+            for (i, (&a, &b)) in y_pre
+                .tensor
+                .as_slice()
+                .iter()
+                .zip(y_ref.tensor.as_slice().iter())
+                .enumerate()
+            {
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "{label}_s{seq_q} prefill[{i}]: {a} vs {b}"
+                );
+            }
         }
     }
 }

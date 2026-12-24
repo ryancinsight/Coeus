@@ -400,8 +400,8 @@ where
         })?;
     validate_quest_select_config(q.len(), k_min.len(), k_max.len(), out_len, cfg)?;
     let device = P::try_device()?;
-    if out_len == 0 {
-        return storage::alloc_pooled_zeroed::<P, u32>(device, 0, MemoryTier::Device);
+    if out_len == 0 || cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0 {
+        return storage::alloc_pooled_zeroed::<P, u32>(device, out_len, MemoryTier::Device);
     }
     let out = storage::alloc_pooled_uninitialized::<P, u32>(device, out_len, MemoryTier::Device)?;
     P::Operations::default().quest_select_blocks_into(device, q, k_min, k_max, &out, cfg)?;
