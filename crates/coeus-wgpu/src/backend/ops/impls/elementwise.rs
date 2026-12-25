@@ -4,9 +4,10 @@ use crate::backend::{WgpuBackend, WgpuScalar};
 use coeus_accelerator::{
     fused_flash_decode, fused_flash_decode_paged, fused_flash_decode_paged_two_tier,
     fused_flash_decode_two_tier, fused_invert_unit_lower_tri, fused_quest_select_blocks,
-    fused_rms_norm_offset, ActivationUnaryOperations, ArithmeticUnaryOperations,
-    ElementwiseProvider, FlashDecodeProvider, HephaestusBackend, LinearAttentionProvider,
-    ParameterizedElementwiseProvider, RmsNormProvider, ScalarPowerProvider,
+    fused_quest_select_blocks_into, fused_rms_norm_offset, ActivationUnaryOperations,
+    ArithmeticUnaryOperations, ElementwiseProvider, FlashDecodeProvider, HephaestusBackend,
+    LinearAttentionProvider, ParameterizedElementwiseProvider, RmsNormProvider,
+    ScalarPowerProvider,
 };
 use coeus_core::Layout;
 use hephaestus_core::DialectScalar;
@@ -146,6 +147,22 @@ unsafe impl ElementwiseProvider<f32> for WgpuBackend {
         Some(fused_quest_select_blocks::<Self, f32>(q, k_min, k_max, cfg))
     }
 
+    fn try_quest_select_blocks_into(
+        q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        k_min: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        k_max: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        out_indices: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        cfg: hephaestus_core::QuestSelectConfig,
+    ) -> Option<hephaestus_core::Result<()>> {
+        Some(fused_quest_select_blocks_into::<Self, f32>(
+            q,
+            k_min,
+            k_max,
+            out_indices,
+            cfg,
+        ))
+    }
+
     fn try_invert_unit_lower_tri(
         a: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
         batch: usize,
@@ -200,6 +217,54 @@ where
             output,
             output_layout,
         )
+    }
+
+    #[inline]
+    fn elementwise_binary_update(
+        &self,
+        op: coeus_ops::BinaryOp,
+        destination: &mut Self::DeviceBuffer<T>,
+        destination_layout: &Layout,
+        rhs: &Self::DeviceBuffer<T>,
+        rhs_layout: &Layout,
+    ) -> Result<(), Self::Error> {
+        HephaestusBackend::<WgpuBackend>::new().elementwise_binary_update(
+            op,
+            destination,
+            destination_layout,
+            rhs,
+            rhs_layout,
+        )
+    }
+
+    #[inline]
+    fn try_binary_update_inplace(
+        &self,
+        op: coeus_ops::BinaryOp,
+        destination: &mut Self::DeviceBuffer<T>,
+        destination_layout: &Layout,
+        rhs: &Self::DeviceBuffer<T>,
+        rhs_layout: &Layout,
+    ) -> Option<Result<(), Self::Error>> {
+        HephaestusBackend::<WgpuBackend>::new().try_binary_update_inplace(
+            op,
+            destination,
+            destination_layout,
+            rhs,
+            rhs_layout,
+        )
+    }
+
+    #[inline]
+    fn copy_into_strided_storage(
+        &self,
+        src: &Self::DeviceBuffer<T>,
+        src_layout: &Layout,
+        dst: &mut Self::DeviceBuffer<T>,
+        dst_layout: &Layout,
+    ) -> Result<(), Self::Error> {
+        HephaestusBackend::<WgpuBackend>::new()
+            .copy_into_strided_storage(src, src_layout, dst, dst_layout)
     }
 
     #[inline]
@@ -327,6 +392,24 @@ where
     ) -> Option<Result<Self::DeviceBuffer<u32>, Self::Error>> {
         HephaestusBackend::<WgpuBackend>::new()
             .try_quest_select_blocks_storage(q, k_min, k_max, params)
+    }
+
+    #[inline]
+    fn try_quest_select_blocks_into_storage(
+        &self,
+        q: &Self::DeviceBuffer<T>,
+        k_min: &Self::DeviceBuffer<T>,
+        k_max: &Self::DeviceBuffer<T>,
+        out_indices: &mut Self::DeviceBuffer<u32>,
+        params: coeus_ops::QuestSelectParams,
+    ) -> Option<Result<(), Self::Error>> {
+        HephaestusBackend::<WgpuBackend>::new().try_quest_select_blocks_into_storage(
+            q,
+            k_min,
+            k_max,
+            out_indices,
+            params,
+        )
     }
 
     #[inline]

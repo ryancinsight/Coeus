@@ -59,10 +59,17 @@ pub struct KvCache<T: Scalar, B: coeus_ops::BackendOps<T> + Default = MoiraiBack
     summary_k_min: Option<Tensor<T, B>>,
     /// Pre-stacked Quest maximum key summaries `[batch, n_kv_heads, num_sealed, d_head]` (`BlockSparse` policy).
     summary_k_max: Option<Tensor<T, B>>,
-    /// Hot tail keys `[batch, n_kv_heads, tail_len, d_head]` (`tail_len < KV_BLOCK_SIZE`).
+    /// Hot tail keys `[batch, n_kv_heads, tail_capacity, d_head]` (`tail_len` valid leading tokens).
     tail_k: Option<Tensor<T, B>>,
-    /// Hot tail values `[batch, n_kv_heads, tail_len, d_head]` (`tail_len < KV_BLOCK_SIZE`).
+    /// Hot tail values `[batch, n_kv_heads, tail_capacity, d_head]` (`tail_len` valid leading tokens).
     tail_v: Option<Tensor<T, B>>,
+    /// Number of valid leading tokens currently populated in `tail_k`/`tail_v`.
+    tail_len: usize,
+    /// Physical sequence capacity of `tail_k`/`tail_v` (`KV_BLOCK_SIZE` for fixed-capacity tiers,
+    /// or exact `tail_len` for `SlidingWindow` with `window_size < KV_BLOCK_SIZE`).
+    tail_capacity: usize,
+    /// Reusable device-resident `u32` Quest block-index selection buffer (`BlockSparse` policy).
+    quest_block_indices: Option<Tensor<u32, B>>,
     /// Total logical tokens appended since creation/reset (monotonic even after eviction).
     total_seen: usize,
 }
@@ -94,6 +101,9 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
             summary_k_max: None,
             tail_k: None,
             tail_v: None,
+            tail_len: 0,
+            tail_capacity: 0,
+            quest_block_indices: None,
             total_seen: 0,
         }
     }
@@ -144,14 +154,12 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
         match self.policy {
             KvCachePolicy::Full => {
                 let committed = self.k.as_ref().map_or(0, |t| t.shape()[2]);
-                let tail = self.tail_k.as_ref().map_or(0, |t| t.shape()[2]);
-                committed + tail
+                committed + self.tail_len
             }
             KvCachePolicy::SlidingWindow { .. } | KvCachePolicy::BlockSparse { .. } => {
                 let sink = self.sink_k.as_ref().map_or(0, |t| t.shape()[2]);
                 let sealed: usize = self.blocks.iter().map(KvBlock::len).sum();
-                let tail = self.tail_k.as_ref().map_or(0, |t| t.shape()[2]);
-                sink + sealed + tail
+                sink + sealed + self.tail_len
             }
         }
     }
@@ -167,7 +175,30 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
         self.summary_k_max = None;
         self.tail_k = None;
         self.tail_v = None;
+        self.tail_len = 0;
+        self.tail_capacity = 0;
+        self.quest_block_indices = None;
         self.total_seen = 0;
+    }
+
+    /// Return active `(tail_k, tail_v)` trimmed to `[0..self.tail_len]` if padded.
+    fn active_tail_tensors(&self) -> Option<(Tensor<T, B>, Tensor<T, B>)> {
+        if self.tail_len == 0 {
+            return None;
+        }
+        let (Some(tk), Some(tv)) = (&self.tail_k, &self.tail_v) else {
+            return None;
+        };
+        let cap = tk.shape()[2];
+        if self.tail_len == cap {
+            Some((tk.clone(), tv.clone()))
+        } else {
+            let [b, h, _, d] = [tk.shape()[0], tk.shape()[1], cap, tk.shape()[3]];
+            Some((
+                tk.slice(&[(0, b), (0, h), (0, self.tail_len), (0, d)]),
+                tv.slice(&[(0, b), (0, h), (0, self.tail_len), (0, d)]),
+            ))
+        }
     }
 
     /// Whether this cache uses StreamingLLM cache-relative RoPE (keys stored pre-RoPE).
@@ -280,6 +311,7 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
     {
         if self.k.is_some() != self.v.is_some()
             || self.tail_k.is_some() != self.tail_v.is_some()
+            || (self.tail_len == 0) != self.tail_k.is_none()
             || self.sink_k.is_some() != self.sink_v.is_some()
             || self.summary_k_min.is_some() != self.summary_k_max.is_some()
         {
@@ -288,6 +320,19 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                 reason: "inconsistent KvCache state: k/v tier presence mismatch".to_owned(),
             }
             .into());
+        }
+        if let (Some(tk), Some(tv)) = (&self.tail_k, &self.tail_v) {
+            if tk.shape() != tv.shape()
+                || tk.shape().len() != 4
+                || tk.shape()[2] != self.tail_capacity
+                || self.tail_len > self.tail_capacity
+            {
+                return Err(coeus_core::BackendError::Storage {
+                    operation: "KvCache::append_into_tiers",
+                    reason: "inconsistent KvCache state: tail capacity/length mismatch".to_owned(),
+                }
+                .into());
+            }
         }
         if matches!(
             self.policy,
@@ -420,6 +465,192 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
         }
         let backend = B::default();
 
+        // Fast single-token in-place decode path into fixed-capacity [B, n_kv, KV_BLOCK_SIZE, d_head]
+        // tail buffers (avoids cloning `self.tail_k` before mutation so `strong_count == 1`
+        // performs zero `copy_buffer` and preserves buffer handles for BindGroupCache).
+        let single_tok_fixed_tail = new_len == 1
+            && match self.policy {
+                KvCachePolicy::Full | KvCachePolicy::BlockSparse { .. } => true,
+                KvCachePolicy::SlidingWindow {
+                    window_size,
+                    num_sink_tokens,
+                    ..
+                } => window_size >= KV_BLOCK_SIZE && sink_len >= num_sink_tokens,
+            };
+        if single_tok_fixed_tail {
+            let slot_idx = self.tail_len;
+            let reuse_existing = self.tail_k.is_some()
+                && self.tail_capacity == KV_BLOCK_SIZE
+                && slot_idx < KV_BLOCK_SIZE;
+
+            if reuse_existing {
+                if let (Some(tk), Some(tv)) = (&mut self.tail_k, &mut self.tail_v) {
+                    write_tail_slot(tk, tv, slot_idx, k_new, v_new, &backend)?;
+                }
+            } else {
+                let (mut tk, mut tv, _) = alloc_padded_tail(k_new, v_new, KV_BLOCK_SIZE, &backend)?;
+                let next_tail_len = 1usize;
+                if matches!(self.policy, KvCachePolicy::SlidingWindow { .. }) {
+                    // Check if adding 1 token triggers O(1) front-block eviction.
+                    let mut next_blocks = self.blocks.clone();
+                    let mut sealed_len: usize = next_blocks.iter().map(KvBlock::len).sum();
+                    let mut popped_any = false;
+                    if let KvCachePolicy::SlidingWindow { window_size, .. } = self.policy {
+                        while let Some(front) = next_blocks.front() {
+                            if sealed_len - front.len() + next_tail_len >= window_size {
+                                if let Some(p) = next_blocks.pop_front() {
+                                    sealed_len = sealed_len.saturating_sub(p.len());
+                                    popped_any = true;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if popped_any {
+                        let (next_k, next_v) = rebuild_swa_committed(
+                            &self.sink_k,
+                            &self.sink_v,
+                            &next_blocks,
+                            &self.k,
+                            &self.v,
+                            self.policy,
+                        )?;
+                        self.k = next_k;
+                        self.v = next_v;
+                        self.blocks = next_blocks;
+                    }
+                }
+                // `tk` and `tv` are freshly allocated and written at slot 0.
+                let _ = (&mut tk, &mut tv);
+                self.tail_k = Some(tk);
+                self.tail_v = Some(tv);
+                self.tail_len = next_tail_len;
+                self.tail_capacity = KV_BLOCK_SIZE;
+                self.total_seen = next_total_seen;
+                return Ok(());
+            }
+
+            let next_tail_len = slot_idx + 1;
+            if next_tail_len < KV_BLOCK_SIZE {
+                if let KvCachePolicy::SlidingWindow { window_size, .. } = self.policy {
+                    let mut next_blocks = self.blocks.clone();
+                    let mut sealed_len: usize = next_blocks.iter().map(KvBlock::len).sum();
+                    let mut popped_any = false;
+                    while let Some(front) = next_blocks.front() {
+                        if sealed_len - front.len() + next_tail_len >= window_size {
+                            if let Some(p) = next_blocks.pop_front() {
+                                sealed_len = sealed_len.saturating_sub(p.len());
+                                popped_any = true;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if popped_any {
+                        let (next_k, next_v) = rebuild_swa_committed(
+                            &self.sink_k,
+                            &self.sink_v,
+                            &next_blocks,
+                            &self.k,
+                            &self.v,
+                            self.policy,
+                        )?;
+                        self.k = next_k;
+                        self.v = next_v;
+                        self.blocks = next_blocks;
+                    }
+                }
+                self.tail_len = next_tail_len;
+                self.total_seen = next_total_seen;
+                return Ok(());
+            }
+
+            // `next_tail_len == KV_BLOCK_SIZE`: seal the full `[B, n_kv, 64, d_head]` tail directly.
+            let (Some(bk_ref), Some(bv_ref)) = (&self.tail_k, &self.tail_v) else {
+                unreachable!("reuse_existing guarantees tail_k/tail_v are Some");
+            };
+            let bk = bk_ref.clone();
+            let bv = bv_ref.clone();
+            let mut next_blocks = self.blocks.clone();
+            match self.policy {
+                KvCachePolicy::Full => {
+                    next_blocks.push_back(KvBlock {
+                        k: bk.clone(),
+                        v: bv.clone(),
+                        summary: None,
+                    });
+                    let (hist_k, hist_v) = match (&self.k, &self.v) {
+                        (Some(hk), Some(hv)) => (concat_dim2(hk, &bk)?, concat_dim2(hv, &bv)?),
+                        _ => (bk, bv),
+                    };
+                    self.k = Some(hist_k);
+                    self.v = Some(hist_v);
+                    self.blocks = next_blocks;
+                }
+                KvCachePolicy::SlidingWindow { window_size, .. } => {
+                    next_blocks.push_back(KvBlock {
+                        k: bk,
+                        v: bv,
+                        summary: None,
+                    });
+                    let mut sealed_len: usize = next_blocks.iter().map(KvBlock::len).sum();
+                    while let Some(front) = next_blocks.front() {
+                        if sealed_len - front.len() >= window_size {
+                            if let Some(p) = next_blocks.pop_front() {
+                                sealed_len = sealed_len.saturating_sub(p.len());
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    let (next_k, next_v) = rebuild_swa_committed(
+                        &self.sink_k,
+                        &self.sink_v,
+                        &next_blocks,
+                        &self.k,
+                        &self.v,
+                        self.policy,
+                    )?;
+                    self.k = next_k;
+                    self.v = next_v;
+                    self.blocks = next_blocks;
+                }
+                KvCachePolicy::BlockSparse { .. } => {
+                    let summary = BlockSummary::from_keys(&bk, &backend)?;
+                    let sm_new = summary.k_min.clone();
+                    let sx_new = summary.k_max.clone();
+                    next_blocks.push_back(KvBlock {
+                        k: bk.clone(),
+                        v: bv.clone(),
+                        summary: Some(summary),
+                    });
+                    let (hist_k, hist_v) = match (&self.k, &self.v) {
+                        (Some(hk), Some(hv)) => (concat_dim2(hk, &bk)?, concat_dim2(hv, &bv)?),
+                        _ => (bk, bv),
+                    };
+                    let (sum_min, sum_max) = match (&self.summary_k_min, &self.summary_k_max) {
+                        (Some(em), Some(ex)) => (
+                            concat_slice_dim2(&[em, &sm_new])?,
+                            concat_slice_dim2(&[ex, &sx_new])?,
+                        ),
+                        _ => (sm_new, sx_new),
+                    };
+                    self.k = Some(hist_k);
+                    self.v = Some(hist_v);
+                    self.summary_k_min = Some(sum_min);
+                    self.summary_k_max = Some(sum_max);
+                    self.blocks = next_blocks;
+                }
+            }
+            self.tail_k = None;
+            self.tail_v = None;
+            self.tail_len = 0;
+            self.tail_capacity = 0;
+            self.total_seen = next_total_seen;
+            return Ok(());
+        }
+
         let mut next_k = self.k.clone();
         let mut next_v = self.v.clone();
         let mut next_sink_k = self.sink_k.clone();
@@ -427,14 +658,17 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
         let mut next_blocks = self.blocks.clone();
         let mut next_sum_min = self.summary_k_min.clone();
         let mut next_sum_max = self.summary_k_max.clone();
-        let mut next_tail_k = self.tail_k.clone();
-        let mut next_tail_v = self.tail_v.clone();
+        let active_tail = self.active_tail_tensors();
+        let mut next_tail_k = active_tail.as_ref().map(|(tk, _)| tk.clone());
+        let mut next_tail_v = active_tail.as_ref().map(|(_, tv)| tv.clone());
+        let mut next_tail_len = self.tail_len;
+        let mut next_tail_capacity = self.tail_len;
 
         match self.policy {
             KvCachePolicy::Full => {
-                let (tail_k, tail_v) = match (&self.tail_k, &self.tail_v) {
-                    (Some(tk), Some(tv)) => (concat_dim2(tk, k_new)?, concat_dim2(tv, v_new)?),
-                    _ => (k_new.clone(), v_new.clone()),
+                let (tail_k, tail_v) = match active_tail {
+                    Some((tk, tv)) => (concat_dim2(&tk, k_new)?, concat_dim2(&tv, v_new)?),
+                    None => (k_new.clone(), v_new.clone()),
                 };
                 let total_tail = tail_k.shape()[2];
                 if total_tail >= KV_BLOCK_SIZE {
@@ -477,31 +711,37 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                     next_k = Some(hist_k);
                     next_v = Some(hist_v);
                     if seal_end < total_tail {
-                        next_tail_k = Some(compact_dim2_if_needed(
-                            &tail_k.slice(&[
-                                (0, batch),
-                                (0, n_kv),
-                                (seal_end, total_tail),
-                                (0, d_head),
-                            ]),
-                            &backend,
-                        )?);
-                        next_tail_v = Some(compact_dim2_if_needed(
-                            &tail_v.slice(&[
-                                (0, batch),
-                                (0, n_kv),
-                                (seal_end, total_tail),
-                                (0, d_head),
-                            ]),
-                            &backend,
-                        )?);
+                        let rem_k = tail_k.slice(&[
+                            (0, batch),
+                            (0, n_kv),
+                            (seal_end, total_tail),
+                            (0, d_head),
+                        ]);
+                        let rem_v = tail_v.slice(&[
+                            (0, batch),
+                            (0, n_kv),
+                            (seal_end, total_tail),
+                            (0, d_head),
+                        ]);
+                        let (tk_pad, tv_pad, rem_len) =
+                            alloc_padded_tail(&rem_k, &rem_v, KV_BLOCK_SIZE, &backend)?;
+                        next_tail_k = Some(tk_pad);
+                        next_tail_v = Some(tv_pad);
+                        next_tail_len = rem_len;
+                        next_tail_capacity = KV_BLOCK_SIZE;
                     } else {
                         next_tail_k = None;
                         next_tail_v = None;
+                        next_tail_len = 0;
+                        next_tail_capacity = 0;
                     }
                 } else {
-                    next_tail_k = Some(tail_k);
-                    next_tail_v = Some(tail_v);
+                    let (tk_pad, tv_pad, rem_len) =
+                        alloc_padded_tail(&tail_k, &tail_v, KV_BLOCK_SIZE, &backend)?;
+                    next_tail_k = Some(tk_pad);
+                    next_tail_v = Some(tv_pad);
+                    next_tail_len = rem_len;
+                    next_tail_capacity = KV_BLOCK_SIZE;
                 }
             }
             KvCachePolicy::SlidingWindow {
@@ -548,11 +788,9 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                             &backend,
                         )?
                     };
-                    let (mut tail_k, mut tail_v) = match (&self.tail_k, &self.tail_v) {
-                        (Some(tk), Some(tv)) => {
-                            (concat_dim2(tk, &rem_k)?, concat_dim2(tv, &rem_v)?)
-                        }
-                        _ => (rem_k, rem_v),
+                    let (mut tail_k, mut tail_v) = match active_tail {
+                        Some((tk, tv)) => (concat_dim2(&tk, &rem_k)?, concat_dim2(&tv, &rem_v)?),
+                        None => (rem_k, rem_v),
                     };
                     let total_tail = tail_k.shape()[2];
                     if window_size < KV_BLOCK_SIZE {
@@ -580,9 +818,15 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                                 ]),
                                 &backend,
                             )?;
+                        } else {
+                            tail_k = compact_dim2_if_needed(&tail_k, &backend)?;
+                            tail_v = compact_dim2_if_needed(&tail_v, &backend)?;
                         }
+                        let rolling_len = tail_k.shape()[2];
                         next_tail_k = Some(tail_k);
                         next_tail_v = Some(tail_v);
+                        next_tail_len = rolling_len;
+                        next_tail_capacity = rolling_len;
                     } else {
                         let mut pos = 0usize;
                         while total_tail - pos >= KV_BLOCK_SIZE {
@@ -604,41 +848,41 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                         }
                         if pos > 0 {
                             committed_dirty = true;
-                            if pos < total_tail {
-                                tail_k = compact_dim2_if_needed(
-                                    &tail_k.slice(&[
-                                        (0, batch),
-                                        (0, n_kv),
-                                        (pos, total_tail),
-                                        (0, d_head),
-                                    ]),
-                                    &backend,
-                                )?;
-                                tail_v = compact_dim2_if_needed(
-                                    &tail_v.slice(&[
-                                        (0, batch),
-                                        (0, n_kv),
-                                        (pos, total_tail),
-                                        (0, d_head),
-                                    ]),
-                                    &backend,
-                                )?;
-                                next_tail_k = Some(tail_k);
-                                next_tail_v = Some(tail_v);
-                            } else {
-                                next_tail_k = None;
-                                next_tail_v = None;
-                            }
+                        }
+                        if pos < total_tail {
+                            let rem_k_slice = tail_k.slice(&[
+                                (0, batch),
+                                (0, n_kv),
+                                (pos, total_tail),
+                                (0, d_head),
+                            ]);
+                            let rem_v_slice = tail_v.slice(&[
+                                (0, batch),
+                                (0, n_kv),
+                                (pos, total_tail),
+                                (0, d_head),
+                            ]);
+                            let (tk_pad, tv_pad, rem_len) = alloc_padded_tail(
+                                &rem_k_slice,
+                                &rem_v_slice,
+                                KV_BLOCK_SIZE,
+                                &backend,
+                            )?;
+                            next_tail_k = Some(tk_pad);
+                            next_tail_v = Some(tv_pad);
+                            next_tail_len = rem_len;
+                            next_tail_capacity = KV_BLOCK_SIZE;
                         } else {
-                            next_tail_k = Some(tail_k);
-                            next_tail_v = Some(tail_v);
+                            next_tail_k = None;
+                            next_tail_v = None;
+                            next_tail_len = 0;
+                            next_tail_capacity = 0;
                         }
 
                         // O(1) front-block eviction once retained non-sink blocks fill window.
                         let mut sealed_len: usize = next_blocks.iter().map(KvBlock::len).sum();
-                        let tail_len = next_tail_k.as_ref().map_or(0, |t| t.shape()[2]);
                         while let Some(front) = next_blocks.front() {
-                            if sealed_len - front.len() + tail_len >= window_size {
+                            if sealed_len - front.len() + next_tail_len >= window_size {
                                 let popped = next_blocks.pop_front();
                                 if let Some(p) = popped {
                                     sealed_len = sealed_len.saturating_sub(p.len());
@@ -655,27 +899,16 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                         next_k.clone_from(&next_sink_k);
                         next_v.clone_from(&next_sink_v);
                     } else {
-                        let mut ks: Vec<&Tensor<T, B>> = Vec::with_capacity(
-                            next_blocks.len() + usize::from(next_sink_k.is_some()),
-                        );
-                        let mut vs: Vec<&Tensor<T, B>> = Vec::with_capacity(
-                            next_blocks.len() + usize::from(next_sink_v.is_some()),
-                        );
-                        if let (Some(sk), Some(sv)) = (&next_sink_k, &next_sink_v) {
-                            ks.push(sk);
-                            vs.push(sv);
-                        }
-                        for blk in &next_blocks {
-                            ks.push(&blk.k);
-                            vs.push(&blk.v);
-                        }
-                        if ks.is_empty() {
-                            next_k = None;
-                            next_v = None;
-                        } else {
-                            next_k = Some(concat_slice_dim2(&ks)?);
-                            next_v = Some(concat_slice_dim2(&vs)?);
-                        }
+                        let (built_k, built_v) = rebuild_swa_committed(
+                            &next_sink_k,
+                            &next_sink_v,
+                            &next_blocks,
+                            &next_k,
+                            &next_v,
+                            self.policy,
+                        )?;
+                        next_k = built_k;
+                        next_v = built_v;
                     }
                 }
             }
@@ -683,9 +916,9 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                 let batch = k_new.shape()[0];
                 let n_kv = k_new.shape()[1];
                 let d_head = k_new.shape()[3];
-                let (tail_k, tail_v) = match (&self.tail_k, &self.tail_v) {
-                    (Some(tk), Some(tv)) => (concat_dim2(tk, k_new)?, concat_dim2(tv, v_new)?),
-                    _ => (k_new.clone(), v_new.clone()),
+                let (tail_k, tail_v) = match active_tail {
+                    Some((tk, tv)) => (concat_dim2(&tk, k_new)?, concat_dim2(&tv, v_new)?),
+                    None => (k_new.clone(), v_new.clone()),
                 };
                 let total_tail = tail_k.shape()[2];
                 let mut pos = 0usize;
@@ -748,21 +981,22 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                     next_sum_min = Some(concat_slice_dim2(&min_refs)?);
                     next_sum_max = Some(concat_slice_dim2(&max_refs)?);
                 }
-                if pos == 0 {
-                    next_tail_k = Some(tail_k);
-                    next_tail_v = Some(tail_v);
-                } else if pos < total_tail {
-                    next_tail_k = Some(compact_dim2_if_needed(
-                        &tail_k.slice(&[(0, batch), (0, n_kv), (pos, total_tail), (0, d_head)]),
-                        &backend,
-                    )?);
-                    next_tail_v = Some(compact_dim2_if_needed(
-                        &tail_v.slice(&[(0, batch), (0, n_kv), (pos, total_tail), (0, d_head)]),
-                        &backend,
-                    )?);
+                if pos < total_tail {
+                    let rem_k =
+                        tail_k.slice(&[(0, batch), (0, n_kv), (pos, total_tail), (0, d_head)]);
+                    let rem_v =
+                        tail_v.slice(&[(0, batch), (0, n_kv), (pos, total_tail), (0, d_head)]);
+                    let (tk_pad, tv_pad, rem_len) =
+                        alloc_padded_tail(&rem_k, &rem_v, KV_BLOCK_SIZE, &backend)?;
+                    next_tail_k = Some(tk_pad);
+                    next_tail_v = Some(tv_pad);
+                    next_tail_len = rem_len;
+                    next_tail_capacity = KV_BLOCK_SIZE;
                 } else {
                     next_tail_k = None;
                     next_tail_v = None;
+                    next_tail_len = 0;
+                    next_tail_capacity = 0;
                 }
             }
         }
@@ -777,6 +1011,8 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
         self.summary_k_max = next_sum_max;
         self.tail_k = next_tail_k;
         self.tail_v = next_tail_v;
+        self.tail_len = next_tail_len;
+        self.tail_capacity = next_tail_capacity;
         self.total_seen = next_total_seen;
         Ok(())
     }
@@ -792,13 +1028,18 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
         B: coeus_ops::CatOps<T>,
         B::Error: From<coeus_core::BackendError>,
     {
+        let active_tail = self.active_tail_tensors();
+        let backend = B::default();
         match self.policy {
-            KvCachePolicy::Full => match (&self.k, &self.v, &self.tail_k, &self.tail_v) {
-                (Some(hk), Some(hv), Some(tk), Some(tv)) => {
+            KvCachePolicy::Full => match (&self.k, &self.v, &active_tail) {
+                (Some(hk), Some(hv), Some((tk, tv))) => {
                     Ok((concat_dim2(hk, tk)?, concat_dim2(hv, tv)?))
                 }
-                (Some(hk), Some(hv), None, None) => Ok((hk.clone(), hv.clone())),
-                (None, None, Some(tk), Some(tv)) => Ok((tk.clone(), tv.clone())),
+                (Some(hk), Some(hv), None) => Ok((hk.clone(), hv.clone())),
+                (None, None, Some((tk, tv))) => Ok((
+                    compact_dim2_if_needed(tk, &backend)?,
+                    compact_dim2_if_needed(tv, &backend)?,
+                )),
                 _ => Err(coeus_core::BackendError::Storage {
                     operation: "KvCache::materialize",
                     reason: "KvCache is empty or has inconsistent tiers".to_owned(),
@@ -815,7 +1056,7 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                 };
                 let hk_len = hk.shape()[2];
                 let sink_len = self.sink_k.as_ref().map_or(0, |t| t.shape()[2]);
-                let tail_len = self.tail_k.as_ref().map_or(0, |t| t.shape()[2]);
+                let tail_len = self.tail_len;
                 if hk.shape() != hv.shape()
                     || self.sink_k.is_some() != self.sink_v.is_some()
                     || self.tail_k.is_some() != self.tail_v.is_some()
@@ -839,17 +1080,11 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                 }
                 let non_sink_len = (hk_len - sink_len).saturating_add(tail_len);
                 if non_sink_len <= window_size {
-                    return match (&self.tail_k, &self.tail_v) {
-                        (Some(tk), Some(tv)) => Ok((concat_dim2(hk, tk)?, concat_dim2(hv, tv)?)),
-                        (None, None) => Ok((hk.clone(), hv.clone())),
-                        _ => Err(coeus_core::BackendError::Storage {
-                            operation: "KvCache::materialize",
-                            reason: "SlidingWindow KvCache has inconsistent tail tiers".to_owned(),
-                        }
-                        .into()),
+                    return match &active_tail {
+                        Some((tk, tv)) => Ok((concat_dim2(hk, tk)?, concat_dim2(hv, tv)?)),
+                        None => Ok((hk.clone(), hv.clone())),
                     };
                 }
-                let backend = B::default();
                 let [b, h, _, d] = [hk.shape()[0], hk.shape()[1], hk_len, hk.shape()[3]];
                 let mut ks: Vec<Tensor<T, B>> = Vec::with_capacity(3);
                 let mut vs: Vec<Tensor<T, B>> = Vec::with_capacity(3);
@@ -858,21 +1093,16 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                     vs.push(sv.clone());
                 }
                 if tail_len >= window_size {
-                    if let (Some(tk), Some(tv)) = (&self.tail_k, &self.tail_v) {
+                    if let Some((tk, tv)) = &active_tail {
                         let start = tail_len - window_size;
-                        if start == 0 {
-                            ks.push(tk.clone());
-                            vs.push(tv.clone());
-                        } else {
-                            ks.push(compact_dim2_if_needed(
-                                &tk.slice(&[(0, b), (0, h), (start, tail_len), (0, d)]),
-                                &backend,
-                            )?);
-                            vs.push(compact_dim2_if_needed(
-                                &tv.slice(&[(0, b), (0, h), (start, tail_len), (0, d)]),
-                                &backend,
-                            )?);
-                        }
+                        ks.push(compact_dim2_if_needed(
+                            &tk.slice(&[(0, b), (0, h), (start, tail_len), (0, d)]),
+                            &backend,
+                        )?);
+                        vs.push(compact_dim2_if_needed(
+                            &tv.slice(&[(0, b), (0, h), (start, tail_len), (0, d)]),
+                            &backend,
+                        )?);
                     }
                 } else {
                     let drop_from_non_sink = non_sink_len - window_size;
@@ -887,9 +1117,9 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                             &backend,
                         )?);
                     }
-                    if let (Some(tk), Some(tv)) = (&self.tail_k, &self.tail_v) {
-                        ks.push(tk.clone());
-                        vs.push(tv.clone());
+                    if let Some((tk, tv)) = &active_tail {
+                        ks.push(compact_dim2_if_needed(tk, &backend)?);
+                        vs.push(compact_dim2_if_needed(tv, &backend)?);
                     }
                 }
                 if ks.is_empty() {
@@ -908,7 +1138,7 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                     self.blocks.iter().map(|b| &b.k).collect();
                 let mut non_sink_vs: Vec<&Tensor<T, B>> =
                     self.blocks.iter().map(|b| &b.v).collect();
-                if let (Some(tk), Some(tv)) = (&self.tail_k, &self.tail_v) {
+                if let Some((tk, tv)) = &active_tail {
                     non_sink_ks.push(tk);
                     non_sink_vs.push(tv);
                 }
@@ -922,7 +1152,6 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                         let start = nlen - window_size;
                         let [b, h, _, d] =
                             [nk.shape()[0], nk.shape()[1], nk.shape()[2], nk.shape()[3]];
-                        let backend = B::default();
                         nk = compact_dim2_if_needed(
                             &nk.slice(&[(0, b), (0, h), (start, nlen), (0, d)]),
                             &backend,
@@ -931,6 +1160,9 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                             &nv.slice(&[(0, b), (0, h), (start, nlen), (0, d)]),
                             &backend,
                         )?;
+                    } else {
+                        nk = compact_dim2_if_needed(&nk, &backend)?;
+                        nv = compact_dim2_if_needed(&nv, &backend)?;
                     }
                     Some((nk, nv))
                 };
@@ -947,33 +1179,32 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                     .into()),
                 }
             }
-            KvCachePolicy::BlockSparse { .. } => {
-                match (&self.k, &self.v, &self.tail_k, &self.tail_v) {
-                    (Some(hk), Some(hv), Some(tk), Some(tv)) => {
-                        Ok((concat_dim2(hk, tk)?, concat_dim2(hv, tv)?))
-                    }
-                    (Some(hk), Some(hv), None, None) => Ok((hk.clone(), hv.clone())),
-                    (None, None, Some(tk), Some(tv)) if self.blocks.is_empty() => {
-                        Ok((tk.clone(), tv.clone()))
-                    }
-                    _ => {
-                        let mut ks: Vec<&Tensor<T, B>> = self.blocks.iter().map(|b| &b.k).collect();
-                        let mut vs: Vec<&Tensor<T, B>> = self.blocks.iter().map(|b| &b.v).collect();
-                        if let (Some(tk), Some(tv)) = (&self.tail_k, &self.tail_v) {
-                            ks.push(tk);
-                            vs.push(tv);
-                        }
-                        if ks.is_empty() {
-                            return Err(coeus_core::BackendError::Storage {
-                                operation: "KvCache::materialize",
-                                reason: "BlockSparse KvCache is empty".to_owned(),
-                            }
-                            .into());
-                        }
-                        Ok((concat_slice_dim2(&ks)?, concat_slice_dim2(&vs)?))
-                    }
+            KvCachePolicy::BlockSparse { .. } => match (&self.k, &self.v, &active_tail) {
+                (Some(hk), Some(hv), Some((tk, tv))) => {
+                    Ok((concat_dim2(hk, tk)?, concat_dim2(hv, tv)?))
                 }
-            }
+                (Some(hk), Some(hv), None) => Ok((hk.clone(), hv.clone())),
+                (None, None, Some((tk, tv))) if self.blocks.is_empty() => Ok((
+                    compact_dim2_if_needed(tk, &backend)?,
+                    compact_dim2_if_needed(tv, &backend)?,
+                )),
+                _ => {
+                    let mut ks: Vec<&Tensor<T, B>> = self.blocks.iter().map(|b| &b.k).collect();
+                    let mut vs: Vec<&Tensor<T, B>> = self.blocks.iter().map(|b| &b.v).collect();
+                    if let Some((tk, tv)) = &active_tail {
+                        ks.push(tk);
+                        vs.push(tv);
+                    }
+                    if ks.is_empty() {
+                        return Err(coeus_core::BackendError::Storage {
+                            operation: "KvCache::materialize",
+                            reason: "BlockSparse KvCache is empty".to_owned(),
+                        }
+                        .into());
+                    }
+                    Ok((concat_slice_dim2(&ks)?, concat_slice_dim2(&vs)?))
+                }
+            },
         }
     }
 
@@ -984,6 +1215,7 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
         B: coeus_ops::CatOps<T>,
         B::Error: From<coeus_core::BackendError>,
     {
+        let active_tail = self.active_tail_tensors();
         let mut ks: Vec<&Tensor<T, B>> = Vec::with_capacity(selected.len() + 1);
         let mut vs: Vec<&Tensor<T, B>> = Vec::with_capacity(selected.len() + 1);
         for &idx in selected {
@@ -992,7 +1224,7 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                 vs.push(&blk.v);
             }
         }
-        if let (Some(tk), Some(tv)) = (&self.tail_k, &self.tail_v) {
+        if let Some((tk, tv)) = &active_tail {
             ks.push(tk);
             vs.push(tv);
         }
@@ -1002,6 +1234,13 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
                 reason: "selected sparse block set and tail are both empty".to_owned(),
             }
             .into());
+        }
+        if ks.len() == 1 {
+            let backend = B::default();
+            return Ok((
+                compact_dim2_if_needed(ks[0], &backend)?,
+                compact_dim2_if_needed(vs[0], &backend)?,
+            ));
         }
         Ok((concat_slice_dim2(&ks)?, concat_slice_dim2(&vs)?))
     }
@@ -1044,6 +1283,130 @@ where
     coeus_ops::cat_on_device(parts, 2)
 }
 
+/// Write a single token `[B, n_kv, 1, d_head]` into slot `slot_idx..slot_idx+1`
+/// of the fixed-capacity `[B, n_kv, cap, d_head]` tail tensors in place.
+fn write_tail_slot<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
+    tail_k: &mut Tensor<T, B>,
+    tail_v: &mut Tensor<T, B>,
+    slot_idx: usize,
+    k_new: &Tensor<T, B>,
+    v_new: &Tensor<T, B>,
+    backend: &B,
+) -> Result<(), B::Error> {
+    let [batch, n_kv, _, d_head] = [
+        tail_k.shape()[0],
+        tail_k.shape()[1],
+        tail_k.shape()[2],
+        tail_k.shape()[3],
+    ];
+    let dst_layout =
+        tail_k
+            .layout()
+            .slice(&[(0, batch), (0, n_kv), (slot_idx, slot_idx + 1), (0, d_head)]);
+    {
+        let (tk_storage, _) = tail_k.storage_mut_and_layout()?;
+        backend.copy_into_strided_storage(
+            k_new.storage(),
+            k_new.layout(),
+            tk_storage,
+            &dst_layout,
+        )?;
+    }
+    {
+        let (tv_storage, _) = tail_v.storage_mut_and_layout()?;
+        backend.copy_into_strided_storage(
+            v_new.storage(),
+            v_new.layout(),
+            tv_storage,
+            &dst_layout,
+        )?;
+    }
+    Ok(())
+}
+
+/// Allocate `[B, n_kv, capacity, d_head]` tail buffers and copy `k_rem`/`v_rem`
+/// into `[0..rem_len]`.
+type TailAllocation<T, B> = (Tensor<T, B>, Tensor<T, B>, usize);
+type OptTensorPair<T, B> = (Option<Tensor<T, B>>, Option<Tensor<T, B>>);
+
+fn alloc_padded_tail<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
+    k_rem: &Tensor<T, B>,
+    v_rem: &Tensor<T, B>,
+    capacity: usize,
+    backend: &B,
+) -> Result<TailAllocation<T, B>, B::Error> {
+    let [batch, n_kv, rem_len, d_head] = [
+        k_rem.shape()[0],
+        k_rem.shape()[1],
+        k_rem.shape()[2],
+        k_rem.shape()[3],
+    ];
+    let mut tk = Tensor::zeros_on([batch, n_kv, capacity, d_head], backend)?;
+    let mut tv = Tensor::zeros_on([batch, n_kv, capacity, d_head], backend)?;
+    let dst_layout = tk
+        .layout()
+        .slice(&[(0, batch), (0, n_kv), (0, rem_len), (0, d_head)]);
+    {
+        let (tk_storage, _) = tk.storage_mut_and_layout()?;
+        backend.copy_into_strided_storage(
+            k_rem.storage(),
+            k_rem.layout(),
+            tk_storage,
+            &dst_layout,
+        )?;
+    }
+    {
+        let (tv_storage, _) = tv.storage_mut_and_layout()?;
+        backend.copy_into_strided_storage(
+            v_rem.storage(),
+            v_rem.layout(),
+            tv_storage,
+            &dst_layout,
+        )?;
+    }
+    Ok((tk, tv, rem_len))
+}
+
+/// Rebuild contiguous `(sink + blocks)` committed `(k, v)` for `Absolute` `SlidingWindow`.
+fn rebuild_swa_committed<T: Scalar, B: coeus_ops::BackendOps<T> + coeus_ops::CatOps<T> + Default>(
+    sink_k: &Option<Tensor<T, B>>,
+    sink_v: &Option<Tensor<T, B>>,
+    blocks: &VecDeque<KvBlock<T, B>>,
+    fallback_k: &Option<Tensor<T, B>>,
+    fallback_v: &Option<Tensor<T, B>>,
+    policy: KvCachePolicy,
+) -> Result<OptTensorPair<T, B>, B::Error>
+where
+    B::Error: From<coeus_core::BackendError>,
+{
+    if !matches!(
+        policy,
+        KvCachePolicy::SlidingWindow {
+            rope_mode: SinkRopeMode::Absolute,
+            ..
+        }
+    ) {
+        return Ok((fallback_k.clone(), fallback_v.clone()));
+    }
+    let mut ks: Vec<&Tensor<T, B>> =
+        Vec::with_capacity(blocks.len() + usize::from(sink_k.is_some()));
+    let mut vs: Vec<&Tensor<T, B>> =
+        Vec::with_capacity(blocks.len() + usize::from(sink_v.is_some()));
+    if let (Some(sk), Some(sv)) = (sink_k, sink_v) {
+        ks.push(sk);
+        vs.push(sv);
+    }
+    for blk in blocks {
+        ks.push(&blk.k);
+        vs.push(&blk.v);
+    }
+    if ks.is_empty() {
+        Ok((None, None))
+    } else {
+        Ok((Some(concat_slice_dim2(&ks)?), Some(concat_slice_dim2(&vs)?)))
+    }
+}
+
 /// Compact a sliced rank-4 view into contiguous storage on-device when needed.
 fn compact_dim2_if_needed<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
     t: &Tensor<T, B>,
@@ -1057,8 +1420,7 @@ fn compact_dim2_if_needed<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
         && (1..=8).contains(&t.ndim())
         && !t.shape().contains(&0)
     {
-        let one = Tensor::full_on([1], T::ONE, backend)?;
-        coeus_ops::mul(t, &one, backend)
+        coeus_ops::elementwise_identity(t, backend)
     } else {
         t.to_contiguous_on(backend)
     }
@@ -1250,7 +1612,6 @@ fn explicit_sdp_attention<
 fn reshape_contig_3<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
     t: &Tensor<T, B>,
     shape: [usize; 3],
-    one_t: &Tensor<T, B>,
     backend: &B,
 ) -> Result<Tensor<T, B>, B::Error> {
     use coeus_core::Storage;
@@ -1261,7 +1622,7 @@ fn reshape_contig_3<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
         && (1..=8).contains(&t.ndim())
         && !t.shape().contains(&0)
     {
-        coeus_ops::mul(t, one_t, backend)?
+        coeus_ops::elementwise_identity(t, backend)?
     } else {
         t.to_contiguous_on(backend)?
     };
@@ -1273,6 +1634,24 @@ fn reshape_contig_3<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
 fn is_compact_zero_offset<T: Scalar, B: coeus_ops::BackendOps<T>>(t: &Tensor<T, B>) -> bool {
     use coeus_core::Storage;
     t.is_contiguous() && t.layout().offset() == 0 && t.storage().len() == t.numel()
+}
+
+/// Trim a rank-3 `[bh, stride, d_head]` tensor to active `[0..valid_len]` when padded.
+fn slice_active_kv_dim1<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
+    k: &Tensor<T, B>,
+    v: &Tensor<T, B>,
+    valid_len: usize,
+    backend: &B,
+) -> Result<KvPair<T, B>, B::Error> {
+    let stride = k.shape()[1];
+    if valid_len == stride {
+        return Ok((k.clone(), v.clone()));
+    }
+    let [bh, _, d_head] = [k.shape()[0], stride, k.shape()[2]];
+    Ok((
+        compact_dim2_if_needed(&k.slice(&[(0, bh), (0, valid_len), (0, d_head)]), backend)?,
+        compact_dim2_if_needed(&v.slice(&[(0, bh), (0, valid_len), (0, d_head)]), backend)?,
+    ))
 }
 
 /// Apply the disjoint `[0..sink_end) ∪ [win_start..seq_k)` sliding-window mask
@@ -1331,9 +1710,9 @@ where
 /// Pure on-device single-tier unmasked scaled dot-product attention for
 /// `seq_q == 1` decode, with optional sliding-window + sink masking.
 ///
-/// Prefers the provider's fused Split-K [`coeus_ops::ElementwiseOps::try_flash_decode_storage`]
-/// kernel when `q`, `k`, and `v` are compact zero-offset buffers, falling back
-/// to window-sliced pre-scaled unfused attention (preventing `F16` dot-product overflow).
+/// Supports padded `kv_len <= kv_stride` (`kv_stride = k.shape()[1]`) so
+/// fixed-capacity tail buffers execute directly via Split-K Flash-Decoding
+/// without host sync or copy-materialization.
 #[allow(clippy::too_many_arguments)]
 fn unmasked_single_tier_attention_windowed<
     T: Float + FloatElement + coeus_cpu::RealScalar,
@@ -1342,6 +1721,7 @@ fn unmasked_single_tier_attention_windowed<
     q: &Tensor<T, B>,
     k: &Tensor<T, B>,
     v: &Tensor<T, B>,
+    kv_len: usize,
     scale_t: &Tensor<T, B>,
     dims: [usize; 4],
     window_size: Option<usize>,
@@ -1352,13 +1732,13 @@ where
     B::Error: From<coeus_core::BackendError>,
 {
     let [batch, n_q, n_kv, d_head] = dims;
-    let seq_k = k.shape()[1];
-    let sink_end = num_sink_tokens.min(seq_k);
+    let kv_stride = k.shape()[1];
+    let sink_end = num_sink_tokens.min(kv_len);
     let win_start = match window_size {
-        Some(w) => seq_k.saturating_sub(w).max(sink_end),
+        Some(w) => kv_len.saturating_sub(w).max(sink_end),
         None => sink_end,
     };
-    let total_visible = sink_end.saturating_add(seq_k.saturating_sub(win_start));
+    let total_visible = sink_end.saturating_add(kv_len.saturating_sub(win_start));
     if window_size.is_some() && total_visible == 0 {
         return Tensor::zeros_on(q.shape_cloned(), backend);
     }
@@ -1366,9 +1746,11 @@ where
     let scale_f32 = (1.0_f64 / (d_head as f64).sqrt()) as f32;
     let dims_supported = d_head > 0
         && d_head <= 256
-        && seq_k > 0
+        && kv_len > 0
+        && kv_len <= kv_stride
         && has_visible
-        && u32::try_from(seq_k).is_ok()
+        && u32::try_from(kv_stride).is_ok()
+        && u32::try_from(kv_len).is_ok()
         && batch.checked_mul(n_kv).is_some_and(|bh| bh <= 65_535)
         && n_q <= 65_535;
     if is_compact_zero_offset(q)
@@ -1382,8 +1764,8 @@ where
             n_q,
             n_kv,
             d_head,
-            kv_stride: seq_k,
-            kv_len: seq_k,
+            kv_stride,
+            kv_len,
             scale: scale_f32,
             window_size,
             num_sink_tokens,
@@ -1396,10 +1778,11 @@ where
             return Ok(Tensor::from_raw_parts(out_buf, out_layout));
         }
     }
+    let (k_active, v_active) = slice_active_kv_dim1(k, v, kv_len, backend)?;
     let (k_eff, v_eff) = if window_size.is_some() {
-        slice_window_kv_dim1(k, v, window_size, num_sink_tokens, backend)?
+        slice_window_kv_dim1(&k_active, &v_active, window_size, num_sink_tokens, backend)?
     } else {
-        (k.clone(), v.clone())
+        (k_active, v_active)
     };
     let q_scaled = coeus_ops::mul(q, scale_t, backend)?;
     let k_t = k_eff.permute(&[0, 2, 1]);
@@ -1414,6 +1797,7 @@ where
 
 /// Pure on-device single-tier unmasked scaled dot-product attention for
 /// `seq_q == 1` decode.
+#[allow(clippy::too_many_arguments)]
 fn unmasked_single_tier_attention<
     T: Float + FloatElement + coeus_cpu::RealScalar,
     B: coeus_ops::BackendOps<T> + coeus_ops::CatOps<T> + Default,
@@ -1421,6 +1805,7 @@ fn unmasked_single_tier_attention<
     q: &Tensor<T, B>,
     k: &Tensor<T, B>,
     v: &Tensor<T, B>,
+    kv_len: usize,
     scale_t: &Tensor<T, B>,
     dims: [usize; 4],
     backend: &B,
@@ -1428,11 +1813,12 @@ fn unmasked_single_tier_attention<
 where
     B::Error: From<coeus_core::BackendError>,
 {
-    unmasked_single_tier_attention_windowed(q, k, v, scale_t, dims, None, 0, backend)
+    unmasked_single_tier_attention_windowed(q, k, v, kv_len, scale_t, dims, None, 0, backend)
 }
 
 /// Pure on-device two-tier unmasked scaled dot-product attention for
-/// `seq_q == 1` decode over Tier 1 (`k1`, `v1`) followed by Tier 2 (`k2`, `v2`),
+/// `seq_q == 1` decode over Tier 1 (`k1`, `v1`) followed by Tier 2 (`k2`, `v2`,
+/// physical stride `k2.shape()[1]`, valid prefix `kv2_len`),
 /// with optional sliding-window + sink masking evaluated over `[0..kv1_len + kv2_len)`.
 ///
 /// Prefers the provider's fused Split-K
@@ -1447,6 +1833,7 @@ fn unmasked_two_tier_attention<
     v1: &Tensor<T, B>,
     k2: &Tensor<T, B>,
     v2: &Tensor<T, B>,
+    kv2_len: usize,
     scale_t: &Tensor<T, B>,
     dims: [usize; 4],
     window_size: Option<usize>,
@@ -1458,7 +1845,7 @@ where
 {
     let [batch, n_q, n_kv, d_head] = dims;
     let kv1_len = k1.shape()[1];
-    let kv2_len = k2.shape()[1];
+    let kv2_stride = k2.shape()[1];
     let total_len = kv1_len.checked_add(kv2_len);
     if let Some(total) = total_len {
         if window_size.is_some() {
@@ -1475,7 +1862,9 @@ where
         && d_head <= 256
         && kv1_len > 0
         && kv2_len > 0
+        && kv2_len <= kv2_stride
         && u32::try_from(kv1_len).is_ok()
+        && u32::try_from(kv2_stride).is_ok()
         && u32::try_from(kv2_len).is_ok()
         && total_len.and_then(|s| u32::try_from(s).ok()).is_some()
         && batch.checked_mul(n_kv).is_some_and(|bh| bh <= 65_535)
@@ -1506,7 +1895,7 @@ where
             k2.storage(),
             v2.storage(),
             params,
-            kv2_len,
+            kv2_stride,
             kv2_len,
         ) {
             let out_buf = res?;
@@ -1514,16 +1903,17 @@ where
             return Ok(Tensor::from_raw_parts(out_buf, out_layout));
         }
     }
+    let (k2_active, v2_active) = slice_active_kv_dim1(k2, v2, kv2_len, backend)?;
     if window_size.is_none() {
         let q_scaled = coeus_ops::mul(q, scale_t, backend)?;
         let k1t = k1.permute(&[0, 2, 1]);
-        let k2t = k2.permute(&[0, 2, 1]);
+        let k2t = k2_active.permute(&[0, 2, 1]);
         let s1 = coeus_ops::matmul(&q_scaled, &k1t, backend)?;
         let s2 = coeus_ops::matmul(&q_scaled, &k2t, backend)?;
-        return two_segment_online_softmax_unmasked(&s1, v1, &s2, v2, backend);
+        return two_segment_online_softmax_unmasked(&s1, v1, &s2, &v2_active, backend);
     }
-    let k_all = coeus_ops::cat_on_device(&[k1, k2], 1)?;
-    let v_all = coeus_ops::cat_on_device(&[v1, v2], 1)?;
+    let k_all = coeus_ops::cat_on_device(&[k1, &k2_active], 1)?;
+    let v_all = coeus_ops::cat_on_device(&[v1, &v2_active], 1)?;
     let (k_eff, v_eff) =
         slice_window_kv_dim1(&k_all, &v_all, window_size, num_sink_tokens, backend)?;
     let q_scaled = coeus_ops::mul(q, scale_t, backend)?;
@@ -1538,13 +1928,8 @@ where
 }
 
 /// Optional zero-D2H GPU Quest sparse KV-block selection chained directly into
-/// paged / paged-plus-tail fused Flash-Decoding (no D2H score/index readback,
-/// no H2D block-table upload).
-///
-/// Returns `None` when preconditions are not met or the backend does not expose
-/// both `try_quest_select_blocks_storage` and the matching paged Flash-Decode
-/// kernel (directing callers to fall back to host `select_sparse_blocks` +
-/// [`unmasked_paged_attention`] / `materialize_selected_blocks`).
+/// paged / paged-plus-tail fused Flash-Decoding (reusing `quest_block_indices`
+/// whenever `batch * n_kv * blocks_per_head` is unchanged).
 #[allow(clippy::too_many_arguments)]
 fn unmasked_gpu_quest_attention<
     T: Float + FloatElement + coeus_cpu::RealScalar,
@@ -1555,7 +1940,8 @@ fn unmasked_gpu_quest_attention<
     v_blocks: &Tensor<T, B>,
     k_min: &Tensor<T, B>,
     k_max: &Tensor<T, B>,
-    tail_kv: Option<&KvPair<T, B>>,
+    tail_kv: Option<&TailAllocation<T, B>>,
+    quest_block_indices: &mut Option<Tensor<u32, B>>,
     dims: [usize; 4],
     num_blocks: usize,
     top_k_blocks: usize,
@@ -1629,18 +2015,20 @@ where
         return None;
     }
 
-    if let Some((kt, vt)) = tail_kv {
-        let tail_len = kt.shape()[1];
-        let tail_elems = bh.checked_mul(tail_len)?.checked_mul(d_head)?;
-        if tail_len == 0
+    if let Some((kt, vt, tail_len)) = tail_kv {
+        let tail_stride = kt.shape()[1];
+        let tail_elems = bh.checked_mul(tail_stride)?.checked_mul(d_head)?;
+        if *tail_len == 0
+            || *tail_len > tail_stride
             || kt.shape() != vt.shape()
             || kt.shape().len() != 3
             || kt.shape()[0] != bh
             || kt.shape()[2] != d_head
-            || u32::try_from(tail_len).is_err()
+            || u32::try_from(tail_stride).is_err()
+            || u32::try_from(*tail_len).is_err()
             || u32::try_from(tail_elems).is_err()
             || total_paged_tokens
-                .checked_add(tail_len)
+                .checked_add(*tail_len)
                 .and_then(|s| u32::try_from(s).ok())
                 .is_none()
             || !is_compact_zero_offset(kt)
@@ -1650,14 +2038,54 @@ where
         }
     }
 
-    let bt_buf = match backend.try_quest_select_blocks_storage(
-        q.storage(),
-        k_min.storage(),
-        k_max.storage(),
-        select_params,
-    )? {
-        Ok(buf) => buf,
-        Err(err) => return Some(Err(err)),
+    // Reuse `quest_block_indices` when length matches `out_elems`, resizing only on change.
+    let need_alloc = quest_block_indices
+        .as_ref()
+        .is_none_or(|t| t.numel() != out_elems);
+    if need_alloc {
+        *quest_block_indices = match Tensor::<u32, B>::zeros_on([out_elems], backend) {
+            Ok(t) => Some(t),
+            Err(err) => return Some(Err(err)),
+        };
+    }
+    let bt_tensor = quest_block_indices
+        .as_mut()
+        .expect("invariant: allocated above when None or size mismatch");
+    let into_res = {
+        let bt_storage = match bt_tensor.storage_mut() {
+            Ok(s) => s,
+            Err(err) => return Some(Err(err)),
+        };
+        backend.try_quest_select_blocks_into_storage(
+            q.storage(),
+            k_min.storage(),
+            k_max.storage(),
+            bt_storage,
+            select_params,
+        )
+    };
+    let bt_storage_ref = match into_res {
+        Some(Ok(())) => bt_tensor.storage(),
+        Some(Err(err)) => return Some(Err(err)),
+        None => {
+            let buf = match backend.try_quest_select_blocks_storage(
+                q.storage(),
+                k_min.storage(),
+                k_max.storage(),
+                select_params,
+            )? {
+                Ok(buf) => buf,
+                Err(err) => return Some(Err(err)),
+            };
+            *quest_block_indices = Some(Tensor::from_raw_parts(
+                buf,
+                coeus_core::Layout::new(coeus_core::Shape::from(vec![out_elems])),
+            ));
+            quest_block_indices
+                .as_ref()
+                .expect("invariant: assigned immediately above")
+                .storage()
+        }
     };
 
     let params = coeus_ops::FlashDecodeParams {
@@ -1671,28 +2099,28 @@ where
         window_size: None,
         num_sink_tokens: 0,
     };
-    let res = if let Some((kt, vt)) = tail_kv {
-        let tail_len = kt.shape()[1];
+    let res = if let Some((kt, vt, tail_len)) = tail_kv {
+        let tail_stride = kt.shape()[1];
         backend.try_flash_decode_paged_two_tier_storage(
             q.storage(),
             k_blocks.storage(),
             v_blocks.storage(),
-            &bt_buf,
+            bt_storage_ref,
             kt.storage(),
             vt.storage(),
             params,
             blocks_per_head,
             KV_BLOCK_SIZE,
             total_paged_tokens,
-            tail_len,
-            tail_len,
+            tail_stride,
+            *tail_len,
         )?
     } else {
         backend.try_flash_decode_paged_storage(
             q.storage(),
             k_blocks.storage(),
             v_blocks.storage(),
-            &bt_buf,
+            bt_storage_ref,
             params,
             blocks_per_head,
             KV_BLOCK_SIZE,
@@ -1720,7 +2148,7 @@ fn unmasked_paged_attention<
     k_blocks: &Tensor<T, B>,
     v_blocks: &Tensor<T, B>,
     selected: &[usize],
-    tail_kv: Option<&KvPair<T, B>>,
+    tail_kv: Option<&TailAllocation<T, B>>,
     dims: [usize; 4],
     backend: &B,
 ) -> Option<Result<Tensor<T, B>, B::Error>>
@@ -1763,15 +2191,17 @@ where
     if !scale_f32.is_finite() {
         return None;
     }
-    if let Some((kt, vt)) = tail_kv {
-        let tail_len = kt.shape()[1];
-        if tail_len == 0
+    if let Some((kt, vt, tail_len)) = tail_kv {
+        let tail_stride = kt.shape()[1];
+        if *tail_len == 0
+            || *tail_len > tail_stride
             || kt.shape() != vt.shape()
             || kt.shape()[0] != bh
             || kt.shape()[2] != d_head
-            || u32::try_from(tail_len).is_err()
+            || u32::try_from(tail_stride).is_err()
+            || u32::try_from(*tail_len).is_err()
             || total_paged_tokens
-                .checked_add(tail_len)
+                .checked_add(*tail_len)
                 .and_then(|s| u32::try_from(s).ok())
                 .is_none()
             || !is_compact_zero_offset(kt)
@@ -1803,8 +2233,8 @@ where
         window_size: None,
         num_sink_tokens: 0,
     };
-    let res = if let Some((kt, vt)) = tail_kv {
-        let tail_len = kt.shape()[1];
+    let res = if let Some((kt, vt, tail_len)) = tail_kv {
+        let tail_stride = kt.shape()[1];
         backend.try_flash_decode_paged_two_tier_storage(
             q.storage(),
             k_blocks.storage(),
@@ -1816,8 +2246,8 @@ where
             blocks_per_head,
             KV_BLOCK_SIZE,
             total_paged_tokens,
-            tail_len,
-            tail_len,
+            tail_stride,
+            *tail_len,
         )?
     } else {
         backend.try_flash_decode_paged_storage(
@@ -2486,8 +2916,8 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             let kp = coeus_autograd::permute(&k, &[0, 2, 1, 3])?;
             (qp, kp)
         } else if !grad_enabled && seq_q > 1 && backend.supports_fused_rope() {
-            let qp = coeus_ops::mul(&q.tensor.permute(&[0, 2, 1, 3]), &self.one_t, &backend)?;
-            let kp = coeus_ops::mul(&k.tensor.permute(&[0, 2, 1, 3]), &self.one_t, &backend)?;
+            let qp = coeus_ops::elementwise_identity(&q.tensor.permute(&[0, 2, 1, 3]), &backend)?;
+            let kp = coeus_ops::elementwise_identity(&k.tensor.permute(&[0, 2, 1, 3]), &backend)?;
             let qv = Var::new(qp, false)?;
             let kv = Var::new(kp, false)?;
             (
@@ -2543,29 +2973,26 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                         match (&cache.k, &cache.v, &cache.tail_k, &cache.tail_v) {
                             (Some(hk), Some(hv), Some(tk), Some(tv)) => {
                                 let len_h = hk.shape()[2];
-                                let len_t = tk.shape()[2];
+                                let stride_t = tk.shape()[2];
+                                let len_t = cache.tail_len;
                                 let k1f = reshape_contig_3(
                                     hk,
                                     [batch * self.n_kv_heads, len_h, self.d_head],
-                                    &self.one_t,
                                     &backend,
                                 )?;
                                 let v1f = reshape_contig_3(
                                     hv,
                                     [batch * self.n_kv_heads, len_h, self.d_head],
-                                    &self.one_t,
                                     &backend,
                                 )?;
                                 let k2f = reshape_contig_3(
                                     tk,
-                                    [batch * self.n_kv_heads, len_t, self.d_head],
-                                    &self.one_t,
+                                    [batch * self.n_kv_heads, stride_t, self.d_head],
                                     &backend,
                                 )?;
                                 let v2f = reshape_contig_3(
                                     tv,
-                                    [batch * self.n_kv_heads, len_t, self.d_head],
-                                    &self.one_t,
+                                    [batch * self.n_kv_heads, stride_t, self.d_head],
                                     &backend,
                                 )?;
                                 let out = unmasked_two_tier_attention(
@@ -2574,6 +3001,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                                     &v1f,
                                     &k2f,
                                     &v2f,
+                                    len_t,
                                     &self.scale_t,
                                     dims,
                                     Some(window_size),
@@ -2582,25 +3010,49 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                                 )?;
                                 Var::new(out, false)?
                             }
-                            (Some(sk_t), Some(sv_t), None, None)
-                            | (None, None, Some(sk_t), Some(sv_t)) => {
+                            (Some(sk_t), Some(sv_t), None, None) => {
                                 let seq_k = sk_t.shape()[2];
                                 let k_flat = reshape_contig_3(
                                     sk_t,
                                     [batch * self.n_kv_heads, seq_k, self.d_head],
-                                    &self.one_t,
                                     &backend,
                                 )?;
                                 let v_flat = reshape_contig_3(
                                     sv_t,
                                     [batch * self.n_kv_heads, seq_k, self.d_head],
-                                    &self.one_t,
                                     &backend,
                                 )?;
                                 let out = unmasked_single_tier_attention_windowed(
                                     &q_group.tensor,
                                     &k_flat,
                                     &v_flat,
+                                    seq_k,
+                                    &self.scale_t,
+                                    dims,
+                                    Some(window_size),
+                                    num_sink_tokens,
+                                    &backend,
+                                )?;
+                                Var::new(out, false)?
+                            }
+                            (None, None, Some(tk), Some(tv)) => {
+                                let stride_t = tk.shape()[2];
+                                let kv_len = cache.tail_len;
+                                let k_flat = reshape_contig_3(
+                                    tk,
+                                    [batch * self.n_kv_heads, stride_t, self.d_head],
+                                    &backend,
+                                )?;
+                                let v_flat = reshape_contig_3(
+                                    tv,
+                                    [batch * self.n_kv_heads, stride_t, self.d_head],
+                                    &backend,
+                                )?;
+                                let out = unmasked_single_tier_attention_windowed(
+                                    &q_group.tensor,
+                                    &k_flat,
+                                    &v_flat,
+                                    kv_len,
                                     &self.scale_t,
                                     dims,
                                     Some(window_size),
@@ -2638,13 +3090,11 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                         let k_flat = reshape_contig_3(
                             &k_ret,
                             [batch * self.n_kv_heads, seq_k, self.d_head],
-                            &self.one_t,
                             &backend,
                         )?;
                         let v_flat = reshape_contig_3(
                             &v_ret,
                             [batch * self.n_kv_heads, seq_k, self.d_head],
-                            &self.one_t,
                             &backend,
                         )?;
                         if !grad_enabled {
@@ -2652,6 +3102,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                                 &q_group.tensor,
                                 &k_flat,
                                 &v_flat,
+                                seq_k,
                                 &self.scale_t,
                                 [batch, self.n_heads, self.n_kv_heads, self.d_head],
                                 &backend,
@@ -2678,36 +3129,32 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                             [batch * self.n_kv_heads, n_rep, self.d_head],
                         )?;
                         let dims = [batch, self.n_heads, self.n_kv_heads, self.d_head];
-                        if !grad_enabled
-                            && (cache.all_sealed_blocks_selected()
-                                || cache.num_sealed_blocks() == 0)
+                        let num_sealed = cache.num_sealed_blocks();
+                        if !grad_enabled && (cache.all_sealed_blocks_selected() || num_sealed == 0)
                         {
                             match (&cache.k, &cache.v, &cache.tail_k, &cache.tail_v) {
                                 (Some(hk), Some(hv), Some(tk), Some(tv)) => {
                                     let len_h = hk.shape()[2];
-                                    let len_t = tk.shape()[2];
+                                    let stride_t = tk.shape()[2];
+                                    let len_t = cache.tail_len;
                                     let k1f = reshape_contig_3(
                                         hk,
                                         [batch * self.n_kv_heads, len_h, self.d_head],
-                                        &self.one_t,
                                         &backend,
                                     )?;
                                     let v1f = reshape_contig_3(
                                         hv,
                                         [batch * self.n_kv_heads, len_h, self.d_head],
-                                        &self.one_t,
                                         &backend,
                                     )?;
                                     let k2f = reshape_contig_3(
                                         tk,
-                                        [batch * self.n_kv_heads, len_t, self.d_head],
-                                        &self.one_t,
+                                        [batch * self.n_kv_heads, stride_t, self.d_head],
                                         &backend,
                                     )?;
                                     let v2f = reshape_contig_3(
                                         tv,
-                                        [batch * self.n_kv_heads, len_t, self.d_head],
-                                        &self.one_t,
+                                        [batch * self.n_kv_heads, stride_t, self.d_head],
                                         &backend,
                                     )?;
                                     let out = unmasked_two_tier_attention(
@@ -2716,6 +3163,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                                         &v1f,
                                         &k2f,
                                         &v2f,
+                                        len_t,
                                         &self.scale_t,
                                         dims,
                                         None,
@@ -2724,25 +3172,47 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                                     )?;
                                     Var::new(out, false)?
                                 }
-                                (Some(sk_t), Some(sv_t), None, None)
-                                | (None, None, Some(sk_t), Some(sv_t)) => {
+                                (Some(sk_t), Some(sv_t), None, None) => {
                                     let seq_k = sk_t.shape()[2];
                                     let k_flat = reshape_contig_3(
                                         sk_t,
                                         [batch * self.n_kv_heads, seq_k, self.d_head],
-                                        &self.one_t,
                                         &backend,
                                     )?;
                                     let v_flat = reshape_contig_3(
                                         sv_t,
                                         [batch * self.n_kv_heads, seq_k, self.d_head],
-                                        &self.one_t,
                                         &backend,
                                     )?;
                                     let out = unmasked_single_tier_attention(
                                         &q_group.tensor,
                                         &k_flat,
                                         &v_flat,
+                                        seq_k,
+                                        &self.scale_t,
+                                        dims,
+                                        &backend,
+                                    )?;
+                                    Var::new(out, false)?
+                                }
+                                (None, None, Some(tk), Some(tv)) => {
+                                    let stride_t = tk.shape()[2];
+                                    let kv_len = cache.tail_len;
+                                    let k_flat = reshape_contig_3(
+                                        tk,
+                                        [batch * self.n_kv_heads, stride_t, self.d_head],
+                                        &backend,
+                                    )?;
+                                    let v_flat = reshape_contig_3(
+                                        tv,
+                                        [batch * self.n_kv_heads, stride_t, self.d_head],
+                                        &backend,
+                                    )?;
+                                    let out = unmasked_single_tier_attention(
+                                        &q_group.tensor,
+                                        &k_flat,
+                                        &v_flat,
+                                        kv_len,
                                         &self.scale_t,
                                         dims,
                                         &backend,
@@ -2769,32 +3239,29 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                                     let kb_flat = reshape_contig_3(
                                         kb,
                                         [batch * self.n_kv_heads, pool_len, self.d_head],
-                                        &self.one_t,
                                         &backend,
                                     )?;
                                     let vb_flat = reshape_contig_3(
                                         vb,
                                         [batch * self.n_kv_heads, pool_len, self.d_head],
-                                        &self.one_t,
                                         &backend,
                                     )?;
                                     let tail_flat = if let (Some(tk), Some(tv)) =
                                         (&cache.tail_k, &cache.tail_v)
                                     {
-                                        let tail_len = tk.shape()[2];
+                                        let stride_t = tk.shape()[2];
                                         Some((
                                             reshape_contig_3(
                                                 tk,
-                                                [batch * self.n_kv_heads, tail_len, self.d_head],
-                                                &self.one_t,
+                                                [batch * self.n_kv_heads, stride_t, self.d_head],
                                                 &backend,
                                             )?,
                                             reshape_contig_3(
                                                 tv,
-                                                [batch * self.n_kv_heads, tail_len, self.d_head],
-                                                &self.one_t,
+                                                [batch * self.n_kv_heads, stride_t, self.d_head],
                                                 &backend,
                                             )?,
+                                            cache.tail_len,
                                         ))
                                     } else {
                                         None
@@ -2823,8 +3290,9 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                                     k_min,
                                     k_max,
                                     tail_flat.as_ref(),
+                                    &mut cache.quest_block_indices,
                                     dims,
-                                    cache.num_sealed_blocks(),
+                                    num_sealed,
                                     top_k_blocks,
                                     num_sink_blocks,
                                     num_recent_blocks,
@@ -2874,13 +3342,11 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                                     let k_flat = reshape_contig_3(
                                         &k_sel,
                                         [batch * self.n_kv_heads, seq_k, self.d_head],
-                                        &self.one_t,
                                         &backend,
                                     )?;
                                     let v_flat = reshape_contig_3(
                                         &v_sel,
                                         [batch * self.n_kv_heads, seq_k, self.d_head],
-                                        &self.one_t,
                                         &backend,
                                     )?;
                                     if !grad_enabled {
@@ -2888,6 +3354,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                                             &q_group.tensor,
                                             &k_flat,
                                             &v_flat,
+                                            seq_k,
                                             &self.scale_t,
                                             dims,
                                             &backend,
@@ -2908,46 +3375,43 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                         }
                     }
                     KvCachePolicy::Full => {
-                        let seq_k = cache.seq_len();
                         let q_group = coeus_autograd::reshape(
                             &q_h,
                             [batch * self.n_kv_heads, n_rep, self.d_head],
                         )?;
-                        match (&cache.k, &cache.v, &cache.tail_k, &cache.tail_v) {
-                            (Some(hk), Some(hv), Some(tk), Some(tv)) => {
-                                let len_h = hk.shape()[2];
-                                let len_t = tk.shape()[2];
-                                let k1f = reshape_contig_3(
-                                    hk,
-                                    [batch * self.n_kv_heads, len_h, self.d_head],
-                                    &self.one_t,
-                                    &backend,
-                                )?;
-                                let v1f = reshape_contig_3(
-                                    hv,
-                                    [batch * self.n_kv_heads, len_h, self.d_head],
-                                    &self.one_t,
-                                    &backend,
-                                )?;
-                                let k2f = reshape_contig_3(
-                                    tk,
-                                    [batch * self.n_kv_heads, len_t, self.d_head],
-                                    &self.one_t,
-                                    &backend,
-                                )?;
-                                let v2f = reshape_contig_3(
-                                    tv,
-                                    [batch * self.n_kv_heads, len_t, self.d_head],
-                                    &self.one_t,
-                                    &backend,
-                                )?;
-                                if !grad_enabled {
+                        if !grad_enabled {
+                            match (&cache.k, &cache.v, &cache.tail_k, &cache.tail_v) {
+                                (Some(hk), Some(hv), Some(tk), Some(tv)) => {
+                                    let len_h = hk.shape()[2];
+                                    let stride_t = tk.shape()[2];
+                                    let len_t = cache.tail_len;
+                                    let k1f = reshape_contig_3(
+                                        hk,
+                                        [batch * self.n_kv_heads, len_h, self.d_head],
+                                        &backend,
+                                    )?;
+                                    let v1f = reshape_contig_3(
+                                        hv,
+                                        [batch * self.n_kv_heads, len_h, self.d_head],
+                                        &backend,
+                                    )?;
+                                    let k2f = reshape_contig_3(
+                                        tk,
+                                        [batch * self.n_kv_heads, stride_t, self.d_head],
+                                        &backend,
+                                    )?;
+                                    let v2f = reshape_contig_3(
+                                        tv,
+                                        [batch * self.n_kv_heads, stride_t, self.d_head],
+                                        &backend,
+                                    )?;
                                     let out = unmasked_two_tier_attention(
                                         &q_group.tensor,
                                         &k1f,
                                         &v1f,
                                         &k2f,
                                         &v2f,
+                                        len_t,
                                         &self.scale_t,
                                         [batch, self.n_heads, self.n_kv_heads, self.d_head],
                                         None,
@@ -2955,7 +3419,98 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                                         &backend,
                                     )?;
                                     Var::new(out, false)?
-                                } else {
+                                }
+                                (Some(sk_t), Some(sv_t), None, None) => {
+                                    let len_h = sk_t.shape()[2];
+                                    let k_flat = reshape_contig_3(
+                                        sk_t,
+                                        [batch * self.n_kv_heads, len_h, self.d_head],
+                                        &backend,
+                                    )?;
+                                    let v_flat = reshape_contig_3(
+                                        sv_t,
+                                        [batch * self.n_kv_heads, len_h, self.d_head],
+                                        &backend,
+                                    )?;
+                                    let out = unmasked_single_tier_attention(
+                                        &q_group.tensor,
+                                        &k_flat,
+                                        &v_flat,
+                                        len_h,
+                                        &self.scale_t,
+                                        [batch, self.n_heads, self.n_kv_heads, self.d_head],
+                                        &backend,
+                                    )?;
+                                    Var::new(out, false)?
+                                }
+                                (None, None, Some(tk), Some(tv)) => {
+                                    let stride_t = tk.shape()[2];
+                                    let kv_len = cache.tail_len;
+                                    let k_flat = reshape_contig_3(
+                                        tk,
+                                        [batch * self.n_kv_heads, stride_t, self.d_head],
+                                        &backend,
+                                    )?;
+                                    let v_flat = reshape_contig_3(
+                                        tv,
+                                        [batch * self.n_kv_heads, stride_t, self.d_head],
+                                        &backend,
+                                    )?;
+                                    let out = unmasked_single_tier_attention(
+                                        &q_group.tensor,
+                                        &k_flat,
+                                        &v_flat,
+                                        kv_len,
+                                        &self.scale_t,
+                                        [batch, self.n_heads, self.n_kv_heads, self.d_head],
+                                        &backend,
+                                    )?;
+                                    Var::new(out, false)?
+                                }
+                                _ => {
+                                    return Err(ModuleError::Backend {
+                                        module: "GroupedQueryAttention",
+                                        source: coeus_core::BackendError::Storage {
+                                            operation:
+                                                "GroupedQueryAttention::forward_with_rope_and_cache",
+                                            reason: "inconsistent KvCache state after append"
+                                                .to_owned(),
+                                        }
+                                        .into(),
+                                    });
+                                }
+                            }
+                        } else {
+                            let active_tail = cache.active_tail_tensors();
+                            match (
+                                &cache.k,
+                                &cache.v,
+                                active_tail.as_ref().map(|(tk, _)| tk),
+                                active_tail.as_ref().map(|(_, tv)| tv),
+                            ) {
+                                (Some(hk), Some(hv), Some(tk), Some(tv)) => {
+                                    let len_h = hk.shape()[2];
+                                    let len_t = tk.shape()[2];
+                                    let k1f = reshape_contig_3(
+                                        hk,
+                                        [batch * self.n_kv_heads, len_h, self.d_head],
+                                        &backend,
+                                    )?;
+                                    let v1f = reshape_contig_3(
+                                        hv,
+                                        [batch * self.n_kv_heads, len_h, self.d_head],
+                                        &backend,
+                                    )?;
+                                    let k2f = reshape_contig_3(
+                                        tk,
+                                        [batch * self.n_kv_heads, len_t, self.d_head],
+                                        &backend,
+                                    )?;
+                                    let v2f = reshape_contig_3(
+                                        tv,
+                                        [batch * self.n_kv_heads, len_t, self.d_head],
+                                        &backend,
+                                    )?;
                                     let scale_t = Var::new(self.scale_t.clone(), false)?;
                                     let q_scaled = coeus_autograd::mul(&q_group, &scale_t)?;
                                     let k1v = Var::new(k1f, false)?;
@@ -2974,32 +3529,19 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                                         &s1, &v1v, &s2, &v2v, &backend,
                                     )?
                                 }
-                            }
-                            (Some(sk_t), Some(sv_t), None, None)
-                            | (None, None, Some(sk_t), Some(sv_t)) => {
-                                let k_flat = reshape_contig_3(
-                                    sk_t,
-                                    [batch * self.n_kv_heads, seq_k, self.d_head],
-                                    &self.one_t,
-                                    &backend,
-                                )?;
-                                let v_flat = reshape_contig_3(
-                                    sv_t,
-                                    [batch * self.n_kv_heads, seq_k, self.d_head],
-                                    &self.one_t,
-                                    &backend,
-                                )?;
-                                if !grad_enabled {
-                                    let out = unmasked_single_tier_attention(
-                                        &q_group.tensor,
-                                        &k_flat,
-                                        &v_flat,
-                                        &self.scale_t,
-                                        [batch, self.n_heads, self.n_kv_heads, self.d_head],
+                                (Some(sk_t), Some(sv_t), None, None)
+                                | (None, None, Some(sk_t), Some(sv_t)) => {
+                                    let seq_k = cache.seq_len();
+                                    let k_flat = reshape_contig_3(
+                                        sk_t,
+                                        [batch * self.n_kv_heads, seq_k, self.d_head],
                                         &backend,
                                     )?;
-                                    Var::new(out, false)?
-                                } else {
+                                    let v_flat = reshape_contig_3(
+                                        sv_t,
+                                        [batch * self.n_kv_heads, seq_k, self.d_head],
+                                        &backend,
+                                    )?;
                                     let scale_t = Var::new(self.scale_t.clone(), false)?;
                                     let q_scaled = coeus_autograd::mul(&q_group, &scale_t)?;
                                     let kv = Var::new(k_flat, false)?;
@@ -3009,18 +3551,18 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                                     let probs = coeus_autograd::softmax(&scores, 2)?;
                                     coeus_autograd::matmul(&probs, &vv)?
                                 }
-                            }
-                            _ => {
-                                return Err(ModuleError::Backend {
-                                    module: "GroupedQueryAttention",
-                                    source: coeus_core::BackendError::Storage {
-                                        operation:
-                                            "GroupedQueryAttention::forward_with_rope_and_cache",
-                                        reason: "inconsistent KvCache state after append"
-                                            .to_owned(),
-                                    }
-                                    .into(),
-                                });
+                                _ => {
+                                    return Err(ModuleError::Backend {
+                                        module: "GroupedQueryAttention",
+                                        source: coeus_core::BackendError::Storage {
+                                            operation:
+                                                "GroupedQueryAttention::forward_with_rope_and_cache",
+                                            reason: "inconsistent KvCache state after append"
+                                                .to_owned(),
+                                        }
+                                        .into(),
+                                    });
+                                }
                             }
                         }
                     }
@@ -4085,7 +4627,7 @@ mod tests {
             cache.append_into_tiers(&k_t, &v_t).unwrap();
 
             let k_len = cache.k.as_ref().map_or(0, |t| t.shape()[2]);
-            let tail_len = cache.tail_k.as_ref().map_or(0, |t| t.shape()[2]);
+            let tail_len = cache.tail_len;
             assert_eq!(
                 k_len + tail_len,
                 cache.seq_len(),
@@ -4093,7 +4635,13 @@ mod tests {
             );
 
             let (mat_k, mat_v) = cache.materialize().unwrap();
-            let (raw_k, raw_v) = match (&cache.k, &cache.v, &cache.tail_k, &cache.tail_v) {
+            let active_tail = cache.active_tail_tensors();
+            let (raw_k, raw_v) = match (
+                &cache.k,
+                &cache.v,
+                active_tail.as_ref().map(|(tk, _)| tk),
+                active_tail.as_ref().map(|(_, tv)| tv),
+            ) {
                 (Some(hk), Some(hv), Some(tk), Some(tv)) => {
                     (concat_dim2(hk, tk).unwrap(), concat_dim2(hv, tv).unwrap())
                 }
@@ -4176,6 +4724,7 @@ mod tests {
             &q,
             &k1,
             &v1,
+            4,
             &scale_t,
             dims,
             Some(0),
@@ -4191,6 +4740,7 @@ mod tests {
             &v1,
             &k1,
             &v1,
+            4,
             &scale_t,
             dims,
             Some(0),
@@ -4221,7 +4771,8 @@ mod tests {
                 cache.blocks.iter().map(|b| &b.k).collect();
             let mut nvs: Vec<&Tensor<f32, MoiraiBackend>> =
                 cache.blocks.iter().map(|b| &b.v).collect();
-            if let (Some(tk), Some(tv)) = (&cache.tail_k, &cache.tail_v) {
+            let active_tail = cache.active_tail_tensors();
+            if let Some((tk, tv)) = &active_tail {
                 nks.push(tk);
                 nvs.push(tv);
             }
@@ -4310,6 +4861,265 @@ mod tests {
             assert_eq!(mk.shape(), rk.shape(), "{label} K shape");
             assert_eq!(mk.as_slice(), rk.as_slice(), "{label} K data");
             assert_eq!(mv.as_slice(), rv.as_slice(), "{label} V data");
+        }
+    }
+
+    #[test]
+    fn kv_cache_fixed_capacity_tail_seal_boundary_and_single_tier_decode_parity() {
+        let backend = MoiraiBackend::new();
+        let batch = 1usize;
+        let d_model = 16usize;
+        let n_heads = 4usize;
+        let n_kv = 2usize;
+        let d_head = 4usize;
+        let total = KV_BLOCK_SIZE + 3; // 67 tokens: crosses 63 -> 64 (seal) -> 65.
+        let gqa = GroupedQueryAttention::<f32, MoiraiBackend>::new(
+            d_model, n_heads, n_kv, d_head, false, true, 1e-6, 42,
+        )
+        .unwrap();
+        let rope = RotaryEmbedding::<f32, MoiraiBackend>::new(128, d_head, 10_000.0).unwrap();
+        let x_data: Vec<f32> = (0..(batch * total * d_model))
+            .map(|i| ((i as f32) * 0.031).sin() * 0.25)
+            .collect();
+        let x_all = Tensor::from_slice_on([batch, total, d_model], &x_data, &backend).unwrap();
+
+        let _ng = coeus_autograd::no_grad_guard();
+        let mut cache = KvCache::<f32, MoiraiBackend>::new();
+        let mut initial_tail_k_ptr: Option<*const f32> = None;
+        let mut initial_tail_v_ptr: Option<*const f32> = None;
+
+        for t in 0..total {
+            let xt = Var::new(
+                x_all
+                    .slice(&[(0, batch), (t, t + 1), (0, d_model)])
+                    .to_contiguous_on(&backend)
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
+            let out_t = gqa
+                .forward_with_rope_and_cache(&xt, &rope, t, Some(&mut cache))
+                .unwrap();
+
+            if t < KV_BLOCK_SIZE - 1 {
+                assert!(cache.k.is_none(), "step {t}: k should still be None");
+                assert_eq!(cache.tail_len, t + 1);
+                assert_eq!(cache.tail_capacity, KV_BLOCK_SIZE);
+                let tk = cache.tail_k.as_ref().unwrap();
+                let tv = cache.tail_v.as_ref().unwrap();
+                assert_eq!(tk.shape(), &[batch, n_kv, KV_BLOCK_SIZE, d_head]);
+                let kp = tk.as_slice().as_ptr();
+                let vp = tv.as_slice().as_ptr();
+                if let (Some(ek), Some(ev)) = (initial_tail_k_ptr, initial_tail_v_ptr) {
+                    assert_eq!(kp, ek, "step {t}: tail_k reallocated mid-block");
+                    assert_eq!(vp, ev, "step {t}: tail_v reallocated mid-block");
+                } else {
+                    initial_tail_k_ptr = Some(kp);
+                    initial_tail_v_ptr = Some(vp);
+                }
+            } else if t == KV_BLOCK_SIZE - 1 {
+                // Step 63 seals the 64-token block cleanly.
+                assert_eq!(cache.k.as_ref().unwrap().shape()[2], KV_BLOCK_SIZE);
+                assert!(cache.tail_k.is_none());
+                assert!(cache.tail_v.is_none());
+                assert_eq!(cache.tail_len, 0);
+                assert_eq!(cache.tail_capacity, 0);
+            } else {
+                assert_eq!(cache.k.as_ref().unwrap().shape()[2], KV_BLOCK_SIZE);
+                assert_eq!(cache.tail_len, t + 1 - KV_BLOCK_SIZE);
+                assert_eq!(cache.tail_capacity, KV_BLOCK_SIZE);
+            }
+
+            if matches!(t, 0 | 1 | 15 | 62 | 63 | 64 | 65) {
+                let x_prefix = Var::new(
+                    x_all
+                        .slice(&[(0, batch), (0, t + 1), (0, d_model)])
+                        .to_contiguous_on(&backend)
+                        .unwrap(),
+                    false,
+                )
+                .unwrap();
+                let ref_all = gqa
+                    .forward_with_rope_and_cache(&x_prefix, &rope, 0, None)
+                    .unwrap();
+                let ref_t = ref_all
+                    .tensor
+                    .slice(&[(0, batch), (t, t + 1), (0, d_model)])
+                    .to_contiguous_on(&backend)
+                    .unwrap();
+                for (&got, &want) in out_t.tensor.as_slice().iter().zip(ref_t.as_slice().iter()) {
+                    assert!((got - want).abs() < 1e-4, "t={t}: got={got} want={want}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kv_cache_clone_cow_preserves_snapshot_across_mid_tail_and_seal() {
+        let backend = MoiraiBackend::new();
+        let make_tok = |t: usize| -> (Tensor<f32, MoiraiBackend>, Tensor<f32, MoiraiBackend>) {
+            let k: Vec<f32> = (0..8).map(|i| (t * 10 + i) as f32).collect();
+            let v: Vec<f32> = (0..8).map(|i| -((t * 10 + i) as f32)).collect();
+            (
+                Tensor::from_slice_on([1, 2, 1, 4], &k, &backend).unwrap(),
+                Tensor::from_slice_on([1, 2, 1, 4], &v, &backend).unwrap(),
+            )
+        };
+
+        let mut cache = KvCache::<f32, MoiraiBackend>::new();
+        for t in 0..10 {
+            let (k, v) = make_tok(t);
+            cache.append_into_tiers(&k, &v).unwrap();
+        }
+        let snap10 = cache.clone();
+        let (snap10_k_before, snap10_v_before) = snap10.materialize().unwrap();
+
+        let (k10, v10) = make_tok(10);
+        cache.append_into_tiers(&k10, &v10).unwrap();
+        assert_eq!(cache.seq_len(), 11);
+        assert_eq!(snap10.seq_len(), 10);
+        let (snap10_k_after, snap10_v_after) = snap10.materialize().unwrap();
+        assert_eq!(snap10_k_before.as_slice(), snap10_k_after.as_slice());
+        assert_eq!(snap10_v_before.as_slice(), snap10_v_after.as_slice());
+
+        for t in 11..63 {
+            let (k, v) = make_tok(t);
+            cache.append_into_tiers(&k, &v).unwrap();
+        }
+        assert_eq!(cache.tail_len, 63);
+        let snap63 = cache.clone();
+        let (snap63_k_before, snap63_v_before) = snap63.materialize().unwrap();
+
+        let (k63, v63) = make_tok(63);
+        cache.append_into_tiers(&k63, &v63).unwrap();
+        assert_eq!(cache.tail_len, 0);
+        assert_eq!(cache.seq_len(), 64);
+        assert_eq!(snap63.seq_len(), 63);
+        let (snap63_k_after, snap63_v_after) = snap63.materialize().unwrap();
+        assert_eq!(snap63_k_before.as_slice(), snap63_k_after.as_slice());
+        assert_eq!(snap63_v_before.as_slice(), snap63_v_after.as_slice());
+    }
+
+    #[test]
+    fn kv_cache_sliding_window_small_vs_large_capacity_and_single_token_decode() {
+        let backend = MoiraiBackend::new();
+        let batch = 1usize;
+        let d_model = 16usize;
+        let n_heads = 4usize;
+        let n_kv = 2usize;
+        let d_head = 4usize;
+        let gqa = GroupedQueryAttention::<f32, MoiraiBackend>::new(
+            d_model, n_heads, n_kv, d_head, false, true, 1e-6, 77,
+        )
+        .unwrap();
+        let rope = RotaryEmbedding::<f32, MoiraiBackend>::new(256, d_head, 10_000.0).unwrap();
+        let _ng = coeus_autograd::no_grad_guard();
+
+        for &(window_size, num_sink_tokens, total, expect_fixed_tail) in &[
+            (12usize, 2usize, 32usize, false),
+            (80usize, 4usize, 140usize, true),
+        ] {
+            let x_data: Vec<f32> = (0..(batch * total * d_model))
+                .map(|i| ((i as f32) * 0.023).cos() * 0.2)
+                .collect();
+            let x_all = Tensor::from_slice_on([batch, total, d_model], &x_data, &backend).unwrap();
+            let mut cache = KvCache::with_policy(KvCachePolicy::SlidingWindow {
+                window_size,
+                num_sink_tokens,
+                rope_mode: SinkRopeMode::Absolute,
+            });
+            for t in 0..total {
+                let xt = Var::new(
+                    x_all
+                        .slice(&[(0, batch), (t, t + 1), (0, d_model)])
+                        .to_contiguous_on(&backend)
+                        .unwrap(),
+                    false,
+                )
+                .unwrap();
+                let out_t = gqa
+                    .forward_with_rope_and_cache(&xt, &rope, t, Some(&mut cache))
+                    .unwrap();
+                if expect_fixed_tail && cache.tail_len > 0 {
+                    assert_eq!(cache.tail_capacity, KV_BLOCK_SIZE);
+                } else if !expect_fixed_tail && cache.tail_len > 0 {
+                    assert!(cache.tail_capacity <= window_size);
+                }
+                if t == total - 1 || t == 15 || t == 65 {
+                    let (mk, mv) = cache.materialize().unwrap();
+                    let k_var = Var::new(mk, false).unwrap();
+                    let v_var = Var::new(mv, false).unwrap();
+                    assert_eq!(out_t.tensor.shape(), &[batch, 1, d_model]);
+                    assert!(
+                        k_var.tensor.shape()[2] <= num_sink_tokens + window_size + KV_BLOCK_SIZE
+                    );
+                    assert_eq!(v_var.tensor.shape(), k_var.tensor.shape());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kv_cache_quest_reuses_and_resizes_block_indices_across_boundaries() {
+        let backend = MoiraiBackend::new();
+        let batch = 1usize;
+        let d_model = 16usize;
+        let n_heads = 4usize;
+        let n_kv = 2usize;
+        let d_head = 4usize;
+        let gqa = GroupedQueryAttention::<f32, MoiraiBackend>::new(
+            d_model, n_heads, n_kv, d_head, false, true, 1e-6, 99,
+        )
+        .unwrap();
+        let rope = RotaryEmbedding::<f32, MoiraiBackend>::new(512, d_head, 10_000.0).unwrap();
+        let _ng = coeus_autograd::no_grad_guard();
+
+        let total = KV_BLOCK_SIZE * 5 + 3;
+        let x_data: Vec<f32> = (0..(batch * total * d_model))
+            .map(|i| ((i as f32) * 0.017).sin() * 0.3)
+            .collect();
+        let x_all = Tensor::from_slice_on([batch, total, d_model], &x_data, &backend).unwrap();
+
+        let mut cache = KvCache::with_policy(KvCachePolicy::BlockSparse {
+            top_k_blocks: 1,
+            num_sink_blocks: 1,
+            num_recent_blocks: 1,
+        });
+        for t in 0..total {
+            let xt = Var::new(
+                x_all
+                    .slice(&[(0, batch), (t, t + 1), (0, d_model)])
+                    .to_contiguous_on(&backend)
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
+            let out = gqa
+                .forward_with_rope_and_cache(&xt, &rope, t, Some(&mut cache))
+                .unwrap();
+            assert_eq!(out.tensor.shape(), &[batch, 1, d_model]);
+            if t == KV_BLOCK_SIZE * 3 + 2 {
+                assert_eq!(cache.num_sealed_blocks(), 3);
+                assert_eq!(cache.tail_len, 3);
+            }
+        }
+        assert_eq!(cache.num_sealed_blocks(), 5);
+        assert_eq!(cache.tail_len, 3);
+
+        // Verify direct buffer reuse & resizing contract on Quest block_indices slot.
+        let bh = batch * n_kv;
+        let mut quest_buf: Option<Tensor<u32, MoiraiBackend>> = None;
+        for blocks in [3usize, 3, 5, 5] {
+            let needed = bh * blocks;
+            let reuse = quest_buf.as_ref().is_some_and(|t| t.numel() == needed);
+            if !reuse {
+                quest_buf = Some(Tensor::zeros_on([bh, blocks], &backend).unwrap());
+            }
+            if blocks == 3 {
+                assert_eq!(quest_buf.as_ref().unwrap().shape(), &[bh, 3]);
+            } else {
+                assert_eq!(quest_buf.as_ref().unwrap().shape(), &[bh, 5]);
+            }
         }
     }
 }

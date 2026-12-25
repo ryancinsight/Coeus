@@ -415,6 +415,49 @@ where
     Ok(out)
 }
 
+/// Dispatch zero-D2H GPU Quest sparse KV-block selection over compact
+/// zero-offset `q`, `k_min`, and `k_max` buffers, writing directly into the
+/// caller-owned `out_indices` buffer of length
+/// `cfg.batch * cfg.n_kv * cfg.blocks_per_head()`.
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus error on shape mismatch, overflow, or dispatch
+/// failure.
+pub fn quest_select_blocks_into<P, T>(
+    q: &DeviceBuf<P, T>,
+    k_min: &DeviceBuf<P, T>,
+    k_max: &DeviceBuf<P, T>,
+    out_indices: &DeviceBuf<P, u32>,
+    cfg: QuestSelectConfig,
+) -> hephaestus_core::Result<()>
+where
+    P: FlashDecodeProvider<T>,
+    T: Scalar,
+{
+    let out_len = cfg
+        .batch
+        .checked_mul(cfg.n_kv)
+        .and_then(|val| val.checked_mul(cfg.blocks_per_head()))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "quest_select_blocks_into output dimensions overflow usize".to_owned(),
+        })?;
+    validate_quest_select_config(q.len(), k_min.len(), k_max.len(), out_indices.len(), cfg)?;
+    if out_indices.len() != out_len {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "quest_select_blocks_into out_indices length mismatch: expected {out_len}, got {}",
+                out_indices.len()
+            ),
+        });
+    }
+    let device = P::try_device()?;
+    if out_len == 0 {
+        return Ok(());
+    }
+    P::Operations::default().quest_select_blocks_into(device, q, k_min, k_max, out_indices, cfg)
+}
+
 /// Dispatch fused GPU unit-lower-triangular inversion
 /// `(I + strict_lower(a))^{-1}` over a compact zero-offset `[batch, n, n]`
 /// buffer (`n <= 64`), allocating the output from the provider's device buffer

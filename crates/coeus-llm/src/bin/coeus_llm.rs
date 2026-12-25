@@ -6,8 +6,8 @@ use coeus_core::MoiraiBackend;
 use coeus_llm::continual::ingest::import_antigravity_transcript_with_limit;
 use coeus_llm::continual::{
     import_chatgpt_export, import_claude_export, import_gemini_export, import_markdown_log,
-    mine_atlas_corpus, verify_conversation_record, ConversationRecord, PromotionDecision,
-    PromotionGate, ReplayBuffer,
+    mine_atlas_corpus, verify_conversation_record, BenchmarkSuite, ConversationRecord,
+    PromotionDecision, PromotionGate, ReplayBuffer,
 };
 use coeus_llm::distill::{
     extract_teacher_topk_logits, extract_teacher_topk_logits_chunked_with_lskd,
@@ -15,11 +15,12 @@ use coeus_llm::distill::{
     TeacherShardReader, TeacherShardWriter, TrainerConfig, TrainingSample,
 };
 use coeus_llm::pipeline::{
-    load_tokenizer, run_continual_distillation_cycle, split_train_and_benchmark, ContinualRunConfig,
+    load_tokenizer, run_continual_distillation_cycle, split_train_and_benchmark,
+    ContinualRunConfig, ContinualRunOutcome, LoadedTokenizer,
 };
 use coeus_llm::{
     generate, generate_with_metrics, ByteTokenizer, CausalLm, CausalLmConfig, ChatRole,
-    ChatTemplate, ChatTurn, GenerationConfig, Tokenizer,
+    ChatTemplate, ChatTurn, GenerationConfig, GenerationOutput, Tokenizer,
 };
 use coeus_nn::LoraConfig;
 use coeus_tensor::{inspect_safetensors, StateLimits};
@@ -111,6 +112,63 @@ fn run_ingest(
     .map_err(|e| e.to_string())
 }
 
+fn scratch_demo_turns() -> Vec<ChatTurn> {
+    vec![
+        ChatTurn {
+            role: ChatRole::User,
+            content: "State the Westervelt equation in nonlinear ultrasound.".to_owned(),
+            reasoning: None,
+        },
+        ChatTurn {
+            role: ChatRole::Assistant,
+            content: "del^2 p - (1/c0^2) d^2p/dt^2 + (delta/c0^4) d^3p/dt^3 + (beta/(rho0 c0^4)) d^2(p^2)/dt^2 = 0".to_owned(),
+            reasoning: None,
+        },
+    ]
+}
+
+fn scratch_demo_trainer_config() -> TrainerConfig {
+    TrainerConfig {
+        learning_rate: 5e-3,
+        min_learning_rate: 5e-4,
+        warmup_steps: 2,
+        total_steps: 10,
+        loss: HybridDistillationConfig {
+            ce_weight: 0.4,
+            kd_weight: 0.6,
+            anchor_kl_weight: 0.05,
+            temperature: 2.0,
+            divergence: DivergenceKind::ForwardKl,
+            chunk_tokens: 64,
+            ..HybridDistillationConfig::default()
+        },
+        ..TrainerConfig::default()
+    }
+}
+
+fn build_scratch_demo_sample(
+    enc: coeus_llm::EncodedConversation,
+    top_ids: Vec<u32>,
+    top_lps: Vec<f32>,
+) -> TrainingSample {
+    TrainingSample {
+        input_ids: enc.input_ids,
+        target_ids: enc.target_ids,
+        assistant_mask: enc.assistant_mask,
+        teacher_top_ids: Some(top_ids),
+        teacher_top_logprobs: Some(top_lps),
+        top_k: 16,
+        teacher_temperature: Some(2.0),
+        teacher_logit_standardized: Some(false),
+    }
+}
+
+fn build_scratch_demo_prompt(tok: &ByteTokenizer) -> Vec<usize> {
+    let mut prompt = vec![ByteTokenizer::BOS];
+    prompt.extend(tok.encode("USR: State the Westervelt equation.\nAST: "));
+    prompt
+}
+
 fn run_scratch_demo_on<B>(device_label: &str) -> Result<(), String>
 where
     B: coeus_ops::BackendOps<f32>
@@ -138,50 +196,12 @@ where
         303,
     )?;
 
-    let turns = vec![
-        ChatTurn {
-            role: ChatRole::User,
-            content: "State the Westervelt equation in nonlinear ultrasound.".to_owned(),
-            reasoning: None,
-        },
-        ChatTurn {
-            role: ChatRole::Assistant,
-            content: "del^2 p - (1/c0^2) d^2p/dt^2 + (delta/c0^4) d^3p/dt^3 + (beta/(rho0 c0^4)) d^2(p^2)/dt^2 = 0".to_owned(),
-            reasoning: None,
-        },
-    ];
+    let turns = scratch_demo_turns();
     let enc = ChatTemplate::Plain.encode_conversation(&turns, &tok);
     let (top_ids, top_lps) = extract_teacher_topk_logits(&teacher, &enc.input_ids, 16, 2.0)?;
-    let sample = TrainingSample {
-        input_ids: enc.input_ids.clone(),
-        target_ids: enc.target_ids,
-        assistant_mask: enc.assistant_mask,
-        teacher_top_ids: Some(top_ids),
-        teacher_top_logprobs: Some(top_lps),
-        top_k: 16,
-        teacher_temperature: Some(2.0),
-        teacher_logit_standardized: Some(false),
-    };
+    let sample = build_scratch_demo_sample(enc, top_ids, top_lps);
 
-    let mut trainer = DistillationTrainer::new(
-        &student,
-        TrainerConfig {
-            learning_rate: 5e-3,
-            min_learning_rate: 5e-4,
-            warmup_steps: 2,
-            total_steps: 10,
-            loss: HybridDistillationConfig {
-                ce_weight: 0.4,
-                kd_weight: 0.6,
-                anchor_kl_weight: 0.05,
-                temperature: 2.0,
-                divergence: DivergenceKind::ForwardKl,
-                chunk_tokens: 64,
-                ..HybridDistillationConfig::default()
-            },
-            ..TrainerConfig::default()
-        },
-    )?;
+    let mut trainer = DistillationTrainer::new(&student, scratch_demo_trainer_config())?;
 
     write_line(&format!(
         "Scratch LoRA distillation demo (device={device_label}): trainable_params={}",
@@ -198,8 +218,7 @@ where
         .map_err(|e| e.to_string())?;
     }
 
-    let mut prompt = vec![ByteTokenizer::BOS];
-    prompt.extend(tok.encode("USR: State the Westervelt equation.\nAST: "));
+    let prompt = build_scratch_demo_prompt(&tok);
     let out_ids = generate(
         &student,
         &prompt,
@@ -403,6 +422,87 @@ fn load_jsonl_records(path: &Path) -> Result<Vec<ConversationRecord>, String> {
     Ok(out)
 }
 
+struct PreparedTeacherItem {
+    example_id: String,
+    input_ids_usize: Vec<usize>,
+    input_ids_u32: Vec<u32>,
+    target_ids_u32: Vec<u32>,
+    assistant_mask: Vec<bool>,
+}
+
+fn prepare_teacher_items(
+    model_dir: &Path,
+    input: &Path,
+    seq_cap: usize,
+    template: ChatTemplate,
+) -> Result<Vec<PreparedTeacherItem>, String> {
+    let tokenizer = load_tokenizer(Some(model_dir))?;
+    let records = load_jsonl_records(input)?;
+    let mut items = Vec::new();
+    for rec in &records {
+        let enc = template.encode_conversation(&rec.turns, &tokenizer);
+        if enc.input_ids.is_empty() {
+            continue;
+        }
+        let take = enc.input_ids.len().min(seq_cap);
+        if !enc.assistant_mask[..take].iter().any(|&m| m) {
+            continue;
+        }
+        let inp_u32: Vec<u32> = enc.input_ids[..take]
+            .iter()
+            .map(|&id| u32::try_from(id).map_err(|_| format!("token id {id} overflows u32")))
+            .collect::<Result<_, _>>()?;
+        let tgt_u32: Vec<u32> = enc.target_ids[..take]
+            .iter()
+            .map(|&id| u32::try_from(id).map_err(|_| format!("token id {id} overflows u32")))
+            .collect::<Result<_, _>>()?;
+        items.push(PreparedTeacherItem {
+            example_id: rec.conversation_id.clone(),
+            input_ids_usize: enc.input_ids[..take].to_vec(),
+            input_ids_u32: inp_u32,
+            target_ids_u32: tgt_u32,
+            assistant_mask: enc.assistant_mask[..take].to_vec(),
+        });
+    }
+    Ok(items)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_teacher_shards(
+    output: &Path,
+    items: Vec<PreparedTeacherItem>,
+    extracted: Vec<(Vec<u32>, Vec<f32>)>,
+    top_k: usize,
+    temperature: f64,
+    lskd: bool,
+    device_label: &str,
+) -> Result<(), String> {
+    let mut writer = TeacherShardWriter::create(output).map_err(|e| e.to_string())?;
+    let mut written = 0usize;
+    for (item, (top_ids, top_lps)) in items.into_iter().zip(extracted) {
+        writer
+            .write_record(&TeacherExampleRecord {
+                example_id: item.example_id,
+                input_ids: item.input_ids_u32,
+                target_ids: item.target_ids_u32,
+                assistant_mask: item.assistant_mask,
+                temperature,
+                top_k,
+                top_k_ids: top_ids,
+                top_k_logprobs: top_lps,
+                logit_standardized: lskd,
+            })
+            .map_err(|e| e.to_string())?;
+        written += 1;
+    }
+    writer.finish().map_err(|e| e.to_string())?;
+    write_line(&format!(
+        "Cached {written} teacher examples (device={device_label}, top_k={top_k}, temp={temperature}, lskd={lskd}) -> {}",
+        output.display()
+    ))
+    .map_err(|e| e.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_cache_teacher_on<B>(
     model_dir: &Path,
@@ -427,62 +527,34 @@ where
         + Default
         + 'static,
 {
-    let tokenizer = load_tokenizer(Some(model_dir))?;
     let teacher = CausalLm::<f32, B>::from_safetensors_dir_inference(model_dir)?;
     let seq_cap = max_seq_len
         .unwrap_or(1024)
         .min(teacher.config.max_position_embeddings)
         .max(1);
-    let records = load_jsonl_records(input)?;
-    let mut writer = TeacherShardWriter::create(output).map_err(|e| e.to_string())?;
-    let mut written = 0usize;
-    for rec in &records {
-        let enc = template.encode_conversation(&rec.turns, &tokenizer);
-        if enc.input_ids.is_empty() {
-            continue;
-        }
-        let take = enc.input_ids.len().min(seq_cap);
-        if !enc.assistant_mask[..take].iter().any(|&m| m) {
-            continue;
-        }
-        let (top_ids, top_lps) = extract_teacher_topk_logits_chunked_with_lskd(
+    let items = prepare_teacher_items(model_dir, input, seq_cap, template)?;
+    let mut extracted = Vec::with_capacity(items.len());
+    for item in &items {
+        let pair = extract_teacher_topk_logits_chunked_with_lskd(
             &teacher,
-            &enc.input_ids[..take],
+            &item.input_ids_usize,
             top_k,
             temperature,
             chunk_tokens,
             lskd,
             1e-6,
         )?;
-        let inp_u32: Vec<u32> = enc.input_ids[..take]
-            .iter()
-            .map(|&id| u32::try_from(id).map_err(|_| format!("token id {id} overflows u32")))
-            .collect::<Result<_, _>>()?;
-        let tgt_u32: Vec<u32> = enc.target_ids[..take]
-            .iter()
-            .map(|&id| u32::try_from(id).map_err(|_| format!("token id {id} overflows u32")))
-            .collect::<Result<_, _>>()?;
-        writer
-            .write_record(&TeacherExampleRecord {
-                example_id: rec.conversation_id.clone(),
-                input_ids: inp_u32,
-                target_ids: tgt_u32,
-                assistant_mask: enc.assistant_mask[..take].to_vec(),
-                temperature,
-                top_k,
-                top_k_ids: top_ids,
-                top_k_logprobs: top_lps,
-                logit_standardized: lskd,
-            })
-            .map_err(|e| e.to_string())?;
-        written += 1;
+        extracted.push(pair);
     }
-    writer.finish().map_err(|e| e.to_string())?;
-    write_line(&format!(
-        "Cached {written} teacher examples (device={device_label}, top_k={top_k}, temp={temperature}, lskd={lskd}) -> {}",
-        output.display()
-    ))
-    .map_err(|e| e.to_string())
+    write_teacher_shards(
+        output,
+        items,
+        extracted,
+        top_k,
+        temperature,
+        lskd,
+        device_label,
+    )
 }
 
 struct DistillArgs {
@@ -710,41 +782,18 @@ fn parse_distill_args(args: &[String]) -> Result<Option<DistillArgs>, String> {
     }))
 }
 
-fn run_distill_on<B>(args: &DistillArgs, device_label: &str) -> Result<(), String>
-where
-    B: coeus_ops::BackendOps<f32>
-        + coeus_ops::AttentionOps<f32>
-        + coeus_ops::RotateHalfOps<f32>
-        + coeus_ops::RandomInitOps<f32>
-        + coeus_ops::OptimizerOps<f32>
-        + coeus_ops::CatOps<f32>
-        + coeus_ops::EmbeddingOps<f32>
-        + coeus_ops::BatchControlOps
-        + Default
-        + 'static,
-{
-    let tokenizer = load_tokenizer(args.model_dir.as_deref())?;
-    let (mut model, base_label) = match args.model_dir {
-        Some(ref dir) => (
-            // LoRA/DoRA is always active in `run_distill_on`, so load frozen base
-            // weights without allocating wasted base GradBuffers.
-            CausalLm::<f32, B>::from_safetensors_dir_with_grad(dir, false)?,
-            dir.display().to_string(),
-        ),
-        None => {
-            let mut cfg = CausalLmConfig::tiny_scratch(tokenizer.vocab_size());
-            cfg.max_position_embeddings = cfg.max_position_embeddings.max(256);
-            (CausalLm::<f32, B>::new(cfg, 42)?, "scratch".to_owned())
-        }
-    };
-    if args.gradient_checkpointing {
-        model.config.gradient_checkpointing = true;
-    }
-    let effective_max_seq_len = args
-        .max_seq_len
-        .unwrap_or(1024)
-        .min(model.config.max_position_embeddings)
-        .max(1);
+struct PreparedDistillInputs {
+    train: ReplayBuffer,
+    benchmark: BenchmarkSuite,
+    teacher_recs: Option<Vec<TeacherExampleRecord>>,
+    run_cfg: ContinualRunConfig,
+}
+
+fn prepare_distill_inputs(
+    args: &DistillArgs,
+    model_max_pos: usize,
+) -> Result<PreparedDistillInputs, String> {
+    let effective_max_seq_len = args.max_seq_len.unwrap_or(1024).min(model_max_pos).max(1);
     let records = load_jsonl_records(&args.replay)?;
     let split = split_train_and_benchmark(&records, args.eval_per_domain);
     let teacher_recs = match args.teacher_cache {
@@ -795,15 +844,15 @@ where
         resume_adapter: args.resume_adapter.clone(),
         resume_optimizer: args.resume_optim.clone(),
     };
-    let outcome = run_continual_distillation_cycle(
-        &mut model,
-        &split.train,
-        &split.benchmark,
-        teacher_recs.as_deref(),
-        &tokenizer,
-        &base_label,
-        &run_cfg,
-    )?;
+    Ok(PreparedDistillInputs {
+        train: split.train,
+        benchmark: split.benchmark,
+        teacher_recs,
+        run_cfg,
+    })
+}
+
+fn report_distill_outcome(outcome: &ContinualRunOutcome, device_label: &str) -> Result<(), String> {
     let status = match outcome.decision {
         PromotionDecision::Promote { mean_nll_delta } => {
             format!("PROMOTED (mean_nll_delta={mean_nll_delta:+.4})")
@@ -820,28 +869,74 @@ where
     .map_err(|e| e.to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_generate_with_model<T, B>(
-    model: CausalLm<T, B>,
-    tokenizer: &coeus_llm::pipeline::LoadedTokenizer,
+fn run_distill_on<B>(args: &DistillArgs, device_label: &str) -> Result<(), String>
+where
+    B: coeus_ops::BackendOps<f32>
+        + coeus_ops::AttentionOps<f32>
+        + coeus_ops::RotateHalfOps<f32>
+        + coeus_ops::RandomInitOps<f32>
+        + coeus_ops::OptimizerOps<f32>
+        + coeus_ops::CatOps<f32>
+        + coeus_ops::EmbeddingOps<f32>
+        + coeus_ops::BatchControlOps
+        + Default
+        + 'static,
+{
+    let tokenizer = load_tokenizer(args.model_dir.as_deref())?;
+    let (mut model, base_label) = match args.model_dir {
+        Some(ref dir) => (
+            // LoRA/DoRA is always active in `run_distill_on`, so load frozen base
+            // weights without allocating wasted base GradBuffers.
+            CausalLm::<f32, B>::from_safetensors_dir_with_grad(dir, false)?,
+            dir.display().to_string(),
+        ),
+        None => {
+            let mut cfg = CausalLmConfig::tiny_scratch(tokenizer.vocab_size());
+            cfg.max_position_embeddings = cfg.max_position_embeddings.max(256);
+            (CausalLm::<f32, B>::new(cfg, 42)?, "scratch".to_owned())
+        }
+    };
+    if args.gradient_checkpointing {
+        model.config.gradient_checkpointing = true;
+    }
+    let prepared = prepare_distill_inputs(args, model.config.max_position_embeddings)?;
+    let outcome = run_continual_distillation_cycle(
+        &mut model,
+        &prepared.train,
+        &prepared.benchmark,
+        prepared.teacher_recs.as_deref(),
+        &tokenizer,
+        &base_label,
+        &prepared.run_cfg,
+    )?;
+    report_distill_outcome(&outcome, device_label)
+}
+
+fn apply_kv_overrides(
+    cfg: &mut CausalLmConfig,
+    sliding_window: Option<usize>,
+    sink_tokens: usize,
+    kv_sparse_top_k: Option<usize>,
+) {
+    if sliding_window.is_some() {
+        cfg.sliding_window = sliding_window;
+    }
+    if sink_tokens > 0 {
+        cfg.num_sink_tokens = sink_tokens;
+    }
+    if kv_sparse_top_k.is_some() {
+        cfg.kv_sparse_top_k = kv_sparse_top_k;
+    }
+}
+
+fn prepare_generate_inputs(
+    tokenizer: &LoadedTokenizer,
     prompt_text: &str,
     max_new_tokens: usize,
     temperature: f64,
     repetition_penalty: f64,
     template: ChatTemplate,
-    device_label: &str,
-    dtype_label: &str,
-) -> Result<(), String>
-where
-    T: coeus_core::Float + coeus_core::FloatElement + coeus_cpu::RealScalar + 'static,
-    B: coeus_nn::SdpAttentionDispatch<T>
-        + coeus_ops::RotateHalfOps<T>
-        + coeus_ops::CatOps<T>
-        + coeus_ops::EmbeddingOps<T>
-        + coeus_ops::BatchControlOps
-        + Default
-        + 'static,
-{
+) -> (Vec<usize>, GenerationConfig) {
     let mut prompt_ids = Vec::new();
     match template {
         ChatTemplate::Plain => {
@@ -872,17 +967,22 @@ where
     if let Some(eos) = tokenizer.eos_token_id() {
         stop_token_ids.push(eos);
     }
-    let out = generate_with_metrics(
-        &model,
-        &prompt_ids,
-        &GenerationConfig {
-            max_new_tokens,
-            temperature,
-            repetition_penalty,
-            stop_token_ids,
-            ..GenerationConfig::default()
-        },
-    )?;
+    let cfg = GenerationConfig {
+        max_new_tokens,
+        temperature,
+        repetition_penalty,
+        stop_token_ids,
+        ..GenerationConfig::default()
+    };
+    (prompt_ids, cfg)
+}
+
+fn report_generate_output(
+    tokenizer: &LoadedTokenizer,
+    out: &GenerationOutput,
+    device_label: &str,
+    dtype_label: &str,
+) -> Result<(), String> {
     write_line(&format!(
         "Generated (device={device_label}, dtype={dtype_label}, tokens={}, prefill_ms={:.1}, decode_tokens={}, decode_ms={:.1}, tok_per_sec={:.2}): {:?}",
         out.tokens.len(),
@@ -896,7 +996,41 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_generate_on<B>(
+fn run_generate_with_model<T, B>(
+    model: &CausalLm<T, B>,
+    tokenizer: &LoadedTokenizer,
+    prompt_text: &str,
+    max_new_tokens: usize,
+    temperature: f64,
+    repetition_penalty: f64,
+    template: ChatTemplate,
+    device_label: &str,
+    dtype_label: &str,
+) -> Result<(), String>
+where
+    T: coeus_core::Float + coeus_core::FloatElement + coeus_cpu::RealScalar + 'static,
+    B: coeus_nn::SdpAttentionDispatch<T>
+        + coeus_ops::RotateHalfOps<T>
+        + coeus_ops::CatOps<T>
+        + coeus_ops::EmbeddingOps<T>
+        + coeus_ops::BatchControlOps
+        + Default
+        + 'static,
+{
+    let (prompt_ids, gen_cfg) = prepare_generate_inputs(
+        tokenizer,
+        prompt_text,
+        max_new_tokens,
+        temperature,
+        repetition_penalty,
+        template,
+    );
+    let out = generate_with_metrics(model, &prompt_ids, &gen_cfg)?;
+    report_generate_output(tokenizer, &out, device_label, dtype_label)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_generate_f32_on<B>(
     prompt_text: &str,
     model_dir: Option<&Path>,
     adapter: Option<&Path>,
@@ -905,7 +1039,6 @@ fn run_generate_on<B>(
     temperature: f64,
     repetition_penalty: f64,
     template: ChatTemplate,
-    dtype: DtypeKind,
     sliding_window: Option<usize>,
     sink_tokens: usize,
     kv_sparse_top_k: Option<usize>,
@@ -913,92 +1046,95 @@ fn run_generate_on<B>(
 ) -> Result<(), String>
 where
     B: coeus_nn::SdpAttentionDispatch<f32>
-        + coeus_nn::SdpAttentionDispatch<eunomia::F16>
         + coeus_ops::AttentionOps<f32>
         + coeus_ops::RotateHalfOps<f32>
-        + coeus_ops::RotateHalfOps<eunomia::F16>
         + coeus_ops::RandomInitOps<f32>
         + coeus_ops::CatOps<f32>
-        + coeus_ops::CatOps<eunomia::F16>
         + coeus_ops::EmbeddingOps<f32>
-        + coeus_ops::EmbeddingOps<eunomia::F16>
         + coeus_ops::BatchControlOps
         + Default
         + 'static,
 {
     let tokenizer = load_tokenizer(model_dir)?;
-    match dtype {
-        DtypeKind::F32 => {
-            let mut model = match model_dir {
-                Some(dir) => CausalLm::<f32, B>::from_safetensors_dir_inference(dir)?,
-                None => CausalLm::<f32, B>::new(
-                    CausalLmConfig::tiny_scratch(tokenizer.vocab_size()),
-                    42,
-                )?,
-            };
-            if sliding_window.is_some() {
-                model.config.sliding_window = sliding_window;
-            }
-            if sink_tokens > 0 {
-                model.config.num_sink_tokens = sink_tokens;
-            }
-            if kv_sparse_top_k.is_some() {
-                model.config.kv_sparse_top_k = kv_sparse_top_k;
-            }
-            if let Some(ad_path) = adapter {
-                model.load_adapter_safetensors_with_grad(ad_path, false)?;
-                if merge_adapter {
-                    model.merge_adapters().map_err(|e| e.to_string())?;
-                }
-            }
-            run_generate_with_model(
-                model,
-                &tokenizer,
-                prompt_text,
-                max_new_tokens,
-                temperature,
-                repetition_penalty,
-                template,
-                device_label,
-                "f32",
-            )
-        }
-        DtypeKind::F16 => {
-            if adapter.is_some() {
-                return Err(
-                    "--adapter requires --dtype f32; merge the adapter into a checkpoint before --dtype f16 inference"
-                        .to_owned(),
-                );
-            }
-            let Some(dir) = model_dir else {
-                return Err(
-                    "--scratch requires --dtype f32; pass --model-dir <dir> for --dtype f16"
-                        .to_owned(),
-                );
-            };
-            let mut model = CausalLm::<eunomia::F16, B>::from_safetensors_dir_inference(dir)?;
-            if sliding_window.is_some() {
-                model.config.sliding_window = sliding_window;
-            }
-            if sink_tokens > 0 {
-                model.config.num_sink_tokens = sink_tokens;
-            }
-            if kv_sparse_top_k.is_some() {
-                model.config.kv_sparse_top_k = kv_sparse_top_k;
-            }
-            run_generate_with_model(
-                model,
-                &tokenizer,
-                prompt_text,
-                max_new_tokens,
-                temperature,
-                repetition_penalty,
-                template,
-                device_label,
-                "f16",
-            )
+    let mut model = match model_dir {
+        Some(dir) => CausalLm::<f32, B>::from_safetensors_dir_inference(dir)?,
+        None => CausalLm::<f32, B>::new(CausalLmConfig::tiny_scratch(tokenizer.vocab_size()), 42)?,
+    };
+    apply_kv_overrides(
+        &mut model.config,
+        sliding_window,
+        sink_tokens,
+        kv_sparse_top_k,
+    );
+    if let Some(ad_path) = adapter {
+        model.load_adapter_safetensors_with_grad(ad_path, false)?;
+        if merge_adapter {
+            model.merge_adapters().map_err(|e| e.to_string())?;
         }
     }
+    run_generate_with_model(
+        &model,
+        &tokenizer,
+        prompt_text,
+        max_new_tokens,
+        temperature,
+        repetition_penalty,
+        template,
+        device_label,
+        "f32",
+    )
+}
+
+#[cfg(feature = "metal")]
+#[allow(clippy::too_many_arguments)]
+fn run_generate_f16_metal(
+    prompt_text: &str,
+    model_dir: &Path,
+    max_new_tokens: usize,
+    temperature: f64,
+    repetition_penalty: f64,
+    template: ChatTemplate,
+    sliding_window: Option<usize>,
+    sink_tokens: usize,
+    kv_sparse_top_k: Option<usize>,
+) -> Result<(), String> {
+    let tokenizer = load_tokenizer(Some(model_dir))?;
+    let mut model =
+        CausalLm::<eunomia::F16, coeus_metal::MetalBackend>::from_safetensors_dir_inference(
+            model_dir,
+        )?;
+    apply_kv_overrides(
+        &mut model.config,
+        sliding_window,
+        sink_tokens,
+        kv_sparse_top_k,
+    );
+    run_generate_with_model(
+        &model,
+        &tokenizer,
+        prompt_text,
+        max_new_tokens,
+        temperature,
+        repetition_penalty,
+        template,
+        "metal",
+        "f16",
+    )
+}
+
+fn validate_f16_generate_dir<'a>(
+    model_dir: Option<&'a Path>,
+    adapter: Option<&Path>,
+) -> Result<&'a Path, String> {
+    if adapter.is_some() {
+        return Err(
+            "--adapter requires --dtype f32; merge the adapter into a checkpoint before --dtype f16 inference"
+                .to_owned(),
+        );
+    }
+    model_dir.ok_or_else(|| {
+        "--scratch requires --dtype f32; pass --model-dir <dir> for --dtype f16".to_owned()
+    })
 }
 
 macro_rules! dispatch_device {
@@ -1193,42 +1329,77 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(None) => write_line("usage: coeus-llm generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--template plain|chatml|llama3] [--dtype f32|f16] [--device cpu|metal]")
                 .map_err(|e| e.to_string()),
             Ok(Some(g)) => {
-                #[cfg(feature = "metal")]
-                if g.device == DeviceKind::Metal && g.dtype == DtypeKind::F16 {
-                    match coeus_metal::metal_supports_f16() {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            return Err("Metal device does not support ShaderF16; use --dtype f32"
-                                .to_owned()
-                                .into());
-                        }
-                        Err(err) => {
-                            return Err(
-                                format!("failed to query Metal ShaderF16 capability: {err}").into(),
-                            );
-                        }
-                    }
-                }
                 // Default to 1.0 for greedy decoding so the zero-readback GPU argmax fast path runs.
                 let rep_pen = g
                     .repetition_penalty
                     .unwrap_or(if g.temperature <= 1e-6 { 1.0 } else { 1.05 });
-                dispatch_device!(
-                    g.device,
-                    run_generate_on,
-                    &g.prompt,
-                    g.model_dir.as_deref(),
-                    g.adapter.as_deref(),
-                    !g.no_merge_adapter,
-                    g.max_new_tokens,
-                    g.temperature,
-                    rep_pen,
-                    g.template,
-                    g.dtype,
-                    g.sliding_window,
-                    g.sink_tokens,
-                    g.kv_sparse_top_k,
-                )
+                match g.dtype {
+                    DtypeKind::F32 => dispatch_device!(
+                        g.device,
+                        run_generate_f32_on,
+                        &g.prompt,
+                        g.model_dir.as_deref(),
+                        g.adapter.as_deref(),
+                        !g.no_merge_adapter,
+                        g.max_new_tokens,
+                        g.temperature,
+                        rep_pen,
+                        g.template,
+                        g.sliding_window,
+                        g.sink_tokens,
+                        g.kv_sparse_top_k,
+                    ),
+                    DtypeKind::F16 => {
+                        let model_dir =
+                            validate_f16_generate_dir(g.model_dir.as_deref(), g.adapter.as_deref())?;
+                        match g.device {
+                            DeviceKind::Cpu => Err(
+                                "F16 inference requires --device metal; use --dtype f32 on cpu"
+                                    .to_owned(),
+                            ),
+                            DeviceKind::Metal => {
+                                #[cfg(feature = "metal")]
+                                {
+                                    match coeus_metal::metal_supports_f16() {
+                                        Ok(true) => {}
+                                        Ok(false) => {
+                                            return Err(
+                                                "Metal device does not support ShaderF16; use --dtype f32"
+                                                    .to_owned()
+                                                    .into(),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            return Err(format!(
+                                                "failed to query Metal ShaderF16 capability: {err}"
+                                            )
+                                            .into());
+                                        }
+                                    }
+                                    run_generate_f16_metal(
+                                        &g.prompt,
+                                        model_dir,
+                                        g.max_new_tokens,
+                                        g.temperature,
+                                        rep_pen,
+                                        g.template,
+                                        g.sliding_window,
+                                        g.sink_tokens,
+                                        g.kv_sparse_top_k,
+                                    )
+                                }
+                                #[cfg(not(feature = "metal"))]
+                                {
+                                    let _ = model_dir;
+                                    Err(
+                                        "Metal backend not compiled in; rebuild with `--features metal`"
+                                            .to_owned(),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
             Err(err) => Err(err),
         },

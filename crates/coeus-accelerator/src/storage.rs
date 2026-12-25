@@ -731,6 +731,12 @@ where
         AllocationId(Arc::as_ptr(&self.buffer).cast())
     }
 
+    /// Return whether this storage handle exclusively owns its backing buffer.
+    #[must_use]
+    pub fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.buffer) <= 1
+    }
+
     /// Borrow the typed Hephaestus buffer for provider dispatch.
     #[must_use]
     pub fn buffer(&self) -> &<P::Device as ComputeDevice>::Buffer<T> {

@@ -56,7 +56,8 @@ pub use elementwise::{
     UnaryElementwiseDispatch,
 };
 pub use embedding::{
-    embedding_gather, embedding_gather_unchecked, embedding_scatter_add, EmbeddingProvider,
+    embedding_gather, embedding_gather_unchecked, embedding_scatter_add,
+    embedding_scatter_add_unchecked, EmbeddingProvider,
 };
 pub use error::HephaestusBackendError;
 pub use eunomia::Pod;
@@ -68,7 +69,8 @@ pub use llm_ops::{
     flash_decode_paged_two_tier as fused_flash_decode_paged_two_tier,
     flash_decode_two_tier as fused_flash_decode_two_tier,
     invert_unit_lower_tri as fused_invert_unit_lower_tri,
-    quest_select_blocks as fused_quest_select_blocks, rms_norm as fused_rms_norm,
+    quest_select_blocks as fused_quest_select_blocks,
+    quest_select_blocks_into as fused_quest_select_blocks_into, rms_norm as fused_rms_norm,
     rms_norm_offset as fused_rms_norm_offset, rope as fused_rope, swiglu as fused_swiglu,
     ArgReduceProvider, FlashDecodeProvider, LinearAttentionProvider, RmsNormProvider,
     RotaryEmbeddingProvider, SwiGluProvider,

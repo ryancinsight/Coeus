@@ -151,6 +151,63 @@ where
     P: EmbeddingProvider<T>,
     T: Scalar,
 {
+    embedding_scatter_add_impl::<P, T>(
+        num_embeddings,
+        embedding_dim,
+        indices,
+        num_indices,
+        grad_output,
+        padding_idx,
+        false,
+    )
+}
+
+/// Execute device-resident embedding scatter-add backward via
+/// `hephaestus_core::EmbeddingOps::scatter_add_into_unchecked`, skipping
+/// device-to-host out-of-range index readback.
+///
+/// Callers must guarantee every index in `indices` is `< num_embeddings` and
+/// `padding_idx < num_embeddings` when `Some`.
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus error on allocation, shape/bounds, or dispatch failure.
+pub fn embedding_scatter_add_unchecked<P, T>(
+    num_embeddings: usize,
+    embedding_dim: usize,
+    indices: &Buffer<P, u32>,
+    num_indices: usize,
+    grad_output: &Buffer<P, T>,
+    padding_idx: Option<usize>,
+) -> hephaestus_core::Result<Buffer<P, T>>
+where
+    P: EmbeddingProvider<T>,
+    T: Scalar,
+{
+    embedding_scatter_add_impl::<P, T>(
+        num_embeddings,
+        embedding_dim,
+        indices,
+        num_indices,
+        grad_output,
+        padding_idx,
+        true,
+    )
+}
+
+fn embedding_scatter_add_impl<P, T>(
+    num_embeddings: usize,
+    embedding_dim: usize,
+    indices: &Buffer<P, u32>,
+    num_indices: usize,
+    grad_output: &Buffer<P, T>,
+    padding_idx: Option<usize>,
+    unchecked: bool,
+) -> hephaestus_core::Result<Buffer<P, T>>
+where
+    P: EmbeddingProvider<T>,
+    T: Scalar,
+{
     if let Some(pad) = padding_idx {
         if pad >= num_embeddings {
             return Err(HephaestusError::InvalidConfiguration {
@@ -192,17 +249,29 @@ where
     if num_indices == 0 {
         return Ok(grad_weight);
     }
-    // Always dispatch when `num_indices > 0` (even if `num_embeddings == 0` or
-    // `embedding_dim == 0`) so Pass 1 rejects out-of-range indices on empty tables.
     let ops = P::Operations::default();
-    ops.scatter_add_into_with_padding(
-        device,
-        &grad_weight,
-        num_embeddings,
-        embedding_dim,
-        indices,
-        grad_output,
-        padding_idx,
-    )?;
+    if unchecked {
+        ops.scatter_add_into_unchecked(
+            device,
+            &grad_weight,
+            num_embeddings,
+            embedding_dim,
+            indices,
+            grad_output,
+            padding_idx,
+        )?;
+    } else {
+        // Always dispatch when `num_indices > 0` (even if `num_embeddings == 0` or
+        // `embedding_dim == 0`) so Pass 1 rejects out-of-range indices on empty tables.
+        ops.scatter_add_into_with_padding(
+            device,
+            &grad_weight,
+            num_embeddings,
+            embedding_dim,
+            indices,
+            grad_output,
+            padding_idx,
+        )?;
+    }
     Ok(grad_weight)
 }

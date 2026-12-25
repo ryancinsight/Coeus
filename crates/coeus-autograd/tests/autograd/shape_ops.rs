@@ -398,3 +398,79 @@ fn test_einsum_dot_rejects_length_mismatch() {
     assert_eq!(left, [4]);
     assert_eq!(right, [3]);
 }
+
+#[test]
+fn slice_node_backward_handles_shared_grad_out_aliasing_and_zero_grad_overlap() {
+    let backend = MoiraiBackend::new();
+
+    // 1. Overlapping multi-consumer slices over ReshapeNode where one slice receives
+    //    explicit zero gradient, another stays unseeded (Lazy), and another receives non-zero.
+    let x = Var::new(
+        Tensor::from_slice_on([6], &[1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0], &backend)
+            .expect("invariant: test tensor"),
+        true,
+    )
+    .expect("invariant: test var");
+    let r = coeus_autograd::reshape(&x, [2, 3]).expect("reshape");
+    let s_lazy = coeus_autograd::slice(&r, &[(0, 2), (0, 2)]).expect("lazy slice");
+    let s_zero = coeus_autograd::slice(&r, &[(0, 2), (0, 2)]).expect("zero slice");
+    let s_active = coeus_autograd::slice(&r, &[(0, 2), (1, 3)]).expect("active slice");
+
+    let zero_scale = Var::new(
+        Tensor::zeros_on([2, 2], &backend).expect("zero_scale"),
+        false,
+    )
+    .expect("zero var");
+    let two_scale = Var::new(
+        Tensor::from_slice_on([2, 2], &[2.0_f32, 3.0, 4.0, 5.0], &backend).expect("two_scale"),
+        false,
+    )
+    .expect("two var");
+
+    let zero_term = coeus_autograd::mul(&s_zero, &zero_scale).expect("mul zero");
+    let active_term = coeus_autograd::mul(&s_active, &two_scale).expect("mul active");
+    let loss = coeus_autograd::sum(&coeus_autograd::add(&zero_term, &active_term).expect("add"))
+        .expect("sum");
+    loss.backward().expect("backward");
+
+    assert!(s_lazy.grad.as_ref().expect("lazy grad").is_lazy());
+    assert_eq!(
+        x.grad().expect("x grad").as_slice(),
+        &[0.0, 2.0, 3.0, 0.0, 4.0, 5.0]
+    );
+
+    // 2. Direct SliceNode::backward when `grad_out` is shared (`strong_count > 1`)
+    //    AND when `grad_out` shares backing storage with `parent_grad`.
+    let shared_parent = Var::new(
+        Tensor::from_slice_on([2, 3], &[1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0], &backend)
+            .expect("parent"),
+        true,
+    )
+    .expect("parent var");
+    let seed_parent =
+        Tensor::from_slice_on([2, 3], &[10.0_f32, 20.0, 30.0, 40.0, 50.0, 60.0], &backend)
+            .expect("seed_parent");
+    shared_parent.set_grad(seed_parent.clone());
+
+    // Keep an extra clone of grad_out (strong_count > 1) and alias parent_grad storage.
+    let grad_out_alias = seed_parent.slice(&[(0, 2), (1, 3)]);
+    let grad_out_keep = grad_out_alias.clone();
+    let sliced_var = coeus_autograd::slice(&shared_parent, &[(0, 2), (1, 3)]).expect("slice");
+    sliced_var
+        .creator
+        .as_ref()
+        .expect("slice creator")
+        .backward(&grad_out_alias, std::slice::from_ref(&shared_parent.grad))
+        .expect("aliased SliceNode::backward");
+    assert_eq!(
+        shared_parent
+            .grad()
+            .expect("updated parent grad")
+            .as_slice(),
+        &[10.0, 40.0, 60.0, 40.0, 100.0, 120.0]
+    );
+    assert_eq!(
+        grad_out_keep.to_contiguous_on(&backend).unwrap().as_slice(),
+        &[20.0, 30.0, 50.0, 60.0]
+    );
+}

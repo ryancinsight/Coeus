@@ -32,3 +32,48 @@ fn test_embedding_autograd() {
     let gw_slice = gw.as_slice();
     assert_eq!(gw_slice, &[5.0, 5.0, 3.0, 3.0, 2.0, 2.0]);
 }
+
+#[test]
+fn embedding_device_padding_idx_duplicates_and_oob_rejection() {
+    use coeus_autograd::{embedding_device, embedding_with_padding_idx};
+
+    let backend = MoiraiBackend::new();
+    let weight_t = Tensor::from_slice_on(
+        [4, 3],
+        &[
+            1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+        ],
+        &backend,
+    )
+    .expect("weight");
+    let w_ref = Var::new(weight_t.clone(), true).expect("w_ref");
+    let w_dev = Var::new(weight_t, true).expect("w_dev");
+
+    let idx_u32 = Tensor::from_slice_on([2, 3], &[2_u32, 0, 2, 3, 2, 0], &backend).expect("idx");
+    let out_ref =
+        embedding_with_padding_idx(&w_ref, &idx_u32, Some(0)).expect("embedding_with_padding_idx");
+    let out_dev = embedding_device(&w_dev, &idx_u32, Some(0)).expect("embedding_device");
+    assert_eq!(out_dev.tensor.as_slice(), out_ref.tensor.as_slice());
+
+    let seed = Tensor::from_slice_on(
+        [2, 3, 3],
+        &(1..=18).map(|v| v as f32 * 0.5).collect::<Vec<_>>(),
+        &backend,
+    )
+    .expect("seed");
+    out_ref.backward_with_seed(seed.clone()).expect("bwd ref");
+    out_dev.backward_with_seed(seed).expect("bwd dev");
+    assert_eq!(
+        w_dev.grad().expect("dev grad").as_slice(),
+        w_ref.grad().expect("ref grad").as_slice()
+    );
+    // Row 0 is padding_idx -> zero gradient; Row 1 untouched -> zero gradient.
+    assert_eq!(&w_dev.grad().unwrap().as_slice()[0..6], &[0.0; 6]);
+
+    // OOB token index in forward returns Err cleanly.
+    let bad_idx = Tensor::from_slice_on([2], &[1_u32, 4], &backend).expect("bad_idx");
+    assert!(embedding_device(&w_dev, &bad_idx, Some(0)).is_err());
+    // OOB padding_idx returns Err cleanly.
+    let ok_idx = Tensor::from_slice_on([2], &[1_u32, 2], &backend).expect("ok_idx");
+    assert!(embedding_device(&w_dev, &ok_idx, Some(4)).is_err());
+}

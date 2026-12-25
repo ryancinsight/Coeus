@@ -4,14 +4,14 @@ use super::unsupported_f16::{
 use coeus_accelerator::{
     argmax_last_dim_u32, fused_flash_decode, fused_flash_decode_paged,
     fused_flash_decode_paged_two_tier, fused_flash_decode_two_tier, fused_invert_unit_lower_tri,
-    fused_quest_select_blocks, fused_rms_norm, fused_rms_norm_offset, fused_rope, fused_swiglu,
-    ActivationUnaryOperations, ArgReduceProvider, ArithmeticUnaryOperations, AttentionProvider,
-    CatProvider, ConvolutionProvider, CrossEntropyProvider, CrossProductProvider,
-    ElementwiseProvider, EmbeddingProvider, FlashDecodeProvider, HephaestusProvider,
-    LinearAttentionProvider, MatmulProvider, ParameterizedElementwiseProvider, PoolingProvider,
-    RandomInitProvider, ReductionProvider, RmsNormProvider, RotaryEmbeddingProvider,
-    RotateHalfProvider, ScalarPowerProvider, StaggeredProvider, StatefulUpdateProvider,
-    SwiGluProvider, UnfoldFoldProvider,
+    fused_quest_select_blocks, fused_quest_select_blocks_into, fused_rms_norm,
+    fused_rms_norm_offset, fused_rope, fused_swiglu, ActivationUnaryOperations, ArgReduceProvider,
+    ArithmeticUnaryOperations, AttentionProvider, CatProvider, ConvolutionProvider,
+    CrossEntropyProvider, CrossProductProvider, ElementwiseProvider, EmbeddingProvider,
+    FlashDecodeProvider, HephaestusProvider, LinearAttentionProvider, MatmulProvider,
+    ParameterizedElementwiseProvider, PoolingProvider, RandomInitProvider, ReductionProvider,
+    RmsNormProvider, RotaryEmbeddingProvider, RotateHalfProvider, ScalarPowerProvider,
+    StaggeredProvider, StatefulUpdateProvider, SwiGluProvider, UnfoldFoldProvider,
 };
 use coeus_core::Scalar;
 use eunomia::F16;
@@ -453,6 +453,22 @@ unsafe impl ElementwiseProvider<f32> for MetalProvider {
         Some(fused_quest_select_blocks::<Self, f32>(q, k_min, k_max, cfg))
     }
 
+    fn try_quest_select_blocks_into(
+        q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        k_min: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        k_max: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        out_indices: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        cfg: hephaestus_core::QuestSelectConfig,
+    ) -> Option<hephaestus_core::Result<()>> {
+        Some(fused_quest_select_blocks_into::<Self, f32>(
+            q,
+            k_min,
+            k_max,
+            out_indices,
+            cfg,
+        ))
+    }
+
     fn try_invert_unit_lower_tri(
         a: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
         batch: usize,
@@ -599,6 +615,22 @@ unsafe impl ElementwiseProvider<F16> for MetalProvider {
         hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>>,
     > {
         Some(fused_quest_select_blocks::<Self, F16>(q, k_min, k_max, cfg))
+    }
+
+    fn try_quest_select_blocks_into(
+        q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        k_min: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        k_max: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        out_indices: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        cfg: hephaestus_core::QuestSelectConfig,
+    ) -> Option<hephaestus_core::Result<()>> {
+        Some(fused_quest_select_blocks_into::<Self, F16>(
+            q,
+            k_min,
+            k_max,
+            out_indices,
+            cfg,
+        ))
     }
 
     fn try_invert_unit_lower_tri(

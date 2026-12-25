@@ -116,10 +116,11 @@ fn contiguous_operand<'a, T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
         && (1..=8).contains(&tensor.ndim())
         && !tensor.shape().contains(&0)
     {
-        // Materialize non-contiguous device views on-device via unit-broadcast
-        // multiply instead of `to_contiguous_on` (which round-trips via host).
-        let one = Tensor::full_on([1], T::ONE, backend)?;
-        Ok(Cow::Owned(coeus_ops::mul(tensor, &one, backend)?))
+        // Materialize non-contiguous device views on-device via strided identity
+        // copy instead of scalar-constant uploads or host round-trips.
+        Ok(Cow::Owned(coeus_ops::elementwise_identity(
+            tensor, backend,
+        )?))
     } else {
         Ok(Cow::Owned(tensor.to_contiguous_on(backend)?))
     }

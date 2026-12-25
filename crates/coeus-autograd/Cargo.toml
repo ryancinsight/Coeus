@@ -1,6 +1,6 @@
 [package]
 name = "coeus-autograd"
-version = "0.27.0"
+version = "0.28.0"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -23,7 +23,6 @@ coeus-ops    = { workspace = true, default-features = false }
 coeus-sparse = { workspace = true }
 apollo-fft   = { workspace = true }
 leto-ops     = { workspace = true }
-mnemosyne    = { workspace = true }
 smallvec     = { workspace = true }
 thiserror    = { workspace = true }
 
@@ -32,7 +31,7 @@ eunomia = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt"] }
 coeus-nn = { path = "../coeus-nn", default-features = false }
-coeus-cpu = { version = "0.27.0", path = "../coeus-cpu" }
+coeus-cpu = { version = "0.28.0", path = "../coeus-cpu" }
 
 [lints]
 workspace = true

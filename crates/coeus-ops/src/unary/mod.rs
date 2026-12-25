@@ -17,7 +17,9 @@ pub use activation::{
 };
 pub use bessel::{bessel_j0, bessel_j1, bessel_k0};
 pub use digamma::digamma;
-pub use kernel::{elementwise_unary, elementwise_unary_assign, elementwise_unary_to};
+pub use kernel::{
+    elementwise_identity, elementwise_unary, elementwise_unary_assign, elementwise_unary_to,
+};
 pub use math::{
     abs, abs_assign, acos, acosh, asin, asinh, atan, atanh, ceil, ceil_assign, cos, cos_assign,
     cosh, erf, erfc, exp, exp2, exp_assign, expm1, floor, floor_assign, lgamma, log, log10, log1p,

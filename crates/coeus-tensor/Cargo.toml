@@ -1,6 +1,6 @@
 [package]
 name = "coeus-tensor"
-version = "0.27.0"
+version = "0.28.0"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -15,7 +15,7 @@ path = "src/lib.rs"
 
 [dependencies]
 coeus-core  = { workspace = true }
-coeus-cpu  = { version = "0.27.0", path = "../coeus-cpu" }
+coeus-cpu  = { version = "0.28.0", path = "../coeus-cpu" }
 eunomia     = { workspace = true }
 smallvec    = { workspace = true }
 thiserror   = { workspace = true }

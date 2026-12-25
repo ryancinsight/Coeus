@@ -61,4 +61,36 @@ pub trait EmbeddingOps<T: Scalar>: ComputeBackend {
         grad_output: &Self::DeviceBuffer<T>,
         padding_idx: Option<usize>,
     ) -> Result<Self::DeviceBuffer<T>, Self::Error>;
+
+    /// Scatter-add `grad_output` (`[num_indices, embedding_dim]`) into a fresh
+    /// zero-initialized `[num_embeddings, embedding_dim]` gradient buffer
+    /// without device-to-host out-of-range index readback, zeroing
+    /// `padding_idx` when provided.
+    ///
+    /// Callers must guarantee every index in `indices` is `< num_embeddings`
+    /// and `padding_idx < num_embeddings` when `Some`.
+    /// The default implementation delegates to [`Self::embedding_scatter_add_storage`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed backend error if `padding_idx >= num_embeddings`, buffer
+    /// lengths disagree, or dispatch fails.
+    fn embedding_scatter_add_unchecked_storage(
+        &self,
+        num_embeddings: usize,
+        embedding_dim: usize,
+        indices: &Self::DeviceBuffer<u32>,
+        num_indices: usize,
+        grad_output: &Self::DeviceBuffer<T>,
+        padding_idx: Option<usize>,
+    ) -> Result<Self::DeviceBuffer<T>, Self::Error> {
+        self.embedding_scatter_add_storage(
+            num_embeddings,
+            embedding_dim,
+            indices,
+            num_indices,
+            grad_output,
+            padding_idx,
+        )
+    }
 }

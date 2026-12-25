@@ -1133,3 +1133,354 @@ fn gqa_fresh_prefill_150_matches_no_cache_across_policies() {
         }
     }
 }
+
+#[test]
+fn kv_cache_clone_mid_tail_diverges_across_seal_64_and_multi_token_tail_append_parity() {
+    let cpu = MoiraiBackend::new();
+    let batch = 1usize;
+    let d_model = 16usize;
+    let n_heads = 4usize;
+    let n_kv = 2usize;
+    let d_head = 4usize;
+    let empty_kv = Tensor::<f32, MoiraiBackend>::zeros_on([batch, n_kv, 0, d_head], &cpu).unwrap();
+    let gqa = GroupedQueryAttention::<f32, MoiraiBackend>::new(
+        d_model, n_heads, n_kv, d_head, false, true, 1e-6, 123,
+    )
+    .unwrap();
+    let rope = RotaryEmbedding::<f32, MoiraiBackend>::new(256, d_head, 10_000.0).unwrap();
+    let _ng = coeus_autograd::no_grad_guard();
+
+    // 1. KvCache::clone() mid-tail (`tail_len = 17`), then decode DIFFERENT tokens on
+    //    both the original and clone past the 64-token seal boundary (`63 -> 64 -> 65`).
+    let total = 70usize;
+    let prefix_data: Vec<f32> = (0..(17 * d_model))
+        .map(|i| ((i as f32) * 0.037).sin() * 0.25)
+        .collect();
+    let branch_a: Vec<f32> = (0..((total - 17) * d_model))
+        .map(|i| ((i as f32) * 0.051 + 0.3).cos() * 0.25)
+        .collect();
+    let branch_b: Vec<f32> = (0..((total - 17) * d_model))
+        .map(|i| ((i as f32) * 0.089 - 1.1).sin() * 0.3)
+        .collect();
+
+    for &(label, policy) in &[
+        ("full", KvCachePolicy::Full),
+        (
+            "sparse",
+            KvCachePolicy::BlockSparse {
+                top_k_blocks: 1,
+                num_sink_blocks: 0,
+                num_recent_blocks: 1,
+            },
+        ),
+        (
+            "swa_128",
+            KvCachePolicy::SlidingWindow {
+                window_size: 128,
+                num_sink_tokens: 4,
+                rope_mode: SinkRopeMode::Absolute,
+            },
+        ),
+    ] {
+        let mut cache_a = KvCache::with_policy(policy);
+        for t in 0..17 {
+            let xt = Var::new(
+                Tensor::from_slice_on(
+                    [batch, 1, d_model],
+                    &prefix_data[t * d_model..(t + 1) * d_model],
+                    &cpu,
+                )
+                .unwrap(),
+                false,
+            )
+            .unwrap();
+            let _ = gqa
+                .forward_with_rope_and_cache(&xt, &rope, t, Some(&mut cache_a))
+                .unwrap();
+        }
+        let mut cache_b = cache_a.clone();
+        let (mat_a0, _) = cache_a.clone().append(&empty_kv, &empty_kv).unwrap();
+        let (mat_b0, _) = cache_b.clone().append(&empty_kv, &empty_kv).unwrap();
+        assert_eq!(mat_a0.as_slice(), mat_b0.as_slice());
+
+        let mut full_a = prefix_data.clone();
+        full_a.extend_from_slice(&branch_a);
+        let mut full_b = prefix_data.clone();
+        full_b.extend_from_slice(&branch_b);
+        let ref_a = gqa
+            .forward_with_rope_and_cache(
+                &Var::new(
+                    Tensor::from_slice_on([batch, total, d_model], &full_a, &cpu).unwrap(),
+                    false,
+                )
+                .unwrap(),
+                &rope,
+                0,
+                None,
+            )
+            .unwrap();
+        let ref_b = gqa
+            .forward_with_rope_and_cache(
+                &Var::new(
+                    Tensor::from_slice_on([batch, total, d_model], &full_b, &cpu).unwrap(),
+                    false,
+                )
+                .unwrap(),
+                &rope,
+                0,
+                None,
+            )
+            .unwrap();
+
+        for step in 17..total {
+            let off = (step - 17) * d_model;
+            let xa = Var::new(
+                Tensor::from_slice_on([batch, 1, d_model], &branch_a[off..off + d_model], &cpu)
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
+            let xb = Var::new(
+                Tensor::from_slice_on([batch, 1, d_model], &branch_b[off..off + d_model], &cpu)
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
+            let ya = gqa
+                .forward_with_rope_and_cache(&xa, &rope, step, Some(&mut cache_a))
+                .unwrap();
+            let yb = gqa
+                .forward_with_rope_and_cache(&xb, &rope, step, Some(&mut cache_b))
+                .unwrap();
+            if matches!(step, 62 | 63 | 64 | 65 | 69) {
+                let ra = &ref_a.tensor.as_slice()[step * d_model..(step + 1) * d_model];
+                let rb = &ref_b.tensor.as_slice()[step * d_model..(step + 1) * d_model];
+                for (i, (&g, &w)) in ya.tensor.as_slice().iter().zip(ra.iter()).enumerate() {
+                    assert!(
+                        (g - w).abs() < 1e-4,
+                        "{label} branch_a step={step}[{i}]: {g} vs {w}"
+                    );
+                }
+                for (i, (&g, &w)) in yb.tensor.as_slice().iter().zip(rb.iter()).enumerate() {
+                    assert!(
+                        (g - w).abs() < 1e-4,
+                        "{label} branch_b step={step}[{i}]: {g} vs {w}"
+                    );
+                }
+            }
+        }
+        let (ma, _) = cache_a.clone().append(&empty_kv, &empty_kv).unwrap();
+        let (mb, _) = cache_b.clone().append(&empty_kv, &empty_kv).unwrap();
+        assert_ne!(
+            ma.as_slice(),
+            mb.as_slice(),
+            "{label}: cloned caches must remain isolated"
+        );
+    }
+
+    // 2. Multi-token chunk (`seq_q > 1`) appended onto a partially filled fixed-capacity tail:
+    //    (a) tail=10 + seq_q=5 -> 15
+    //    (b) tail=50 + seq_q=20 -> seal 64 + tail=6
+    //    (c) tail=50 + seq_q=14 -> seal 64 + tail=0, followed by seq_q=1
+    for &(init_tail, chunk_len) in &[(10usize, 5usize), (50, 20), (50, 14)] {
+        let tot = init_tail + chunk_len + 1;
+        let x_all_data: Vec<f32> = (0..(tot * d_model))
+            .map(|i| ((i as f32) * 0.043).sin() * 0.25)
+            .collect();
+        let x_all = Tensor::from_slice_on([batch, tot, d_model], &x_all_data, &cpu).unwrap();
+        let y_ref = gqa
+            .forward_with_rope_and_cache(&Var::new(x_all.clone(), false).unwrap(), &rope, 0, None)
+            .unwrap();
+
+        for &(label, policy) in &[
+            ("full", KvCachePolicy::Full),
+            (
+                "sparse",
+                KvCachePolicy::BlockSparse {
+                    top_k_blocks: 1,
+                    num_sink_blocks: 0,
+                    num_recent_blocks: 1,
+                },
+            ),
+            (
+                "swa_128",
+                KvCachePolicy::SlidingWindow {
+                    window_size: 128,
+                    num_sink_tokens: 4,
+                    rope_mode: SinkRopeMode::Absolute,
+                },
+            ),
+        ] {
+            let mut cache = KvCache::with_policy(policy);
+            for t in 0..init_tail {
+                let xt = Var::new(
+                    x_all
+                        .slice(&[(0, batch), (t, t + 1), (0, d_model)])
+                        .to_contiguous_on(&cpu)
+                        .unwrap(),
+                    false,
+                )
+                .unwrap();
+                let _ = gqa
+                    .forward_with_rope_and_cache(&xt, &rope, t, Some(&mut cache))
+                    .unwrap();
+            }
+            let x_chunk = Var::new(
+                x_all
+                    .slice(&[(0, batch), (init_tail, init_tail + chunk_len), (0, d_model)])
+                    .to_contiguous_on(&cpu)
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
+            let y_chunk = gqa
+                .forward_with_rope_and_cache(&x_chunk, &rope, init_tail, Some(&mut cache))
+                .unwrap();
+            let ref_chunk =
+                &y_ref.tensor.as_slice()[init_tail * d_model..(init_tail + chunk_len) * d_model];
+            for (i, (&g, &w)) in y_chunk
+                .tensor
+                .as_slice()
+                .iter()
+                .zip(ref_chunk.iter())
+                .enumerate()
+            {
+                assert!(
+                    (g - w).abs() < 1e-4,
+                    "{label} init={init_tail} chunk={chunk_len}[{i}]: {g} vs {w}"
+                );
+            }
+            assert_eq!(cache.total_seen(), init_tail + chunk_len);
+            let (mat_k, mat_v) = cache.clone().append(&empty_kv, &empty_kv).unwrap();
+            assert_eq!(mat_k.shape()[2], init_tail + chunk_len);
+            assert_eq!(mat_v.shape()[2], init_tail + chunk_len);
+
+            // Follow-up single-token decode after chunked append/seal.
+            let pos = init_tail + chunk_len;
+            let x_last = Var::new(
+                x_all
+                    .slice(&[(0, batch), (pos, pos + 1), (0, d_model)])
+                    .to_contiguous_on(&cpu)
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
+            let y_last = gqa
+                .forward_with_rope_and_cache(&x_last, &rope, pos, Some(&mut cache))
+                .unwrap();
+            let ref_last = &y_ref.tensor.as_slice()[pos * d_model..(pos + 1) * d_model];
+            for (i, (&g, &w)) in y_last
+                .tensor
+                .as_slice()
+                .iter()
+                .zip(ref_last.iter())
+                .enumerate()
+            {
+                assert!(
+                    (g - w).abs() < 1e-4,
+                    "{label} init={init_tail} chunk={chunk_len} follow[{i}]: {g} vs {w}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn kv_cache_sliding_window_32_vs_64_vs_128_eviction_boundary_decode_and_materialize() {
+    let cpu = MoiraiBackend::new();
+    let batch = 1usize;
+    let d_model = 16usize;
+    let n_heads = 4usize;
+    let n_kv = 2usize;
+    let d_head = 4usize;
+    let empty_kv = Tensor::<f32, MoiraiBackend>::zeros_on([batch, n_kv, 0, d_head], &cpu).unwrap();
+    let gqa = GroupedQueryAttention::<f32, MoiraiBackend>::new(
+        d_model, n_heads, n_kv, d_head, false, true, 1e-6, 321,
+    )
+    .unwrap();
+    let rope = RotaryEmbedding::<f32, MoiraiBackend>::new(512, d_head, 10_000.0).unwrap();
+    let _ng = coeus_autograd::no_grad_guard();
+
+    for &(window_size, num_sink_tokens, total) in &[
+        (32usize, 0usize, 75usize),
+        (32, 4, 75),
+        (64, 0, 140),
+        (64, 4, 140),
+        (128, 0, 210),
+        (128, 4, 210),
+    ] {
+        let x_data: Vec<f32> = (0..(total * d_model))
+            .map(|i| ((i as f32) * 0.027).sin() * 0.25)
+            .collect();
+        let x_all = Tensor::from_slice_on([batch, total, d_model], &x_data, &cpu).unwrap();
+
+        let mut cache_dec = KvCache::with_policy(KvCachePolicy::SlidingWindow {
+            window_size,
+            num_sink_tokens,
+            rope_mode: SinkRopeMode::Absolute,
+        });
+        let mut cache_bulk = KvCache::with_policy(KvCachePolicy::SlidingWindow {
+            window_size,
+            num_sink_tokens,
+            rope_mode: SinkRopeMode::Absolute,
+        });
+
+        for t in 0..total {
+            let xt = Var::new(
+                x_all
+                    .slice(&[(0, batch), (t, t + 1), (0, d_model)])
+                    .to_contiguous_on(&cpu)
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
+            let out = gqa
+                .forward_with_rope_and_cache(&xt, &rope, t, Some(&mut cache_dec))
+                .unwrap();
+            assert!(out.tensor.as_slice().iter().all(|v| v.is_finite()));
+            if window_size < 64 {
+                assert_eq!(cache_dec.num_sealed_blocks(), 0);
+                assert!(cache_dec.seq_len() <= num_sink_tokens + window_size);
+            } else {
+                assert!(cache_dec.seq_len() <= num_sink_tokens + window_size + 64);
+            }
+        }
+        let _ = gqa
+            .forward_with_rope_and_cache(
+                &Var::new(x_all, false).unwrap(),
+                &rope,
+                0,
+                Some(&mut cache_bulk),
+            )
+            .unwrap();
+        let (mk_dec, mv_dec) = cache_dec.append(&empty_kv, &empty_kv).unwrap();
+        let (mk_bulk, mv_bulk) = cache_bulk.append(&empty_kv, &empty_kv).unwrap();
+        assert_eq!(
+            mk_dec.shape(),
+            mk_bulk.shape(),
+            "w={window_size},s={num_sink_tokens}"
+        );
+        for (i, (&a, &b)) in mk_dec
+            .as_slice()
+            .iter()
+            .zip(mk_bulk.as_slice().iter())
+            .enumerate()
+        {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "w={window_size},s={num_sink_tokens} K[{i}]: {a} vs {b}"
+            );
+        }
+        for (i, (&a, &b)) in mv_dec
+            .as_slice()
+            .iter()
+            .zip(mv_bulk.as_slice().iter())
+            .enumerate()
+        {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "w={window_size},s={num_sink_tokens} V[{i}]: {a} vs {b}"
+            );
+        }
+    }
+}
