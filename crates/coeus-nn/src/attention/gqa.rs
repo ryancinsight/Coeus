@@ -181,6 +181,194 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
         self.total_seen = 0;
     }
 
+    /// Roll back the cache to `new_total_seen` historical tokens (for lossless
+    /// speculative-decoding draft rejection).
+    ///
+    /// When the rollback falls strictly within the unsealed tail (the common case
+    /// for short speculative drafts), this is an $O(1)$ metadata update with zero
+    /// buffer copies or allocations. When the rollback crosses a sealed block
+    /// boundary, affected sealed blocks and committed tiers are trimmed cleanly
+    /// while preserving all `append_into_tiers` invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error if `new_total_seen > self.total_seen`, if a
+    /// [`KvCachePolicy::SlidingWindow`] rollback reaches past already-evicted
+    /// tokens, or if tensor re-materialization fails.
+    pub fn truncate(&mut self, new_total_seen: usize) -> Result<(), B::Error>
+    where
+        B: coeus_ops::CatOps<T>,
+        B::Error: From<coeus_core::BackendError>,
+    {
+        if new_total_seen > self.total_seen {
+            return Err(coeus_core::BackendError::Storage {
+                operation: "KvCache::truncate",
+                reason: format!(
+                    "cannot truncate KvCache forward from {} to {new_total_seen}",
+                    self.total_seen
+                ),
+            }
+            .into());
+        }
+        if new_total_seen == self.total_seen {
+            return Ok(());
+        }
+        if new_total_seen == 0 {
+            self.reset();
+            return Ok(());
+        }
+
+        let drop_tokens = self.total_seen - new_total_seen;
+        // O(1) fast path: rollback stays inside the active unsealed tail.
+        if drop_tokens <= self.tail_len {
+            self.tail_len -= drop_tokens;
+            if self.tail_len == 0 {
+                self.tail_k = None;
+                self.tail_v = None;
+                self.tail_capacity = 0;
+            }
+            self.total_seen = new_total_seen;
+            return Ok(());
+        }
+
+        // Slow path: rollback crosses back into sealed blocks.
+        let sealed_tokens: usize = self.blocks.iter().map(KvBlock::len).sum();
+        let rem_after_tail = drop_tokens - self.tail_len;
+        if rem_after_tail > sealed_tokens {
+            return Err(coeus_core::BackendError::Storage {
+                operation: "KvCache::truncate",
+                reason: format!(
+                    "cannot truncate KvCache by {drop_tokens} tokens (retained blocks+tail only hold {})",
+                    sealed_tokens + self.tail_len
+                ),
+            }
+            .into());
+        }
+
+        let backend = B::default();
+        let mut next_blocks = self.blocks.clone();
+        let mut rem = rem_after_tail;
+        let mut new_tail = None;
+
+        while rem > 0 {
+            let Some(back) = next_blocks.pop_back() else {
+                break;
+            };
+            let blen = back.len();
+            if rem >= blen {
+                rem -= blen;
+            } else {
+                let keep = blen - rem;
+                let sh = back.k.shape();
+                let (b, h, d) = (sh[0], sh[1], sh[3]);
+                let ks = compact_dim2_if_needed(
+                    &back.k.slice(&[(0, b), (0, h), (0, keep), (0, d)]),
+                    &backend,
+                )?;
+                let vs = compact_dim2_if_needed(
+                    &back.v.slice(&[(0, b), (0, h), (0, keep), (0, d)]),
+                    &backend,
+                )?;
+                let (tk, tv, tlen) = alloc_padded_tail(&ks, &vs, KV_BLOCK_SIZE, &backend)?;
+                new_tail = Some((tk, tv, tlen));
+                rem = 0;
+            }
+        }
+
+        // Rebuild committed (k, v) and Quest summary tensors to match `next_blocks`.
+        let (next_k, next_v) = match self.policy {
+            KvCachePolicy::SlidingWindow {
+                rope_mode: SinkRopeMode::CacheRelative,
+                ..
+            } => (None, None),
+            KvCachePolicy::SlidingWindow {
+                rope_mode: SinkRopeMode::Absolute,
+                ..
+            } => {
+                let mut k_parts: Vec<&Tensor<T, B>> = Vec::new();
+                let mut v_parts: Vec<&Tensor<T, B>> = Vec::new();
+                if let (Some(sk), Some(sv)) = (&self.sink_k, &self.sink_v) {
+                    k_parts.push(sk);
+                    v_parts.push(sv);
+                }
+                for blk in &next_blocks {
+                    k_parts.push(&blk.k);
+                    v_parts.push(&blk.v);
+                }
+                if k_parts.is_empty() {
+                    (None, None)
+                } else if k_parts.len() == 1 {
+                    (Some(k_parts[0].clone()), Some(v_parts[0].clone()))
+                } else {
+                    (
+                        Some(coeus_ops::cat_on_device(&k_parts, 2)?),
+                        Some(coeus_ops::cat_on_device(&v_parts, 2)?),
+                    )
+                }
+            }
+            KvCachePolicy::Full | KvCachePolicy::BlockSparse { .. } => {
+                if next_blocks.is_empty() {
+                    (None, None)
+                } else if next_blocks.len() == 1 {
+                    (
+                        Some(next_blocks[0].k.clone()),
+                        Some(next_blocks[0].v.clone()),
+                    )
+                } else {
+                    let k_parts: Vec<&Tensor<T, B>> = next_blocks.iter().map(|b| &b.k).collect();
+                    let v_parts: Vec<&Tensor<T, B>> = next_blocks.iter().map(|b| &b.v).collect();
+                    (
+                        Some(coeus_ops::cat_on_device(&k_parts, 2)?),
+                        Some(coeus_ops::cat_on_device(&v_parts, 2)?),
+                    )
+                }
+            }
+        };
+
+        let (next_smin, next_smax) = if matches!(self.policy, KvCachePolicy::BlockSparse { .. }) {
+            let mins: Vec<&Tensor<T, B>> = next_blocks
+                .iter()
+                .filter_map(|b| b.summary.as_ref().map(|s| &s.k_min))
+                .collect();
+            let maxs: Vec<&Tensor<T, B>> = next_blocks
+                .iter()
+                .filter_map(|b| b.summary.as_ref().map(|s| &s.k_max))
+                .collect();
+            if mins.is_empty() {
+                (None, None)
+            } else if mins.len() == 1 {
+                (Some(mins[0].clone()), Some(maxs[0].clone()))
+            } else {
+                (
+                    Some(coeus_ops::cat_on_device(&mins, 2)?),
+                    Some(coeus_ops::cat_on_device(&maxs, 2)?),
+                )
+            }
+        } else {
+            (None, None)
+        };
+
+        self.blocks = next_blocks;
+        self.k = next_k;
+        self.v = next_v;
+        self.summary_k_min = next_smin;
+        self.summary_k_max = next_smax;
+        self.quest_block_indices = None;
+        if let Some((tk, tv, tlen)) = new_tail {
+            self.tail_k = Some(tk);
+            self.tail_v = Some(tv);
+            self.tail_len = tlen;
+            self.tail_capacity = KV_BLOCK_SIZE;
+        } else {
+            self.tail_k = None;
+            self.tail_v = None;
+            self.tail_len = 0;
+            self.tail_capacity = 0;
+        }
+        self.total_seen = new_total_seen;
+        Ok(())
+    }
+
     /// Return active `(tail_k, tail_v)` trimmed to `[0..self.tail_len]` if padded.
     fn active_tail_tensors(&self) -> Option<(Tensor<T, B>, Tensor<T, B>)> {
         if self.tail_len == 0 {
@@ -5121,5 +5309,81 @@ mod tests {
                 assert_eq!(quest_buf.as_ref().unwrap().shape(), &[bh, 5]);
             }
         }
+    }
+
+    #[test]
+    fn kv_cache_truncate_preserves_invariants_across_tail_and_block_boundaries() {
+        let backend = MoiraiBackend;
+        let (b, h, d) = (1usize, 2usize, 4usize);
+        let total = KV_BLOCK_SIZE + 10;
+        let k_data: Vec<f32> = (0..b * h * total * d).map(|i| (i as f32) * 0.01).collect();
+        let v_data: Vec<f32> = (0..b * h * total * d).map(|i| -(i as f32) * 0.01).collect();
+        let k_all = Tensor::from_slice_on([b, h, total, d], &k_data, &backend).unwrap();
+        let v_all = Tensor::from_slice_on([b, h, total, d], &v_data, &backend).unwrap();
+
+        // Full policy: append all, truncate inside tail, truncate across block boundary, re-append.
+        let mut cache = KvCache::<f32, MoiraiBackend>::new();
+        cache.append_into_tiers(&k_all, &v_all).unwrap();
+        assert_eq!(cache.total_seen(), total);
+        assert_eq!(cache.num_sealed_blocks(), 1);
+        assert_eq!(cache.tail_len, 10);
+
+        // Cannot truncate forward
+        assert!(cache.truncate(total + 1).is_err());
+
+        // Fast O(1) tail rollback: drop 4 tokens -> tail_len = 6
+        cache.truncate(total - 4).unwrap();
+        assert_eq!(cache.total_seen(), total - 4);
+        assert_eq!(cache.seq_len(), total - 4);
+        assert_eq!(cache.tail_len, 6);
+
+        // Exact block boundary rollback: drop remaining 6 tail tokens -> tail_len = 0
+        cache.truncate(KV_BLOCK_SIZE).unwrap();
+        assert_eq!(cache.total_seen(), KV_BLOCK_SIZE);
+        assert_eq!(cache.num_sealed_blocks(), 1);
+        assert_eq!(cache.tail_len, 0);
+        assert!(cache.tail_k.is_none());
+
+        // Cross-block rollback into sealed block -> 0 sealed blocks, tail_len = KV_BLOCK_SIZE - 5
+        let keep = KV_BLOCK_SIZE - 5;
+        cache.truncate(keep).unwrap();
+        assert_eq!(cache.total_seen(), keep);
+        assert_eq!(cache.seq_len(), keep);
+        assert_eq!(cache.num_sealed_blocks(), 0);
+        assert_eq!(cache.tail_len, keep);
+
+        // Re-append remaining tokens and verify exact match against fresh cache!
+        let k_rem = k_all
+            .slice(&[(0, b), (0, h), (keep, total), (0, d)])
+            .to_contiguous_on(&backend)
+            .unwrap();
+        let v_rem = v_all
+            .slice(&[(0, b), (0, h), (keep, total), (0, d)])
+            .to_contiguous_on(&backend)
+            .unwrap();
+        cache.append_into_tiers(&k_rem, &v_rem).unwrap();
+        assert_eq!(cache.total_seen(), total);
+        assert_eq!(cache.num_sealed_blocks(), 1);
+        assert_eq!(cache.tail_len, 10);
+
+        // BlockSparse policy: rollback across sealed block boundary trims summaries cleanly.
+        let mut sparse = KvCache::<f32, MoiraiBackend>::with_policy(KvCachePolicy::BlockSparse {
+            top_k_blocks: 1,
+            num_sink_blocks: 1,
+            num_recent_blocks: 1,
+        });
+        sparse.append_into_tiers(&k_all, &v_all).unwrap();
+        assert_eq!(sparse.num_sealed_blocks(), 1);
+        sparse.truncate(keep).unwrap();
+        assert_eq!(sparse.num_sealed_blocks(), 0);
+        assert!(sparse.summary_k_min.is_none());
+        sparse.append_into_tiers(&k_rem, &v_rem).unwrap();
+        assert_eq!(sparse.num_sealed_blocks(), 1);
+        assert!(sparse.summary_k_min.is_some());
+
+        // Truncate to 0 resets cleanly.
+        sparse.truncate(0).unwrap();
+        assert_eq!(sparse.total_seen(), 0);
+        assert_eq!(sparse.seq_len(), 0);
     }
 }

@@ -1761,6 +1761,7 @@ fn metal_fused_rmsnorm_rope_swiglu_f32_and_f16_match_reference() {
         gate_proj: as_linear_f16(&mlp_cpu.gate_proj),
         up_proj: as_linear_f16(&mlp_cpu.up_proj),
         down_proj: as_linear_f16(&mlp_cpu.down_proj),
+        packed_gate_up: None,
     };
     let mx_vals: Vec<f32> = (0..24).map(|i| (i as f32) * 0.1 - 1.1).collect();
     let mx_f16: Vec<F16> = mx_vals
@@ -7023,6 +7024,86 @@ fn metal_slice_node_backward_aliasing_zero_overlap_and_embedding_device_f32_and_
                 .map(|v| v.to_bits())
                 .collect::<Vec<_>>(),
             "Metal F16 embedding_device backward must match CPU bit-for-bit"
+        );
+    }
+}
+
+#[test]
+fn metal_speculative_decoding_and_packed_gate_up_match_greedy_exact() {
+    use coeus_llm::{
+        generate_speculative_with_metrics, generate_with_metrics, GenerationConfig,
+        SpeculativeConfig,
+    };
+
+    if metal_device_limits().is_err() {
+        return;
+    }
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.max_position_embeddings = 128;
+    cfg.num_hidden_layers = 2;
+
+    let mut model = CausalLm::<f32, MetalBackend>::new(cfg.clone(), 42).unwrap();
+    let draft_same = model.clone();
+    let draft_diff = CausalLm::<f32, MetalBackend>::new(cfg, 77).unwrap();
+
+    let prompt_ids = tok.encode("acoustic impedance Z = rho * c; acoustic impedance");
+    let gen_cfg = GenerationConfig {
+        max_new_tokens: 16,
+        temperature: 0.0,
+        repetition_penalty: 1.0,
+        ..GenerationConfig::default()
+    };
+    let spec_cfg = SpeculativeConfig {
+        draft_tokens: 4,
+        ngram_size: 3,
+    };
+
+    let baseline = generate_with_metrics(&model, &prompt_ids, &gen_cfg).unwrap();
+    model.pack_inference_weights().unwrap();
+    let packed = generate_with_metrics(&model, &prompt_ids, &gen_cfg).unwrap();
+    assert_eq!(packed.tokens, baseline.tokens);
+
+    let spec_same = generate_speculative_with_metrics(
+        &model,
+        Some(&draft_same),
+        &prompt_ids,
+        &gen_cfg,
+        &spec_cfg,
+    )
+    .unwrap();
+    assert_eq!(spec_same.generation.tokens, baseline.tokens);
+    assert_eq!(spec_same.draft_accepted, spec_same.draft_proposed);
+
+    let spec_diff = generate_speculative_with_metrics(
+        &model,
+        Some(&draft_diff),
+        &prompt_ids,
+        &gen_cfg,
+        &spec_cfg,
+    )
+    .unwrap();
+    assert_eq!(
+        spec_diff.generation.tokens, baseline.tokens,
+        "Metal KV-cache rollback during speculative decoding must stay token-for-token lossless"
+    );
+
+    if coeus_metal::metal_supports_f16().unwrap_or(false) {
+        let mut model_f16 = model.cast_to_f16_on::<MetalBackend>().unwrap();
+        let draft_f16_diff = draft_diff.cast_to_f16_on::<MetalBackend>().unwrap();
+        model_f16.pack_inference_weights().unwrap();
+        let base_f16 = generate_with_metrics(&model_f16, &prompt_ids, &gen_cfg).unwrap();
+        let spec_f16 = generate_speculative_with_metrics(
+            &model_f16,
+            Some(&draft_f16_diff),
+            &prompt_ids,
+            &gen_cfg,
+            &spec_cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            spec_f16.generation.tokens, base_f16.tokens,
+            "Metal F16 speculative decoding with KV rollback must stay token-for-token lossless"
         );
     }
 }

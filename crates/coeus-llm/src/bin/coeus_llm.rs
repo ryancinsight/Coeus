@@ -5,9 +5,10 @@ use coeus_autograd::DivergenceKind;
 use coeus_core::MoiraiBackend;
 use coeus_llm::continual::ingest::import_antigravity_transcript_with_limit;
 use coeus_llm::continual::{
-    import_chatgpt_export, import_claude_export, import_gemini_export, import_markdown_log,
-    mine_atlas_corpus, verify_conversation_record, BenchmarkSuite, ConversationRecord,
-    PromotionDecision, PromotionGate, ReplayBuffer,
+    evaluate_answer_suite, import_chatgpt_export, import_claude_export, import_gemini_export,
+    import_markdown_log, mine_atlas_corpus, verify_conversation_record, AnswerEvalReport,
+    AnswerEvalSuite, BenchmarkSuite, ConversationRecord, PromotionDecision, PromotionGate,
+    ReplayBuffer,
 };
 use coeus_llm::distill::{
     extract_teacher_topk_logits, extract_teacher_topk_logits_chunked_with_lskd,
@@ -19,8 +20,9 @@ use coeus_llm::pipeline::{
     ContinualRunConfig, ContinualRunOutcome, LoadedTokenizer,
 };
 use coeus_llm::{
-    generate, generate_with_metrics, ByteTokenizer, CausalLm, CausalLmConfig, ChatRole,
-    ChatTemplate, ChatTurn, GenerationConfig, GenerationOutput, Tokenizer,
+    generate, generate_speculative_with_metrics, generate_with_metrics, ByteTokenizer, CausalLm,
+    CausalLmConfig, ChatRole, ChatTemplate, ChatTurn, GenerationConfig, GenerationOutput,
+    SpeculativeConfig, Tokenizer,
 };
 use coeus_nn::LoraConfig;
 use coeus_tensor::{inspect_safetensors, StateLimits};
@@ -512,7 +514,7 @@ fn run_cache_teacher_on<B>(
     temperature: f64,
     chunk_tokens: usize,
     max_seq_len: Option<usize>,
-    template: ChatTemplate,
+    template: Option<ChatTemplate>,
     lskd: bool,
     device_label: &str,
 ) -> Result<(), String>
@@ -527,12 +529,14 @@ where
         + Default
         + 'static,
 {
+    let tokenizer = load_tokenizer(Some(model_dir))?;
+    let resolved_template = template.unwrap_or_else(|| tokenizer.suggested_chat_template());
     let teacher = CausalLm::<f32, B>::from_safetensors_dir_inference(model_dir)?;
     let seq_cap = max_seq_len
         .unwrap_or(1024)
         .min(teacher.config.max_position_embeddings)
         .max(1);
-    let items = prepare_teacher_items(model_dir, input, seq_cap, template)?;
+    let items = prepare_teacher_items(model_dir, input, seq_cap, resolved_template)?;
     let mut extracted = Vec::with_capacity(items.len());
     for item in &items {
         let pair = extract_teacher_topk_logits_chunked_with_lskd(
@@ -576,7 +580,7 @@ struct DistillArgs {
     rank: usize,
     anchor_kl: f64,
     eval_per_domain: usize,
-    template: ChatTemplate,
+    template: Option<ChatTemplate>,
     device: DeviceKind,
 }
 
@@ -777,7 +781,7 @@ fn parse_distill_args(args: &[String]) -> Result<Option<DistillArgs>, String> {
         rank: rank.unwrap_or(8),
         anchor_kl: anchor_kl.unwrap_or(0.05),
         eval_per_domain: eval_per_domain.unwrap_or(2),
-        template: template.unwrap_or(ChatTemplate::Plain),
+        template,
         device: device.unwrap_or(DeviceKind::Cpu),
     }))
 }
@@ -791,6 +795,7 @@ struct PreparedDistillInputs {
 
 fn prepare_distill_inputs(
     args: &DistillArgs,
+    resolved_template: ChatTemplate,
     model_max_pos: usize,
 ) -> Result<PreparedDistillInputs, String> {
     let effective_max_seq_len = args.max_seq_len.unwrap_or(1024).min(model_max_pos).max(1);
@@ -807,7 +812,7 @@ fn prepare_distill_inputs(
     let has_teacher = teacher_recs.as_ref().is_some_and(|r| !r.is_empty());
     let run_cfg = ContinualRunConfig {
         output_dir: args.output_dir.clone(),
-        template: args.template,
+        template: resolved_template,
         lora: Some(LoraConfig {
             rank: args.rank,
             alpha: (args.rank as f64) * 2.0,
@@ -899,7 +904,14 @@ where
     if args.gradient_checkpointing {
         model.config.gradient_checkpointing = true;
     }
-    let prepared = prepare_distill_inputs(args, model.config.max_position_embeddings)?;
+    let resolved_template = args
+        .template
+        .unwrap_or_else(|| tokenizer.suggested_chat_template());
+    let prepared = prepare_distill_inputs(
+        args,
+        resolved_template,
+        model.config.max_position_embeddings,
+    )?;
     let outcome = run_continual_distillation_cycle(
         &mut model,
         &prepared.train,
@@ -1004,6 +1016,7 @@ fn run_generate_with_model<T, B>(
     temperature: f64,
     repetition_penalty: f64,
     template: ChatTemplate,
+    speculative_draft: Option<usize>,
     device_label: &str,
     dtype_label: &str,
 ) -> Result<(), String>
@@ -1025,8 +1038,29 @@ where
         repetition_penalty,
         template,
     );
-    let out = generate_with_metrics(model, &prompt_ids, &gen_cfg)?;
-    report_generate_output(tokenizer, &out, device_label, dtype_label)
+    if let Some(draft_k) = speculative_draft {
+        let sc = SpeculativeConfig {
+            draft_tokens: draft_k,
+            ..SpeculativeConfig::default()
+        };
+        let spec = generate_speculative_with_metrics(model, None, &prompt_ids, &gen_cfg, &sc)?;
+        write_line(&format!(
+            "Generated (device={device_label}, dtype={dtype_label}, spec_draft={draft_k}, accept={}/{} [{:.1}%], tokens={}, prefill_ms={:.1}, decode_tokens={}, decode_ms={:.1}, tok_per_sec={:.2}): {:?}",
+            spec.draft_accepted,
+            spec.draft_proposed,
+            spec.acceptance_rate * 100.0,
+            spec.generation.tokens.len(),
+            spec.generation.prefill_ms,
+            spec.generation.decode_tokens,
+            spec.generation.decode_ms,
+            spec.generation.tok_per_sec,
+            tokenizer.decode(&spec.generation.tokens)
+        ))
+        .map_err(|e| e.to_string())
+    } else {
+        let out = generate_with_metrics(model, &prompt_ids, &gen_cfg)?;
+        report_generate_output(tokenizer, &out, device_label, dtype_label)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1038,10 +1072,11 @@ fn run_generate_f32_on<B>(
     max_new_tokens: usize,
     temperature: f64,
     repetition_penalty: f64,
-    template: ChatTemplate,
+    template: Option<ChatTemplate>,
     sliding_window: Option<usize>,
     sink_tokens: usize,
     kv_sparse_top_k: Option<usize>,
+    speculative_draft: Option<usize>,
     device_label: &str,
 ) -> Result<(), String>
 where
@@ -1056,6 +1091,7 @@ where
         + 'static,
 {
     let tokenizer = load_tokenizer(model_dir)?;
+    let resolved_template = template.unwrap_or_else(|| tokenizer.suggested_chat_template());
     let mut model = match model_dir {
         Some(dir) => CausalLm::<f32, B>::from_safetensors_dir_inference(dir)?,
         None => CausalLm::<f32, B>::new(CausalLmConfig::tiny_scratch(tokenizer.vocab_size()), 42)?,
@@ -1072,6 +1108,9 @@ where
             model.merge_adapters().map_err(|e| e.to_string())?;
         }
     }
+    if !model.lora_active {
+        model.pack_inference_weights().map_err(|e| e.to_string())?;
+    }
     run_generate_with_model(
         &model,
         &tokenizer,
@@ -1079,7 +1118,8 @@ where
         max_new_tokens,
         temperature,
         repetition_penalty,
-        template,
+        resolved_template,
+        speculative_draft,
         device_label,
         "f32",
     )
@@ -1087,28 +1127,58 @@ where
 
 #[cfg(feature = "metal")]
 #[allow(clippy::too_many_arguments)]
-fn run_generate_f16_metal(
-    prompt_text: &str,
+fn load_f16_metal_model(
     model_dir: &Path,
-    max_new_tokens: usize,
-    temperature: f64,
-    repetition_penalty: f64,
-    template: ChatTemplate,
+    adapter: Option<&Path>,
     sliding_window: Option<usize>,
     sink_tokens: usize,
     kv_sparse_top_k: Option<usize>,
-) -> Result<(), String> {
-    let tokenizer = load_tokenizer(Some(model_dir))?;
-    let mut model =
+) -> Result<CausalLm<eunomia::F16, coeus_metal::MetalBackend>, String> {
+    let mut model = if let Some(ad_path) = adapter {
+        let mut f32_model =
+            CausalLm::<f32, MoiraiBackend>::from_safetensors_dir_inference(model_dir)?;
+        f32_model.load_adapter_safetensors_with_grad(ad_path, false)?;
+        f32_model.merge_adapters().map_err(|e| e.to_string())?;
+        f32_model.cast_to_f16_on::<coeus_metal::MetalBackend>()?
+    } else {
         CausalLm::<eunomia::F16, coeus_metal::MetalBackend>::from_safetensors_dir_inference(
             model_dir,
-        )?;
+        )?
+    };
     apply_kv_overrides(
         &mut model.config,
         sliding_window,
         sink_tokens,
         kv_sparse_top_k,
     );
+    model.pack_inference_weights().map_err(|e| e.to_string())?;
+    Ok(model)
+}
+
+#[cfg(feature = "metal")]
+#[allow(clippy::too_many_arguments)]
+fn run_generate_f16_metal(
+    prompt_text: &str,
+    model_dir: &Path,
+    adapter: Option<&Path>,
+    max_new_tokens: usize,
+    temperature: f64,
+    repetition_penalty: f64,
+    template: Option<ChatTemplate>,
+    sliding_window: Option<usize>,
+    sink_tokens: usize,
+    kv_sparse_top_k: Option<usize>,
+    speculative_draft: Option<usize>,
+) -> Result<(), String> {
+    let tokenizer = load_tokenizer(Some(model_dir))?;
+    let resolved_template = template.unwrap_or_else(|| tokenizer.suggested_chat_template());
+    let model = load_f16_metal_model(
+        model_dir,
+        adapter,
+        sliding_window,
+        sink_tokens,
+        kv_sparse_top_k,
+    )?;
     run_generate_with_model(
         &model,
         &tokenizer,
@@ -1116,25 +1186,185 @@ fn run_generate_f16_metal(
         max_new_tokens,
         temperature,
         repetition_penalty,
-        template,
+        resolved_template,
+        speculative_draft,
         "metal",
         "f16",
     )
 }
 
-fn validate_f16_generate_dir<'a>(
-    model_dir: Option<&'a Path>,
-    adapter: Option<&Path>,
-) -> Result<&'a Path, String> {
-    if adapter.is_some() {
+fn validate_f16_generate_dir(
+    model_dir: Option<&Path>,
+    no_merge_adapter: bool,
+) -> Result<&Path, String> {
+    if no_merge_adapter {
         return Err(
-            "--adapter requires --dtype f32; merge the adapter into a checkpoint before --dtype f16 inference"
+            "--no-merge-adapter requires --dtype f32; F16 adapter inference always merges in f32 before casting"
                 .to_owned(),
         );
     }
     model_dir.ok_or_else(|| {
         "--scratch requires --dtype f32; pass --model-dir <dir> for --dtype f16".to_owned()
     })
+}
+
+fn run_merge_adapter(
+    model_dir: &Path,
+    adapter: &Path,
+    output_dir: &Path,
+    dtype: DtypeKind,
+) -> Result<(), String> {
+    let mut model = CausalLm::<f32, MoiraiBackend>::from_safetensors_dir_inference(model_dir)?;
+    model.load_adapter_safetensors_with_grad(adapter, false)?;
+    model.merge_adapters().map_err(|e| e.to_string())?;
+    let save_f16 = matches!(dtype, DtypeKind::F16);
+    model.save_merged_checkpoint_dir(Some(model_dir), output_dir, save_f16)?;
+    write_line(&format!(
+        "Merged adapter {} into {} (dtype={}) -> {}",
+        adapter.display(),
+        model_dir.display(),
+        if save_f16 { "f16" } else { "f32" },
+        output_dir.display()
+    ))
+    .map_err(|e| e.to_string())
+}
+
+fn report_answer_eval(
+    report: &AnswerEvalReport,
+    device_label: &str,
+    dtype_label: &str,
+    as_json: bool,
+) -> Result<(), String> {
+    if as_json {
+        let json = serde_json::to_string_pretty(report).map_err(|e| e.to_string())?;
+        return write_line(&json).map_err(|e| e.to_string());
+    }
+    write_line(&format!(
+        "AnswerEval (device={device_label}, dtype={dtype_label}): {}/{} passed ({:.1}%) | mean_tok_per_sec={:.1}",
+        report.total_passed,
+        report.total_probes,
+        report.overall_pass_rate * 100.0,
+        report.mean_tok_per_sec
+    ))
+    .map_err(|e| e.to_string())?;
+    for (domain, rate) in &report.domain_pass_rates {
+        write_line(&format!("  domain {domain:?}: {:.1}%", rate * 100.0))
+            .map_err(|e| e.to_string())?;
+    }
+    for o in &report.outcomes {
+        let status = if o.passed { "PASS" } else { "FAIL" };
+        if o.passed {
+            write_line(&format!(
+                "  [{status}] {} ({:?}, {} tok, {:.1} tok/s)",
+                o.id, o.domain, o.tokens_generated, o.tok_per_sec
+            ))
+            .map_err(|e| e.to_string())?;
+        } else {
+            write_line(&format!(
+                "  [{status}] {} ({:?}, {} tok): {}",
+                o.id,
+                o.domain,
+                o.tokens_generated,
+                o.failures.join("; ")
+            ))
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_eval_answers_f32_on<B>(
+    model_dir: Option<&Path>,
+    adapter: Option<&Path>,
+    merge_adapter: bool,
+    suite_path: Option<&Path>,
+    max_new_tokens: Option<usize>,
+    temperature: f64,
+    template: Option<ChatTemplate>,
+    speculative_draft: Option<usize>,
+    as_json: bool,
+    device_label: &str,
+) -> Result<(), String>
+where
+    B: coeus_nn::SdpAttentionDispatch<f32>
+        + coeus_ops::AttentionOps<f32>
+        + coeus_ops::RotateHalfOps<f32>
+        + coeus_ops::RandomInitOps<f32>
+        + coeus_ops::CatOps<f32>
+        + coeus_ops::EmbeddingOps<f32>
+        + coeus_ops::BatchControlOps
+        + Default
+        + 'static,
+{
+    let tokenizer = load_tokenizer(model_dir)?;
+    let resolved_template = template.unwrap_or_else(|| tokenizer.suggested_chat_template());
+    let suite = match suite_path {
+        Some(p) => AnswerEvalSuite::from_jsonl_file(p)?,
+        None => AnswerEvalSuite::atlas_default(),
+    };
+    let mut model = match model_dir {
+        Some(dir) => CausalLm::<f32, B>::from_safetensors_dir_inference(dir)?,
+        None => CausalLm::<f32, B>::new(CausalLmConfig::tiny_scratch(tokenizer.vocab_size()), 42)?,
+    };
+    if let Some(ad_path) = adapter {
+        model.load_adapter_safetensors_with_grad(ad_path, false)?;
+        if merge_adapter {
+            model.merge_adapters().map_err(|e| e.to_string())?;
+        }
+    }
+    if !model.lora_active {
+        model.pack_inference_weights().map_err(|e| e.to_string())?;
+    }
+    let spec_cfg = speculative_draft.map(|k| SpeculativeConfig {
+        draft_tokens: k,
+        ..SpeculativeConfig::default()
+    });
+    let report = evaluate_answer_suite(
+        &model,
+        &tokenizer,
+        resolved_template,
+        &suite,
+        max_new_tokens,
+        temperature,
+        spec_cfg.as_ref(),
+    )?;
+    report_answer_eval(&report, device_label, "f32", as_json)
+}
+
+#[cfg(feature = "metal")]
+#[allow(clippy::too_many_arguments)]
+fn run_eval_answers_f16_metal(
+    model_dir: &Path,
+    adapter: Option<&Path>,
+    suite_path: Option<&Path>,
+    max_new_tokens: Option<usize>,
+    temperature: f64,
+    template: Option<ChatTemplate>,
+    speculative_draft: Option<usize>,
+    as_json: bool,
+) -> Result<(), String> {
+    let tokenizer = load_tokenizer(Some(model_dir))?;
+    let resolved_template = template.unwrap_or_else(|| tokenizer.suggested_chat_template());
+    let suite = match suite_path {
+        Some(p) => AnswerEvalSuite::from_jsonl_file(p)?,
+        None => AnswerEvalSuite::atlas_default(),
+    };
+    let model = load_f16_metal_model(model_dir, adapter, None, 0, None)?;
+    let spec_cfg = speculative_draft.map(|k| SpeculativeConfig {
+        draft_tokens: k,
+        ..SpeculativeConfig::default()
+    });
+    let report = evaluate_answer_suite(
+        &model,
+        &tokenizer,
+        resolved_template,
+        &suite,
+        max_new_tokens,
+        temperature,
+        spec_cfg.as_ref(),
+    )?;
+    report_answer_eval(&report, "metal", "f16", as_json)
 }
 
 macro_rules! dispatch_device {
@@ -1314,7 +1544,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     temperature.unwrap_or(2.0),
                     chunk_tokens.unwrap_or(128),
                     max_seq_len,
-                    template.unwrap_or(ChatTemplate::Plain),
+                    template,
                     lskd,
                 )
             }
@@ -1325,8 +1555,83 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|e| e.to_string()),
             Err(err) => Err(err),
         },
+        "merge-adapter" => match parse_merge_adapter_args(&args[2..]) {
+            Ok(None) => write_line("usage: coeus-llm merge-adapter --model-dir <dir> --adapter <path> --output-dir <dir> [--dtype f32|f16]")
+                .map_err(|e| e.to_string()),
+            Ok(Some(m)) => run_merge_adapter(&m.model_dir, &m.adapter, &m.output_dir, m.dtype),
+            Err(err) => Err(err),
+        },
+        "eval-answers" => match parse_eval_answers_args(&args[2..]) {
+            Ok(None) => write_line("usage: coeus-llm eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16] [--device cpu|metal] [--json]")
+                .map_err(|e| e.to_string()),
+            Ok(Some(e)) => match e.dtype {
+                DtypeKind::F32 => dispatch_device!(
+                    e.device,
+                    run_eval_answers_f32_on,
+                    e.model_dir.as_deref(),
+                    e.adapter.as_deref(),
+                    !e.no_merge_adapter,
+                    e.suite.as_deref(),
+                    e.max_new_tokens,
+                    e.temperature,
+                    e.template,
+                    e.speculative_draft,
+                    e.as_json,
+                ),
+                DtypeKind::F16 => {
+                    let model_dir =
+                        validate_f16_generate_dir(e.model_dir.as_deref(), e.no_merge_adapter)?;
+                    match e.device {
+                        DeviceKind::Cpu => Err(
+                            "F16 evaluation requires --device metal; use --dtype f32 on cpu"
+                                .to_owned(),
+                        ),
+                        DeviceKind::Metal => {
+                            #[cfg(feature = "metal")]
+                            {
+                                match coeus_metal::metal_supports_f16() {
+                                    Ok(true) => {}
+                                    Ok(false) => {
+                                        return Err(
+                                            "Metal device does not support ShaderF16; use --dtype f32"
+                                                .to_owned()
+                                                .into(),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        return Err(format!(
+                                            "failed to query Metal ShaderF16 capability: {err}"
+                                        )
+                                        .into());
+                                    }
+                                }
+                                run_eval_answers_f16_metal(
+                                    model_dir,
+                                    e.adapter.as_deref(),
+                                    e.suite.as_deref(),
+                                    e.max_new_tokens,
+                                    e.temperature,
+                                    e.template,
+                                    e.speculative_draft,
+                                    e.as_json,
+                                )
+                            }
+                            #[cfg(not(feature = "metal"))]
+                            {
+                                let _ = model_dir;
+                                Err(
+                                    "Metal backend not compiled in; rebuild with `--features metal`"
+                                        .to_owned(),
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            Err(err) => Err(err),
+        },
         "generate" => match parse_generate_args(&args[2..]) {
-            Ok(None) => write_line("usage: coeus-llm generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--template plain|chatml|llama3] [--dtype f32|f16] [--device cpu|metal]")
+            Ok(None) => write_line("usage: coeus-llm generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16] [--device cpu|metal]")
                 .map_err(|e| e.to_string()),
             Ok(Some(g)) => {
                 // Default to 1.0 for greedy decoding so the zero-readback GPU argmax fast path runs.
@@ -1348,10 +1653,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         g.sliding_window,
                         g.sink_tokens,
                         g.kv_sparse_top_k,
+                        g.speculative_draft,
                     ),
                     DtypeKind::F16 => {
                         let model_dir =
-                            validate_f16_generate_dir(g.model_dir.as_deref(), g.adapter.as_deref())?;
+                            validate_f16_generate_dir(g.model_dir.as_deref(), g.no_merge_adapter)?;
                         match g.device {
                             DeviceKind::Cpu => Err(
                                 "F16 inference requires --device metal; use --dtype f32 on cpu"
@@ -1379,6 +1685,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     run_generate_f16_metal(
                                         &g.prompt,
                                         model_dir,
+                                        g.adapter.as_deref(),
                                         g.max_new_tokens,
                                         g.temperature,
                                         rep_pen,
@@ -1386,6 +1693,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         g.sliding_window,
                                         g.sink_tokens,
                                         g.kv_sparse_top_k,
+                                        g.speculative_draft,
                                     )
                                 }
                                 #[cfg(not(feature = "metal"))]
@@ -1410,7 +1718,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => Err(err),
         },
         "help" | "--help" | "-h" => write_line(
-            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--template plain|chatml|llama3] [--dtype f32|f16] [--device cpu|metal]",
+            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  merge-adapter --model-dir <dir> --adapter <path> --output-dir <dir> [--dtype f32|f16]\n  eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16] [--device cpu|metal] [--json]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16] [--device cpu|metal]",
         )
         .map_err(|e| e.to_string()),
         other => Err(format!(
@@ -1425,6 +1733,204 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[derive(Debug, Clone)]
+struct MergeAdapterArgs {
+    model_dir: PathBuf,
+    adapter: PathBuf,
+    output_dir: PathBuf,
+    dtype: DtypeKind,
+}
+
+fn parse_merge_adapter_args(args: &[String]) -> Result<Option<MergeAdapterArgs>, String> {
+    let mut model_dir = None;
+    let mut adapter = None;
+    let mut output_dir = None;
+    let mut dtype = None;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(args[i].as_str());
+        match flag {
+            "--help" | "-h" => return Ok(None),
+            "--model-dir" => {
+                set_once(
+                    &mut model_dir,
+                    PathBuf::from(take_flag_value(args, &mut i, flag, inline)?),
+                    flag,
+                )?;
+            }
+            "--adapter" => {
+                set_once(
+                    &mut adapter,
+                    PathBuf::from(take_flag_value(args, &mut i, flag, inline)?),
+                    flag,
+                )?;
+            }
+            "--output-dir" => {
+                set_once(
+                    &mut output_dir,
+                    PathBuf::from(take_flag_value(args, &mut i, flag, inline)?),
+                    flag,
+                )?;
+            }
+            "--dtype" => {
+                set_once(
+                    &mut dtype,
+                    parse_dtype_value(take_flag_value(args, &mut i, flag, inline)?)?,
+                    flag,
+                )?;
+            }
+            other => return Err(format!("unknown merge-adapter flag '{other}'")),
+        }
+    }
+    Ok(Some(MergeAdapterArgs {
+        model_dir: model_dir.ok_or("missing required --model-dir <dir>")?,
+        adapter: adapter.ok_or("missing required --adapter <path>")?,
+        output_dir: output_dir.ok_or("missing required --output-dir <dir>")?,
+        dtype: dtype.unwrap_or(DtypeKind::F16),
+    }))
+}
+
+#[derive(Debug, Clone)]
+struct EvalAnswersArgs {
+    model_dir: Option<PathBuf>,
+    adapter: Option<PathBuf>,
+    no_merge_adapter: bool,
+    suite: Option<PathBuf>,
+    max_new_tokens: Option<usize>,
+    temperature: f64,
+    speculative_draft: Option<usize>,
+    template: Option<ChatTemplate>,
+    dtype: DtypeKind,
+    device: DeviceKind,
+    as_json: bool,
+}
+
+fn parse_eval_answers_args(args: &[String]) -> Result<Option<EvalAnswersArgs>, String> {
+    let mut model_dir = None;
+    let mut scratch = false;
+    let mut adapter = None;
+    let mut no_merge_adapter = false;
+    let mut suite = None;
+    let mut max_new_tokens = None;
+    let mut temperature = None;
+    let mut speculative_draft = None;
+    let mut template = None;
+    let mut dtype = None;
+    let mut device = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(args[i].as_str());
+        match flag {
+            "--help" | "-h" => return Ok(None),
+            "--scratch" => {
+                if inline.is_some() {
+                    return Err("--scratch does not take a value".into());
+                }
+                if scratch {
+                    return Err("duplicate --scratch flag".into());
+                }
+                scratch = true;
+                i += 1;
+            }
+            "--model-dir" => {
+                set_once(
+                    &mut model_dir,
+                    PathBuf::from(take_flag_value(args, &mut i, flag, inline)?),
+                    flag,
+                )?;
+            }
+            "--adapter" => {
+                set_once(
+                    &mut adapter,
+                    PathBuf::from(take_flag_value(args, &mut i, flag, inline)?),
+                    flag,
+                )?;
+            }
+            "--no-merge-adapter" => {
+                if inline.is_some() {
+                    return Err("--no-merge-adapter does not take a value".into());
+                }
+                if no_merge_adapter {
+                    return Err("duplicate --no-merge-adapter flag".into());
+                }
+                no_merge_adapter = true;
+                i += 1;
+            }
+            "--suite" => {
+                set_once(
+                    &mut suite,
+                    PathBuf::from(take_flag_value(args, &mut i, flag, inline)?),
+                    flag,
+                )?;
+            }
+            "--max-new-tokens" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut max_new_tokens, parse_pos_usize(raw, flag)?, flag)?;
+            }
+            "--temperature" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut temperature, parse_nonneg_f64(raw, flag)?, flag)?;
+            }
+            "--speculative-draft" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut speculative_draft, parse_pos_usize(raw, flag)?, flag)?;
+            }
+            "--template" => {
+                set_once(
+                    &mut template,
+                    parse_template_value(take_flag_value(args, &mut i, flag, inline)?)?,
+                    flag,
+                )?;
+            }
+            "--dtype" => {
+                set_once(
+                    &mut dtype,
+                    parse_dtype_value(take_flag_value(args, &mut i, flag, inline)?)?,
+                    flag,
+                )?;
+            }
+            "--device" => {
+                set_once(
+                    &mut device,
+                    parse_device_value(take_flag_value(args, &mut i, flag, inline)?)?,
+                    flag,
+                )?;
+            }
+            "--json" => {
+                if inline.is_some() {
+                    return Err("--json does not take a value".into());
+                }
+                if as_json {
+                    return Err("duplicate --json flag".into());
+                }
+                as_json = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown eval-answers flag '{other}'")),
+        }
+    }
+    if model_dir.is_some() && scratch {
+        return Err("cannot specify both --model-dir and --scratch".to_owned());
+    }
+    if model_dir.is_none() && !scratch {
+        return Err("eval-answers requires either --model-dir <dir> or --scratch".to_owned());
+    }
+    Ok(Some(EvalAnswersArgs {
+        model_dir,
+        adapter,
+        no_merge_adapter,
+        suite,
+        max_new_tokens,
+        temperature: temperature.unwrap_or(0.0),
+        speculative_draft,
+        template,
+        dtype: dtype.unwrap_or(DtypeKind::F32),
+        device: device.unwrap_or(DeviceKind::Cpu),
+        as_json,
+    }))
+}
+
+#[derive(Debug, Clone)]
 struct GenerateArgs {
     prompt: String,
     model_dir: Option<PathBuf>,
@@ -1436,7 +1942,8 @@ struct GenerateArgs {
     sliding_window: Option<usize>,
     sink_tokens: usize,
     kv_sparse_top_k: Option<usize>,
-    template: ChatTemplate,
+    speculative_draft: Option<usize>,
+    template: Option<ChatTemplate>,
     dtype: DtypeKind,
     device: DeviceKind,
 }
@@ -1453,6 +1960,7 @@ fn parse_generate_args(args: &[String]) -> Result<Option<GenerateArgs>, String> 
     let mut sliding_window = None;
     let mut sink_tokens = None;
     let mut kv_sparse_top_k = None;
+    let mut speculative_draft = None;
     let mut template = None;
     let mut dtype = None;
     let mut device = None;
@@ -1538,6 +2046,10 @@ fn parse_generate_args(args: &[String]) -> Result<Option<GenerateArgs>, String> 
                     .map_err(|_| format!("invalid --kv-sparse-top-k integer '{raw}'"))?;
                 set_once(&mut kv_sparse_top_k, v, flag)?;
             }
+            "--speculative-draft" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut speculative_draft, parse_pos_usize(raw, flag)?, flag)?;
+            }
             "--template" => {
                 set_once(
                     &mut template,
@@ -1590,7 +2102,8 @@ fn parse_generate_args(args: &[String]) -> Result<Option<GenerateArgs>, String> 
         sliding_window,
         sink_tokens: resolved_sink,
         kv_sparse_top_k,
-        template: template.unwrap_or(ChatTemplate::Plain),
+        speculative_draft,
+        template,
         dtype: dtype.unwrap_or(DtypeKind::F32),
         device: device.unwrap_or(DeviceKind::Cpu),
     }))

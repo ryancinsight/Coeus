@@ -25,12 +25,15 @@ pub mod pipeline;
 pub mod tokenizer;
 
 pub use config::{CausalLmConfig, ConfigError, ModelFamily};
-pub use generate::{generate, generate_with_metrics, GenerationConfig, GenerationOutput};
+pub use generate::{
+    generate, generate_speculative_with_metrics, generate_with_metrics, prompt_lookup_draft,
+    GenerationConfig, GenerationOutput, SpeculativeConfig, SpeculativeGenerationOutput,
+};
 pub use hybrid::{
     HybridCausalLm, HybridConfig, HybridLayer, HybridLayerState, HybridMixer, LayerKind,
 };
 pub use model::{CausalLm, DecoderBlock, MaybeLoraLinear, SwiGluMlp};
 pub use tokenizer::{
-    BpeTokenizer, ByteTokenizer, ChatRole, ChatTemplate, ChatTurn, EncodedConversation, Tokenizer,
-    TokenizerError,
+    BpeTokenizer, ByteTokenizer, ChatRole, ChatTemplate, ChatTurn, EncodedConversation,
+    PreTokenizerMode, Tokenizer, TokenizerError,
 };

@@ -172,6 +172,8 @@ pub struct SwiGluMlp<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Defa
     pub up_proj: MaybeLoraLinear<T, B>,
     /// Down projection (`I -> D`).
     pub down_proj: MaybeLoraLinear<T, B>,
+    /// Optional inference-only fused `[2 * I, D]` weight packing `[gate_proj; up_proj]`.
+    pub packed_gate_up: Option<Box<Linear<T, B>>>,
 }
 
 impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T> + Default>
@@ -209,7 +211,38 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 false,
                 seed.wrapping_add(2),
             )?)),
+            packed_gate_up: None,
         })
+    }
+
+    /// Pack `gate_proj` and `up_proj` into a single `[2 * I, D]` inference projection
+    /// when both are plain `Base` layers without bias.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error if tensor concatenation fails.
+    pub fn pack_inference_weights(&mut self) -> Result<(), B::Error>
+    where
+        B: coeus_ops::CatOps<T>,
+    {
+        if let (MaybeLoraLinear::Base(g), MaybeLoraLinear::Base(u)) =
+            (&self.gate_proj, &self.up_proj)
+        {
+            if g.bias.is_none() && u.bias.is_none() {
+                let cat_w = coeus_ops::cat_on_device(&[&g.weight.tensor, &u.weight.tensor], 0)?;
+                let lin = Linear {
+                    weight: Var::new(cat_w, false)?,
+                    bias: None,
+                };
+                self.packed_gate_up = Some(Box::new(lin));
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop any packed inference projection (called when injecting LoRA or modifying weights).
+    pub fn clear_packed_inference_weights(&mut self) {
+        self.packed_gate_up = None;
     }
 
     /// Forward pass: `down_proj(silu(gate_proj(x)) * up_proj(x))`.
@@ -218,6 +251,23 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
     ///
     /// Returns [`ModuleError`] on shape mismatch or backend failure.
     pub fn forward(&self, x: &Var<T, B>) -> Result<Var<T, B>, ModuleError<B::Error>> {
+        if !coeus_autograd::is_grad_enabled() {
+            if let Some(ref gu) = self.packed_gate_up {
+                let gu_out = gu.forward(x)?;
+                let sh = gu_out.tensor.shape();
+                let inter = sh[sh.len() - 1] / 2;
+                let mut g_ranges: Vec<(usize, usize)> = sh.iter().map(|&d| (0, d)).collect();
+                let mut u_ranges = g_ranges.clone();
+                let last = sh.len() - 1;
+                g_ranges[last] = (0, inter);
+                u_ranges[last] = (inter, 2 * inter);
+                let gate_lin = Var::new(gu_out.tensor.slice(&g_ranges), false)?;
+                let up = Var::new(gu_out.tensor.slice(&u_ranges), false)?;
+                let gate = silu(&gate_lin)?;
+                let fused = coeus_autograd::mul(&gate, &up)?;
+                return self.down_proj.forward(&fused);
+            }
+        }
         let gate_lin = self.gate_proj.forward(x)?;
         let up = self.up_proj.forward(x)?;
         if !coeus_autograd::is_grad_enabled() {
@@ -1206,6 +1256,7 @@ impl<
                     gate_proj,
                     up_proj,
                     down_proj,
+                    packed_gate_up: None,
                 },
             });
         }
@@ -1392,6 +1443,7 @@ impl<
         }
         let mut any_lora = false;
         for (i, layer) in self.layers.iter_mut().enumerate() {
+            layer.mlp.clear_packed_inference_weights();
             layer.inject_lora(cfg, i, seed).map_err(|e| e.to_string())?;
             if layer.has_lora() {
                 any_lora = true;
@@ -1451,11 +1503,134 @@ impl<
     /// Returns a backend error if weight merging fails.
     pub fn merge_adapters(&mut self) -> Result<(), B::Error> {
         for layer in &mut self.layers {
+            layer.mlp.clear_packed_inference_weights();
             layer.merge_adapters()?;
         }
         self.lora_active = false;
         self.lora_config = None;
         Ok(())
+    }
+
+    /// Pack inference-only fused weights (`gate_proj + up_proj`) across all
+    /// decoder layers when no LoRA adapters are active, reducing per-token
+    /// GEMV dispatches.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error if tensor concatenation fails.
+    pub fn pack_inference_weights(&mut self) -> Result<(), B::Error> {
+        if self.lora_active {
+            return Ok(());
+        }
+        for layer in &mut self.layers {
+            layer.mlp.pack_inference_weights()?;
+        }
+        Ok(())
+    }
+
+    /// Export a merged (non-LoRA) model into a standalone HuggingFace-style
+    /// checkpoint directory (`model.safetensors`, `config.json`, and optional
+    /// tokenizer files copied from `source_dir`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if LoRA adapters are still active or I/O fails.
+    pub fn save_merged_checkpoint_dir(
+        &self,
+        source_dir: Option<&Path>,
+        output_dir: &Path,
+        save_f16: bool,
+    ) -> Result<(), String>
+    where
+        T: coeus_core::NumericElement,
+    {
+        if self.lora_active {
+            return Err(
+                "merge adapters with `merge_adapters()` before exporting a checkpoint".to_owned(),
+            );
+        }
+        std::fs::create_dir_all(output_dir).map_err(|e| e.to_string())?;
+        let params = self.trainable_named_parameters();
+        let weights_path = output_dir.join("model.safetensors");
+        let mut meta = BTreeMap::new();
+        meta.insert("format".to_owned(), "pt".to_owned());
+        if save_f16 {
+            let cpu = MoiraiBackend;
+            let mut state_f16: StateDict<eunomia::F16, MoiraiBackend> = StateDict::new();
+            for p in params {
+                let shape = p.var.tensor.shape().to_vec();
+                let host = p.var.tensor.to_vec().map_err(|e| e.to_string())?;
+                let f16_vals: Vec<eunomia::F16> = host
+                    .into_iter()
+                    .map(|v| {
+                        eunomia::F16::from_f32(<T as coeus_core::NumericElement>::to_f64(v) as f32)
+                    })
+                    .collect();
+                let t16 =
+                    Tensor::from_slice_on(shape, &f16_vals, &cpu).map_err(|e| e.to_string())?;
+                state_f16.insert(p.name, t16);
+            }
+            save_safetensors(&state_f16, &weights_path, Some(meta)).map_err(|e| e.to_string())?;
+        } else {
+            let mut state = StateDict::new();
+            for p in params {
+                state.insert(p.name, p.var.tensor);
+            }
+            save_safetensors(&state, &weights_path, Some(meta)).map_err(|e| e.to_string())?;
+        }
+
+        // Copy config.json and tokenizer artifacts when `source_dir` is provided.
+        if let Some(src) = source_dir {
+            for fname in [
+                "config.json",
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "generation_config.json",
+                "special_tokens_map.json",
+            ] {
+                let src_f = src.join(fname);
+                if src_f.exists() {
+                    std::fs::copy(&src_f, output_dir.join(fname)).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Cast a merged (non-LoRA) inference model to `eunomia::F16` on target
+    /// backend `B2` (e.g. `MetalBackend`), enabling zero-disk `--adapter --dtype f16`
+    /// evaluation after merging LoRA/DoRA weights in `f32`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if LoRA adapters are still active or upload fails.
+    pub fn cast_to_f16_on<B2>(&self) -> Result<CausalLm<eunomia::F16, B2>, String>
+    where
+        T: coeus_core::NumericElement,
+        B2: SdpAttentionDispatch<eunomia::F16>
+            + coeus_ops::RotateHalfOps<eunomia::F16>
+            + coeus_ops::CatOps<eunomia::F16>
+            + Default,
+    {
+        if self.lora_active {
+            return Err("merge adapters with `merge_adapters()` before casting to F16".to_owned());
+        }
+        let target = B2::default();
+        let mut state: StateDict<eunomia::F16, B2> = StateDict::new();
+        for p in self.trainable_named_parameters() {
+            let shape = p.var.tensor.shape().to_vec();
+            let host = p.var.tensor.to_vec().map_err(|e| e.to_string())?;
+            let f16_vals: Vec<eunomia::F16> = host
+                .into_iter()
+                .map(
+                    |v| eunomia::F16::from_f32(<T as coeus_core::NumericElement>::to_f64(v) as f32),
+                )
+                .collect();
+            let t16 =
+                Tensor::from_slice_on(shape, &f16_vals, &target).map_err(|e| e.to_string())?;
+            state.insert(p.name, t16);
+        }
+        CausalLm::<eunomia::F16, B2>::from_state_dict(self.config.clone(), &mut state, false)
     }
 
     /// Create a fresh vector of empty per-layer KV caches honoring `config.kv_cache_policy()`.

@@ -1,13 +1,19 @@
 //! Automated domain perplexity benchmark and regression-gated adapter promotion.
 
 use crate::continual::schema::{ConversationRecord, DomainTag};
+use crate::continual::verify::{extract_rust_blocks, verify_rust_snippet};
 use crate::distill::IGNORE_INDEX;
+use crate::generate::{
+    generate_speculative_with_metrics, generate_with_metrics, GenerationConfig, SpeculativeConfig,
+};
 use crate::model::CausalLm;
 use crate::tokenizer::{ChatTemplate, Tokenizer};
 use coeus_autograd::{masked_cross_entropy_loss, no_grad_guard};
 use coeus_core::{FloatElement, NumericElement};
 use coeus_tensor::Tensor;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 /// Pinned evaluation suite partitioned by [`DomainTag`].
 #[derive(Debug, Clone, Default)]
@@ -428,4 +434,417 @@ impl BenchmarkSuite {
             mean_nll,
         })
     }
+}
+
+fn default_probe_max_tokens() -> usize {
+    256
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// A single generative correctness probe used to verify that a distilled model
+/// produces accurate, grounded, and (for Rust) compilable answers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnswerProbe {
+    /// Stable identifier for reporting and regression diffs.
+    pub id: String,
+    /// Knowledge domain this probe exercises.
+    pub domain: DomainTag,
+    /// User prompt fed through the selected [`ChatTemplate`].
+    pub prompt: String,
+    /// Case-insensitive substrings that MUST ALL appear in the final answer.
+    #[serde(default)]
+    pub required_all: Vec<String>,
+    /// Groups of equivalent case-insensitive substrings; at least ONE entry
+    /// from each group MUST appear in the final answer.
+    #[serde(default)]
+    pub required_any: Vec<Vec<String>>,
+    /// Case-insensitive substrings that MUST NOT appear anywhere in the response.
+    #[serde(default)]
+    pub forbidden: Vec<String>,
+    /// Require at least one fenced Rust code block that compiles cleanly with `rustc`.
+    #[serde(default)]
+    pub check_rust_compile: bool,
+    /// Require balanced `<think>...</think>` tags (when `<think>` is emitted)
+    /// and a non-empty final answer after `</think>`.
+    #[serde(default = "default_true")]
+    pub require_balanced_think: bool,
+    /// Maximum number of new tokens to generate for this probe.
+    #[serde(default = "default_probe_max_tokens")]
+    pub max_new_tokens: usize,
+}
+
+/// Collection of [`AnswerProbe`]s for end-to-end generative correctness testing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AnswerEvalSuite {
+    /// Ordered probes to execute.
+    pub probes: Vec<AnswerProbe>,
+}
+
+impl AnswerEvalSuite {
+    /// Built-in Atlas correctness suite covering Ultrasound, Physics, Biology,
+    /// Rust (`rustc` compile-checked), and Atlas CLI grounding.
+    #[must_use]
+    pub fn atlas_default() -> Self {
+        Self {
+            probes: vec![
+                AnswerProbe {
+                    id: "ultrasound_acoustic_impedance".to_owned(),
+                    domain: DomainTag::Ultrasound,
+                    prompt: "State the formula for specific acoustic impedance Z in terms of density and sound speed, and give its SI unit.".to_owned(),
+                    required_all: Vec::new(),
+                    required_any: vec![
+                        vec!["rho".to_owned(), "ρ".to_owned(), "density".to_owned()],
+                        vec!["rayl".to_owned(), "kg/(m".to_owned(), "pa·s/m".to_owned(), "pa*s/m".to_owned(), "kg m".to_owned()],
+                    ],
+                    forbidden: Vec::new(),
+                    check_rust_compile: false,
+                    require_balanced_think: true,
+                    max_new_tokens: 192,
+                },
+                AnswerProbe {
+                    id: "ultrasound_mechanical_index".to_owned(),
+                    domain: DomainTag::Ultrasound,
+                    prompt: "Define the ultrasound Mechanical Index (MI) formula and explain what physical bioeffect it estimates.".to_owned(),
+                    required_all: Vec::new(),
+                    required_any: vec![
+                        vec!["cavitation".to_owned(), "mechanical".to_owned()],
+                        vec!["sqrt".to_owned(), "√".to_owned(), "square root".to_owned(), "frequency".to_owned()],
+                    ],
+                    forbidden: Vec::new(),
+                    check_rust_compile: false,
+                    require_balanced_think: true,
+                    max_new_tokens: 192,
+                },
+                AnswerProbe {
+                    id: "physics_wave_equation".to_owned(),
+                    domain: DomainTag::Physics,
+                    prompt: "Write the linear 3D scalar acoustic wave equation for pressure p(r, t) with sound speed c_0.".to_owned(),
+                    required_all: Vec::new(),
+                    required_any: vec![
+                        vec!["c_0".to_owned(), "c0".to_owned(), "c^2".to_owned(), "c²".to_owned()],
+                        vec!["laplacian".to_owned(), "∇".to_owned(), "nabla".to_owned(), "d^2p".to_owned(), "∂".to_owned()],
+                    ],
+                    forbidden: Vec::new(),
+                    check_rust_compile: false,
+                    require_balanced_think: true,
+                    max_new_tokens: 192,
+                },
+                AnswerProbe {
+                    id: "biology_thermal_dose_cem43".to_owned(),
+                    domain: DomainTag::Biology,
+                    prompt: "What does CEM43 stand for in therapeutic ultrasound thermal dosimetry, and what reference temperature does it use?".to_owned(),
+                    required_all: Vec::new(),
+                    required_any: vec![
+                        vec!["43".to_owned()],
+                        vec!["cumulative equivalent minutes".to_owned(), "thermal".to_owned()],
+                    ],
+                    forbidden: Vec::new(),
+                    check_rust_compile: false,
+                    require_balanced_think: true,
+                    max_new_tokens: 192,
+                },
+                AnswerProbe {
+                    id: "rust_compile_checked_dot_product".to_owned(),
+                    domain: DomainTag::Rust,
+                    prompt: "Write a standalone Rust function `pub fn dot(a: &[f32], b: &[f32]) -> f32` inside a ```rust code block that computes the dot product using iterators with no external crates.".to_owned(),
+                    required_all: vec!["pub fn dot".to_owned()],
+                    required_any: Vec::new(),
+                    forbidden: Vec::new(),
+                    check_rust_compile: true,
+                    require_balanced_think: true,
+                    max_new_tokens: 256,
+                },
+                AnswerProbe {
+                    id: "rust_ownership_borrowing".to_owned(),
+                    domain: DomainTag::Rust,
+                    prompt: "Explain why Rust forbids having a mutable reference `&mut T` and an immutable reference `&T` to the same data simultaneously.".to_owned(),
+                    required_all: Vec::new(),
+                    required_any: vec![
+                        vec!["alias".to_owned(), "data race".to_owned(), "borrow".to_owned(), "exclusive".to_owned()],
+                    ],
+                    forbidden: Vec::new(),
+                    check_rust_compile: false,
+                    require_balanced_think: true,
+                    max_new_tokens: 192,
+                },
+            ],
+        }
+    }
+
+    /// Load an [`AnswerEvalSuite`] from a JSONL file (one [`AnswerProbe`] JSON object per line).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on I/O or JSON deserialization failure.
+    pub fn from_jsonl_file(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let mut probes = Vec::new();
+        for (idx, line) in raw.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let probe: AnswerProbe = serde_json::from_str(trimmed)
+                .map_err(|e| format!("invalid probe JSON at line {}: {e}", idx + 1))?;
+            probes.push(probe);
+        }
+        Ok(Self { probes })
+    }
+}
+
+/// Split optional `<think>...</think>` reasoning from the visible final answer,
+/// returning `(reasoning, final_answer, tags_balanced)`.
+#[must_use]
+pub fn strip_think_block(response: &str) -> (Option<&str>, &str, bool) {
+    if let Some(open_idx) = response.find("<think>") {
+        let after_open = &response[open_idx + "<think>".len()..];
+        if let Some(close_rel) = after_open.find("</think>") {
+            let think = after_open[..close_rel].trim();
+            let tail = after_open[close_rel + "</think>".len()..].trim();
+            let balanced = !tail.contains("<think>") && !tail.contains("</think>");
+            (Some(think), tail, balanced)
+        } else {
+            // Unclosed `<think>` block — model ran out of tokens while thinking.
+            (Some(after_open.trim()), "", false)
+        }
+    } else if response.contains("</think>") {
+        (None, response.trim(), false)
+    } else {
+        (None, response.trim(), true)
+    }
+}
+
+/// Score a raw model `response` against an [`AnswerProbe`], returning `(passed, final_answer, failures)`.
+#[must_use]
+pub fn score_answer_probe(probe: &AnswerProbe, response: &str) -> (bool, String, Vec<String>) {
+    let mut failures = Vec::new();
+    let (_think, final_answer, balanced) = strip_think_block(response);
+
+    if probe.require_balanced_think && !balanced {
+        failures.push("unbalanced or unclosed <think>...</think> reasoning block".to_owned());
+    }
+    if final_answer.is_empty() {
+        failures.push("empty final answer".to_owned());
+    }
+
+    let answer_lower = final_answer.to_ascii_lowercase();
+    let full_lower = response.to_ascii_lowercase();
+
+    for req in &probe.required_all {
+        if !answer_lower.contains(&req.to_ascii_lowercase()) {
+            failures.push(format!("missing required substring '{req}'"));
+        }
+    }
+    for group in &probe.required_any {
+        if !group.is_empty()
+            && !group
+                .iter()
+                .any(|cand| answer_lower.contains(&cand.to_ascii_lowercase()))
+        {
+            failures.push(format!("none of required alternatives matched: {group:?}"));
+        }
+    }
+    for bad in &probe.forbidden {
+        if full_lower.contains(&bad.to_ascii_lowercase()) {
+            failures.push(format!("response contained forbidden substring '{bad}'"));
+        }
+    }
+    if probe.check_rust_compile {
+        let blocks = extract_rust_blocks(final_answer);
+        if blocks.is_empty() {
+            failures.push("expected at least one ```rust fenced code block".to_owned());
+        } else {
+            for (bi, block) in blocks.iter().enumerate() {
+                let label = format!("{}_{bi}", probe.id);
+                if let Err(err) = verify_rust_snippet(block, &label) {
+                    failures.push(format!("rust block #{bi} failed rustc: {err}"));
+                }
+            }
+        }
+    }
+
+    (failures.is_empty(), final_answer.to_owned(), failures)
+}
+
+/// Result of running one [`AnswerProbe`] through a model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeOutcome {
+    /// Probe identifier.
+    pub id: String,
+    /// Knowledge domain.
+    pub domain: DomainTag,
+    /// `true` iff every probe check (substrings, think balance, `rustc` compile) passed.
+    pub passed: bool,
+    /// Specific failure reasons (empty when `passed == true`).
+    pub failures: Vec<String>,
+    /// Raw decoded model output.
+    pub response: String,
+    /// Visible final answer (after stripping `<think>...</think>`).
+    pub final_answer: String,
+    /// Number of tokens generated.
+    pub tokens_generated: usize,
+    /// Incremental decode throughput for this probe (tokens/sec).
+    pub tok_per_sec: f64,
+}
+
+/// Aggregate generative correctness report produced by [`evaluate_answer_suite`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnswerEvalReport {
+    /// Per-probe results in suite order.
+    pub outcomes: Vec<ProbeOutcome>,
+    /// Pass rate `[0.0, 1.0]` per evaluated domain.
+    pub domain_pass_rates: BTreeMap<DomainTag, f64>,
+    /// Number of probes that passed.
+    pub total_passed: usize,
+    /// Total number of probes executed.
+    pub total_probes: usize,
+    /// Overall pass rate `[0.0, 1.0]`.
+    pub overall_pass_rate: f64,
+    /// Mean decode throughput across probes with `tok_per_sec > 0`.
+    pub mean_tok_per_sec: f64,
+}
+
+fn format_probe_prompt(
+    tokenizer: &dyn Tokenizer,
+    prompt: &str,
+    template: ChatTemplate,
+) -> Vec<usize> {
+    let mut ids = Vec::new();
+    match template {
+        ChatTemplate::Plain => {
+            if let Some(bos) = tokenizer.bos_token_id() {
+                ids.push(bos);
+            }
+            ids.extend(tokenizer.encode("USR: "));
+            ids.extend(tokenizer.encode(prompt));
+            ids.extend(tokenizer.encode("\nAST: "));
+        }
+        ChatTemplate::ChatMl => {
+            ids.extend(tokenizer.encode("<|im_start|>user\n"));
+            ids.extend(tokenizer.encode(prompt));
+            ids.extend(tokenizer.encode("<|im_end|>\n<|im_start|>assistant\n"));
+        }
+        ChatTemplate::Llama3 => {
+            if let Some(bos) = tokenizer.bos_token_id() {
+                ids.push(bos);
+            }
+            ids.extend(tokenizer.encode("<|start_header_id|>user<|end_header_id|>\n\n"));
+            ids.extend(tokenizer.encode(prompt));
+            ids.extend(
+                tokenizer.encode("<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"),
+            );
+        }
+    }
+    ids
+}
+
+/// Generate answers for every probe in `suite` and verify factual, structural,
+/// `<think>`-balance, and `rustc`-compilation correctness.
+///
+/// # Errors
+///
+/// Returns an error string if model generation fails on any probe.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_answer_suite<T, B>(
+    model: &CausalLm<T, B>,
+    tokenizer: &dyn Tokenizer,
+    template: ChatTemplate,
+    suite: &AnswerEvalSuite,
+    max_tokens_override: Option<usize>,
+    temperature: f64,
+    speculative: Option<&SpeculativeConfig>,
+) -> Result<AnswerEvalReport, String>
+where
+    T: coeus_core::Float + FloatElement + coeus_cpu::RealScalar + 'static,
+    B: coeus_nn::SdpAttentionDispatch<T>
+        + coeus_ops::RotateHalfOps<T>
+        + coeus_ops::CatOps<T>
+        + coeus_ops::EmbeddingOps<T>
+        + coeus_ops::BatchControlOps
+        + Default
+        + 'static,
+{
+    let mut stop_token_ids = Vec::new();
+    if let Some(eos) = tokenizer.eos_token_id() {
+        stop_token_ids.push(eos);
+    }
+
+    let mut outcomes = Vec::with_capacity(suite.probes.len());
+    let mut domain_counts: BTreeMap<DomainTag, (usize, usize)> = BTreeMap::new();
+    let mut total_passed = 0usize;
+    let mut tps_sum = 0.0_f64;
+    let mut tps_count = 0usize;
+
+    for probe in &suite.probes {
+        let prompt_ids = format_probe_prompt(tokenizer, &probe.prompt, template);
+        let gen_cfg = GenerationConfig {
+            max_new_tokens: max_tokens_override.unwrap_or(probe.max_new_tokens),
+            temperature,
+            repetition_penalty: 1.0,
+            stop_token_ids: stop_token_ids.clone(),
+            ..GenerationConfig::default()
+        };
+        let gen = if let Some(sc) = speculative {
+            generate_speculative_with_metrics(model, None, &prompt_ids, &gen_cfg, sc)?.generation
+        } else {
+            generate_with_metrics(model, &prompt_ids, &gen_cfg)?
+        };
+        let response = tokenizer.decode(&gen.tokens);
+        let (passed, final_answer, failures) = score_answer_probe(probe, &response);
+        if passed {
+            total_passed += 1;
+        }
+        let entry = domain_counts.entry(probe.domain).or_insert((0, 0));
+        if passed {
+            entry.0 += 1;
+        }
+        entry.1 += 1;
+        if gen.tok_per_sec > 0.0 {
+            tps_sum += gen.tok_per_sec;
+            tps_count += 1;
+        }
+        outcomes.push(ProbeOutcome {
+            id: probe.id.clone(),
+            domain: probe.domain,
+            passed,
+            failures,
+            response,
+            final_answer,
+            tokens_generated: gen.tokens.len(),
+            tok_per_sec: gen.tok_per_sec,
+        });
+    }
+
+    let mut domain_pass_rates = BTreeMap::new();
+    for (domain, (pass, total)) in domain_counts {
+        let rate = if total == 0 {
+            0.0
+        } else {
+            (pass as f64) / (total as f64)
+        };
+        domain_pass_rates.insert(domain, rate);
+    }
+    let total_probes = outcomes.len();
+    let overall_pass_rate = if total_probes == 0 {
+        0.0
+    } else {
+        (total_passed as f64) / (total_probes as f64)
+    };
+    let mean_tok_per_sec = if tps_count == 0 {
+        0.0
+    } else {
+        tps_sum / (tps_count as f64)
+    };
+
+    Ok(AnswerEvalReport {
+        outcomes,
+        domain_pass_rates,
+        total_passed,
+        total_probes,
+        overall_pass_rate,
+        mean_tok_per_sec,
+    })
 }
