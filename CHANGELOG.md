@@ -1,15 +1,76 @@
 # Changelog
 
-## [Unreleased]
+## [0.27.0] - 2026-12-25 - Fused unit-lower-triangular inversion, batched chunkwise GDN/GLA, adaptive Split-K, parallel Quest, and row-order selective_scan
 
 ### Performance
 
+- [minor] Workspace dependencies: bump `hephaestus-core` to `0.45.0` and
+  `hephaestus-{wgpu,metal,cuda,rocm}` to `0.43.0`, adopting `BatchScratch`
+  transient pooling, adaptive Split-K Flash-Decoding (`SPLIT_K`), parallel
+  2-stage GPU Quest block selection, and fused
+  `LinearAttentionOps::invert_unit_lower_tri_into`.
+
+- [minor] `coeus-ops`, `coeus-accelerator`, `coeus-metal`, `coeus-wgpu`: add
+  `ElementwiseOps::try_invert_unit_lower_tri_storage`,
+  `invert_unit_lower_tri` / `fused_invert_unit_lower_tri` in
+  `coeus-accelerator`, `f32` and `F16` Metal and WGPU linear-attention
+  unit-lower-triangular inversion kernels, and parity/boundary contract tests.
+
+- [minor] `coeus-nn`, `coeus-llm`:
+  - Add `UnitLowerTriInvNode` backward autograd op, cache immutable
+    linear-attention masks/scalars, and batch chunkwise `GatedLinearAttention`
+    and `GatedDeltaNet` (`forward_chunkwise` across chunks with dynamic
+    `chunk_size` guards).
+  - Add `#[ignore]` Metal benchmark/telemetry tests
+    (`bench_metal_hybrid_vs_gqa_distill_and_prefill` and
+    `bench_metal_qwen3_telemetry`) in `crates/coeus-llm/tests/metal_gpu.rs`,
+    and bump the Coeus workspace release cohort to `0.27.0`.
+
 - [patch] `coeus-autograd`: `selective_scan` walks memory in order and writes
-  into the output and gradient buffers directly (option A of #751). For `[1, 4096, 512]`
-  the forward pass takes 2.4 ms instead of 26 ms and the backward pass 7.0 ms
-  instead of 52 ms. A backward pass allocates one row instead of four copies
-  of the input, and an input that tracks no gradient costs nothing. Results
-  are unchanged bit for bit.
+  into the output and gradient buffers directly (option A of #751, PR #783).
+  For `[1, 4096, 512]` the forward pass takes 2.4 ms instead of 26 ms and the
+  backward pass 7.0 ms instead of 52 ms. A backward pass allocates one row
+  instead of four copies of the input, and an input that tracks no gradient
+  costs nothing. Results are unchanged bit for bit.
+
+- Live Apple M4 Max Metal benchmarks (`--release --features metal`, `0.27.0` vs `0.26.0`):
+  - `Qwen/Qwen3-0.6B` (ChatML, `temp=0.0, rep=1.0`; `f16` deterministic across
+    repeats and `f16 Full == f16 Quest`, while `f16` vs `f32` diverged at
+    token 8 `" the"` on the short ultrasound prompt):
+    - `48-tok` short (`21` prompt, `47` decode): `f32` `91.43 tok/s` (repeat
+      `85.67`, vs `90.13` in `0.26.0`), `f16` `122.75 tok/s` (repeats `110.84`,
+      `113.56`, vs `114.34`).
+    - `128-tok` short (`21` prompt, `127` decode): `f32 Full` `65.70 tok/s`
+      (vs `65.15`), `f16 Full` `80.72 tok/s` (vs `80.75`), `f16 SWA+Sink
+      (128,4)` `70.40 tok/s` (vs `82.91`), `f16 Quest (top_k=2, s=64)`
+      `92.42 tok/s` (vs `84.55`).
+    - `~384-tok` (`385` prompt, `127` decode): `f16 Full` `85.66 / 90.14 tok/s`
+      (vs `25.46–25.65`, **~3.5× faster**, closing the Split-K cliff), `f16
+      SWA+Sink (128,4)` `110.45 / 111.42 tok/s` (vs `64.40–65.01`), `f16 Quest
+      (top_k=2, s=64)` `79.70 / 88.33 tok/s` (vs `31.86–32.05`, **~2.76× faster**).
+    - `499-tok` (`499` prompt, `127` decode): CLI `f16 Full` `88.20 tok/s` (vs
+      `54.74`), `f16 SWA+Sink (128,4)` `107.08 tok/s` (vs `62.26`), `f16 Quest
+      (top_k=2, s=64)` `87.09 tok/s` (vs `29.55`, **~2.95× faster**);
+      `bench_metal_qwen3_telemetry`: `Full` `84.39 tok/s` (`+48,449 hits / +9,151
+      misses = 84.11%, +1,854 evictions`), `Quest` `79.32 tok/s` (`+54,615 /
+      +10,097 = 84.40%, +2,279 evictions`).
+    - `64-tok f16` telemetry (`21` prompt, `63` decode): `103.17 tok/s`,
+      `BindGroupCache` `+22,371 hits / +4,665 misses (82.75%), +53 evictions,
+      4,612 entries`; `StoragePool` `+33,465 hits / +1,169 misses, 0 evictions,
+      pooled=peak=45.77 MiB`.
+  - 4L 3:1 `HybridCausalLm` vs `Pure-GQA` (`d_model=256, n_heads=4, n_kv=4, d_head=64, vocab=512, f32`):
+    - Joint CE+KL+hidden distillation (`seq=64`, `AdamW::step_external` inside
+      `with_batch`): `Hybrid 3:1` **`51.07 ms/step`** (`10.0756 -> 3.0249`,
+      **2.34× faster** vs `119.47 ms/step` in `0.26.0`) vs `Pure-GQA`
+      `40.24 ms/step` (`9.9686 -> 4.3596`).
+    - `N=1024` inference prefill (median of 3): `Hybrid 3:1` **`54.89 ms`**
+      (**6.58× faster** vs `361.03 ms` in `0.26.0`, **2.50× faster** than
+      `Pure-GQA` `137.50 ms`).
+
+### Breaking / SemVer Notes
+
+- [major] Workspace dependencies now require `hephaestus-core = "0.45.0"` and
+  `hephaestus-{wgpu,metal,cuda,rocm} = "0.43.0"`.
 
 ## [0.26.0] - 2026-12-24 - Zero-D2H GPU Quest, sharded BindGroupCache, coalesced prefill/materialize, and HybridCausalLm Metal distillation
 

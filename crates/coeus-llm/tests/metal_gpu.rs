@@ -4592,3 +4592,1101 @@ fn metal_hybrid_3_to_1_distillation_end_to_end() {
         );
     }
 }
+
+#[test]
+fn metal_unit_lower_tri_inv_node_parity_and_gradcheck() {
+    use coeus_autograd::Var;
+    use coeus_nn::attention::linear::{
+        invert_unit_lower_tri_block_for_test, invert_unit_lower_tri_for_test,
+    };
+    use eunomia::F16;
+
+    let metal = MetalBackend::default();
+    let batch = 2usize;
+
+    // 1. Forward + backward parity vs recursive 2x2 block inversion across len = 4, 17, 32, 64.
+    for len in [4usize, 17, 32, 64] {
+        let mut a_vals = vec![0.0_f32; batch * len * len];
+        let mut g_vals = vec![0.0_f32; batch * len * len];
+        for b in 0..batch {
+            for r in 0..len {
+                for c in 0..len {
+                    let idx = (b * len + r) * len + c;
+                    let s = ((b * 97 + r * 31 + c * 17) as f32 * 0.23).sin();
+                    a_vals[idx] = if c < r { s * 0.12 } else { 0.0 };
+                    g_vals[idx] = ((b * 53 + r * 19 + c * 13) as f32 * 0.19).cos() * 0.2;
+                }
+            }
+        }
+        let u = Var::new(
+            Tensor::from_slice_on([batch, len, len], &g_vals, &metal).unwrap(),
+            false,
+        )
+        .unwrap();
+        let a_fused = Var::new(
+            Tensor::from_slice_on([batch, len, len], &a_vals, &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+        let a_block = Var::new(
+            Tensor::from_slice_on([batch, len, len], &a_vals, &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+
+        let t_fused = invert_unit_lower_tri_for_test(&a_fused, batch, len).unwrap();
+        let t_block = invert_unit_lower_tri_block_for_test(&a_block, batch, len).unwrap();
+        assert_slice_close_f32(
+            &t_fused.tensor.to_vec().unwrap(),
+            &t_block.tensor.to_vec().unwrap(),
+            5e-4,
+            &format!("metal_trinv_fwd_len_{len}"),
+        );
+
+        coeus_autograd::sum(&coeus_autograd::mul(&t_fused, &u).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        coeus_autograd::sum(&coeus_autograd::mul(&t_block, &u).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        let grad_fused = a_fused.grad().unwrap().to_vec().unwrap();
+        let grad_block = a_block.grad().unwrap().to_vec().unwrap();
+        // Compare strictly lower-triangular entries (block base case `len <= 4` does not
+        // mask diagonal/upper entries of `a` in `(I - a)(I + a^2)`, whereas the fused kernel
+        // and `UnitLowerTriInvNode` strictly ignore diagonal and upper triangle).
+        for b in 0..batch {
+            for r in 0..len {
+                for c in 0..r {
+                    let idx = (b * len + r) * len + c;
+                    let diff = (grad_fused[idx] - grad_block[idx]).abs();
+                    assert!(
+                        diff <= 5e-4,
+                        "metal_trinv_bwd_len_{len} (b={b}, r={r}, c={c}): fused={}, block={}, diff={diff}",
+                        grad_fused[idx],
+                        grad_block[idx]
+                    );
+                }
+            }
+        }
+
+        // 2. Finite-difference gradcheck on strict-lower entries (and verify diag/upper = 0).
+        let grad_an = grad_fused;
+        for b in 0..batch {
+            for r in 0..len {
+                for c in r..len {
+                    let idx = (b * len + r) * len + c;
+                    assert_eq!(
+                        grad_an[idx], 0.0,
+                        "expected zero grad on diag/upper (len={len}, b={b}, r={r}, c={c})"
+                    );
+                }
+            }
+        }
+        let eps = 1e-3_f32;
+        let probes: Vec<(usize, usize, usize)> = vec![
+            (0, 1, 0),
+            (batch - 1, len - 1, 0),
+            (0, len - 1, len - 2),
+            (1, len / 2, (len / 2).saturating_sub(1)),
+        ];
+        for (b, r, c) in probes {
+            let idx = (b * len + r) * len + c;
+            let mut ap = a_vals.clone();
+            let mut am = a_vals.clone();
+            ap[idx] += eps;
+            am[idx] -= eps;
+            let lp = {
+                let _g = coeus_autograd::no_grad_guard();
+                let tp = invert_unit_lower_tri_for_test(
+                    &Var::new(
+                        Tensor::from_slice_on([batch, len, len], &ap, &metal).unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    batch,
+                    len,
+                )
+                .unwrap();
+                coeus_autograd::sum(&coeus_autograd::mul(&tp, &u).unwrap())
+                    .unwrap()
+                    .tensor
+                    .to_vec()
+                    .unwrap()[0]
+            };
+            let lm = {
+                let _g = coeus_autograd::no_grad_guard();
+                let tm = invert_unit_lower_tri_for_test(
+                    &Var::new(
+                        Tensor::from_slice_on([batch, len, len], &am, &metal).unwrap(),
+                        false,
+                    )
+                    .unwrap(),
+                    batch,
+                    len,
+                )
+                .unwrap();
+                coeus_autograd::sum(&coeus_autograd::mul(&tm, &u).unwrap())
+                    .unwrap()
+                    .tensor
+                    .to_vec()
+                    .unwrap()[0]
+            };
+            let fd = (lp - lm) / (2.0 * eps);
+            let an = grad_an[idx];
+            let err = (an - fd).abs();
+            assert!(
+                err < 5e-3,
+                "metal trinv gradcheck failed (len={len}, b={b}, r={r}, c={c}): an={an} fd={fd} err={err}"
+            );
+        }
+    }
+
+    // 3. Collinear stress test (all strict-lower entries = 0.99) + backward parity at len = 32.
+    {
+        let len = 32usize;
+        let mut a_vals = vec![0.0_f32; batch * len * len];
+        let mut g_vals = vec![0.0_f32; batch * len * len];
+        for b in 0..batch {
+            for r in 0..len {
+                for c in 0..len {
+                    let idx = (b * len + r) * len + c;
+                    if c < r {
+                        a_vals[idx] = 0.99;
+                    }
+                    g_vals[idx] = ((b * 41 + r * 11 + c * 7) as f32 * 0.21).sin() * 0.05;
+                }
+            }
+        }
+        let u = Var::new(
+            Tensor::from_slice_on([batch, len, len], &g_vals, &metal).unwrap(),
+            false,
+        )
+        .unwrap();
+        let a_fused = Var::new(
+            Tensor::from_slice_on([batch, len, len], &a_vals, &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+        let a_block = Var::new(
+            Tensor::from_slice_on([batch, len, len], &a_vals, &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+        let t_fused = invert_unit_lower_tri_for_test(&a_fused, batch, len).unwrap();
+        let t_block = invert_unit_lower_tri_block_for_test(&a_block, batch, len).unwrap();
+        let tf = t_fused.tensor.to_vec().unwrap();
+        assert!(tf.iter().all(|v| v.is_finite()));
+        assert_slice_close_f32(
+            &tf,
+            &t_block.tensor.to_vec().unwrap(),
+            1e-3,
+            "metal_trinv_collinear_099_fwd",
+        );
+
+        coeus_autograd::sum(&coeus_autograd::mul(&t_fused, &u).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        coeus_autograd::sum(&coeus_autograd::mul(&t_block, &u).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        let gf = a_fused.grad().unwrap().to_vec().unwrap();
+        let gb = a_block.grad().unwrap().to_vec().unwrap();
+        assert!(gf.iter().all(|v| v.is_finite()));
+        for b in 0..batch {
+            for r in 0..len {
+                for c in 0..len {
+                    let idx = (b * len + r) * len + c;
+                    if c < r {
+                        let diff = (gf[idx] - gb[idx]).abs();
+                        assert!(
+                            diff <= 1e-2,
+                            "metal_trinv_collinear_099_bwd (b={b}, r={r}, c={c}): fused={}, block={}, diff={diff}",
+                            gf[idx],
+                            gb[idx]
+                        );
+                    } else {
+                        assert_eq!(gf[idx], 0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. F16 forward parity on Metal at len = 17, 32.
+    for len in [17usize, 32] {
+        let mut a_f16 = vec![F16::from_f32(0.0); batch * len * len];
+        for b in 0..batch {
+            for r in 0..len {
+                for c in 0..len {
+                    if c < r {
+                        let s = ((b * 73 + r * 29 + c * 13) as f32 * 0.19).sin() * 0.08;
+                        a_f16[(b * len + r) * len + c] = F16::from_f32(s);
+                    }
+                }
+            }
+        }
+        let a_var = Var::new(
+            Tensor::from_slice_on([batch, len, len], &a_f16, &metal).unwrap(),
+            false,
+        )
+        .unwrap();
+        let t_fused = invert_unit_lower_tri_for_test(&a_var, batch, len).unwrap();
+        let t_block = invert_unit_lower_tri_block_for_test(&a_var, batch, len).unwrap();
+        let tf: Vec<f32> = t_fused
+            .tensor
+            .to_vec()
+            .unwrap()
+            .into_iter()
+            .map(|v| v.to_f32())
+            .collect();
+        let tb: Vec<f32> = t_block
+            .tensor
+            .to_vec()
+            .unwrap()
+            .into_iter()
+            .map(|v| v.to_f32())
+            .collect();
+        assert!(tf.iter().all(|v| v.is_finite()));
+        assert_slice_close_f32(&tf, &tb, 2e-2, &format!("metal_trinv_f16_fwd_len_{len}"));
+    }
+
+    // 5. Multi-consumer gradient accumulation through UnitLowerTriInvNode:
+    //    loss = sum(t1 * w1) + sum(t2 * w2) => grad(a) == grad1(a) + grad2(a).
+    {
+        let len = 8usize;
+        let mut a_vals = vec![0.0_f32; batch * len * len];
+        let mut w1_vals = vec![0.0_f32; batch * len * len];
+        let mut w2_vals = vec![0.0_f32; batch * len * len];
+        for b in 0..batch {
+            for r in 0..len {
+                for c in 0..len {
+                    let idx = (b * len + r) * len + c;
+                    a_vals[idx] = if c < r {
+                        ((b * 43 + r * 17 + c * 11) as f32 * 0.23).sin() * 0.1
+                    } else {
+                        // Non-zero diagonal/upper entries must be ignored in fwd & bwd.
+                        3.5 + (idx as f32) * 0.01
+                    };
+                    w1_vals[idx] = ((b * 37 + r * 13 + c * 7) as f32 * 0.17).cos() * 0.3;
+                    w2_vals[idx] = ((b * 61 + r * 23 + c * 5) as f32 * 0.13).sin() * 0.25;
+                }
+            }
+        }
+        let w1 = Var::new(
+            Tensor::from_slice_on([batch, len, len], &w1_vals, &metal).unwrap(),
+            false,
+        )
+        .unwrap();
+        let w2 = Var::new(
+            Tensor::from_slice_on([batch, len, len], &w2_vals, &metal).unwrap(),
+            false,
+        )
+        .unwrap();
+
+        let a_both = Var::new(
+            Tensor::from_slice_on([batch, len, len], &a_vals, &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+        let t1 = invert_unit_lower_tri_for_test(&a_both, batch, len).unwrap();
+        let t2 = invert_unit_lower_tri_for_test(&a_both, batch, len).unwrap();
+        // Verify non-zero diagonal/upper entries produced exact unit-lower output.
+        let t1_host = t1.tensor.to_vec().unwrap();
+        for b in 0..batch {
+            for r in 0..len {
+                for c in r..len {
+                    let expected = if r == c { 1.0 } else { 0.0 };
+                    assert_eq!(t1_host[(b * len + r) * len + c], expected);
+                }
+            }
+        }
+        let l1 = coeus_autograd::sum(&coeus_autograd::mul(&t1, &w1).unwrap()).unwrap();
+        let l2 = coeus_autograd::sum(&coeus_autograd::mul(&t2, &w2).unwrap()).unwrap();
+        coeus_autograd::add(&l1, &l2).unwrap().backward().unwrap();
+        let g_both = a_both.grad().unwrap().to_vec().unwrap();
+        for b in 0..batch {
+            for r in 0..len {
+                for c in r..len {
+                    assert_eq!(g_both[(b * len + r) * len + c], 0.0);
+                }
+            }
+        }
+
+        let a_1 = Var::new(
+            Tensor::from_slice_on([batch, len, len], &a_vals, &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+        let a_2 = Var::new(
+            Tensor::from_slice_on([batch, len, len], &a_vals, &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+        let t_1 = invert_unit_lower_tri_for_test(&a_1, batch, len).unwrap();
+        let t_2 = invert_unit_lower_tri_for_test(&a_2, batch, len).unwrap();
+        coeus_autograd::sum(&coeus_autograd::mul(&t_1, &w1).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        coeus_autograd::sum(&coeus_autograd::mul(&t_2, &w2).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        let g_sum: Vec<f32> = a_1
+            .grad()
+            .unwrap()
+            .to_vec()
+            .unwrap()
+            .into_iter()
+            .zip(a_2.grad().unwrap().to_vec().unwrap())
+            .map(|(x, y)| x + y)
+            .collect();
+        assert_slice_close_f32(&g_both, &g_sum, 1e-5, "metal_trinv_multi_consumer_accum");
+    }
+
+    // 6. Non-contiguous input `a` and non-contiguous `grad_out` into UnitLowerTriInvNode.
+    {
+        let len = 8usize;
+        let mut a_raw = vec![0.0_f32; batch * len * len];
+        let mut u_raw = vec![0.0_f32; batch * len * len];
+        for b in 0..batch {
+            for r in 0..len {
+                for c in 0..len {
+                    let idx = (b * len + r) * len + c;
+                    a_raw[idx] = ((b * 29 + r * 11 + c * 7) as f32 * 0.21).sin() * 0.09;
+                    u_raw[idx] = ((b * 19 + r * 13 + c * 5) as f32 * 0.17).cos() * 0.2;
+                }
+            }
+        }
+        let a_leaf = Var::new(
+            Tensor::from_slice_on([batch, len, len], &a_raw, &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+        let a_perm = coeus_autograd::permute(&a_leaf, &[0, 2, 1]).unwrap();
+        let t_perm = invert_unit_lower_tri_for_test(&a_perm, batch, len).unwrap();
+        // Permuted output yields a non-contiguous `grad_out` flowing back into UnitLowerTriInvNode.
+        let t_out_perm = coeus_autograd::permute(&t_perm, &[0, 2, 1]).unwrap();
+        let u_var = Var::new(
+            Tensor::from_slice_on([batch, len, len], &u_raw, &metal).unwrap(),
+            false,
+        )
+        .unwrap();
+        coeus_autograd::sum(&coeus_autograd::mul(&t_out_perm, &u_var).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        let g_perm = a_leaf.grad().unwrap().to_vec().unwrap();
+        assert!(g_perm.iter().all(|v| v.is_finite()));
+
+        // Compare against contiguous reference with pre-transposed host buffers.
+        let mut a_t = vec![0.0_f32; batch * len * len];
+        let mut u_t = vec![0.0_f32; batch * len * len];
+        for b in 0..batch {
+            for r in 0..len {
+                for c in 0..len {
+                    a_t[(b * len + c) * len + r] = a_raw[(b * len + r) * len + c];
+                    u_t[(b * len + c) * len + r] = u_raw[(b * len + r) * len + c];
+                }
+            }
+        }
+        let a_ref = Var::new(
+            Tensor::from_slice_on([batch, len, len], &a_t, &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+        let u_ref = Var::new(
+            Tensor::from_slice_on([batch, len, len], &u_t, &metal).unwrap(),
+            false,
+        )
+        .unwrap();
+        let t_ref = invert_unit_lower_tri_for_test(&a_ref, batch, len).unwrap();
+        coeus_autograd::sum(&coeus_autograd::mul(&t_ref, &u_ref).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        let g_ref_t = a_ref.grad().unwrap().to_vec().unwrap();
+        let mut g_ref = vec![0.0_f32; batch * len * len];
+        for b in 0..batch {
+            for r in 0..len {
+                for c in 0..len {
+                    g_ref[(b * len + r) * len + c] = g_ref_t[(b * len + c) * len + r];
+                }
+            }
+        }
+        assert_slice_close_f32(&g_perm, &g_ref, 1e-5, "metal_trinv_noncontig_io");
+    }
+
+    // 7. len > 64 fallback path on Metal (len = 65) + no_grad / requires_grad=false check.
+    {
+        let len = 65usize;
+        let mut a_vals = vec![0.0_f32; len * len];
+        for r in 0..len {
+            for c in 0..r {
+                a_vals[r * len + c] = ((r * 31 + c * 17) as f32 * 0.23).sin() * 0.05;
+            }
+        }
+        let a_var = Var::new(
+            Tensor::from_slice_on([1, len, len], &a_vals, &metal).unwrap(),
+            false,
+        )
+        .unwrap();
+        let t_fb = invert_unit_lower_tri_for_test(&a_var, 1, len).unwrap();
+        let t_blk = invert_unit_lower_tri_block_for_test(&a_var, 1, len).unwrap();
+        assert!(t_fb.grad.is_none());
+        assert_slice_close_f32(
+            &t_fb.tensor.to_vec().unwrap(),
+            &t_blk.tensor.to_vec().unwrap(),
+            1e-4,
+            "metal_trinv_len65_fallback",
+        );
+
+        let _ng = coeus_autograd::no_grad_guard();
+        let a_ng = Var::new(
+            Tensor::from_slice_on([1, 8, 8], &vec![0.01_f32; 64], &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+        let t_ng = invert_unit_lower_tri_for_test(&a_ng, 1, 8).unwrap();
+        assert!(t_ng.grad.is_none());
+    }
+}
+
+#[test]
+fn metal_batched_chunkwise_gla_and_gdn_parity_all_lengths() {
+    use coeus_autograd::Var;
+    use coeus_nn::{GatedDeltaNet, GatedLinearAttention, RecurrentState};
+
+    let metal = MetalBackend::default();
+    let d_model = 12usize;
+    let n_heads = 2usize;
+    let d_k = 4usize;
+    let d_v = 4usize;
+    let batch = 2usize;
+    let chunk_size = 32usize;
+    let gla = GatedLinearAttention::<f32, MetalBackend>::new(
+        d_model, n_heads, d_k, d_v, chunk_size, 1e-6, 31,
+    )
+    .unwrap();
+    let gdn =
+        GatedDeltaNet::<f32, MetalBackend>::new(d_model, n_heads, d_k, d_v, chunk_size, 1e-6, 37)
+            .unwrap();
+
+    for seq in [1usize, 17, 32, 64, 71, 135] {
+        let x_data: Vec<f32> = (0..batch * seq * d_model)
+            .map(|i| (((i * 19 + 13) % 97) as f32 - 48.0) * 0.03)
+            .collect();
+        let u_data: Vec<f32> = (0..batch * seq * d_model)
+            .map(|i| (((i * 23 + 7) % 67) as f32 - 33.0) * 0.02)
+            .collect();
+        let u = Var::new(
+            Tensor::from_slice_on([batch, seq, d_model], &u_data, &metal).unwrap(),
+            false,
+        )
+        .unwrap();
+
+        // GLA forward + backward parity (with state) and forward parity (without state).
+        let x_r = Var::new(
+            Tensor::from_slice_on([batch, seq, d_model], &x_data, &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+        let x_c = Var::new(
+            Tensor::from_slice_on([batch, seq, d_model], &x_data, &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+        let mut sr = RecurrentState::new();
+        let mut sc = RecurrentState::new();
+        let yr = gla.forward_recurrent(&x_r, Some(&mut sr)).unwrap();
+        let yc = gla.forward_chunkwise(&x_c, Some(&mut sc)).unwrap();
+        assert_slice_close_f32(
+            &yc.tensor.to_vec().unwrap(),
+            &yr.tensor.to_vec().unwrap(),
+            2e-4,
+            &format!("metal_gla_seq_{seq}_fwd"),
+        );
+        assert_slice_close_f32(
+            &sc.state.as_ref().unwrap().to_vec().unwrap(),
+            &sr.state.as_ref().unwrap().to_vec().unwrap(),
+            2e-4,
+            &format!("metal_gla_seq_{seq}_state"),
+        );
+        coeus_autograd::sum(&coeus_autograd::mul(&yr, &u).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        coeus_autograd::sum(&coeus_autograd::mul(&yc, &u).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        assert_slice_close_f32(
+            &x_c.grad().unwrap().to_vec().unwrap(),
+            &x_r.grad().unwrap().to_vec().unwrap(),
+            5e-4,
+            &format!("metal_gla_seq_{seq}_bwd"),
+        );
+        let x_ns = Var::new(
+            Tensor::from_slice_on([batch, seq, d_model], &x_data, &metal).unwrap(),
+            false,
+        )
+        .unwrap();
+        let yc_ns = gla.forward_chunkwise(&x_ns, None).unwrap();
+        assert_slice_close_f32(
+            &yc_ns.tensor.to_vec().unwrap(),
+            &yr.tensor.to_vec().unwrap(),
+            2e-4,
+            &format!("metal_gla_seq_{seq}_no_state"),
+        );
+
+        // GDN forward + backward parity (with state) and forward parity (without state).
+        let x_r = Var::new(
+            Tensor::from_slice_on([batch, seq, d_model], &x_data, &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+        let x_c = Var::new(
+            Tensor::from_slice_on([batch, seq, d_model], &x_data, &metal).unwrap(),
+            true,
+        )
+        .unwrap();
+        let mut sr = RecurrentState::new();
+        let mut sc = RecurrentState::new();
+        let yr = gdn.forward_recurrent(&x_r, Some(&mut sr)).unwrap();
+        let yc = gdn.forward_chunkwise(&x_c, Some(&mut sc)).unwrap();
+        assert_slice_close_f32(
+            &yc.tensor.to_vec().unwrap(),
+            &yr.tensor.to_vec().unwrap(),
+            2e-4,
+            &format!("metal_gdn_seq_{seq}_fwd"),
+        );
+        assert_slice_close_f32(
+            &sc.state.as_ref().unwrap().to_vec().unwrap(),
+            &sr.state.as_ref().unwrap().to_vec().unwrap(),
+            2e-4,
+            &format!("metal_gdn_seq_{seq}_state"),
+        );
+        coeus_autograd::sum(&coeus_autograd::mul(&yr, &u).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        coeus_autograd::sum(&coeus_autograd::mul(&yc, &u).unwrap())
+            .unwrap()
+            .backward()
+            .unwrap();
+        assert_slice_close_f32(
+            &x_c.grad().unwrap().to_vec().unwrap(),
+            &x_r.grad().unwrap().to_vec().unwrap(),
+            5e-4,
+            &format!("metal_gdn_seq_{seq}_bwd"),
+        );
+        let yc_ns = gdn.forward_chunkwise(&x_ns, None).unwrap();
+        assert_slice_close_f32(
+            &yc_ns.tensor.to_vec().unwrap(),
+            &yr.tensor.to_vec().unwrap(),
+            2e-4,
+            &format!("metal_gdn_seq_{seq}_no_state"),
+        );
+    }
+
+    // Extra Metal coverage: seq == 0, single-chunk state=None backward (!need_any_state_upd),
+    // two consecutive forward_chunkwise calls with rem > 0, and asymmetric d_k != d_v.
+    let x0 = Var::new(
+        Tensor::zeros_on([batch, 0, d_model], &metal).unwrap(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        gla.forward_chunkwise(&x0, None).unwrap().tensor.shape(),
+        &[batch, 0, d_model]
+    );
+    assert_eq!(
+        gdn.forward_chunkwise(&x0, None).unwrap().tensor.shape(),
+        &[batch, 0, d_model]
+    );
+
+    // Single full chunk (seq == chunk_size == 32) with state=None backward.
+    let x32_data: Vec<f32> = (0..batch * 32 * d_model)
+        .map(|i| (((i * 31 + 11) % 89) as f32 - 44.0) * 0.03)
+        .collect();
+    let u32_data: Vec<f32> = (0..batch * 32 * d_model)
+        .map(|i| (((i * 17 + 9) % 61) as f32 - 30.0) * 0.02)
+        .collect();
+    let u32 = Var::new(
+        Tensor::from_slice_on([batch, 32, d_model], &u32_data, &metal).unwrap(),
+        false,
+    )
+    .unwrap();
+    let xr = Var::new(
+        Tensor::from_slice_on([batch, 32, d_model], &x32_data, &metal).unwrap(),
+        true,
+    )
+    .unwrap();
+    let xc = Var::new(
+        Tensor::from_slice_on([batch, 32, d_model], &x32_data, &metal).unwrap(),
+        true,
+    )
+    .unwrap();
+    let yr = gdn.forward_recurrent(&xr, None).unwrap();
+    let yc = gdn.forward_chunkwise(&xc, None).unwrap();
+    coeus_autograd::sum(&coeus_autograd::mul(&yr, &u32).unwrap())
+        .unwrap()
+        .backward()
+        .unwrap();
+    coeus_autograd::sum(&coeus_autograd::mul(&yc, &u32).unwrap())
+        .unwrap()
+        .backward()
+        .unwrap();
+    assert_slice_close_f32(
+        &xc.grad().unwrap().to_vec().unwrap(),
+        &xr.grad().unwrap().to_vec().unwrap(),
+        5e-4,
+        "metal_gdn_single_chunk_no_state_bwd",
+    );
+
+    // Multi-call RecurrentState propagation with rem > 0: (seq=17) then (seq=19) vs (seq=36).
+    let gdn_asym =
+        GatedDeltaNet::<f32, MetalBackend>::new(d_model, n_heads, 4, 6, 8, 1e-6, 53).unwrap();
+    let x36_data: Vec<f32> = (0..batch * 36 * d_model)
+        .map(|i| (((i * 23 + 3) % 97) as f32 - 48.0) * 0.03)
+        .collect();
+    let x17_data: Vec<f32> = (0..batch)
+        .flat_map(|b| {
+            let base = b * 36 * d_model;
+            x36_data[base..base + 17 * d_model].iter().copied()
+        })
+        .collect();
+    let x19_data: Vec<f32> = (0..batch)
+        .flat_map(|b| {
+            let base = b * 36 * d_model;
+            x36_data[base + 17 * d_model..base + 36 * d_model]
+                .iter()
+                .copied()
+        })
+        .collect();
+    let x36 = Var::new(
+        Tensor::from_slice_on([batch, 36, d_model], &x36_data, &metal).unwrap(),
+        false,
+    )
+    .unwrap();
+    let x17 = Var::new(
+        Tensor::from_slice_on([batch, 17, d_model], &x17_data, &metal).unwrap(),
+        false,
+    )
+    .unwrap();
+    let x19 = Var::new(
+        Tensor::from_slice_on([batch, 19, d_model], &x19_data, &metal).unwrap(),
+        false,
+    )
+    .unwrap();
+    let mut s_full = RecurrentState::new();
+    let y_full = gdn_asym.forward_recurrent(&x36, Some(&mut s_full)).unwrap();
+    let mut s_split = RecurrentState::new();
+    let _y1 = gdn_asym
+        .forward_chunkwise(&x17, Some(&mut s_split))
+        .unwrap();
+    let y2 = gdn_asym
+        .forward_chunkwise(&x19, Some(&mut s_split))
+        .unwrap();
+    assert_eq!(s_split.total_seen(), 36);
+    assert_slice_close_f32(
+        &s_split.state.as_ref().unwrap().to_vec().unwrap(),
+        &s_full.state.as_ref().unwrap().to_vec().unwrap(),
+        2e-4,
+        "metal_gdn_asym_multicall_state",
+    );
+    let y_full_host = y_full.tensor.to_vec().unwrap();
+    let y_full_tail: Vec<f32> = (0..batch)
+        .flat_map(|b| {
+            let base = b * 36 * d_model;
+            y_full_host[base + 17 * d_model..base + 36 * d_model]
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_slice_close_f32(
+        &y2.tensor.to_vec().unwrap(),
+        &y_full_tail,
+        2e-4,
+        "metal_gdn_asym_multicall_tail_out",
+    );
+}
+
+#[ignore]
+#[test]
+fn bench_metal_hybrid_vs_gqa_distill_and_prefill() {
+    use coeus_autograd::{
+        distillation_kl_loss_dense, masked_cross_entropy_loss, no_grad_guard, DivergenceKind, Var,
+    };
+    use coeus_llm::distill::hidden::{
+        compute_hidden_distill_loss, HiddenDistillKind, HiddenDistillProjectors,
+    };
+    use coeus_llm::{HybridCausalLm, HybridConfig, LayerKind};
+    use coeus_nn::Module;
+    use coeus_ops::BatchControlOps;
+    use coeus_optim::AdamW;
+    use std::io::Write;
+    use std::time::Instant;
+
+    let metal = MetalBackend::default();
+    let vocab = 512usize;
+    let d_model = 256usize;
+    let inter = 512usize;
+    let n_heads = 4usize;
+    let n_kv = 4usize;
+    let d_head = 64usize;
+    let seq = 64usize;
+
+    let mut hybrid_cfg =
+        HybridConfig::three_to_one(vocab, d_model, inter, 1, n_heads, n_kv, d_head);
+    hybrid_cfg.max_position_embeddings = 1024;
+    hybrid_cfg.linear_chunk_size = 32;
+
+    let mut gqa_cfg = hybrid_cfg.clone();
+    gqa_cfg.layer_kinds = vec![LayerKind::FullAttention; 4];
+
+    let teacher = HybridCausalLm::<f32, MetalBackend>::new(gqa_cfg.clone(), 101).unwrap();
+    let ids_64: Vec<u32> = (0..seq).map(|i| ((i * 7 + 1) % vocab) as u32).collect();
+    let targets: Vec<usize> = (0..seq).map(|i| (i * 7 + 2) % vocab).collect();
+    let mask = vec![true; seq];
+    let input_64 = Tensor::from_slice_on([1, seq], &ids_64, &metal).unwrap();
+
+    let (teacher_logits_2d, teacher_taps) = {
+        let _ng = no_grad_guard();
+        let (t_hidden, t_taps) = teacher
+            .forward_hidden_with_taps(&input_64, 0, None, &[1, 3])
+            .unwrap();
+        let t_logits = teacher.lm_head.forward(&t_hidden).unwrap();
+        let t_logits_2d = t_logits.tensor.reshape([seq, vocab]);
+        let taps: Vec<Tensor<f32, MetalBackend>> = t_taps.into_iter().map(|v| v.tensor).collect();
+        (t_logits_2d, taps)
+    };
+
+    let proj = HiddenDistillProjectors::<f32, MetalBackend>::new(2, d_model, d_model, 7).unwrap();
+
+    #[allow(clippy::too_many_arguments)]
+    fn bench_distill_student(
+        label: &str,
+        mut student: HybridCausalLm<f32, MetalBackend>,
+        metal: &MetalBackend,
+        input_64: &Tensor<u32, MetalBackend>,
+        targets: &[usize],
+        mask: &[bool],
+        teacher_logits_2d: &Tensor<f32, MetalBackend>,
+        teacher_taps: &[Tensor<f32, MetalBackend>],
+        proj: &HiddenDistillProjectors<f32, MetalBackend>,
+        seq: usize,
+        vocab: usize,
+    ) -> (f64, Vec<f32>, HybridCausalLm<f32, MetalBackend>) {
+        let named_init = student.named_parameters();
+        let mut optimizer = AdamW::new(named_init, 0.01_f32, 0.9, 0.999, 1e-8, 0.0).unwrap();
+        let mut losses = Vec::with_capacity(6);
+        let mut timed_ms = Vec::with_capacity(5);
+
+        for step in 0..6usize {
+            let t0 = Instant::now();
+            let step_loss = metal
+                .with_batch(|_| {
+                    let mut vars = student.parameters();
+                    for v in &vars {
+                        v.zero_grad()?;
+                    }
+                    let (s_hidden, s_taps) = student
+                        .forward_hidden_with_taps(input_64, 0, None, &[1, 3])
+                        .map_err(|e| coeus_core::BackendError::Storage {
+                            operation: "bench_hybrid_distill_fwd",
+                            reason: e.to_string(),
+                        })?;
+                    let s_logits = student.lm_head.forward(&s_hidden).map_err(|e| {
+                        coeus_core::BackendError::Storage {
+                            operation: "bench_hybrid_distill_head",
+                            reason: e.to_string(),
+                        }
+                    })?;
+                    let s_logits_2d = coeus_autograd::reshape(&s_logits, [seq, vocab])?;
+                    let ce = masked_cross_entropy_loss(&s_logits_2d, targets, usize::MAX)?;
+                    let kl = distillation_kl_loss_dense(
+                        &s_logits_2d,
+                        teacher_logits_2d,
+                        2.0,
+                        DivergenceKind::ForwardKl,
+                        None,
+                    )?;
+                    let h_loss = compute_hidden_distill_loss(
+                        &s_taps,
+                        teacher_taps,
+                        mask,
+                        proj,
+                        HiddenDistillKind::Cosine,
+                        1e-6,
+                    )
+                    .map_err(|e| coeus_core::BackendError::Storage {
+                        operation: "bench_hybrid_hidden_loss",
+                        reason: e,
+                    })?;
+                    let total = coeus_autograd::add(&coeus_autograd::add(&ce, &kl)?, &h_loss)?;
+                    let loss_val = total.tensor.to_vec()?[0];
+                    assert!(
+                        loss_val.is_finite(),
+                        "{label} step {step} non-finite loss: {loss_val}"
+                    );
+                    total.backward()?;
+                    let mut live_refs: Vec<&mut Var<f32, MetalBackend>> = vars.iter_mut().collect();
+                    optimizer.step_external(&mut live_refs)?;
+                    drop(live_refs);
+                    student.load_parameters(&vars);
+                    Ok(loss_val)
+                })
+                .unwrap();
+            let _ = student.norm.weight.tensor.to_vec().unwrap();
+            let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            losses.push(step_loss);
+            if step >= 1 {
+                timed_ms.push(dt_ms);
+            }
+        }
+        let mean_ms = timed_ms.iter().sum::<f64>() / timed_ms.len() as f64;
+        let _ = writeln!(
+            std::io::stdout().lock(),
+            "[{label} distill seq={seq}] {mean_ms:.2} ms/step | loss {:.4} -> {:.4} | step_ms={timed_ms:.2?}",
+            losses[0],
+            losses[losses.len() - 1],
+        );
+        (mean_ms, losses, student)
+    }
+
+    let student_hybrid = HybridCausalLm::<f32, MetalBackend>::new(hybrid_cfg, 202).unwrap();
+    let student_gqa = HybridCausalLm::<f32, MetalBackend>::new(gqa_cfg, 202).unwrap();
+
+    let (hybrid_step_ms, _, student_hybrid) = bench_distill_student(
+        "Hybrid 3:1",
+        student_hybrid,
+        &metal,
+        &input_64,
+        &targets,
+        &mask,
+        &teacher_logits_2d,
+        &teacher_taps,
+        &proj,
+        seq,
+        vocab,
+    );
+    let (gqa_step_ms, _, student_gqa) = bench_distill_student(
+        "Pure-GQA",
+        student_gqa,
+        &metal,
+        &input_64,
+        &targets,
+        &mask,
+        &teacher_logits_2d,
+        &teacher_taps,
+        &proj,
+        seq,
+        vocab,
+    );
+
+    let _ng = no_grad_guard();
+    let ids_1024: Vec<u32> = (0..1024).map(|i| ((i * 13 + 3) % vocab) as u32).collect();
+    let input_1024 = Tensor::from_slice_on([1, 1024], &ids_1024, &metal).unwrap();
+
+    fn bench_prefill(
+        label: &str,
+        model: &HybridCausalLm<f32, MetalBackend>,
+        metal: &MetalBackend,
+        input_1024: &Tensor<u32, MetalBackend>,
+    ) -> f64 {
+        let mut runs = Vec::with_capacity(3);
+        for iter in 0..4usize {
+            let t0 = Instant::now();
+            let hidden = metal
+                .with_batch(|_| {
+                    let (h, _) = model
+                        .forward_hidden_with_taps(input_1024, 0, None, &[])
+                        .map_err(|e| coeus_core::BackendError::Storage {
+                            operation: "bench_prefill_1024",
+                            reason: e.to_string(),
+                        })?;
+                    Ok(h)
+                })
+                .unwrap();
+            let _ = hidden.tensor.to_vec().unwrap();
+            let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if iter >= 1 {
+                runs.push(dt_ms);
+            }
+        }
+        runs.sort_by(f64::total_cmp);
+        let median = runs[1];
+        let _ = writeln!(
+            std::io::stdout().lock(),
+            "[{label} prefill N=1024] median={median:.2} ms (runs={runs:.2?})"
+        );
+        median
+    }
+
+    let hybrid_prefill_ms = bench_prefill("Hybrid 3:1", &student_hybrid, &metal, &input_1024);
+    let gqa_prefill_ms = bench_prefill("Pure-GQA", &student_gqa, &metal, &input_1024);
+    let _ = writeln!(
+        std::io::stdout().lock(),
+        "[Summary d=256 L=4] distill: Hybrid={hybrid_step_ms:.2} ms/step vs Pure-GQA={gqa_step_ms:.2} ms/step | prefill(N=1024): Hybrid={hybrid_prefill_ms:.2} ms vs Pure-GQA={gqa_prefill_ms:.2} ms ({:.2}x)",
+        gqa_prefill_ms / hybrid_prefill_ms.max(1e-9),
+    );
+}
+
+#[ignore]
+#[test]
+fn bench_metal_qwen3_telemetry() {
+    use coeus_metal::{
+        clear_metal_bind_group_cache, metal_bind_group_cache_stats, metal_storage_pool_stats,
+    };
+    use std::io::Write;
+    use std::path::Path;
+
+    let dir = std::env::var_os("COEUS_QWEN_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local_runs/qwen3-0.6b")
+        });
+    if !dir.exists() {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "skipping bench_metal_qwen3_telemetry: model directory {} not found",
+            dir.display()
+        );
+        return;
+    }
+
+    let mut model =
+        CausalLm::<eunomia::F16, MetalBackend>::from_safetensors_dir_inference(&dir).unwrap();
+    let tokenizer = coeus_llm::pipeline::load_tokenizer(Some(&dir)).unwrap();
+    let mut stop_token_ids = Vec::new();
+    if let Some(eos) = tokenizer.eos_token_id() {
+        stop_token_ids.push(eos);
+    }
+
+    // (a) 64-tok f16 greedy run with BindGroupCacheStats and StoragePoolStats deltas.
+    model.config.kv_sparse_top_k = None;
+    model.config.sliding_window = None;
+    model.config.num_sink_tokens = 0;
+
+    let mut prompt_64 = Vec::new();
+    prompt_64.extend(tokenizer.encode("<|im_start|>user\n"));
+    prompt_64
+        .extend(tokenizer.encode("Explain acoustic impedance Z = rho * c in medical ultrasound."));
+    prompt_64.extend(tokenizer.encode("<|im_end|>\n<|im_start|>assistant\n"));
+
+    clear_metal_bind_group_cache().unwrap();
+    let pool_before = metal_storage_pool_stats().unwrap();
+    let cache_before = metal_bind_group_cache_stats().unwrap();
+    let out_64 = generate_with_metrics(
+        &model,
+        &prompt_64,
+        &GenerationConfig {
+            max_new_tokens: 64,
+            temperature: 0.0,
+            repetition_penalty: 1.0,
+            stop_token_ids,
+            ..GenerationConfig::default()
+        },
+    )
+    .unwrap();
+    let cache_after = metal_bind_group_cache_stats().unwrap();
+    let pool_after = metal_storage_pool_stats().unwrap();
+
+    let c_hits = cache_after.hits.saturating_sub(cache_before.hits);
+    let c_misses = cache_after.misses.saturating_sub(cache_before.misses);
+    let c_evict = cache_after.evictions.saturating_sub(cache_before.evictions);
+    let c_total = c_hits + c_misses;
+    let c_hit_pct = if c_total > 0 {
+        100.0 * (c_hits as f64) / (c_total as f64)
+    } else {
+        0.0
+    };
+    let p_hits = pool_after.hits.saturating_sub(pool_before.hits);
+    let p_misses = pool_after.misses.saturating_sub(pool_before.misses);
+    let p_evict = pool_after.evictions.saturating_sub(pool_before.evictions);
+    let _ = writeln!(
+        std::io::stdout().lock(),
+        "[Qwen3-0.6B f16 64-tok] prompt_tokens={} decode_tokens={} prefill_ms={:.1} decode_ms={:.1} tok_per_sec={:.2}",
+        prompt_64.len(),
+        out_64.decode_tokens,
+        out_64.prefill_ms,
+        out_64.decode_ms,
+        out_64.tok_per_sec,
+    );
+    let _ = writeln!(
+        std::io::stdout().lock(),
+        "[Qwen3-0.6B BindGroupCache delta] +hits={c_hits} +misses={c_misses} hit%={c_hit_pct:.2}% +evictions={c_evict} entries={}",
+        cache_after.entries,
+    );
+    let _ = writeln!(
+        std::io::stdout().lock(),
+        "[Qwen3-0.6B StoragePool delta] +hits={p_hits} +misses={p_misses} +evictions={p_evict} pooled_bytes={} peak_bytes={}",
+        pool_after.pooled_bytes,
+        pool_after.peak_bytes,
+    );
+
+    // (b) Exact 499-tok prompt: Full vs Quest (top_k=2, s=64), max_new_tokens=128.
+    let prefix = tokenizer.encode("<|im_start|>user\n");
+    let suffix = tokenizer.encode("<|im_end|>\n<|im_start|>assistant\n");
+    let body_unit = tokenizer.encode(
+        "Acoustic impedance Z = rho * c governs reflection and transmission at tissue interfaces, while frequency-dependent attenuation alpha(f) and the nonlinearity parameter B/A shape harmonic imaging and HIFU thermal dose modeling. ",
+    );
+    let target_len = 499usize;
+    let body_target = target_len - prefix.len() - suffix.len();
+    let mut prompt_499 = Vec::with_capacity(target_len);
+    prompt_499.extend_from_slice(&prefix);
+    while prompt_499.len() < prefix.len() + body_target {
+        let rem = (prefix.len() + body_target) - prompt_499.len();
+        let take = rem.min(body_unit.len());
+        prompt_499.extend_from_slice(&body_unit[..take]);
+    }
+    prompt_499.extend_from_slice(&suffix);
+    assert_eq!(prompt_499.len(), target_len);
+
+    for (label, kv_sparse_top_k, num_sink_tokens) in
+        [("Full", None, 0usize), ("Quest top_k=2 s=64", Some(2), 64)]
+    {
+        model.config.kv_sparse_top_k = kv_sparse_top_k;
+        model.config.sliding_window = None;
+        model.config.num_sink_tokens = num_sink_tokens;
+
+        clear_metal_bind_group_cache().unwrap();
+        let cb = metal_bind_group_cache_stats().unwrap();
+        let out = generate_with_metrics(
+            &model,
+            &prompt_499,
+            &GenerationConfig {
+                max_new_tokens: 128,
+                temperature: 0.0,
+                repetition_penalty: 1.0,
+                stop_token_ids: Vec::new(),
+                ..GenerationConfig::default()
+            },
+        )
+        .unwrap();
+        let ca = metal_bind_group_cache_stats().unwrap();
+        let hits = ca.hits.saturating_sub(cb.hits);
+        let misses = ca.misses.saturating_sub(cb.misses);
+        let evict = ca.evictions.saturating_sub(cb.evictions);
+        let total = hits + misses;
+        let hit_pct = if total > 0 {
+            100.0 * (hits as f64) / (total as f64)
+        } else {
+            0.0
+        };
+        let _ = writeln!(
+            std::io::stdout().lock(),
+            "[Qwen3-0.6B 499-tok {label}] prompt_tokens={} decode_tokens={} prefill_ms={:.1} decode_ms={:.1} tok_per_sec={:.2} | BindGroupCache +hits={hits} +misses={misses} hit%={hit_pct:.2}% +evictions={evict}",
+            prompt_499.len(),
+            out.decode_tokens,
+            out.prefill_ms,
+            out.decode_ms,
+            out.tok_per_sec,
+        );
+    }
+}

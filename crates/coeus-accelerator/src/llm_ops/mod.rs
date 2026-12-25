@@ -1,5 +1,6 @@
 //! Provider-owned fused LLM kernels (`RmsNormOps`, `RotaryEmbeddingOps`,
-//! `SwiGluOps`) and on-device rank-2 greedy argmax (`ArgReduceOps`).
+//! `SwiGluOps`, `FlashAttentionDecodeOps`, `LinearAttentionOps`) and on-device
+//! rank-2 greedy argmax (`ArgReduceOps`).
 
 use crate::{storage, HephaestusProvider};
 use coeus_core::Scalar;
@@ -7,9 +8,9 @@ use hephaestus_core::{
     validate_arg_reduce_shape, validate_flash_decode_config, validate_flash_decode_paged_config,
     validate_flash_decode_paged_two_tier_config, validate_flash_decode_two_tier_config,
     validate_quest_select_config, validate_rms_norm_shape, validate_rope_shape,
-    validate_swiglu_shape, ArgReduceOps, ComputeDevice, DeviceBuffer, FlashAttentionDecodeOps,
-    FlashDecodeConfig, HephaestusError, QuestSelectConfig, RmsNormOps, RotaryEmbeddingOps,
-    StridedView, SwiGluOps,
+    validate_swiglu_shape, validate_unit_lower_tri_shape, ArgReduceOps, ComputeDevice,
+    DeviceBuffer, FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError, LinearAttentionOps,
+    QuestSelectConfig, RmsNormOps, RotaryEmbeddingOps, StridedView, SwiGluOps,
 };
 use leto::Layout as LetoLayout;
 use themis::MemoryTier;
@@ -44,6 +45,12 @@ pub trait ArgReduceProvider<T: Scalar + PartialOrd>: HephaestusProvider {
 pub trait FlashDecodeProvider<T: Scalar>: HephaestusProvider {
     /// Monomorphized Hephaestus [`FlashAttentionDecodeOps`] marker selected by this provider.
     type Operations: FlashAttentionDecodeOps<Self::Device, T> + Default;
+}
+
+/// Provider-owned fused linear-attention kernel marker.
+pub trait LinearAttentionProvider<T: Scalar>: HephaestusProvider {
+    /// Monomorphized Hephaestus [`LinearAttentionOps`] marker selected by this provider.
+    type Operations: LinearAttentionOps<Self::Device, T> + Default;
 }
 
 /// Dispatch fused RMS normalization over compact zero-offset buffers,
@@ -405,6 +412,44 @@ where
     }
     let out = storage::alloc_pooled_uninitialized::<P, u32>(device, out_len, MemoryTier::Device)?;
     P::Operations::default().quest_select_blocks_into(device, q, k_min, k_max, &out, cfg)?;
+    Ok(out)
+}
+
+/// Dispatch fused GPU unit-lower-triangular inversion
+/// `(I + strict_lower(a))^{-1}` over a compact zero-offset `[batch, n, n]`
+/// buffer (`n <= 64`), allocating the output from the provider's device buffer
+/// pool.
+///
+/// Validates `n <= 64`, dimension overflow, and buffer length before returning
+/// a zeroed empty buffer when `batch == 0 || n == 0`.
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus error when `n > 64`, `batch * n * n` overflows
+/// `usize`, `a.len()` mismatches `batch * n * n`, allocation fails, or
+/// dispatch fails.
+pub fn invert_unit_lower_tri<P, T>(
+    a: &DeviceBuf<P, T>,
+    batch: usize,
+    n: usize,
+) -> hephaestus_core::Result<DeviceBuf<P, T>>
+where
+    P: LinearAttentionProvider<T>,
+    T: Scalar,
+{
+    let expected = n
+        .checked_mul(n)
+        .and_then(|nn| batch.checked_mul(nn))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "invert_unit_lower_tri batch * n * n overflows usize".to_owned(),
+        })?;
+    validate_unit_lower_tri_shape(a.len(), expected, batch, n)?;
+    let device = P::try_device()?;
+    if expected == 0 {
+        return storage::alloc_pooled_zeroed::<P, T>(device, 0, MemoryTier::Device);
+    }
+    let out = storage::alloc_pooled_uninitialized::<P, T>(device, expected, MemoryTier::Device)?;
+    P::Operations::default().invert_unit_lower_tri_into(device, a, &out, batch, n)?;
     Ok(out)
 }
 

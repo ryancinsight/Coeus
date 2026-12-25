@@ -180,6 +180,19 @@ where
     ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<u32>>> {
         None
     }
+
+    /// Optional fused GPU unit-lower-triangular inversion hook returning a
+    /// newly allocated compact `[batch, n, n]` output buffer (`n <= 64`).
+    ///
+    /// Returning `None` directs callers to fall back to the unfused block
+    /// recursion.
+    fn try_invert_unit_lower_tri(
+        _a: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _batch: usize,
+        _n: usize,
+    ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<T>>> {
+        None
+    }
 }
 
 /// Provider implementation of scalar exponentiation over strided views.

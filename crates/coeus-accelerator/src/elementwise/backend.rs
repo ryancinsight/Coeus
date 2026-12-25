@@ -736,6 +736,29 @@ where
             })
         })
     }
+
+    fn try_invert_unit_lower_tri_storage(
+        &self,
+        a: &Self::DeviceBuffer<T>,
+        batch: usize,
+        n: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        P::try_invert_unit_lower_tri(a.buffer(), batch, n).map(|res| {
+            res.map(|buffer| {
+                // SAFETY: `invert_unit_lower_tri_into` initializes all
+                // `batch * n * n` output elements; empty calls (`batch == 0`
+                // or `n == 0`) return a zero-initialized length-0 buffer via
+                // `alloc_pooled_zeroed`.
+                unsafe { HephaestusStorage::from_buffer(buffer) }
+            })
+            .map_err(|source| {
+                P::Error::from(HephaestusBackendError::device(
+                    "invert_unit_lower_tri",
+                    source,
+                ))
+            })
+        })
+    }
 }
 
 #[cfg(test)]
