@@ -76,10 +76,10 @@ impl Default for GenerationConfig {
     }
 }
 
-struct SplitMix64(u64);
+pub(crate) struct SplitMix64(pub(crate) u64);
 
 impl SplitMix64 {
-    fn next_f64(&mut self) -> f64 {
+    pub(crate) fn next_f64(&mut self) -> f64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -90,7 +90,7 @@ impl SplitMix64 {
     }
 }
 
-fn validate_generation_config(cfg: &GenerationConfig) -> Result<(), String> {
+pub(crate) fn validate_generation_config(cfg: &GenerationConfig) -> Result<(), String> {
     if !cfg.repetition_penalty.is_finite() || cfg.repetition_penalty <= 0.0 {
         return Err(format!(
             "repetition_penalty must be finite and > 0, got {}",
@@ -211,7 +211,7 @@ where
     Ok(StepOutput::Logits(logits))
 }
 
-fn sample_next_token_f32(
+pub(crate) fn sample_next_token_f32(
     logits: &mut [f32],
     seen_tokens: &HashSet<usize>,
     cfg: &GenerationConfig,

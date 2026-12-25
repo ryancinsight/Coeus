@@ -233,6 +233,75 @@ where
     ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<T>>> {
         None
     }
+
+    /// Optional fused residual add + RMS normalization hook returning newly
+    /// allocated `(sum, norm)` compact output buffers.
+    ///
+    /// Returning `None` directs callers to fall back to the unfused composition.
+    #[allow(clippy::type_complexity)]
+    fn try_rms_norm_residual(
+        _x: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _residual: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _weight: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _rows: usize,
+        _hidden: usize,
+        _eps: f32,
+    ) -> Option<
+        hephaestus_core::Result<(
+            <Self::Device as ComputeDevice>::Buffer<T>,
+            <Self::Device as ComputeDevice>::Buffer<T>,
+        )>,
+    > {
+        None
+    }
+
+    /// Optional fused multi-query causal Split-K flash attention decode hook
+    /// (`1 <= seq_q <= 8`), returning a newly allocated compact output buffer.
+    ///
+    /// Returning `None` directs callers to fall back to the unfused composition.
+    fn try_flash_decode_multi_query(
+        _q: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _k: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _v: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _cfg: hephaestus_core::FlashDecodeConfig,
+        _seq_q: usize,
+    ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<T>>> {
+        None
+    }
+
+    /// Optional affine `Q4Group64` quantized matmul hook returning a newly
+    /// allocated compact output buffer.
+    ///
+    /// Returning `None` directs callers to fall back to dense execution.
+    #[allow(clippy::too_many_arguments)]
+    fn try_q4_matmul(
+        _a: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _q_weights: &<Self::Device as ComputeDevice>::Buffer<u32>,
+        _scales_biases: &<Self::Device as ComputeDevice>::Buffer<u32>,
+        _m: usize,
+        _n: usize,
+        _k: usize,
+    ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<T>>> {
+        None
+    }
+
+    /// Optional fused `Q4Group64` gate+up SwiGLU hook returning a newly
+    /// allocated compact output buffer.
+    ///
+    /// Returning `None` directs callers to fall back to unfused execution.
+    #[allow(clippy::too_many_arguments)]
+    fn try_q4_gate_up_swiglu(
+        _a: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _gate_q: &<Self::Device as ComputeDevice>::Buffer<u32>,
+        _gate_sb: &<Self::Device as ComputeDevice>::Buffer<u32>,
+        _up_q: &<Self::Device as ComputeDevice>::Buffer<u32>,
+        _up_sb: &<Self::Device as ComputeDevice>::Buffer<u32>,
+        _m: usize,
+        _n: usize,
+        _k: usize,
+    ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<T>>> {
+        None
+    }
 }
 
 /// Provider implementation of scalar exponentiation over strided views.

@@ -423,7 +423,33 @@ impl CausalLmConfig {
     /// Returns [`ConfigError`] on I/O, JSON, or validation failure.
     pub fn from_hf_json(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path)?;
-        Self::from_hf_json_str(&text)
+        let mut cfg = Self::from_hf_json_str(&text)?;
+        // Merge any additional stop token IDs from a sibling `generation_config.json`
+        // (e.g. Qwen3 lists `<|im_end|>` in `config.json` and `[151645, 151643]` in
+        // `generation_config.json`).
+        if let Some(dir) = path.parent() {
+            let gen_cfg_path = dir.join("generation_config.json");
+            if let Ok(gen_text) = std::fs::read_to_string(&gen_cfg_path) {
+                #[derive(Deserialize)]
+                struct HfGenConfigJson {
+                    #[serde(default)]
+                    eos_token_id: Option<TokenIdField>,
+                }
+                if let Ok(gen_cfg) = serde_json::from_str::<HfGenConfigJson>(&gen_text) {
+                    if let Some(eos) = gen_cfg.eos_token_id {
+                        for id in eos.all() {
+                            if id < cfg.vocab_size && !cfg.eos_token_ids.contains(&id) {
+                                cfg.eos_token_ids.push(id);
+                            }
+                        }
+                        if cfg.eos_token_id.is_none() {
+                            cfg.eos_token_id = cfg.eos_token_ids.first().copied();
+                        }
+                    }
+                }
+            }
+        }
+        Ok(cfg)
     }
 
     /// Parse a HuggingFace `config.json` payload from a string.

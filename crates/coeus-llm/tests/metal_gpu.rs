@@ -7198,3 +7198,441 @@ fn metal_speculative_decoding_and_packed_gate_up_match_greedy_exact() {
         );
     }
 }
+
+#[test]
+fn metal_q4_and_fused_decode_backend_seam_matches_cpu_f32_and_f16() {
+    use coeus_metal::fused_q4::{dequantize_q4_group64_f32, quantize_q4_group64_f32};
+    use coeus_ops::ElementwiseOps;
+    use eunomia::F16;
+
+    let metal = MetalBackend::default();
+    let has_f16 = coeus_metal::metal_supports_f16().unwrap_or(false);
+
+    // 1. try_rms_norm_residual_storage (f32 and F16)
+    let rows = 3usize;
+    let hidden = 64usize;
+    let x: Vec<f32> = (0..rows * hidden)
+        .map(|i| ((i % 29) as f32 - 14.0) * 0.1)
+        .collect();
+    let res: Vec<f32> = (0..rows * hidden)
+        .map(|i| ((i % 19) as f32 - 9.0) * 0.15)
+        .collect();
+    let w: Vec<f32> = (0..hidden).map(|i| 0.8 + (i as f32) * 0.01).collect();
+    let mut exp_sum = vec![0.0_f32; rows * hidden];
+    let mut exp_norm = vec![0.0_f32; rows * hidden];
+    for r in 0..rows {
+        let mut sq = 0.0_f64;
+        for d in 0..hidden {
+            let s = x[r * hidden + d] + res[r * hidden + d];
+            exp_sum[r * hidden + d] = s;
+            sq += f64::from(s) * f64::from(s);
+        }
+        let inv = 1.0 / (sq / (hidden as f64) + 1e-6).sqrt();
+        for d in 0..hidden {
+            exp_norm[r * hidden + d] =
+                (f64::from(exp_sum[r * hidden + d]) * inv * f64::from(w[d])) as f32;
+        }
+    }
+
+    let tx = Tensor::from_slice_on([rows, hidden], &x, &metal).unwrap();
+    let tr = Tensor::from_slice_on([rows, hidden], &res, &metal).unwrap();
+    let tw = Tensor::from_slice_on([hidden], &w, &metal).unwrap();
+    let (s_buf, n_buf) = metal
+        .try_rms_norm_residual_storage(tx.storage(), tr.storage(), tw.storage(), rows, hidden, 1e-6)
+        .expect("Metal must expose try_rms_norm_residual_storage")
+        .unwrap();
+    let s_t: Tensor<f32, MetalBackend> =
+        Tensor::from_raw_parts(s_buf, coeus_core::Layout::new([rows, hidden].into()));
+    let n_t: Tensor<f32, MetalBackend> =
+        Tensor::from_raw_parts(n_buf, coeus_core::Layout::new([rows, hidden].into()));
+    assert_slice_close_f32(
+        &s_t.to_vec().unwrap(),
+        &exp_sum,
+        1e-5,
+        "seam_rms_res_sum_f32",
+    );
+    assert_slice_close_f32(
+        &n_t.to_vec().unwrap(),
+        &exp_norm,
+        1e-5,
+        "seam_rms_res_norm_f32",
+    );
+
+    // 2. try_q4_matmul_storage and try_q4_gate_up_swiglu_storage (f32 and F16)
+    let m = 4usize;
+    let n = 32usize;
+    let k = 128usize;
+    let a_f32: Vec<f32> = (0..m * k)
+        .map(|i| (((i * 37 + 5) % 89) as f32 - 44.0) * 0.02)
+        .collect();
+    let wg_f32: Vec<f32> = (0..n * k)
+        .map(|i| (((i * 53 + 7) % 97) as f32 - 48.0) * 0.015)
+        .collect();
+    let wu_f32: Vec<f32> = (0..n * k)
+        .map(|i| (((i * 71 + 3) % 83) as f32 - 41.0) * 0.015)
+        .collect();
+    let qg = quantize_q4_group64_f32(&wg_f32, n, k).unwrap();
+    let qu = quantize_q4_group64_f32(&wu_f32, n, k).unwrap();
+    let dg = dequantize_q4_group64_f32(&qg.q_weights, &qg.scales_biases, n, k).unwrap();
+    let du = dequantize_q4_group64_f32(&qu.q_weights, &qu.scales_biases, n, k).unwrap();
+    let mut ref_mm = vec![0.0_f32; m * n];
+    let mut ref_sw = vec![0.0_f32; m * n];
+    for r in 0..m {
+        for c in 0..n {
+            let mut g_acc = 0.0_f64;
+            let mut u_acc = 0.0_f64;
+            for kk in 0..k {
+                g_acc += f64::from(a_f32[r * k + kk]) * f64::from(dg[c * k + kk]);
+                u_acc += f64::from(a_f32[r * k + kk]) * f64::from(du[c * k + kk]);
+            }
+            ref_mm[r * n + c] = g_acc as f32;
+            ref_sw[r * n + c] = ((g_acc / (1.0 + (-g_acc).exp())) * u_acc) as f32;
+        }
+    }
+    let ga = Tensor::from_slice_on([m, k], &a_f32, &metal).unwrap();
+    let ggq = Tensor::from_slice_on([qg.q_weights.len()], &qg.q_weights, &metal).unwrap();
+    let ggsb = Tensor::from_slice_on([qg.scales_biases.len()], &qg.scales_biases, &metal).unwrap();
+    let guq = Tensor::from_slice_on([qu.q_weights.len()], &qu.q_weights, &metal).unwrap();
+    let gusb = Tensor::from_slice_on([qu.scales_biases.len()], &qu.scales_biases, &metal).unwrap();
+
+    let mm_buf = metal
+        .try_q4_matmul_storage(ga.storage(), ggq.storage(), ggsb.storage(), m, n, k)
+        .expect("Metal must expose try_q4_matmul_storage")
+        .unwrap();
+    let mm_t: Tensor<f32, MetalBackend> =
+        Tensor::from_raw_parts(mm_buf, coeus_core::Layout::new([m, n].into()));
+    assert_slice_close_f32(&mm_t.to_vec().unwrap(), &ref_mm, 1e-4, "seam_q4_mm_f32");
+
+    let sw_buf = metal
+        .try_q4_gate_up_swiglu_storage(
+            ga.storage(),
+            ggq.storage(),
+            ggsb.storage(),
+            guq.storage(),
+            gusb.storage(),
+            m,
+            n,
+            k,
+        )
+        .expect("Metal must expose try_q4_gate_up_swiglu_storage")
+        .unwrap();
+    let sw_t: Tensor<f32, MetalBackend> =
+        Tensor::from_raw_parts(sw_buf, coeus_core::Layout::new([m, n].into()));
+    assert_slice_close_f32(&sw_t.to_vec().unwrap(), &ref_sw, 1e-4, "seam_q4_swiglu_f32");
+
+    if has_f16 {
+        let a_f16: Vec<F16> = a_f32.iter().map(|&v| F16::from_f32(v)).collect();
+        let ga16 = Tensor::from_slice_on([m, k], &a_f16, &metal).unwrap();
+        let mm16_buf = metal
+            .try_q4_matmul_storage(ga16.storage(), ggq.storage(), ggsb.storage(), m, n, k)
+            .expect("Metal F16 try_q4_matmul_storage")
+            .unwrap();
+        let mm16_t: Tensor<F16, MetalBackend> =
+            Tensor::from_raw_parts(mm16_buf, coeus_core::Layout::new([m, n].into()));
+        let mm16_host: Vec<f32> = mm16_t
+            .to_vec()
+            .unwrap()
+            .into_iter()
+            .map(F16::to_f32)
+            .collect();
+        assert_slice_close_f32(&mm16_host, &ref_mm, 2e-2, "seam_q4_mm_f16");
+    }
+
+    // 3. try_flash_decode_multi_query_storage (causal GQA)
+    let (batch, n_q, n_kv, d_head, kv_stride, kv_len, seq_q) = (1, 4, 2, 16, 12, 8, 4);
+    let q_mq: Vec<f32> = (0..batch * n_q * seq_q * d_head)
+        .map(|i| (((i * 13 + 3) % 41) as f32 - 20.0) * 0.05)
+        .collect();
+    let k_mq: Vec<f32> = (0..batch * n_kv * kv_stride * d_head)
+        .map(|i| (((i * 17 + 7) % 37) as f32 - 18.0) * 0.05)
+        .collect();
+    let v_mq: Vec<f32> = (0..batch * n_kv * kv_stride * d_head)
+        .map(|i| (((i * 23 + 1) % 31) as f32 - 15.0) * 0.05)
+        .collect();
+    let scale = 1.0_f32 / (d_head as f32).sqrt();
+    let n_rep = n_q / n_kv;
+    let mut ref_mq = vec![0.0_f32; batch * n_q * seq_q * d_head];
+    for h in 0..n_q {
+        let kvh = h / n_rep;
+        for qi in 0..seq_q {
+            let max_k = kv_len - seq_q + 1 + qi;
+            let q_off = (h * seq_q + qi) * d_head;
+            let mut scores = vec![0.0_f64; max_k];
+            let mut max_s = f64::NEG_INFINITY;
+            for ki in 0..max_k {
+                let k_off = (kvh * kv_stride + ki) * d_head;
+                let mut dot = 0.0_f64;
+                for d in 0..d_head {
+                    dot += f64::from(q_mq[q_off + d]) * f64::from(k_mq[k_off + d]);
+                }
+                let s = dot * f64::from(scale);
+                scores[ki] = s;
+                if s > max_s {
+                    max_s = s;
+                }
+            }
+            let mut denom = 0.0_f64;
+            for s in &mut scores {
+                *s = (*s - max_s).exp();
+                denom += *s;
+            }
+            for d in 0..d_head {
+                let mut acc = 0.0_f64;
+                for (ki, &w) in scores.iter().enumerate() {
+                    acc += (w / denom) * f64::from(v_mq[(kvh * kv_stride + ki) * d_head + d]);
+                }
+                ref_mq[q_off + d] = acc as f32;
+            }
+        }
+    }
+    let gq_mq = Tensor::from_slice_on([batch, n_q, seq_q, d_head], &q_mq, &metal).unwrap();
+    let gk_mq = Tensor::from_slice_on([batch, n_kv, kv_stride, d_head], &k_mq, &metal).unwrap();
+    let gv_mq = Tensor::from_slice_on([batch, n_kv, kv_stride, d_head], &v_mq, &metal).unwrap();
+    let mq_buf = metal
+        .try_flash_decode_multi_query_storage(
+            gq_mq.storage(),
+            gk_mq.storage(),
+            gv_mq.storage(),
+            coeus_ops::FlashDecodeParams {
+                batch,
+                n_q,
+                n_kv,
+                d_head,
+                kv_stride,
+                kv_len,
+                scale,
+                window_size: None,
+                num_sink_tokens: 0,
+            },
+            seq_q,
+        )
+        .expect("Metal must expose try_flash_decode_multi_query_storage")
+        .unwrap();
+    let mq_t: Tensor<f32, MetalBackend> = Tensor::from_raw_parts(
+        mq_buf,
+        coeus_core::Layout::new([batch, n_q, seq_q, d_head].into()),
+    );
+    assert_slice_close_f32(&mq_t.to_vec().unwrap(), &ref_mq, 1e-4, "seam_flash_mq_f32");
+}
+
+#[test]
+fn metal_q4_fused_lm_parity_speculative_batched_and_zero_steady_cache_misses() {
+    use coeus_llm::{
+        CausalLm, CausalLmConfig, GenerationConfig, ModelFamily, Q4FusedMetalLm, SpeculativeConfig,
+    };
+
+    if !coeus_metal::metal_supports_f16().unwrap_or(false) {
+        return;
+    }
+
+    for &(qk_norm, tie_word_embeddings) in &[(true, true), (false, false)] {
+        let cfg = CausalLmConfig {
+            family: ModelFamily::Qwen3,
+            vocab_size: 128,
+            hidden_size: 64,
+            intermediate_size: 128,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 16,
+            max_position_embeddings: 256,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10_000.0,
+            rope_scaling: coeus_nn::RopeScaling::None,
+            tie_word_embeddings,
+            qk_norm,
+            attention_bias: false,
+            bos_token_id: Some(1),
+            eos_token_id: Some(2),
+            eos_token_ids: vec![2],
+            pad_token_id: None,
+            sliding_window: None,
+            num_sink_tokens: 0,
+            cache_relative_rope: false,
+            kv_sparse_top_k: None,
+            gradient_checkpointing: false,
+        };
+        let cpu_model = CausalLm::<f32, MoiraiBackend>::new(cfg, 42).unwrap();
+        let q4_model = Q4FusedMetalLm::from_causal_lm(&cpu_model).unwrap();
+
+        let stats = q4_model.weight_stats();
+        assert!(
+            (stats.bits_per_linear_weight - 4.5).abs() < 1e-6,
+            "expected 4.50 bits/weight, got {}",
+            stats.bits_per_linear_weight
+        );
+        assert!(
+            (stats.linear_compression_ratio - (32.0 / 9.0)).abs() < 1e-4,
+            "expected 3.5556x F16 compression, got {}",
+            stats.linear_compression_ratio
+        );
+
+        // 1. Multi-chunk prefill logits (> 8 tokens so chunk=8 + tail chunk both run) must match
+        //    an identical `CausalLm` with Q4-dequantized weights to F16 precision (proving zero
+        //    wiring/layout/RoPE/transpose bugs in Q4FusedMetalLm) AND stay closely correlated with
+        //    the unquantized f32 model.
+        use coeus_metal::fused_q4::{dequantize_q4_group64_f32, quantize_q4_group64_f32};
+        let deq_var = |v: &coeus_autograd::Var<f32, MoiraiBackend>| {
+            let shape = v.tensor.shape().to_vec();
+            let q = quantize_q4_group64_f32(v.tensor.as_slice(), shape[0], shape[1]).unwrap();
+            let d = dequantize_q4_group64_f32(&q.q_weights, &q.scales_biases, shape[0], shape[1])
+                .unwrap();
+            coeus_autograd::Var::new(
+                Tensor::from_slice_on(shape, &d, &MoiraiBackend::new()).unwrap(),
+                false,
+            )
+            .unwrap()
+        };
+        let mut deq_model = cpu_model.clone();
+        for layer in &mut deq_model.layers {
+            layer.self_attn.q_proj.weight = deq_var(&layer.self_attn.q_proj.weight);
+            layer.self_attn.k_proj.weight = deq_var(&layer.self_attn.k_proj.weight);
+            layer.self_attn.v_proj.weight = deq_var(&layer.self_attn.v_proj.weight);
+            layer.self_attn.o_proj.weight = deq_var(&layer.self_attn.o_proj.weight);
+            if let coeus_llm::MaybeLoraLinear::Base(ref mut l) = layer.mlp.gate_proj {
+                l.weight = deq_var(&l.weight);
+            }
+            if let coeus_llm::MaybeLoraLinear::Base(ref mut l) = layer.mlp.up_proj {
+                l.weight = deq_var(&l.weight);
+            }
+            if let coeus_llm::MaybeLoraLinear::Base(ref mut l) = layer.mlp.down_proj {
+                l.weight = deq_var(&l.weight);
+            }
+        }
+        if let Some(ref mut head) = deq_model.lm_head {
+            head.weight = deq_var(&head.weight);
+        } else {
+            // Untie lm_head in the reference copy so embed_tokens stays F16-equivalent while
+            // lm_head uses the quantized weights just like Q4FusedMetalLm.
+            deq_model.lm_head = Some(coeus_nn::Linear {
+                weight: deq_var(&deq_model.embed_tokens.weight),
+                bias: None,
+            });
+            deq_model.config.tie_word_embeddings = false;
+        }
+
+        let prompt: Vec<usize> = vec![5, 11, 23, 37, 41, 53, 61, 73, 89, 97, 101];
+        let prompt_u32: Vec<u32> = prompt.iter().map(|&x| x as u32).collect();
+        let cpu_inp =
+            Tensor::from_slice_on([1, prompt.len()], &prompt_u32, &MoiraiBackend::new()).unwrap();
+        let deq_logits = deq_model
+            .forward_logits_u32(&cpu_inp, 0, None)
+            .unwrap()
+            .tensor
+            .as_slice()
+            .to_vec();
+        let deq_last = &deq_logits[(prompt.len() - 1) * 128..prompt.len() * 128];
+        let q4_last = q4_model.forward_last_logits_f32(&prompt).unwrap();
+        assert_eq!(q4_last.len(), 128);
+        let max_abs_deq = deq_last.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+        let max_diff = deq_last
+            .iter()
+            .zip(&q4_last)
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let dot: f64 = deq_last
+            .iter()
+            .zip(&q4_last)
+            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+            .sum();
+        let norm_d: f64 = deq_last
+            .iter()
+            .map(|&a| f64::from(a) * f64::from(a))
+            .sum::<f64>()
+            .sqrt();
+        let norm_q: f64 = q4_last
+            .iter()
+            .map(|&b| f64::from(b) * f64::from(b))
+            .sum::<f64>()
+            .sqrt();
+        let cos_sim = dot / (norm_d * norm_q).max(1e-12);
+        assert!(
+            cos_sim > 0.999 && max_diff <= 0.03 * max_abs_deq.max(1.0) && q4_last.iter().all(|v| v.is_finite()),
+            "Q4 logits mismatched dequantized CPU ref (qk_norm={qk_norm}, tie={tie_word_embeddings}): cos_sim={cos_sim:.6}, max_diff={max_diff:.6}, max_abs_deq={max_abs_deq:.4}"
+        );
+
+        // 2. Single-stream greedy generation vs speculative Q4 generation (must be token-for-token identical)
+        //    and verify zero steady-state bind-group misses and zero pool misses.
+        let rep_prompt: Vec<usize> = vec![7, 8, 9, 10, 11, 7, 8, 9, 10, 11, 7, 8, 9];
+        let gen_cfg = GenerationConfig {
+            max_new_tokens: 16,
+            temperature: 0.0,
+            repetition_penalty: 1.0,
+            stop_token_ids: vec![2],
+            ..GenerationConfig::default()
+        };
+        let single = q4_model
+            .generate_with_metrics(&rep_prompt, &gen_cfg)
+            .unwrap();
+        assert!(!single.generation.tokens.is_empty());
+        assert_eq!(
+            single.telemetry.steady_bind_group_misses, 0,
+            "steady-state Q4 decode must have zero bind-group cache misses"
+        );
+        assert_eq!(
+            single.telemetry.decode_storage_pool_misses, 0,
+            "steady-state Q4 decode must perform zero temporary storage pool allocations"
+        );
+
+        let spec = q4_model
+            .generate_speculative_with_metrics(
+                &rep_prompt,
+                &gen_cfg,
+                &SpeculativeConfig {
+                    draft_tokens: 4,
+                    ngram_size: 3,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            spec.speculative.generation.tokens, single.generation.tokens,
+            "Q4 speculative decoding must be token-for-token identical to single-stream greedy Q4"
+        );
+
+        // 3. Batched lockstep decode (B=4 distinct equal-length prompts) must match single-stream per prompt.
+        let p0 = vec![5, 11, 23, 37, 41, 53, 61, 73, 89];
+        let p1 = vec![6, 12, 24, 38, 42, 54, 62, 74, 90];
+        let p2 = vec![7, 13, 25, 39, 43, 55, 63, 75, 91];
+        let p3 = vec![8, 14, 26, 40, 44, 56, 64, 76, 92];
+        let expected: Vec<Vec<usize>> = [&p0, &p1, &p2, &p3]
+            .iter()
+            .map(|p| {
+                q4_model
+                    .generate_with_metrics(p, &gen_cfg)
+                    .unwrap()
+                    .generation
+                    .tokens
+            })
+            .collect();
+        let batched = q4_model
+            .generate_batched_with_metrics(&[&p0, &p1, &p2, &p3], &gen_cfg)
+            .unwrap();
+        assert_eq!(
+            batched.sequences, expected,
+            "Q4 batched decode (B=4) must match single-stream greedy per sequence"
+        );
+        assert_eq!(
+            batched.telemetry.steady_bind_group_misses, 0,
+            "steady-state batched Q4 decode must have zero bind-group cache misses"
+        );
+        assert_eq!(
+            batched.telemetry.decode_storage_pool_misses, 0,
+            "steady-state batched Q4 decode must perform zero temporary pool allocations"
+        );
+
+        // 4. Edge-case rejection checks + F16 lm_head mode parity.
+        let q4_f16_head = Q4FusedMetalLm::from_causal_lm_with_options(&cpu_model, true).unwrap();
+        let f16_head_logits = q4_f16_head.forward_last_logits_f32(&prompt).unwrap();
+        assert_eq!(f16_head_logits.len(), 128);
+        assert!(f16_head_logits.iter().all(|v| v.is_finite()));
+
+        assert!(q4_model.generate_with_metrics(&[], &gen_cfg).is_err());
+        assert!(q4_model.generate_with_metrics(&[999], &gen_cfg).is_err());
+        assert!(q4_model
+            .generate_batched_with_metrics(&[&p0, &[1, 2, 3]], &gen_cfg)
+            .is_err());
+        assert!(q4_model
+            .generate_batched_with_metrics(&[], &gen_cfg)
+            .is_err());
+    }
+}

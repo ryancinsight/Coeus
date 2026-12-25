@@ -3128,3 +3128,87 @@ fn speculative_decoding_packed_weights_and_merge_export_contracts() {
         serde_json::from_slice(&eval_cmd.stdout).unwrap();
     assert_eq!(report.total_probes, 6);
 }
+
+#[test]
+fn replay_buffer_small_batch_never_starves_lower_weight_domains_and_generation_config_eos_merges() {
+    let domains = [
+        DomainTag::Ultrasound,
+        DomainTag::Physics,
+        DomainTag::Biology,
+        DomainTag::Rust,
+        DomainTag::General,
+    ];
+    let mut replay = ReplayBuffer::new();
+    for (di, &dom) in domains.iter().enumerate() {
+        for k in 0..3 {
+            replay.push(ConversationRecord {
+                conversation_id: format!("dom-{di}-{k}"),
+                source_model: "test".to_owned(),
+                timestamp: None,
+                domain_tags: vec![dom],
+                turns: vec![
+                    ChatTurn {
+                        role: ChatRole::User,
+                        content: "q".to_owned(),
+                        reasoning: None,
+                    },
+                    ChatTurn {
+                        role: ChatRole::Assistant,
+                        content: "a".to_owned(),
+                        reasoning: None,
+                    },
+                ],
+                quality_score: 1.0,
+                verification: VerificationStatus::Unverified,
+            });
+        }
+    }
+    let cfg = ReplayConfig {
+        new_ratio: 0.0,
+        seed: 7,
+        ..ReplayConfig::default()
+    };
+    let mut hits: BTreeMap<DomainTag, usize> = BTreeMap::new();
+    for _ in 0..30 {
+        let batch = replay.next_batch(&[], 2, &cfg);
+        assert_eq!(batch.len(), 2);
+        for rec in batch {
+            *hits.entry(rec.domain_tags[0]).or_insert(0) += 1;
+        }
+    }
+    for dom in domains {
+        assert!(
+            hits.get(&dom).copied().unwrap_or(0) > 0,
+            "domain {dom:?} starved under batch_size=2 across 30 draws: {hits:?}"
+        );
+    }
+
+    // Sibling `generation_config.json` multi-EOS merge (e.g. Qwen3 `[151645, 151643]`).
+    let dir = std::env::temp_dir().join(format!("coeus_llm_gen_eos_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{
+            "model_type": "qwen3",
+            "vocab_size": 1000,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "eos_token_id": 995
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("generation_config.json"),
+        r#"{"eos_token_id": [995, 993]}"#,
+    )
+    .unwrap();
+    let parsed = CausalLmConfig::from_hf_json(&dir.join("config.json")).unwrap();
+    assert_eq!(parsed.eos_token_id, Some(995));
+    assert_eq!(parsed.eos_token_ids, vec![995, 993]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

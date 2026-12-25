@@ -187,8 +187,11 @@ impl ReplayBuffer {
             return out;
         }
 
-        // Largest-remainder proportional allocation rotated by nonce so no domain starves.
-        let mut populated: Vec<(DomainTag, f64)> = self
+        // Exact integer floor quotas + golden-ratio Weyl systematic sampling over
+        // fractional remainders so every populated domain is sampled in exact
+        // long-run proportion to its weight and lower-weight domains (e.g.
+        // Physics/Biology/General when batch_size=2) never starve.
+        let populated: Vec<(DomainTag, f64)> = self
             .buckets
             .iter()
             .filter(|(_, v)| !v.is_empty())
@@ -199,8 +202,6 @@ impl ReplayBuffer {
             })
             .collect();
         let weight_sum: f64 = populated.iter().map(|(_, w)| w).sum();
-        let rot = (nonce as usize) % populated.len();
-        populated.rotate_left(rot);
 
         let mut quotas: Vec<(DomainTag, usize, f64)> = populated
             .iter()
@@ -212,10 +213,39 @@ impl ReplayBuffer {
             .collect();
         let assigned: usize = quotas.iter().map(|(_, q, _)| q).sum();
         let extra = remaining.saturating_sub(assigned);
-        let mut rem_order: Vec<usize> = (0..quotas.len()).collect();
-        rem_order.sort_by(|&a, &b| quotas[b].2.total_cmp(&quotas[a].2));
-        for idx in rem_order.into_iter().take(extra) {
-            quotas[idx].1 += 1;
+        if extra > 0 {
+            let rem_total: f64 = quotas.iter().map(|(_, _, r)| *r).sum();
+            if rem_total > 0.0 {
+                // Exact 64-bit golden-ratio Weyl sequence in [0, 1) keyed by (seed, nonce).
+                let phase_bits = nonce
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_add(cfg.seed.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                let phase = ((phase_bits >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64));
+                let step = rem_total / (extra as f64);
+                let mut picked = vec![false; quotas.len()];
+                let mut assigned_extra = 0usize;
+                for k in 0..extra {
+                    let target = ((k as f64) + phase) * step;
+                    let mut acc = 0.0_f64;
+                    for (idx, &(_, _, r)) in quotas.iter().enumerate() {
+                        acc += r;
+                        if target < acc && !picked[idx] {
+                            picked[idx] = true;
+                            quotas[idx].1 += 1;
+                            assigned_extra += 1;
+                            break;
+                        }
+                    }
+                }
+                if assigned_extra < extra {
+                    let mut rem_order: Vec<usize> =
+                        (0..quotas.len()).filter(|&i| !picked[i]).collect();
+                    rem_order.sort_by(|&a, &b| quotas[b].2.total_cmp(&quotas[a].2));
+                    for idx in rem_order.into_iter().take(extra - assigned_extra) {
+                        quotas[idx].1 += 1;
+                    }
+                }
+            }
         }
 
         // Draw without replacement from each bucket according to quota.

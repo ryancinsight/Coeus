@@ -2,18 +2,19 @@
 
 use crate::backend::{WgpuBackend, WgpuScalar};
 use coeus_accelerator::{
-    fused_flash_decode, fused_flash_decode_paged, fused_flash_decode_paged_two_tier,
-    fused_flash_decode_two_tier, fused_invert_unit_lower_tri, fused_quest_select_blocks,
-    fused_quest_select_blocks_into, fused_rms_norm_offset, ActivationUnaryOperations,
-    ArithmeticUnaryOperations, ElementwiseProvider, FlashDecodeProvider, HephaestusBackend,
-    LinearAttentionProvider, ParameterizedElementwiseProvider, RmsNormProvider,
-    ScalarPowerProvider,
+    fused_flash_decode, fused_flash_decode_multi_query, fused_flash_decode_paged,
+    fused_flash_decode_paged_two_tier, fused_flash_decode_two_tier, fused_invert_unit_lower_tri,
+    fused_q4_gate_up_swiglu, fused_q4_matmul, fused_quest_select_blocks,
+    fused_quest_select_blocks_into, fused_rms_norm_offset, fused_rms_norm_residual,
+    ActivationUnaryOperations, ArithmeticUnaryOperations, ElementwiseProvider, FlashDecodeProvider,
+    HephaestusBackend, LinearAttentionProvider, ParameterizedElementwiseProvider,
+    QuantizedMatmulProvider, RmsNormProvider, ScalarPowerProvider,
 };
 use coeus_core::Layout;
 use hephaestus_core::DialectScalar;
 use hephaestus_wgpu::{
     WgpuElementwiseOps, WgpuFlashAttentionDecodeOps, WgpuLinearAttentionOps,
-    WgpuParameterizedUnaryOps, WgpuRmsNormOps, Wgsl,
+    WgpuParameterizedUnaryOps, WgpuQuantizedMatmulOps, WgpuRmsNormOps, Wgsl,
 };
 
 impl ParameterizedElementwiseProvider for WgpuBackend {
@@ -30,6 +31,10 @@ impl FlashDecodeProvider<f32> for WgpuBackend {
 
 impl LinearAttentionProvider<f32> for WgpuBackend {
     type Operations = WgpuLinearAttentionOps;
+}
+
+impl QuantizedMatmulProvider<f32> for WgpuBackend {
+    type Operations = WgpuQuantizedMatmulOps;
 }
 
 // SAFETY: Provider kernels overwrite every logical output on success without reading prior contents.
@@ -171,6 +176,75 @@ unsafe impl ElementwiseProvider<f32> for WgpuBackend {
         hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
     > {
         Some(fused_invert_unit_lower_tri::<Self, f32>(a, batch, n))
+    }
+
+    fn try_rms_norm_residual(
+        x: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        residual: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        weight: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Option<
+        hephaestus_core::Result<(
+            <Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+            <Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        )>,
+    > {
+        Some(fused_rms_norm_residual::<Self, f32>(
+            x, residual, weight, rows, hidden, eps,
+        ))
+    }
+
+    fn try_flash_decode_multi_query(
+        q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        k: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        v: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        cfg: hephaestus_core::FlashDecodeConfig,
+        seq_q: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_flash_decode_multi_query::<Self, f32>(
+            q, k, v, cfg, seq_q,
+        ))
+    }
+
+    fn try_q4_matmul(
+        a: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        q_weights: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        scales_biases: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_q4_matmul::<Self, f32>(
+            a,
+            q_weights,
+            scales_biases,
+            m,
+            n,
+            k,
+        ))
+    }
+
+    fn try_q4_gate_up_swiglu(
+        a: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        gate_q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        gate_sb: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        up_q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        up_sb: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_q4_gate_up_swiglu::<Self, f32>(
+            a, gate_q, gate_sb, up_q, up_sb, m, n, k,
+        ))
     }
 }
 
@@ -420,6 +494,69 @@ where
         n: usize,
     ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
         HephaestusBackend::<WgpuBackend>::new().try_invert_unit_lower_tri_storage(a, batch, n)
+    }
+
+    #[inline]
+    fn try_rms_norm_residual_storage(
+        &self,
+        x: &Self::DeviceBuffer<T>,
+        residual: &Self::DeviceBuffer<T>,
+        weight: &Self::DeviceBuffer<T>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Option<Result<(Self::DeviceBuffer<T>, Self::DeviceBuffer<T>), Self::Error>> {
+        HephaestusBackend::<WgpuBackend>::new()
+            .try_rms_norm_residual_storage(x, residual, weight, rows, hidden, eps)
+    }
+
+    #[inline]
+    fn try_flash_decode_multi_query_storage(
+        &self,
+        q: &Self::DeviceBuffer<T>,
+        k: &Self::DeviceBuffer<T>,
+        v: &Self::DeviceBuffer<T>,
+        params: coeus_ops::FlashDecodeParams,
+        seq_q: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        HephaestusBackend::<WgpuBackend>::new()
+            .try_flash_decode_multi_query_storage(q, k, v, params, seq_q)
+    }
+
+    #[inline]
+    fn try_q4_matmul_storage(
+        &self,
+        a: &Self::DeviceBuffer<T>,
+        q_weights: &Self::DeviceBuffer<u32>,
+        scales_biases: &Self::DeviceBuffer<u32>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        HephaestusBackend::<WgpuBackend>::new().try_q4_matmul_storage(
+            a,
+            q_weights,
+            scales_biases,
+            m,
+            n,
+            k,
+        )
+    }
+
+    #[inline]
+    fn try_q4_gate_up_swiglu_storage(
+        &self,
+        a: &Self::DeviceBuffer<T>,
+        gate_q: &Self::DeviceBuffer<u32>,
+        gate_sb: &Self::DeviceBuffer<u32>,
+        up_q: &Self::DeviceBuffer<u32>,
+        up_sb: &Self::DeviceBuffer<u32>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        HephaestusBackend::<WgpuBackend>::new()
+            .try_q4_gate_up_swiglu_storage(a, gate_q, gate_sb, up_q, up_sb, m, n, k)
     }
 }
 

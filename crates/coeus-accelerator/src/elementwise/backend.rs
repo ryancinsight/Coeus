@@ -1158,6 +1158,134 @@ where
             })
         })
     }
+
+    fn try_rms_norm_residual_storage(
+        &self,
+        x: &Self::DeviceBuffer<T>,
+        residual: &Self::DeviceBuffer<T>,
+        weight: &Self::DeviceBuffer<T>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Option<Result<(Self::DeviceBuffer<T>, Self::DeviceBuffer<T>), Self::Error>> {
+        P::try_rms_norm_residual(
+            x.buffer(),
+            residual.buffer(),
+            weight.buffer(),
+            rows,
+            hidden,
+            eps,
+        )
+        .map(|res| {
+            res.map(|(sum_buf, norm_buf)| {
+                // SAFETY: `rms_norm_residual_into` initializes all `rows * hidden`
+                // elements in both `sum_buf` and `norm_buf` (or returns empty zeroed buffers).
+                unsafe {
+                    (
+                        HephaestusStorage::from_buffer(sum_buf),
+                        HephaestusStorage::from_buffer(norm_buf),
+                    )
+                }
+            })
+            .map_err(|source| {
+                P::Error::from(HephaestusBackendError::device("rms_norm_residual", source))
+            })
+        })
+    }
+
+    fn try_flash_decode_multi_query_storage(
+        &self,
+        q: &Self::DeviceBuffer<T>,
+        k: &Self::DeviceBuffer<T>,
+        v: &Self::DeviceBuffer<T>,
+        params: coeus_ops::FlashDecodeParams,
+        seq_q: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        let cfg = hephaestus_core::FlashDecodeConfig {
+            batch: params.batch,
+            n_q: params.n_q,
+            n_kv: params.n_kv,
+            d_head: params.d_head,
+            kv_stride: params.kv_stride,
+            kv_len: params.kv_len,
+            scale: params.scale,
+            window_size: params.window_size,
+            num_sink_tokens: params.num_sink_tokens,
+        };
+        P::try_flash_decode_multi_query(q.buffer(), k.buffer(), v.buffer(), cfg, seq_q).map(|res| {
+            res.map(|buffer| {
+                // SAFETY: `flash_decode_multi_query_into` initializes all
+                // `batch * n_q * seq_q * d_head` output elements (or returns an empty zeroed buffer).
+                unsafe { HephaestusStorage::from_buffer(buffer) }
+            })
+            .map_err(|source| {
+                P::Error::from(HephaestusBackendError::device(
+                    "flash_decode_multi_query",
+                    source,
+                ))
+            })
+        })
+    }
+
+    fn try_q4_matmul_storage(
+        &self,
+        a: &Self::DeviceBuffer<T>,
+        q_weights: &Self::DeviceBuffer<u32>,
+        scales_biases: &Self::DeviceBuffer<u32>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        P::try_q4_matmul(
+            a.buffer(),
+            q_weights.buffer(),
+            scales_biases.buffer(),
+            m,
+            n,
+            k,
+        )
+        .map(|res| {
+            res.map(|buffer| {
+                // SAFETY: `q4_matmul_into` initializes all `m * n` output elements
+                // (or returns an empty zeroed buffer).
+                unsafe { HephaestusStorage::from_buffer(buffer) }
+            })
+            .map_err(|source| P::Error::from(HephaestusBackendError::device("q4_matmul", source)))
+        })
+    }
+
+    fn try_q4_gate_up_swiglu_storage(
+        &self,
+        a: &Self::DeviceBuffer<T>,
+        gate_q: &Self::DeviceBuffer<u32>,
+        gate_sb: &Self::DeviceBuffer<u32>,
+        up_q: &Self::DeviceBuffer<u32>,
+        up_sb: &Self::DeviceBuffer<u32>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        P::try_q4_gate_up_swiglu(
+            a.buffer(),
+            gate_q.buffer(),
+            gate_sb.buffer(),
+            up_q.buffer(),
+            up_sb.buffer(),
+            m,
+            n,
+            k,
+        )
+        .map(|res| {
+            res.map(|buffer| {
+                // SAFETY: `q4_gate_up_swiglu_into` initializes all `m * n` output
+                // elements (or returns an empty zeroed buffer).
+                unsafe { HephaestusStorage::from_buffer(buffer) }
+            })
+            .map_err(|source| {
+                P::Error::from(HephaestusBackendError::device("q4_gate_up_swiglu", source))
+            })
+        })
+    }
 }
 
 #[cfg(test)]

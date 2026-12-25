@@ -538,8 +538,14 @@ impl AnswerEvalSuite {
                     prompt: "What does CEM43 stand for in therapeutic ultrasound thermal dosimetry, and what reference temperature does it use?".to_owned(),
                     required_all: Vec::new(),
                     required_any: vec![
-                        vec!["43".to_owned()],
-                        vec!["cumulative equivalent minutes".to_owned(), "thermal".to_owned()],
+                        vec![
+                            "43 °c".to_owned(),
+                            "43°c".to_owned(),
+                            "43 c".to_owned(),
+                            "43 degrees".to_owned(),
+                            "43°".to_owned(),
+                        ],
+                        vec!["cumulative equivalent minutes".to_owned()],
                     ],
                     forbidden: Vec::new(),
                     check_rust_compile: false,
@@ -709,7 +715,7 @@ pub struct AnswerEvalReport {
     pub mean_tok_per_sec: f64,
 }
 
-fn format_probe_prompt(
+pub(crate) fn format_probe_prompt(
     tokenizer: &dyn Tokenizer,
     prompt: &str,
     template: ChatTemplate,

@@ -65,15 +65,18 @@ pub use fused_reduction::fused_selector;
 pub use fusion::{dispatch_fused, dispatch_fused_reduce, FusionBackend};
 pub use llm_ops::{
     argmax_last_dim_u32, flash_decode as fused_flash_decode,
+    flash_decode_multi_query as fused_flash_decode_multi_query,
     flash_decode_paged as fused_flash_decode_paged,
     flash_decode_paged_two_tier as fused_flash_decode_paged_two_tier,
     flash_decode_two_tier as fused_flash_decode_two_tier,
     invert_unit_lower_tri as fused_invert_unit_lower_tri,
+    q4_gate_up_swiglu as fused_q4_gate_up_swiglu, q4_matmul as fused_q4_matmul,
     quest_select_blocks as fused_quest_select_blocks,
     quest_select_blocks_into as fused_quest_select_blocks_into, rms_norm as fused_rms_norm,
-    rms_norm_offset as fused_rms_norm_offset, rope as fused_rope, swiglu as fused_swiglu,
-    ArgReduceProvider, FlashDecodeProvider, LinearAttentionProvider, RmsNormProvider,
-    RotaryEmbeddingProvider, SwiGluProvider,
+    rms_norm_offset as fused_rms_norm_offset, rms_norm_residual as fused_rms_norm_residual,
+    rope as fused_rope, swiglu as fused_swiglu, ArgReduceProvider, FlashDecodeProvider,
+    LinearAttentionProvider, QuantizedMatmulProvider, RmsNormProvider, RotaryEmbeddingProvider,
+    SwiGluProvider,
 };
 pub use matmul::{batched_matmul, matmul, MatmulBackend, MatmulProvider};
 pub use pooling::{pooling_backward, pooling_forward, PoolingBackend, PoolingProvider};
