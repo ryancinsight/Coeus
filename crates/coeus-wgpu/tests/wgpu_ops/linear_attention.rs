@@ -85,8 +85,8 @@ fn wgpu_invert_unit_lower_tri_f32_parity_and_boundaries() {
     ] {
         let host_a = make_strict_lower_batch(batch, n, 0.12);
         // SAFETY: `copy_to_device` initializes every element before read.
-        let mut dev_a = unsafe { backend.allocate::<f32>(host_a.len()) }
-            .expect("allocate f32 input buffer");
+        let mut dev_a =
+            unsafe { backend.allocate::<f32>(host_a.len()) }.expect("allocate f32 input buffer");
         backend
             .copy_to_device(&host_a, &mut dev_a)
             .expect("upload f32 input");

@@ -4778,7 +4778,12 @@ fn metal_unit_lower_tri_inv_node_parity_and_gradcheck() {
         let t_block = invert_unit_lower_tri_block_for_test(&a_block, batch, len).unwrap();
         let tf = t_fused.tensor.to_vec().unwrap();
         assert!(tf.iter().all(|v| v.is_finite()));
-        assert_slice_close_f32(&tf, &t_block.tensor.to_vec().unwrap(), 1e-3, "metal_trinv_collinear_099_fwd");
+        assert_slice_close_f32(
+            &tf,
+            &t_block.tensor.to_vec().unwrap(),
+            1e-3,
+            "metal_trinv_collinear_099_fwd",
+        );
 
         coeus_autograd::sum(&coeus_autograd::mul(&t_fused, &u).unwrap())
             .unwrap()
@@ -4831,8 +4836,20 @@ fn metal_unit_lower_tri_inv_node_parity_and_gradcheck() {
         .unwrap();
         let t_fused = invert_unit_lower_tri_for_test(&a_var, batch, len).unwrap();
         let t_block = invert_unit_lower_tri_block_for_test(&a_var, batch, len).unwrap();
-        let tf: Vec<f32> = t_fused.tensor.to_vec().unwrap().into_iter().map(|v| v.to_f32()).collect();
-        let tb: Vec<f32> = t_block.tensor.to_vec().unwrap().into_iter().map(|v| v.to_f32()).collect();
+        let tf: Vec<f32> = t_fused
+            .tensor
+            .to_vec()
+            .unwrap()
+            .into_iter()
+            .map(|v| v.to_f32())
+            .collect();
+        let tb: Vec<f32> = t_block
+            .tensor
+            .to_vec()
+            .unwrap()
+            .into_iter()
+            .map(|v| v.to_f32())
+            .collect();
         assert!(tf.iter().all(|v| v.is_finite()));
         assert_slice_close_f32(&tf, &tb, 2e-2, &format!("metal_trinv_f16_fwd_len_{len}"));
     }
@@ -5269,8 +5286,12 @@ fn metal_batched_chunkwise_gla_and_gdn_parity_all_lengths() {
     let mut s_full = RecurrentState::new();
     let y_full = gdn_asym.forward_recurrent(&x36, Some(&mut s_full)).unwrap();
     let mut s_split = RecurrentState::new();
-    let _y1 = gdn_asym.forward_chunkwise(&x17, Some(&mut s_split)).unwrap();
-    let y2 = gdn_asym.forward_chunkwise(&x19, Some(&mut s_split)).unwrap();
+    let _y1 = gdn_asym
+        .forward_chunkwise(&x17, Some(&mut s_split))
+        .unwrap();
+    let y2 = gdn_asym
+        .forward_chunkwise(&x19, Some(&mut s_split))
+        .unwrap();
     assert_eq!(s_split.total_seen(), 36);
     assert_slice_close_f32(
         &s_split.state.as_ref().unwrap().to_vec().unwrap(),
@@ -5293,4 +5314,379 @@ fn metal_batched_chunkwise_gla_and_gdn_parity_all_lengths() {
         2e-4,
         "metal_gdn_asym_multicall_tail_out",
     );
+}
+
+#[ignore]
+#[test]
+fn bench_metal_hybrid_vs_gqa_distill_and_prefill() {
+    use coeus_autograd::{
+        distillation_kl_loss_dense, masked_cross_entropy_loss, no_grad_guard, DivergenceKind, Var,
+    };
+    use coeus_llm::distill::hidden::{
+        compute_hidden_distill_loss, HiddenDistillKind, HiddenDistillProjectors,
+    };
+    use coeus_llm::{HybridCausalLm, HybridConfig, LayerKind};
+    use coeus_nn::Module;
+    use coeus_ops::BatchControlOps;
+    use coeus_optim::AdamW;
+    use std::io::Write;
+    use std::time::Instant;
+
+    let metal = MetalBackend::default();
+    let vocab = 512usize;
+    let d_model = 256usize;
+    let inter = 512usize;
+    let n_heads = 4usize;
+    let n_kv = 4usize;
+    let d_head = 64usize;
+    let seq = 64usize;
+
+    let mut hybrid_cfg =
+        HybridConfig::three_to_one(vocab, d_model, inter, 1, n_heads, n_kv, d_head);
+    hybrid_cfg.max_position_embeddings = 1024;
+    hybrid_cfg.linear_chunk_size = 32;
+
+    let mut gqa_cfg = hybrid_cfg.clone();
+    gqa_cfg.layer_kinds = vec![LayerKind::FullAttention; 4];
+
+    let teacher = HybridCausalLm::<f32, MetalBackend>::new(gqa_cfg.clone(), 101).unwrap();
+    let ids_64: Vec<u32> = (0..seq).map(|i| ((i * 7 + 1) % vocab) as u32).collect();
+    let targets: Vec<usize> = (0..seq).map(|i| (i * 7 + 2) % vocab).collect();
+    let mask = vec![true; seq];
+    let input_64 = Tensor::from_slice_on([1, seq], &ids_64, &metal).unwrap();
+
+    let (teacher_logits_2d, teacher_taps) = {
+        let _ng = no_grad_guard();
+        let (t_hidden, t_taps) = teacher
+            .forward_hidden_with_taps(&input_64, 0, None, &[1, 3])
+            .unwrap();
+        let t_logits = teacher.lm_head.forward(&t_hidden).unwrap();
+        let t_logits_2d = t_logits.tensor.reshape([seq, vocab]);
+        let taps: Vec<Tensor<f32, MetalBackend>> = t_taps.into_iter().map(|v| v.tensor).collect();
+        (t_logits_2d, taps)
+    };
+
+    let proj = HiddenDistillProjectors::<f32, MetalBackend>::new(2, d_model, d_model, 7).unwrap();
+
+    #[allow(clippy::too_many_arguments)]
+    fn bench_distill_student(
+        label: &str,
+        mut student: HybridCausalLm<f32, MetalBackend>,
+        metal: &MetalBackend,
+        input_64: &Tensor<u32, MetalBackend>,
+        targets: &[usize],
+        mask: &[bool],
+        teacher_logits_2d: &Tensor<f32, MetalBackend>,
+        teacher_taps: &[Tensor<f32, MetalBackend>],
+        proj: &HiddenDistillProjectors<f32, MetalBackend>,
+        seq: usize,
+        vocab: usize,
+    ) -> (f64, Vec<f32>, HybridCausalLm<f32, MetalBackend>) {
+        let named_init = student.named_parameters();
+        let mut optimizer = AdamW::new(named_init, 0.01_f32, 0.9, 0.999, 1e-8, 0.0).unwrap();
+        let mut losses = Vec::with_capacity(6);
+        let mut timed_ms = Vec::with_capacity(5);
+
+        for step in 0..6usize {
+            let t0 = Instant::now();
+            let step_loss = metal
+                .with_batch(|_| {
+                    let mut vars = student.parameters();
+                    for v in &vars {
+                        v.zero_grad()?;
+                    }
+                    let (s_hidden, s_taps) = student
+                        .forward_hidden_with_taps(input_64, 0, None, &[1, 3])
+                        .map_err(|e| coeus_core::BackendError::Storage {
+                            operation: "bench_hybrid_distill_fwd",
+                            reason: e.to_string(),
+                        })?;
+                    let s_logits = student.lm_head.forward(&s_hidden).map_err(|e| {
+                        coeus_core::BackendError::Storage {
+                            operation: "bench_hybrid_distill_head",
+                            reason: e.to_string(),
+                        }
+                    })?;
+                    let s_logits_2d = coeus_autograd::reshape(&s_logits, [seq, vocab])?;
+                    let ce = masked_cross_entropy_loss(&s_logits_2d, targets, usize::MAX)?;
+                    let kl = distillation_kl_loss_dense(
+                        &s_logits_2d,
+                        teacher_logits_2d,
+                        2.0,
+                        DivergenceKind::ForwardKl,
+                        None,
+                    )?;
+                    let h_loss = compute_hidden_distill_loss(
+                        &s_taps,
+                        teacher_taps,
+                        mask,
+                        proj,
+                        HiddenDistillKind::Cosine,
+                        1e-6,
+                    )
+                    .map_err(|e| coeus_core::BackendError::Storage {
+                        operation: "bench_hybrid_hidden_loss",
+                        reason: e,
+                    })?;
+                    let total = coeus_autograd::add(&coeus_autograd::add(&ce, &kl)?, &h_loss)?;
+                    let loss_val = total.tensor.to_vec()?[0];
+                    assert!(
+                        loss_val.is_finite(),
+                        "{label} step {step} non-finite loss: {loss_val}"
+                    );
+                    total.backward()?;
+                    let mut live_refs: Vec<&mut Var<f32, MetalBackend>> = vars.iter_mut().collect();
+                    optimizer.step_external(&mut live_refs)?;
+                    drop(live_refs);
+                    student.load_parameters(&vars);
+                    Ok(loss_val)
+                })
+                .unwrap();
+            let _ = student.norm.weight.tensor.to_vec().unwrap();
+            let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            losses.push(step_loss);
+            if step >= 1 {
+                timed_ms.push(dt_ms);
+            }
+        }
+        let mean_ms = timed_ms.iter().sum::<f64>() / timed_ms.len() as f64;
+        let _ = writeln!(
+            std::io::stdout().lock(),
+            "[{label} distill seq={seq}] {mean_ms:.2} ms/step | loss {:.4} -> {:.4} | step_ms={timed_ms:.2?}",
+            losses[0],
+            losses[losses.len() - 1],
+        );
+        (mean_ms, losses, student)
+    }
+
+    let student_hybrid = HybridCausalLm::<f32, MetalBackend>::new(hybrid_cfg, 202).unwrap();
+    let student_gqa = HybridCausalLm::<f32, MetalBackend>::new(gqa_cfg, 202).unwrap();
+
+    let (hybrid_step_ms, _, student_hybrid) = bench_distill_student(
+        "Hybrid 3:1",
+        student_hybrid,
+        &metal,
+        &input_64,
+        &targets,
+        &mask,
+        &teacher_logits_2d,
+        &teacher_taps,
+        &proj,
+        seq,
+        vocab,
+    );
+    let (gqa_step_ms, _, student_gqa) = bench_distill_student(
+        "Pure-GQA",
+        student_gqa,
+        &metal,
+        &input_64,
+        &targets,
+        &mask,
+        &teacher_logits_2d,
+        &teacher_taps,
+        &proj,
+        seq,
+        vocab,
+    );
+
+    let _ng = no_grad_guard();
+    let ids_1024: Vec<u32> = (0..1024).map(|i| ((i * 13 + 3) % vocab) as u32).collect();
+    let input_1024 = Tensor::from_slice_on([1, 1024], &ids_1024, &metal).unwrap();
+
+    fn bench_prefill(
+        label: &str,
+        model: &HybridCausalLm<f32, MetalBackend>,
+        metal: &MetalBackend,
+        input_1024: &Tensor<u32, MetalBackend>,
+    ) -> f64 {
+        let mut runs = Vec::with_capacity(3);
+        for iter in 0..4usize {
+            let t0 = Instant::now();
+            let hidden = metal
+                .with_batch(|_| {
+                    let (h, _) = model
+                        .forward_hidden_with_taps(input_1024, 0, None, &[])
+                        .map_err(|e| coeus_core::BackendError::Storage {
+                            operation: "bench_prefill_1024",
+                            reason: e.to_string(),
+                        })?;
+                    Ok(h)
+                })
+                .unwrap();
+            let _ = hidden.tensor.to_vec().unwrap();
+            let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if iter >= 1 {
+                runs.push(dt_ms);
+            }
+        }
+        runs.sort_by(f64::total_cmp);
+        let median = runs[1];
+        let _ = writeln!(
+            std::io::stdout().lock(),
+            "[{label} prefill N=1024] median={median:.2} ms (runs={runs:.2?})"
+        );
+        median
+    }
+
+    let hybrid_prefill_ms = bench_prefill("Hybrid 3:1", &student_hybrid, &metal, &input_1024);
+    let gqa_prefill_ms = bench_prefill("Pure-GQA", &student_gqa, &metal, &input_1024);
+    let _ = writeln!(
+        std::io::stdout().lock(),
+        "[Summary d=256 L=4] distill: Hybrid={hybrid_step_ms:.2} ms/step vs Pure-GQA={gqa_step_ms:.2} ms/step | prefill(N=1024): Hybrid={hybrid_prefill_ms:.2} ms vs Pure-GQA={gqa_prefill_ms:.2} ms ({:.2}x)",
+        gqa_prefill_ms / hybrid_prefill_ms.max(1e-9),
+    );
+}
+
+#[ignore]
+#[test]
+fn bench_metal_qwen3_telemetry() {
+    use coeus_metal::{
+        clear_metal_bind_group_cache, metal_bind_group_cache_stats, metal_storage_pool_stats,
+    };
+    use std::io::Write;
+    use std::path::Path;
+
+    let dir = std::env::var_os("COEUS_QWEN_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local_runs/qwen3-0.6b")
+        });
+    if !dir.exists() {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "skipping bench_metal_qwen3_telemetry: model directory {} not found",
+            dir.display()
+        );
+        return;
+    }
+
+    let mut model =
+        CausalLm::<eunomia::F16, MetalBackend>::from_safetensors_dir_inference(&dir).unwrap();
+    let tokenizer = coeus_llm::pipeline::load_tokenizer(Some(&dir)).unwrap();
+    let mut stop_token_ids = Vec::new();
+    if let Some(eos) = tokenizer.eos_token_id() {
+        stop_token_ids.push(eos);
+    }
+
+    // (a) 64-tok f16 greedy run with BindGroupCacheStats and StoragePoolStats deltas.
+    model.config.kv_sparse_top_k = None;
+    model.config.sliding_window = None;
+    model.config.num_sink_tokens = 0;
+
+    let mut prompt_64 = Vec::new();
+    prompt_64.extend(tokenizer.encode("<|im_start|>user\n"));
+    prompt_64
+        .extend(tokenizer.encode("Explain acoustic impedance Z = rho * c in medical ultrasound."));
+    prompt_64.extend(tokenizer.encode("<|im_end|>\n<|im_start|>assistant\n"));
+
+    clear_metal_bind_group_cache().unwrap();
+    let pool_before = metal_storage_pool_stats().unwrap();
+    let cache_before = metal_bind_group_cache_stats().unwrap();
+    let out_64 = generate_with_metrics(
+        &model,
+        &prompt_64,
+        &GenerationConfig {
+            max_new_tokens: 64,
+            temperature: 0.0,
+            repetition_penalty: 1.0,
+            stop_token_ids,
+            ..GenerationConfig::default()
+        },
+    )
+    .unwrap();
+    let cache_after = metal_bind_group_cache_stats().unwrap();
+    let pool_after = metal_storage_pool_stats().unwrap();
+
+    let c_hits = cache_after.hits.saturating_sub(cache_before.hits);
+    let c_misses = cache_after.misses.saturating_sub(cache_before.misses);
+    let c_evict = cache_after.evictions.saturating_sub(cache_before.evictions);
+    let c_total = c_hits + c_misses;
+    let c_hit_pct = if c_total > 0 {
+        100.0 * (c_hits as f64) / (c_total as f64)
+    } else {
+        0.0
+    };
+    let p_hits = pool_after.hits.saturating_sub(pool_before.hits);
+    let p_misses = pool_after.misses.saturating_sub(pool_before.misses);
+    let p_evict = pool_after.evictions.saturating_sub(pool_before.evictions);
+    let _ = writeln!(
+        std::io::stdout().lock(),
+        "[Qwen3-0.6B f16 64-tok] prompt_tokens={} decode_tokens={} prefill_ms={:.1} decode_ms={:.1} tok_per_sec={:.2}",
+        prompt_64.len(),
+        out_64.decode_tokens,
+        out_64.prefill_ms,
+        out_64.decode_ms,
+        out_64.tok_per_sec,
+    );
+    let _ = writeln!(
+        std::io::stdout().lock(),
+        "[Qwen3-0.6B BindGroupCache delta] +hits={c_hits} +misses={c_misses} hit%={c_hit_pct:.2}% +evictions={c_evict} entries={}",
+        cache_after.entries,
+    );
+    let _ = writeln!(
+        std::io::stdout().lock(),
+        "[Qwen3-0.6B StoragePool delta] +hits={p_hits} +misses={p_misses} +evictions={p_evict} pooled_bytes={} peak_bytes={}",
+        pool_after.pooled_bytes,
+        pool_after.peak_bytes,
+    );
+
+    // (b) Exact 499-tok prompt: Full vs Quest (top_k=2, s=64), max_new_tokens=128.
+    let prefix = tokenizer.encode("<|im_start|>user\n");
+    let suffix = tokenizer.encode("<|im_end|>\n<|im_start|>assistant\n");
+    let body_unit = tokenizer.encode(
+        "Acoustic impedance Z = rho * c governs reflection and transmission at tissue interfaces, while frequency-dependent attenuation alpha(f) and the nonlinearity parameter B/A shape harmonic imaging and HIFU thermal dose modeling. ",
+    );
+    let target_len = 499usize;
+    let body_target = target_len - prefix.len() - suffix.len();
+    let mut prompt_499 = Vec::with_capacity(target_len);
+    prompt_499.extend_from_slice(&prefix);
+    while prompt_499.len() < prefix.len() + body_target {
+        let rem = (prefix.len() + body_target) - prompt_499.len();
+        let take = rem.min(body_unit.len());
+        prompt_499.extend_from_slice(&body_unit[..take]);
+    }
+    prompt_499.extend_from_slice(&suffix);
+    assert_eq!(prompt_499.len(), target_len);
+
+    for (label, kv_sparse_top_k, num_sink_tokens) in
+        [("Full", None, 0usize), ("Quest top_k=2 s=64", Some(2), 64)]
+    {
+        model.config.kv_sparse_top_k = kv_sparse_top_k;
+        model.config.sliding_window = None;
+        model.config.num_sink_tokens = num_sink_tokens;
+
+        clear_metal_bind_group_cache().unwrap();
+        let cb = metal_bind_group_cache_stats().unwrap();
+        let out = generate_with_metrics(
+            &model,
+            &prompt_499,
+            &GenerationConfig {
+                max_new_tokens: 128,
+                temperature: 0.0,
+                repetition_penalty: 1.0,
+                stop_token_ids: Vec::new(),
+                ..GenerationConfig::default()
+            },
+        )
+        .unwrap();
+        let ca = metal_bind_group_cache_stats().unwrap();
+        let hits = ca.hits.saturating_sub(cb.hits);
+        let misses = ca.misses.saturating_sub(cb.misses);
+        let evict = ca.evictions.saturating_sub(cb.evictions);
+        let total = hits + misses;
+        let hit_pct = if total > 0 {
+            100.0 * (hits as f64) / (total as f64)
+        } else {
+            0.0
+        };
+        let _ = writeln!(
+            std::io::stdout().lock(),
+            "[Qwen3-0.6B 499-tok {label}] prompt_tokens={} decode_tokens={} prefill_ms={:.1} decode_ms={:.1} tok_per_sec={:.2} | BindGroupCache +hits={hits} +misses={misses} hit%={hit_pct:.2}% +evictions={evict}",
+            prompt_499.len(),
+            out.decode_tokens,
+            out.prefill_ms,
+            out.decode_ms,
+            out.tok_per_sec,
+        );
+    }
 }

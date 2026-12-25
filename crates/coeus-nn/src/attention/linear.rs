@@ -442,10 +442,8 @@ where
 
     // Zero diagonal & upper triangle BEFORE exp() to eliminate overflow & NaN gradients.
     let masked_strict = coeus_autograd::mul(&gamma_diff, &masks.strict_lower)?;
-    let decay_strict = coeus_autograd::mul(
-        &coeus_autograd::exp(&masked_strict)?,
-        &masks.strict_lower,
-    )?;
+    let decay_strict =
+        coeus_autograd::mul(&coeus_autograd::exp(&masked_strict)?, &masks.strict_lower)?;
     // On diagonal i == j, gamma_diff = 0 => exp(0) = 1 with exact zero gradient.
     let decay_causal = coeus_autograd::add(&decay_strict, &masks.eye)?;
     Ok(GammaDecays {
@@ -931,13 +929,10 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 let gamma_last =
                     coeus_autograd::slice(&gamma, &[(0, n_chunks), (c - 1, c), (0, 1)])?;
                 let state_decay = coeus_autograd::exp(&gamma_last)?;
-                let key_decay =
-                    coeus_autograd::exp(&coeus_autograd::sub(&gamma_last, &gamma)?)?;
+                let key_decay = coeus_autograd::exp(&coeus_autograd::sub(&gamma_last, &gamma)?)?;
                 let v_dec = coeus_autograd::mul(&vc_all, &key_decay)?;
-                let s_upd = coeus_autograd::matmul(
-                    &coeus_autograd::permute(&v_dec, &[0, 2, 1])?,
-                    &kc_all,
-                )?;
+                let s_upd =
+                    coeus_autograd::matmul(&coeus_autograd::permute(&v_dec, &[0, 2, 1])?, &kc_all)?;
                 (Some(state_decay), Some(s_upd))
             } else {
                 (None, None)
@@ -952,8 +947,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                     coeus_autograd::slice(&o_intra_all, &[(lo, hi), (0, c), (0, self.d_v)])?;
 
                 let s_t = coeus_autograd::permute(&s, &[0, 2, 1])?;
-                let o_inter =
-                    coeus_autograd::mul(&exp_g_i, &coeus_autograd::matmul(&qc_i, &s_t)?)?;
+                let o_inter = coeus_autograd::mul(&exp_g_i, &coeus_autograd::matmul(&qc_i, &s_t)?)?;
                 outs.push(coeus_autograd::add(&o_inter, &o_intra_i)?);
 
                 if ci + 1 < num_full || rem > 0 || want_final_state {
@@ -1420,18 +1414,15 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             let k_tilde = coeus_autograd::mul(&coeus_autograd::mul(&bc_all, &exp_gamma)?, &kc_all)?;
             let u_all = coeus_autograd::matmul(&t_inv, &v_tilde)?;
             let w_all = coeus_autograd::matmul(&t_inv, &k_tilde)?;
-            let qk_dec_all = coeus_autograd::mul(
-                &decay_causal,
-                &coeus_autograd::matmul(&qc_all, &kc_t_all)?,
-            )?;
+            let qk_dec_all =
+                coeus_autograd::mul(&decay_causal, &coeus_autograd::matmul(&qc_all, &kc_t_all)?)?;
 
             let need_any_state_upd = num_full > 1 || rem > 0 || want_final_state;
             let (state_decay_all, key_decay_all) = if need_any_state_upd {
                 let gamma_last =
                     coeus_autograd::slice(&gamma, &[(0, n_chunks), (c - 1, c), (0, 1)])?;
                 let state_decay = coeus_autograd::exp(&gamma_last)?;
-                let key_decay =
-                    coeus_autograd::exp(&coeus_autograd::sub(&gamma_last, &gamma)?)?;
+                let key_decay = coeus_autograd::exp(&coeus_autograd::sub(&gamma_last, &gamma)?)?;
                 (Some(state_decay), Some(key_decay))
             } else {
                 (None, None)
@@ -1449,8 +1440,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 let s_t = coeus_autograd::permute(&s, &[0, 2, 1])?;
                 let delta_v = coeus_autograd::sub(&u_i, &coeus_autograd::matmul(&w_i, &s_t)?)?;
                 let o_intra = coeus_autograd::matmul(&qk_dec_i, &delta_v)?;
-                let o_inter =
-                    coeus_autograd::mul(&exp_g_i, &coeus_autograd::matmul(&qc_i, &s_t)?)?;
+                let o_inter = coeus_autograd::mul(&exp_g_i, &coeus_autograd::matmul(&qc_i, &s_t)?)?;
                 outs.push(coeus_autograd::add(&o_inter, &o_intra)?);
 
                 if ci + 1 < num_full || rem > 0 || want_final_state {
@@ -2039,7 +2029,10 @@ mod tests {
                 .zip(yc_ns.tensor.as_slice().iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0_f32, f32::max);
-            assert!(max_ns < 1e-4, "CPU GLA seq={seq} no-state max_diff={max_ns}");
+            assert!(
+                max_ns < 1e-4,
+                "CPU GLA seq={seq} no-state max_diff={max_ns}"
+            );
 
             // GDN with state: forward + backward parity.
             let x_r = Var::new(
@@ -2101,7 +2094,10 @@ mod tests {
                 .zip(yc_ns.tensor.as_slice().iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0_f32, f32::max);
-            assert!(max_ns < 1e-4, "CPU GDN seq={seq} no-state max_diff={max_ns}");
+            assert!(
+                max_ns < 1e-4,
+                "CPU GDN seq={seq} no-state max_diff={max_ns}"
+            );
         }
     }
 
@@ -2116,9 +2112,10 @@ mod tests {
         let seq = 19usize;
 
         // Mutate pub chunk_size after construction (32 -> 8) for both GLA and GDN.
-        let mut gla =
-            GatedLinearAttention::<f32, MoiraiBackend>::new(d_model, n_heads, d_k, d_v, 32, 1e-6, 5)
-                .unwrap();
+        let mut gla = GatedLinearAttention::<f32, MoiraiBackend>::new(
+            d_model, n_heads, d_k, d_v, 32, 1e-6, 5,
+        )
+        .unwrap();
         gla.chunk_size = 8;
         let mut gdn =
             GatedDeltaNet::<f32, MoiraiBackend>::new(d_model, n_heads, d_k, d_v, 32, 1e-6, 7)
@@ -2165,7 +2162,10 @@ mod tests {
                 .zip(yc.tensor.as_slice().iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0_f32, f32::max);
-            assert!(max_out < 1e-4, "{label} dynamic chunk_size fwd max_diff={max_out}");
+            assert!(
+                max_out < 1e-4,
+                "{label} dynamic chunk_size fwd max_diff={max_out}"
+            );
             coeus_autograd::sum(&coeus_autograd::mul(&yr, &u).unwrap())
                 .unwrap()
                 .backward()
@@ -2182,7 +2182,10 @@ mod tests {
                 .zip(x_c.grad().unwrap().as_slice().iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0_f32, f32::max);
-            assert!(max_g < 2e-4, "{label} dynamic chunk_size bwd max_diff={max_g}");
+            assert!(
+                max_g < 2e-4,
+                "{label} dynamic chunk_size bwd max_diff={max_g}"
+            );
         }
 
         // Single full chunk with state=None exercises !need_any_state_upd in backward.
@@ -2191,8 +2194,12 @@ mod tests {
                 .unwrap();
         let x8: Vec<f32> = x_data[..batch * 8 * d_model].to_vec();
         let u8 = Var::new(
-            Tensor::from_slice_on([batch, 8, d_model], &u_data[..batch * 8 * d_model], &backend)
-                .unwrap(),
+            Tensor::from_slice_on(
+                [batch, 8, d_model],
+                &u_data[..batch * 8 * d_model],
+                &backend,
+            )
+            .unwrap(),
             false,
         )
         .unwrap();
@@ -2224,6 +2231,9 @@ mod tests {
             .zip(x_c.grad().unwrap().as_slice().iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
-        assert!(max_g < 2e-4, "GDN single-chunk no-state bwd max_diff={max_g}");
+        assert!(
+            max_g < 2e-4,
+            "GDN single-chunk no-state bwd max_diff={max_g}"
+        );
     }
 }
