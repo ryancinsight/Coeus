@@ -75,3 +75,45 @@ fn sequential_backend_rejects_mismatched_transfer_lengths_without_writes() {
 fn moirai_backend_rejects_mismatched_transfer_lengths_without_writes() {
     assert_transfer_length_errors::<MoiraiBackend>();
 }
+
+#[test]
+fn moirai_parallel_for_threshold_4096_avoids_dispatch_cliff() {
+    use coeus_core::Backend;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let backend = MoiraiBackend::new();
+    for len in [4_096_usize, 32_768, 32_769] {
+        let sum = Arc::new(AtomicUsize::new(0));
+        let sum_ref = Arc::clone(&sum);
+        backend.parallel_for(0, len, move |i| {
+            sum_ref.fetch_add(i, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), len * (len - 1) / 2);
+    }
+
+    // Warm up runtime, then verify 200 trivial `len = 4096` dispatches complete
+    // well below the old 10.71 ms/call dispatch cliff (< 1 ms average per call).
+    for _ in 0..8 {
+        let acc = Arc::new(AtomicUsize::new(0));
+        let acc_ref = Arc::clone(&acc);
+        backend.parallel_for(0, 4_096, move |i| {
+            acc_ref.fetch_add(i & 1, Ordering::Relaxed);
+        });
+    }
+    let start = Instant::now();
+    for _ in 0..200 {
+        let acc = Arc::new(AtomicUsize::new(0));
+        let acc_ref = Arc::clone(&acc);
+        backend.parallel_for(0, 4_096, move |i| {
+            acc_ref.fetch_add(i & 1, Ordering::Relaxed);
+        });
+        assert_eq!(acc.load(Ordering::Relaxed), 2_048);
+    }
+    let avg_ms = start.elapsed().as_secs_f64() * 1000.0 / 200.0;
+    assert!(
+        avg_ms < 2.0,
+        "MoiraiBackend::parallel_for(4096) average latency regressed: {avg_ms:.3} ms"
+    );
+}

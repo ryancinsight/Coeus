@@ -545,3 +545,108 @@ fn metal_embedding_scatter_add_unchecked_and_quest_select_into() {
         assert_eq!(got16, exp16);
     }
 }
+
+#[test]
+fn metal_f16_binary_update_cow_alias_and_embedding_scatter_add_duplicates() {
+    use coeus_core::CpuAddressableStorage;
+    use coeus_ops::EmbeddingOps;
+    use coeus_tensor::Tensor;
+    use eunomia::F16;
+
+    if !require_device() || !coeus_metal::metal_supports_f16().unwrap_or(false) {
+        return;
+    }
+    let backend = Backend::new();
+    let parent_layout = Layout::new([2, 3].into());
+    let dst_layout = parent_layout.slice(&[(0, 2), (1, 3)]);
+    let rhs_layout = Layout::new([2, 2].into());
+
+    let to_f16 = |s: &[f32]| -> Vec<F16> { s.iter().copied().map(F16::from_f32).collect() };
+    let mut dst = unsafe { backend.allocate::<F16>(6) }.expect("alloc dst f16");
+    let mut rhs = unsafe { backend.allocate::<F16>(4) }.expect("alloc rhs f16");
+    backend
+        .copy_to_device(&to_f16(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), &mut dst)
+        .expect("upload dst f16");
+    backend
+        .copy_to_device(&to_f16(&[10.0, 20.0, 30.0, 40.0]), &mut rhs)
+        .expect("upload rhs f16");
+
+    // Unique F16 in-place update
+    let id_before = dst.allocation_id();
+    backend
+        .elementwise_binary_update(BinaryOp::Add, &mut dst, &dst_layout, &rhs, &rhs_layout)
+        .expect("metal f16 unique binary_update");
+    assert_eq!(dst.allocation_id(), id_before);
+
+    // Shared F16 COW update + self-aliasing (`dst` and `rhs` share storage)
+    let shared = dst.clone();
+    backend
+        .elementwise_binary_update(BinaryOp::Add, &mut dst, &dst_layout, &shared, &dst_layout)
+        .expect("metal f16 aliased binary_update");
+    assert_ne!(dst.allocation_id(), shared.allocation_id());
+
+    let mut dst_host = [F16::ZERO; 6];
+    let mut shared_host = [F16::ZERO; 6];
+    backend
+        .copy_to_host(&dst, &mut dst_host)
+        .expect("download f16 dst");
+    backend
+        .copy_to_host(&shared, &mut shared_host)
+        .expect("download f16 shared");
+    let dst_f32: Vec<f32> = dst_host.iter().map(|v| v.to_f32()).collect();
+    let shared_f32: Vec<f32> = shared_host.iter().map(|v| v.to_f32()).collect();
+    assert_close(
+        &shared_f32,
+        &[1.0, 12.0, 23.0, 4.0, 35.0, 46.0],
+        "f16 shared",
+    );
+    assert_close(
+        &dst_f32,
+        &[1.0, 24.0, 46.0, 4.0, 70.0, 92.0],
+        "f16 aliased dst",
+    );
+
+    // F16 Embedding scatter_add_unchecked with padding_idx + duplicate indices vs CPU
+    let cpu = coeus_core::MoiraiBackend::new();
+    let go_vals: Vec<f32> = vec![1.5, -2.0, 0.5, 4.0, 2.5, 3.0, -1.0, 0.25, 0.75, 1.25];
+    let go_f16 = to_f16(&go_vals);
+    let idx_vals = [3_u32, 1, 3, 0, 1];
+    let go_gpu = Tensor::from_slice_on([5, 2], &go_f16, &backend).expect("go_gpu f16");
+    let idx_gpu = Tensor::from_slice_on([5], &idx_vals, &backend).expect("idx_gpu");
+    let go_cpu = Tensor::from_slice_on([5, 2], &go_f16, &cpu).expect("go_cpu f16");
+    let idx_cpu = Tensor::from_slice_on([5], &idx_vals, &cpu).expect("idx_cpu");
+
+    let cpu_gw = cpu
+        .embedding_scatter_add_unchecked_storage(
+            4,
+            2,
+            idx_cpu.storage(),
+            5,
+            go_cpu.storage(),
+            Some(1),
+        )
+        .expect("cpu f16 scatter_add_unchecked");
+    let gpu_gw = backend
+        .embedding_scatter_add_unchecked_storage(
+            4,
+            2,
+            idx_gpu.storage(),
+            5,
+            go_gpu.storage(),
+            Some(1),
+        )
+        .expect("metal f16 scatter_add_unchecked");
+    let mut gpu_host = [F16::ZERO; 8];
+    backend
+        .copy_to_host(&gpu_gw, &mut gpu_host)
+        .expect("download f16 gw");
+    assert_eq!(
+        gpu_host.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        cpu_gw
+            .as_slice()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        "F16 Metal scatter_add_unchecked must match CPU bit-for-bit"
+    );
+}
