@@ -2144,7 +2144,7 @@ fn metal_subgroups_query_and_cli_dtype_f16_smoke() {
         "unexpected stderr for --scratch --dtype f16: {scratch_err}"
     );
 
-    let adapter_f16 = std::process::Command::new(env!("CARGO_BIN_EXE_coeus-llm"))
+    let no_merge_f16 = std::process::Command::new(env!("CARGO_BIN_EXE_coeus-llm"))
         .args([
             "generate",
             "--prompt",
@@ -2152,6 +2152,7 @@ fn metal_subgroups_query_and_cli_dtype_f16_smoke() {
             "--scratch",
             "--adapter",
             "/tmp/nonexistent_adapter.safetensors",
+            "--no-merge-adapter",
             "--dtype",
             "f16",
             "--device",
@@ -2159,11 +2160,13 @@ fn metal_subgroups_query_and_cli_dtype_f16_smoke() {
         ])
         .output()
         .unwrap();
-    assert!(!adapter_f16.status.success());
-    let adapter_err = String::from_utf8_lossy(&adapter_f16.stderr);
+    assert!(!no_merge_f16.status.success());
+    let no_merge_err = String::from_utf8_lossy(&no_merge_f16.stderr);
     assert!(
-        adapter_err.contains("--adapter requires --dtype f32; merge the adapter into a checkpoint before --dtype f16 inference"),
-        "unexpected stderr for --adapter --dtype f16: {adapter_err}"
+        no_merge_err.contains(
+            "--no-merge-adapter requires --dtype f32; F16 adapter inference always merges in f32 before casting"
+        ),
+        "unexpected stderr for --no-merge-adapter --dtype f16: {no_merge_err}"
     );
 
     if coeus_metal::metal_supports_f16().unwrap_or(false) {
@@ -2253,6 +2256,94 @@ fn metal_subgroups_query_and_cli_dtype_f16_smoke() {
         assert!(
             run_out.contains("device=metal") && run_out.contains("dtype=f16"),
             "unexpected CLI f16 output: {run_out}"
+        );
+
+        // Save a real LoRA adapter and verify live CLI `--adapter --dtype f16 --device metal`
+        // AND `merge-adapter --dtype f16` end-to-end.
+        let mut lora_cpu = cpu_model;
+        lora_cpu
+            .inject_lora(&coeus_nn::LoraConfig::default(), 77)
+            .unwrap();
+        let adapter_path = dir.join("adapter.safetensors");
+        lora_cpu.save_trainable_safetensors(&adapter_path).unwrap();
+
+        let run_ad = std::process::Command::new(env!("CARGO_BIN_EXE_coeus-llm"))
+            .args([
+                "generate",
+                "--model-dir",
+                dir.to_str().unwrap(),
+                "--adapter",
+                adapter_path.to_str().unwrap(),
+                "--prompt",
+                "hi",
+                "--max-new-tokens",
+                "2",
+                "--temperature",
+                "0.0",
+                "--dtype",
+                "f16",
+                "--device",
+                "metal",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            run_ad.status.success(),
+            "CLI --adapter --dtype f16 generate failed: stderr={}",
+            String::from_utf8_lossy(&run_ad.stderr)
+        );
+        let run_ad_out = String::from_utf8_lossy(&run_ad.stdout);
+        assert!(
+            run_ad_out.contains("device=metal") && run_ad_out.contains("dtype=f16"),
+            "unexpected CLI adapter f16 output: {run_ad_out}"
+        );
+
+        let merged_guard = TempDirGuard::create("cli_merged_f16");
+        let merge_cmd = std::process::Command::new(env!("CARGO_BIN_EXE_coeus-llm"))
+            .args([
+                "merge-adapter",
+                "--model-dir",
+                dir.to_str().unwrap(),
+                "--adapter",
+                adapter_path.to_str().unwrap(),
+                "--output-dir",
+                merged_guard.0.to_str().unwrap(),
+                "--dtype",
+                "f16",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            merge_cmd.status.success(),
+            "CLI merge-adapter failed: stderr={}",
+            String::from_utf8_lossy(&merge_cmd.stderr)
+        );
+        assert!(merged_guard.0.join("model.safetensors").exists());
+        assert!(merged_guard.0.join("config.json").exists());
+        assert!(merged_guard.0.join("tokenizer.json").exists());
+
+        let run_merged = std::process::Command::new(env!("CARGO_BIN_EXE_coeus-llm"))
+            .args([
+                "generate",
+                "--model-dir",
+                merged_guard.0.to_str().unwrap(),
+                "--prompt",
+                "hi",
+                "--max-new-tokens",
+                "2",
+                "--temperature",
+                "0.0",
+                "--dtype",
+                "f16",
+                "--device",
+                "metal",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            run_merged.status.success(),
+            "CLI generate from merged f16 checkpoint failed: stderr={}",
+            String::from_utf8_lossy(&run_merged.stderr)
         );
     }
 }

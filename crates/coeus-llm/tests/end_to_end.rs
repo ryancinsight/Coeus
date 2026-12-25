@@ -2841,6 +2841,10 @@ fn answer_eval_suite_scores_domain_probes_think_tags_and_rustc() {
         strip_think_block("Direct answer"),
         (None, "Direct answer", true)
     );
+    assert_eq!(
+        strip_think_block("<think>outer <think>inner</think>\nFinal"),
+        (Some("outer <think>inner"), "Final", false)
+    );
 
     // 2. Domain probe scoring: passing + forbidden + unbalanced think
     let probe = AnswerProbe {
@@ -3007,7 +3011,76 @@ fn speculative_decoding_packed_weights_and_merge_export_contracts() {
         "mismatched draft model with KV-cache rollback must remain 100% lossless"
     );
 
-    // 5. Merge + save_merged_checkpoint_dir (f16) + cast_to_f16_on round-trip.
+    // 5. SlidingWindow speculative decoding must stay 100% lossless across
+    //    eviction boundaries (both window_size < 64 and window_size >= 64,
+    //    both Absolute and CacheRelative RoPE) with mismatched draft model!
+    for (win_sz, cache_rel) in [(8usize, false), (8usize, true), (64usize, false)] {
+        let mut swa_cfg = cfg.clone();
+        swa_cfg.max_position_embeddings = 192;
+        swa_cfg.sliding_window = Some(win_sz);
+        swa_cfg.num_sink_tokens = 4;
+        swa_cfg.cache_relative_rope = cache_rel;
+        let swa_target = CausalLm::<f32, MoiraiBackend>::new(swa_cfg.clone(), 42).unwrap();
+        let swa_draft = CausalLm::<f32, MoiraiBackend>::new(swa_cfg, 99).unwrap();
+        let long_prompt = if win_sz >= 64 {
+            tok.encode(
+                "fn dot(a: &[f32]) { let s = 0.0; } fn dot(a: &[f32]) { let s = 0.0; } fn dot(a: &[f32]) { let s = 0.0; }",
+            )
+        } else {
+            tok.encode("fn dot(a: &[f32]) { fn dot")
+        };
+        let swa_gen_cfg = GenerationConfig {
+            max_new_tokens: 16,
+            temperature: 0.0,
+            repetition_penalty: 1.0,
+            ..GenerationConfig::default()
+        };
+        let swa_base = generate_with_metrics(&swa_target, &long_prompt, &swa_gen_cfg).unwrap();
+        let swa_spec = generate_speculative_with_metrics(
+            &swa_target,
+            Some(&swa_draft),
+            &long_prompt,
+            &swa_gen_cfg,
+            &spec_cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            swa_spec.generation.tokens, swa_base.tokens,
+            "SlidingWindow(win={win_sz}, cache_relative={cache_rel}) speculative decode diverged across eviction boundary"
+        );
+    }
+
+    // Draft model validation rejects vocab mismatch and prompt > draft max_pos.
+    let mut bad_vocab_cfg = cfg.clone();
+    bad_vocab_cfg.vocab_size = cfg.vocab_size + 8;
+    let bad_vocab_draft = CausalLm::<f32, MoiraiBackend>::new(bad_vocab_cfg, 11).unwrap();
+    assert!(
+        generate_speculative_with_metrics(
+            &model,
+            Some(&bad_vocab_draft),
+            &prompt_ids,
+            &gen_cfg,
+            &spec_cfg
+        )
+        .is_err(),
+        "vocab mismatch between target and draft must error"
+    );
+    let mut tiny_pos_cfg = cfg.clone();
+    tiny_pos_cfg.max_position_embeddings = 4;
+    let tiny_pos_draft = CausalLm::<f32, MoiraiBackend>::new(tiny_pos_cfg, 12).unwrap();
+    assert!(
+        generate_speculative_with_metrics(
+            &model,
+            Some(&tiny_pos_draft),
+            &prompt_ids,
+            &gen_cfg,
+            &spec_cfg
+        )
+        .is_err(),
+        "prompt exceeding draft max_position_embeddings must error"
+    );
+
+    // 6. Merge + save_merged_checkpoint_dir (f16) + same-dir non-truncation + cast_to_f16_on round-trip.
     let mut lora_model = CausalLm::<f32, MoiraiBackend>::new(cfg, 42).unwrap();
     lora_model
         .inject_lora(&coeus_nn::LoraConfig::default(), 7)
@@ -3019,10 +3092,17 @@ fn speculative_decoding_packed_weights_and_merge_export_contracts() {
     let out_dir =
         std::env::temp_dir().join(format!("coeus_llm_merged_ckpt_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out_dir);
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(out_dir.join("config.json"), r#"{"sentinel":true}"#).unwrap();
     lora_model
-        .save_merged_checkpoint_dir(None, &out_dir, true)
+        .save_merged_checkpoint_dir(Some(&out_dir), &out_dir, true)
         .unwrap();
     assert!(out_dir.join("model.safetensors").exists());
+    assert_eq!(
+        std::fs::read_to_string(out_dir.join("config.json")).unwrap(),
+        r#"{"sentinel":true}"#,
+        "save_merged_checkpoint_dir must not truncate config.json when source_dir == output_dir"
+    );
     let _ = std::fs::remove_dir_all(&out_dir);
 
     // 6. CLI smoke test for `eval-answers --scratch --max-new-tokens 4 --json`

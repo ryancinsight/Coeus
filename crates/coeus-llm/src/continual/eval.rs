@@ -604,7 +604,9 @@ pub fn strip_think_block(response: &str) -> (Option<&str>, &str, bool) {
         if let Some(close_rel) = after_open.find("</think>") {
             let think = after_open[..close_rel].trim();
             let tail = after_open[close_rel + "</think>".len()..].trim();
-            let balanced = !tail.contains("<think>") && !tail.contains("</think>");
+            let balanced = !think.contains("<think>")
+                && !tail.contains("<think>")
+                && !tail.contains("</think>");
             (Some(think), tail, balanced)
         } else {
             // Unclosed `<think>` block — model ran out of tokens while thinking.
@@ -718,24 +720,20 @@ fn format_probe_prompt(
             if let Some(bos) = tokenizer.bos_token_id() {
                 ids.push(bos);
             }
-            ids.extend(tokenizer.encode("USR: "));
-            ids.extend(tokenizer.encode(prompt));
-            ids.extend(tokenizer.encode("\nAST: "));
+            ids.extend(tokenizer.encode(&format!("USR: {prompt}\nAST: ")));
         }
         ChatTemplate::ChatMl => {
-            ids.extend(tokenizer.encode("<|im_start|>user\n"));
-            ids.extend(tokenizer.encode(prompt));
-            ids.extend(tokenizer.encode("<|im_end|>\n<|im_start|>assistant\n"));
+            ids.extend(tokenizer.encode(&format!(
+                "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+            )));
         }
         ChatTemplate::Llama3 => {
             if let Some(bos) = tokenizer.bos_token_id() {
                 ids.push(bos);
             }
-            ids.extend(tokenizer.encode("<|start_header_id|>user<|end_header_id|>\n\n"));
-            ids.extend(tokenizer.encode(prompt));
-            ids.extend(
-                tokenizer.encode("<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"),
-            );
+            ids.extend(tokenizer.encode(&format!(
+                "<|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+            )));
         }
     }
     ids

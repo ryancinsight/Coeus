@@ -219,6 +219,21 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
         }
 
         let drop_tokens = self.total_seen - new_total_seen;
+        let sink_len = self.sink_k.as_ref().map_or(0, |t| t.shape()[2]);
+        let sealed_tokens: usize = self.blocks.iter().map(KvBlock::len).sum();
+        if matches!(self.policy, KvCachePolicy::SlidingWindow { .. }) {
+            let retained = sink_len + sealed_tokens + self.tail_len;
+            if retained < self.total_seen {
+                return Err(coeus_core::BackendError::Storage {
+                    operation: "KvCache::truncate",
+                    reason: format!(
+                        "cannot losslessly truncate SlidingWindow KvCache from {} to {new_total_seen} after eviction (retained {retained} of {} tokens)",
+                        self.total_seen, self.total_seen
+                    ),
+                }
+                .into());
+            }
+        }
         // O(1) fast path: rollback stays inside the active unsealed tail.
         if drop_tokens <= self.tail_len {
             self.tail_len -= drop_tokens;
@@ -231,21 +246,65 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
             return Ok(());
         }
 
-        // Slow path: rollback crosses back into sealed blocks.
-        let sealed_tokens: usize = self.blocks.iter().map(KvBlock::len).sum();
+        // Slow path: rollback crosses back into sealed blocks (or into un-evicted sink tokens).
         let rem_after_tail = drop_tokens - self.tail_len;
+        let backend = B::default();
         if rem_after_tail > sealed_tokens {
-            return Err(coeus_core::BackendError::Storage {
-                operation: "KvCache::truncate",
-                reason: format!(
-                    "cannot truncate KvCache by {drop_tokens} tokens (retained blocks+tail only hold {})",
-                    sealed_tokens + self.tail_len
-                ),
+            // Only lossless when `SlidingWindow` has not evicted and `new_total_seen <= sink_len`.
+            let rem_into_sink = rem_after_tail - sealed_tokens;
+            if rem_into_sink > sink_len {
+                return Err(coeus_core::BackendError::Storage {
+                    operation: "KvCache::truncate",
+                    reason: format!(
+                        "cannot truncate KvCache by {drop_tokens} tokens (retained sink+blocks+tail only hold {})",
+                        sink_len + sealed_tokens + self.tail_len
+                    ),
+                }
+                .into());
             }
-            .into());
+            let keep_sink = sink_len - rem_into_sink;
+            let (next_sk, next_sv) = if keep_sink == 0 {
+                (None, None)
+            } else {
+                let (Some(sk), Some(sv)) = (&self.sink_k, &self.sink_v) else {
+                    unreachable!("sink_len > 0 guarantees sink_k and sink_v are Some");
+                };
+                let sh = sk.shape();
+                let (b, h, d) = (sh[0], sh[1], sh[3]);
+                (
+                    Some(compact_dim2_if_needed(
+                        &sk.slice(&[(0, b), (0, h), (0, keep_sink), (0, d)]),
+                        &backend,
+                    )?),
+                    Some(compact_dim2_if_needed(
+                        &sv.slice(&[(0, b), (0, h), (0, keep_sink), (0, d)]),
+                        &backend,
+                    )?),
+                )
+            };
+            let (next_k, next_v) = match self.policy {
+                KvCachePolicy::SlidingWindow {
+                    rope_mode: SinkRopeMode::Absolute,
+                    ..
+                } => (next_sk.clone(), next_sv.clone()),
+                _ => (None, None),
+            };
+            self.sink_k = next_sk;
+            self.sink_v = next_sv;
+            self.blocks.clear();
+            self.k = next_k;
+            self.v = next_v;
+            self.summary_k_min = None;
+            self.summary_k_max = None;
+            self.quest_block_indices = None;
+            self.tail_k = None;
+            self.tail_v = None;
+            self.tail_len = 0;
+            self.tail_capacity = 0;
+            self.total_seen = new_total_seen;
+            return Ok(());
         }
 
-        let backend = B::default();
         let mut next_blocks = self.blocks.clone();
         let mut rem = rem_after_tail;
         let mut new_tail = None;
@@ -5385,5 +5444,87 @@ mod tests {
         sparse.truncate(0).unwrap();
         assert_eq!(sparse.total_seen(), 0);
         assert_eq!(sparse.seq_len(), 0);
+
+        // SlidingWindow (window_size < KV_BLOCK_SIZE): rollback into sink before eviction
+        // succeeds cleanly; rollback AFTER eviction returns explicit error (never corrupts!).
+        for rope_mode in [SinkRopeMode::Absolute, SinkRopeMode::CacheRelative] {
+            let mut swa_small =
+                KvCache::<f32, MoiraiBackend>::with_policy(KvCachePolicy::SlidingWindow {
+                    window_size: 8,
+                    num_sink_tokens: 4,
+                    rope_mode,
+                });
+            let k6 = k_all
+                .slice(&[(0, b), (0, h), (0, 6), (0, d)])
+                .to_contiguous_on(&backend)
+                .unwrap();
+            let v6 = v_all
+                .slice(&[(0, b), (0, h), (0, 6), (0, d)])
+                .to_contiguous_on(&backend)
+                .unwrap();
+            swa_small.append_into_tiers(&k6, &v6).unwrap();
+            assert_eq!(swa_small.total_seen(), 6);
+            assert_eq!(swa_small.seq_len(), 6);
+
+            // Roll back into sink (6 -> 2): no eviction happened yet, so must succeed cleanly.
+            swa_small.truncate(2).unwrap();
+            assert_eq!(swa_small.total_seen(), 2);
+            assert_eq!(swa_small.seq_len(), 2);
+            assert_eq!(swa_small.tail_len, 0);
+
+            // Append past sink + window_size (2 + 16 = 18 > 4 + 8 = 12 -> eviction occurs).
+            let k16 = k_all
+                .slice(&[(0, b), (0, h), (2, 18), (0, d)])
+                .to_contiguous_on(&backend)
+                .unwrap();
+            let v16 = v_all
+                .slice(&[(0, b), (0, h), (2, 18), (0, d)])
+                .to_contiguous_on(&backend)
+                .unwrap();
+            swa_small.append_into_tiers(&k16, &v16).unwrap();
+            assert_eq!(swa_small.total_seen(), 18);
+            assert_eq!(swa_small.seq_len(), 12);
+            // Post-eviction truncate MUST fail rather than silently shrinking the window!
+            assert!(swa_small.truncate(16).is_err());
+            assert_eq!(swa_small.total_seen(), 18);
+            assert_eq!(swa_small.seq_len(), 12);
+
+            // SlidingWindow (window_size >= KV_BLOCK_SIZE): before eviction crosses block boundary cleanly;
+            // after front-block eviction refuses silent truncation.
+            let mut swa_large =
+                KvCache::<f32, MoiraiBackend>::with_policy(KvCachePolicy::SlidingWindow {
+                    window_size: KV_BLOCK_SIZE,
+                    num_sink_tokens: 4,
+                    rope_mode,
+                });
+            let k_pre = k_all
+                .slice(&[(0, b), (0, h), (0, KV_BLOCK_SIZE + 4), (0, d)])
+                .to_contiguous_on(&backend)
+                .unwrap();
+            let v_pre = v_all
+                .slice(&[(0, b), (0, h), (0, KV_BLOCK_SIZE + 4), (0, d)])
+                .to_contiguous_on(&backend)
+                .unwrap();
+            swa_large.append_into_tiers(&k_pre, &v_pre).unwrap();
+            assert_eq!(swa_large.total_seen(), KV_BLOCK_SIZE + 4);
+            assert_eq!(swa_large.seq_len(), KV_BLOCK_SIZE + 4);
+            // Roll back across sealed block boundary before any eviction: succeeds!
+            swa_large.truncate(KV_BLOCK_SIZE).unwrap();
+            assert_eq!(swa_large.total_seen(), KV_BLOCK_SIZE);
+            assert_eq!(swa_large.seq_len(), KV_BLOCK_SIZE);
+            assert_eq!(swa_large.num_sealed_blocks(), 0);
+            // Push past eviction (total = 4 + 2 * KV_BLOCK_SIZE -> front block evicted).
+            let k_more = k_all
+                .slice(&[(0, b), (0, h), (0, KV_BLOCK_SIZE + 8), (0, d)])
+                .to_contiguous_on(&backend)
+                .unwrap();
+            let v_more = v_all
+                .slice(&[(0, b), (0, h), (0, KV_BLOCK_SIZE + 8), (0, d)])
+                .to_contiguous_on(&backend)
+                .unwrap();
+            swa_large.append_into_tiers(&k_more, &v_more).unwrap();
+            assert!(swa_large.seq_len() < swa_large.total_seen());
+            assert!(swa_large.truncate(swa_large.total_seen() - 2).is_err());
+        }
     }
 }

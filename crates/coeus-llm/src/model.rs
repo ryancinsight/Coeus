@@ -253,19 +253,27 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
     pub fn forward(&self, x: &Var<T, B>) -> Result<Var<T, B>, ModuleError<B::Error>> {
         if !coeus_autograd::is_grad_enabled() {
             if let Some(ref gu) = self.packed_gate_up {
-                let gu_out = gu.forward(x)?;
-                let sh = gu_out.tensor.shape();
-                let inter = sh[sh.len() - 1] / 2;
-                let mut g_ranges: Vec<(usize, usize)> = sh.iter().map(|&d| (0, d)).collect();
-                let mut u_ranges = g_ranges.clone();
-                let last = sh.len() - 1;
-                g_ranges[last] = (0, inter);
-                u_ranges[last] = (inter, 2 * inter);
-                let gate_lin = Var::new(gu_out.tensor.slice(&g_ranges), false)?;
-                let up = Var::new(gu_out.tensor.slice(&u_ranges), false)?;
-                let gate = silu(&gate_lin)?;
-                let fused = coeus_autograd::mul(&gate, &up)?;
-                return self.down_proj.forward(&fused);
+                // Only use the packed `[2*I, D]` projection for single-row decode
+                // where the `[0..I]` and `[I..2*I]` halves are contiguous; for
+                // multi-row prefill/speculative verify, separate projections +
+                // fused `try_swiglu_storage` avoid strided slice copies.
+                let x_sh = x.tensor.shape();
+                let rows: usize = x_sh[..x_sh.len().saturating_sub(1)].iter().product();
+                if rows == 1 {
+                    let gu_out = gu.forward(x)?;
+                    let sh = gu_out.tensor.shape();
+                    let inter = sh[sh.len() - 1] / 2;
+                    let mut g_ranges: Vec<(usize, usize)> = sh.iter().map(|&d| (0, d)).collect();
+                    let mut u_ranges = g_ranges.clone();
+                    let last = sh.len() - 1;
+                    g_ranges[last] = (0, inter);
+                    u_ranges[last] = (inter, 2 * inter);
+                    let gate_lin = Var::new(gu_out.tensor.slice(&g_ranges), false)?;
+                    let up = Var::new(gu_out.tensor.slice(&u_ranges), false)?;
+                    let gate = silu(&gate_lin)?;
+                    let fused = coeus_autograd::mul(&gate, &up)?;
+                    return self.down_proj.forward(&fused);
+                }
             }
         }
         let gate_lin = self.gate_proj.forward(x)?;
@@ -1579,18 +1587,28 @@ impl<
             save_safetensors(&state, &weights_path, Some(meta)).map_err(|e| e.to_string())?;
         }
 
-        // Copy config.json and tokenizer artifacts when `source_dir` is provided.
+        // Copy config.json and tokenizer artifacts when `source_dir` is provided
+        // and distinct from `output_dir` (copying a file onto itself truncates it).
         if let Some(src) = source_dir {
-            for fname in [
-                "config.json",
-                "tokenizer.json",
-                "tokenizer_config.json",
-                "generation_config.json",
-                "special_tokens_map.json",
-            ] {
-                let src_f = src.join(fname);
-                if src_f.exists() {
-                    std::fs::copy(&src_f, output_dir.join(fname)).map_err(|e| e.to_string())?;
+            let same_dir = match (
+                std::fs::canonicalize(src),
+                std::fs::canonicalize(output_dir),
+            ) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => src == output_dir,
+            };
+            if !same_dir {
+                for fname in [
+                    "config.json",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "generation_config.json",
+                    "special_tokens_map.json",
+                ] {
+                    let src_f = src.join(fname);
+                    if src_f.exists() {
+                        std::fs::copy(&src_f, output_dir.join(fname)).map_err(|e| e.to_string())?;
+                    }
                 }
             }
         }
