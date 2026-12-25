@@ -126,10 +126,10 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
     /// Update one layout inside `destination` while preserving all elements
     /// outside that layout.
     ///
-    /// The default snapshots the original storage handle, detaches a candidate
-    /// through device-local COW, then dispatches between distinct allocations.
-    /// The candidate replaces the destination only after successful dispatch.
-    /// CPU backends override this with direct Leto mutation.
+    /// Calls `destination.make_unique()?` once (a no-op when uniquely owned),
+    /// dispatches [`Self::try_binary_update_inplace`] when supported by the
+    /// provider, and falls back to distinct-buffer [`Self::elementwise_binary`]
+    /// when in-place RMW is unavailable.
     fn elementwise_binary_update(
         &self,
         op: BinaryOp,
@@ -138,6 +138,12 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
         rhs: &Self::DeviceBuffer<T>,
         rhs_layout: &Layout,
     ) -> Result<(), Self::Error> {
+        destination.make_unique()?;
+        if let Some(res) =
+            self.try_binary_update_inplace(op, destination, destination_layout, rhs, rhs_layout)
+        {
+            return res;
+        }
         if destination_layout.is_contiguous()
             && destination_layout.offset() == 0
             && destination.len() == destination_layout.numel()
@@ -173,6 +179,51 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
         )?;
         *destination = candidate;
         Ok(())
+    }
+
+    /// Optional non-aliasing in-place strided binary RMW:
+    /// `destination[idx] = op(destination[idx], rhs[idx])` over
+    /// `destination_layout`, preserving all elements outside `destination_layout`.
+    ///
+    /// Callers must ensure `destination` is uniquely owned (`make_unique()`)
+    /// before invoking this method. Returning `None` directs
+    /// [`Self::elementwise_binary_update`] to its safe allocation fallback.
+    fn try_binary_update_inplace(
+        &self,
+        _op: BinaryOp,
+        _destination: &mut Self::DeviceBuffer<T>,
+        _destination_layout: &Layout,
+        _rhs: &Self::DeviceBuffer<T>,
+        _rhs_layout: &Layout,
+    ) -> Option<Result<(), Self::Error>> {
+        None
+    }
+
+    /// Copy every logical element of `(src, src_layout)` into `(dst, dst_layout)`,
+    /// preserving all elements of `dst` outside `dst_layout`.
+    ///
+    /// Callers receive COW detachment via `dst.make_unique()?`. Backends should
+    /// override this with device-native strided copy (`copy_strided_into` on
+    /// GPU or strided memcpy on CPU).
+    fn copy_into_strided_storage(
+        &self,
+        src: &Self::DeviceBuffer<T>,
+        src_layout: &Layout,
+        dst: &mut Self::DeviceBuffer<T>,
+        dst_layout: &Layout,
+    ) -> Result<(), Self::Error> {
+        dst.make_unique()?;
+        let zero = self.allocate_zeroed(1)?;
+        let zero_layout = Layout::new([1].into());
+        self.elementwise_binary(
+            BinaryOp::Add,
+            src,
+            src_layout,
+            &zero,
+            &zero_layout,
+            dst,
+            dst_layout,
+        )
     }
 
     /// Element-wise unary operations.
@@ -360,6 +411,23 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
         _k_max: &Self::DeviceBuffer<T>,
         _params: QuestSelectParams,
     ) -> Option<Result<Self::DeviceBuffer<u32>, Self::Error>> {
+        None
+    }
+
+    /// Optional zero-D2H GPU Quest sparse KV-block selection writing directly
+    /// into a caller-owned `u32` buffer `out_indices` of length
+    /// `params.batch * params.n_kv * params.blocks_per_head()`.
+    ///
+    /// Returning `None` directs callers to fall back to
+    /// [`Self::try_quest_select_blocks_storage`] or host-side selection.
+    fn try_quest_select_blocks_into_storage(
+        &self,
+        _q: &Self::DeviceBuffer<T>,
+        _k_min: &Self::DeviceBuffer<T>,
+        _k_max: &Self::DeviceBuffer<T>,
+        _out_indices: &mut Self::DeviceBuffer<u32>,
+        _params: QuestSelectParams,
+    ) -> Option<Result<(), Self::Error>> {
         None
     }
 

@@ -47,6 +47,21 @@ pub fn elementwise_unary_to<T: Scalar, B: ElementwiseOps<T>>(
     backend.elementwise_unary(op, input.storage(), input.layout(), out_storage, out_layout)
 }
 
+/// Return a compact contiguous copy of `input` on `backend` without allocating
+/// or uploading scalar constants.
+#[inline]
+pub fn elementwise_identity<T: Scalar, B: ElementwiseOps<T>>(
+    input: &Tensor<T, B>,
+    backend: &B,
+) -> Result<Tensor<T, B>, B::Error> {
+    // SAFETY: `copy_into_strided_storage` overwrites every element of `out`
+    // before it is exposed to callers.
+    let mut out = unsafe { Tensor::alloc_on(input.shape_cloned(), backend) }?;
+    let (out_storage, out_layout) = out.storage_mut_and_layout()?;
+    backend.copy_into_strided_storage(input.storage(), input.layout(), out_storage, out_layout)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::elementwise_unary_assign;

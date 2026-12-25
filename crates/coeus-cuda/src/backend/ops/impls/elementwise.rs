@@ -60,6 +60,54 @@ where
     }
 
     #[inline]
+    fn elementwise_binary_update(
+        &self,
+        op: coeus_ops::BinaryOp,
+        destination: &mut Self::DeviceBuffer<T>,
+        destination_layout: &Layout,
+        rhs: &Self::DeviceBuffer<T>,
+        rhs_layout: &Layout,
+    ) -> Result<(), Self::Error> {
+        HephaestusBackend::<CudaBackend>::new().elementwise_binary_update(
+            op,
+            destination,
+            destination_layout,
+            rhs,
+            rhs_layout,
+        )
+    }
+
+    #[inline]
+    fn try_binary_update_inplace(
+        &self,
+        op: coeus_ops::BinaryOp,
+        destination: &mut Self::DeviceBuffer<T>,
+        destination_layout: &Layout,
+        rhs: &Self::DeviceBuffer<T>,
+        rhs_layout: &Layout,
+    ) -> Option<Result<(), Self::Error>> {
+        HephaestusBackend::<CudaBackend>::new().try_binary_update_inplace(
+            op,
+            destination,
+            destination_layout,
+            rhs,
+            rhs_layout,
+        )
+    }
+
+    #[inline]
+    fn copy_into_strided_storage(
+        &self,
+        src: &Self::DeviceBuffer<T>,
+        src_layout: &Layout,
+        dst: &mut Self::DeviceBuffer<T>,
+        dst_layout: &Layout,
+    ) -> Result<(), Self::Error> {
+        HephaestusBackend::<CudaBackend>::new()
+            .copy_into_strided_storage(src, src_layout, dst, dst_layout)
+    }
+
+    #[inline]
     fn elementwise_unary(
         &self,
         op: coeus_ops::UnaryOp,

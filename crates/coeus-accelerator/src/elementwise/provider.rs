@@ -43,6 +43,31 @@ where
         )
     }
 
+    /// Execute an in-place non-aliasing binary RMW over a fixed-rank strided destination.
+    fn binary_update_inplace<const N: usize>(
+        device: &Self::Device,
+        operation: BinaryOp,
+        dst: RankedOperand<'_, <Self::Device as ComputeDevice>::Buffer<T>, N>,
+        rhs: RankedOperand<'_, <Self::Device as ComputeDevice>::Buffer<T>, N>,
+    ) -> hephaestus_core::Result<()> {
+        <Self::Operations as BinaryElementwiseDispatch<Self::Device, T>>::binary_update_inplace(
+            device, operation, dst, rhs,
+        )
+    }
+
+    /// Copy every logical element of `src` into `dst` over fixed-rank strided views.
+    fn copy_strided<const N: usize>(
+        device: &Self::Device,
+        src: RankedOperand<'_, <Self::Device as ComputeDevice>::Buffer<T>, N>,
+        dst: RankedOperand<'_, <Self::Device as ComputeDevice>::Buffer<T>, N>,
+    ) -> hephaestus_core::Result<()> {
+        Self::Operations::default().copy_strided_into::<N>(
+            device,
+            StridedView::new(src.buffer, src.layout),
+            StridedView::new(dst.buffer, dst.layout),
+        )
+    }
+
     /// Execute a unary operation over a fixed-rank strided output.
     fn unary<const N: usize>(
         device: &Self::Device,
@@ -178,6 +203,21 @@ where
         _k_max: &<Self::Device as ComputeDevice>::Buffer<T>,
         _cfg: hephaestus_core::QuestSelectConfig,
     ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<u32>>> {
+        None
+    }
+
+    /// Optional zero-D2H GPU Quest sparse KV-block selection hook writing into a
+    /// caller-owned `u32` buffer `out_indices`.
+    ///
+    /// Returning `None` directs callers to fall back to [`Self::try_quest_select_blocks`]
+    /// or host-side selection.
+    fn try_quest_select_blocks_into(
+        _q: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _k_min: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _k_max: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _out_indices: &<Self::Device as ComputeDevice>::Buffer<u32>,
+        _cfg: hephaestus_core::QuestSelectConfig,
+    ) -> Option<hephaestus_core::Result<()>> {
         None
     }
 

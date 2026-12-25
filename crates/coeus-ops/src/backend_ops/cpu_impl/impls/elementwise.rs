@@ -55,6 +55,17 @@ where
     }
 
     #[inline]
+    fn copy_into_strided_storage(
+        &self,
+        src: &Self::DeviceBuffer<T>,
+        src_layout: &Layout,
+        dst: &mut Self::DeviceBuffer<T>,
+        dst_layout: &Layout,
+    ) -> Result<(), Self::Error> {
+        elementwise::copy_into_strided(self, src, src_layout, dst, dst_layout)
+    }
+
+    #[inline]
     fn elementwise_unary(
         &self,
         op: UnaryOp,

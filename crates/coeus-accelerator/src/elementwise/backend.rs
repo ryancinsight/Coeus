@@ -6,10 +6,11 @@ use crate::{
     error::HephaestusBackendError,
     layout::ranked,
     reduction::RankedOperand,
-    storage::HephaestusStorage,
+    storage::{alloc_pooled_uninitialized, HephaestusStorage},
 };
-use coeus_core::{BackendError, Float, Layout, Scalar, StorageMut};
+use coeus_core::{BackendError, Float, Layout, Scalar, Storage, StorageMut};
 use coeus_ops::{BinaryOp, ElementwiseOps, ScalarPowerOps, UnaryOp};
+use hephaestus_core::{ComputeDevice, DeviceBuffer};
 
 fn reject_broadcast_output(operation: &'static str, layout: &Layout) -> Result<(), BackendError> {
     if layout
@@ -296,6 +297,272 @@ where
             P::Error::from(HephaestusBackendError::device("elementwise_unary", source))
         })
     }
+
+    fn dispatch_binary_update_inplace<T>(
+        &self,
+        operation: BinaryOp,
+        destination: &mut HephaestusStorage<P, T>,
+        destination_layout: &Layout,
+        rhs: &HephaestusStorage<P, T>,
+        rhs_layout: &Layout,
+    ) -> Result<(), P::Error>
+    where
+        P: ElementwiseProvider<T>,
+        T: Scalar + leto_ops::Scalar,
+    {
+        reject_broadcast_output("elementwise_binary_update", destination_layout)
+            .map_err(P::Error::from)?;
+        let rank = destination_layout.ndim().max(rhs_layout.ndim());
+        match rank {
+            0 | 1 => self.dispatch_binary_update_inplace_rank::<T, 1>(
+                operation,
+                destination,
+                destination_layout,
+                rhs,
+                rhs_layout,
+            ),
+            2 => self.dispatch_binary_update_inplace_rank::<T, 2>(
+                operation,
+                destination,
+                destination_layout,
+                rhs,
+                rhs_layout,
+            ),
+            3 => self.dispatch_binary_update_inplace_rank::<T, 3>(
+                operation,
+                destination,
+                destination_layout,
+                rhs,
+                rhs_layout,
+            ),
+            4 => self.dispatch_binary_update_inplace_rank::<T, 4>(
+                operation,
+                destination,
+                destination_layout,
+                rhs,
+                rhs_layout,
+            ),
+            5 => self.dispatch_binary_update_inplace_rank::<T, 5>(
+                operation,
+                destination,
+                destination_layout,
+                rhs,
+                rhs_layout,
+            ),
+            6 => self.dispatch_binary_update_inplace_rank::<T, 6>(
+                operation,
+                destination,
+                destination_layout,
+                rhs,
+                rhs_layout,
+            ),
+            7 => self.dispatch_binary_update_inplace_rank::<T, 7>(
+                operation,
+                destination,
+                destination_layout,
+                rhs,
+                rhs_layout,
+            ),
+            8 => self.dispatch_binary_update_inplace_rank::<T, 8>(
+                operation,
+                destination,
+                destination_layout,
+                rhs,
+                rhs_layout,
+            ),
+            rank => Err(P::Error::from(BackendError::UnsupportedRank {
+                operation: "elementwise_binary_update",
+                rank,
+                max_rank: 8,
+            })),
+        }
+    }
+
+    fn dispatch_binary_update_inplace_rank<T, const N: usize>(
+        &self,
+        operation: BinaryOp,
+        destination: &mut HephaestusStorage<P, T>,
+        destination_layout: &Layout,
+        rhs: &HephaestusStorage<P, T>,
+        rhs_layout: &Layout,
+    ) -> Result<(), P::Error>
+    where
+        P: ElementwiseProvider<T>,
+        T: Scalar + leto_ops::Scalar,
+    {
+        let destination_layout =
+            ranked::<N>("elementwise_binary_update", destination_layout).map_err(P::Error::from)?;
+        let rhs_layout =
+            ranked::<N>("elementwise_binary_update", rhs_layout).map_err(P::Error::from)?;
+        let device = P::try_device().map_err(|source| {
+            P::Error::from(HephaestusBackendError::device(
+                "elementwise_binary_update",
+                source,
+            ))
+        })?;
+        if destination.allocation_id() == rhs.allocation_id()
+            || core::ptr::eq(destination.buffer(), rhs.buffer())
+        {
+            let rhs_copy =
+                alloc_pooled_uninitialized::<P, T>(device, rhs.buffer().len(), rhs.buffer().tier())
+                    .map_err(|source| {
+                        P::Error::from(HephaestusBackendError::device(
+                            "elementwise_binary_update",
+                            source,
+                        ))
+                    })?;
+            device
+                .copy_buffer(rhs.buffer(), &rhs_copy)
+                .map_err(|source| {
+                    P::Error::from(HephaestusBackendError::device(
+                        "elementwise_binary_update",
+                        source,
+                    ))
+                })?;
+            return P::binary_update_inplace(
+                device,
+                operation,
+                RankedOperand {
+                    buffer: destination.buffer(),
+                    layout: &destination_layout,
+                },
+                RankedOperand {
+                    buffer: &rhs_copy,
+                    layout: &rhs_layout,
+                },
+            )
+            .map_err(|source| {
+                P::Error::from(HephaestusBackendError::device(
+                    "elementwise_binary_update",
+                    source,
+                ))
+            });
+        }
+        P::binary_update_inplace(
+            device,
+            operation,
+            RankedOperand {
+                buffer: destination.buffer(),
+                layout: &destination_layout,
+            },
+            RankedOperand {
+                buffer: rhs.buffer(),
+                layout: &rhs_layout,
+            },
+        )
+        .map_err(|source| {
+            P::Error::from(HephaestusBackendError::device(
+                "elementwise_binary_update",
+                source,
+            ))
+        })
+    }
+
+    fn dispatch_copy_strided<T>(
+        &self,
+        src: &HephaestusStorage<P, T>,
+        src_layout: &Layout,
+        dst: &mut HephaestusStorage<P, T>,
+        dst_layout: &Layout,
+    ) -> Result<(), P::Error>
+    where
+        P: ElementwiseProvider<T>,
+        T: Scalar + leto_ops::Scalar,
+    {
+        reject_broadcast_output("copy_into_strided_storage", dst_layout).map_err(P::Error::from)?;
+        let rank = src_layout.ndim().max(dst_layout.ndim());
+        match rank {
+            0 | 1 => self.dispatch_copy_strided_rank::<T, 1>(src, src_layout, dst, dst_layout),
+            2 => self.dispatch_copy_strided_rank::<T, 2>(src, src_layout, dst, dst_layout),
+            3 => self.dispatch_copy_strided_rank::<T, 3>(src, src_layout, dst, dst_layout),
+            4 => self.dispatch_copy_strided_rank::<T, 4>(src, src_layout, dst, dst_layout),
+            5 => self.dispatch_copy_strided_rank::<T, 5>(src, src_layout, dst, dst_layout),
+            6 => self.dispatch_copy_strided_rank::<T, 6>(src, src_layout, dst, dst_layout),
+            7 => self.dispatch_copy_strided_rank::<T, 7>(src, src_layout, dst, dst_layout),
+            8 => self.dispatch_copy_strided_rank::<T, 8>(src, src_layout, dst, dst_layout),
+            rank => Err(P::Error::from(BackendError::UnsupportedRank {
+                operation: "copy_into_strided_storage",
+                rank,
+                max_rank: 8,
+            })),
+        }
+    }
+
+    fn dispatch_copy_strided_rank<T, const N: usize>(
+        &self,
+        src: &HephaestusStorage<P, T>,
+        src_layout: &Layout,
+        dst: &mut HephaestusStorage<P, T>,
+        dst_layout: &Layout,
+    ) -> Result<(), P::Error>
+    where
+        P: ElementwiseProvider<T>,
+        T: Scalar + leto_ops::Scalar,
+    {
+        let src_layout =
+            ranked::<N>("copy_into_strided_storage", src_layout).map_err(P::Error::from)?;
+        let dst_layout =
+            ranked::<N>("copy_into_strided_storage", dst_layout).map_err(P::Error::from)?;
+        dst.make_unique()?;
+        let device = P::try_device().map_err(|source| {
+            P::Error::from(HephaestusBackendError::device(
+                "copy_into_strided_storage",
+                source,
+            ))
+        })?;
+        if dst.allocation_id() == src.allocation_id() || core::ptr::eq(dst.buffer(), src.buffer()) {
+            let src_copy =
+                alloc_pooled_uninitialized::<P, T>(device, src.buffer().len(), src.buffer().tier())
+                    .map_err(|source| {
+                        P::Error::from(HephaestusBackendError::device(
+                            "copy_into_strided_storage",
+                            source,
+                        ))
+                    })?;
+            device
+                .copy_buffer(src.buffer(), &src_copy)
+                .map_err(|source| {
+                    P::Error::from(HephaestusBackendError::device(
+                        "copy_into_strided_storage",
+                        source,
+                    ))
+                })?;
+            return P::copy_strided(
+                device,
+                RankedOperand {
+                    buffer: &src_copy,
+                    layout: &src_layout,
+                },
+                RankedOperand {
+                    buffer: dst.buffer(),
+                    layout: &dst_layout,
+                },
+            )
+            .map_err(|source| {
+                P::Error::from(HephaestusBackendError::device(
+                    "copy_into_strided_storage",
+                    source,
+                ))
+            });
+        }
+        P::copy_strided(
+            device,
+            RankedOperand {
+                buffer: src.buffer(),
+                layout: &src_layout,
+            },
+            RankedOperand {
+                buffer: dst.buffer(),
+                layout: &dst_layout,
+            },
+        )
+        .map_err(|source| {
+            P::Error::from(HephaestusBackendError::device(
+                "copy_into_strided_storage",
+                source,
+            ))
+        })
+    }
 }
 
 // SAFETY: Overwrite methods initialize every logical output on success; accumulation methods require initialized outputs.
@@ -453,6 +720,99 @@ where
             output,
             output_layout,
         )
+    }
+
+    fn elementwise_binary_update(
+        &self,
+        op: BinaryOp,
+        destination: &mut Self::DeviceBuffer<T>,
+        destination_layout: &Layout,
+        rhs: &Self::DeviceBuffer<T>,
+        rhs_layout: &Layout,
+    ) -> Result<(), Self::Error> {
+        let supports_inplace = matches!(
+            op,
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
+        );
+        if !supports_inplace
+            || (destination_layout.is_contiguous()
+                && destination_layout.offset() == 0
+                && destination.len() == destination_layout.numel()
+                && !destination.is_unique())
+        {
+            if destination_layout.is_contiguous()
+                && destination_layout.offset() == 0
+                && destination.len() == destination_layout.numel()
+            {
+                // SAFETY: Every element of `destination` is covered by the compact
+                // offset-0 layout; `elementwise_binary` writes every element of
+                // `out` without reading prior contents.
+                let mut out = unsafe {
+                    use coeus_core::ComputeBackend;
+                    self.allocate(destination_layout.numel())?
+                };
+                self.elementwise_binary(
+                    op,
+                    destination,
+                    destination_layout,
+                    rhs,
+                    rhs_layout,
+                    &mut out,
+                    destination_layout,
+                )?;
+                *destination = out;
+                return Ok(());
+            }
+            let source = destination.clone();
+            let mut candidate = source.clone();
+            candidate.make_unique()?;
+            self.elementwise_binary(
+                op,
+                &source,
+                destination_layout,
+                rhs,
+                rhs_layout,
+                &mut candidate,
+                destination_layout,
+            )?;
+            *destination = candidate;
+            return Ok(());
+        }
+        destination.make_unique()?;
+        self.dispatch_binary_update_inplace(op, destination, destination_layout, rhs, rhs_layout)
+    }
+
+    fn try_binary_update_inplace(
+        &self,
+        op: BinaryOp,
+        destination: &mut Self::DeviceBuffer<T>,
+        destination_layout: &Layout,
+        rhs: &Self::DeviceBuffer<T>,
+        rhs_layout: &Layout,
+    ) -> Option<Result<(), Self::Error>> {
+        if !matches!(
+            op,
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
+        ) {
+            return None;
+        }
+        Some(self.dispatch_binary_update_inplace(
+            op,
+            destination,
+            destination_layout,
+            rhs,
+            rhs_layout,
+        ))
+    }
+
+    fn copy_into_strided_storage(
+        &self,
+        src: &Self::DeviceBuffer<T>,
+        src_layout: &Layout,
+        dst: &mut Self::DeviceBuffer<T>,
+        dst_layout: &Layout,
+    ) -> Result<(), Self::Error> {
+        self.dispatch_copy_strided(src, src_layout, dst, dst_layout)
     }
 
     fn elementwise_unary(
@@ -731,6 +1091,45 @@ where
             .map_err(|source| {
                 P::Error::from(HephaestusBackendError::device(
                     "quest_select_blocks",
+                    source,
+                ))
+            })
+        })
+    }
+
+    fn try_quest_select_blocks_into_storage(
+        &self,
+        q: &Self::DeviceBuffer<T>,
+        k_min: &Self::DeviceBuffer<T>,
+        k_max: &Self::DeviceBuffer<T>,
+        out_indices: &mut Self::DeviceBuffer<u32>,
+        params: coeus_ops::QuestSelectParams,
+    ) -> Option<Result<(), Self::Error>> {
+        let cfg = hephaestus_core::QuestSelectConfig {
+            batch: params.batch,
+            n_q: params.n_q,
+            n_kv: params.n_kv,
+            d_head: params.d_head,
+            num_blocks: params.num_blocks,
+            top_k_blocks: params.top_k_blocks,
+            num_sink_blocks: params.num_sink_blocks,
+            num_recent_blocks: params.num_recent_blocks,
+            per_kv_head: params.per_kv_head,
+        };
+        if let Err(err) = out_indices.make_unique() {
+            return Some(Err(err));
+        }
+        P::try_quest_select_blocks_into(
+            q.buffer(),
+            k_min.buffer(),
+            k_max.buffer(),
+            out_indices.buffer(),
+            cfg,
+        )
+        .map(|res| {
+            res.map_err(|source| {
+                P::Error::from(HephaestusBackendError::device(
+                    "quest_select_blocks_into",
                     source,
                 ))
             })

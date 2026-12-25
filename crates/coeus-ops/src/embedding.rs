@@ -372,6 +372,61 @@ where
     B: ComputeBackend + crate::EmbeddingOps<T> + Default,
     B::Error: From<coeus_core::BackendError>,
 {
+    embedding_backward_on_device_impl(
+        grad_out,
+        indices,
+        num_embeddings,
+        padding_idx,
+        backend,
+        false,
+    )
+}
+
+/// Device-resident embedding scatter-add backward skipping device-to-host
+/// out-of-range index readback.
+///
+/// Callers must guarantee every index in `indices` is `< num_embeddings` and
+/// `padding_idx < num_embeddings` when `Some`.
+///
+/// # Errors
+///
+/// Returns a typed backend error if shapes disagree, `padding_idx` is out of
+/// range, or backend dispatch fails.
+pub fn embedding_backward_on_device_unchecked<T, B>(
+    grad_out: &Tensor<T, B>,
+    indices: &Tensor<u32, B>,
+    num_embeddings: usize,
+    padding_idx: Option<usize>,
+    backend: &B,
+) -> Result<Tensor<T, B>, B::Error>
+where
+    T: Scalar,
+    B: ComputeBackend + crate::EmbeddingOps<T> + Default,
+    B::Error: From<coeus_core::BackendError>,
+{
+    embedding_backward_on_device_impl(
+        grad_out,
+        indices,
+        num_embeddings,
+        padding_idx,
+        backend,
+        true,
+    )
+}
+
+fn embedding_backward_on_device_impl<T, B>(
+    grad_out: &Tensor<T, B>,
+    indices: &Tensor<u32, B>,
+    num_embeddings: usize,
+    padding_idx: Option<usize>,
+    backend: &B,
+    unchecked: bool,
+) -> Result<Tensor<T, B>, B::Error>
+where
+    T: Scalar,
+    B: ComputeBackend + crate::EmbeddingOps<T> + Default,
+    B::Error: From<coeus_core::BackendError>,
+{
     let grad_shape = grad_out.shape();
     if grad_shape.is_empty() {
         return Err(coeus_core::BackendError::UnsupportedRank {
@@ -394,14 +449,25 @@ where
     let go_contig = compact_contiguous(grad_out, backend)?;
     let idx_contig = compact_contiguous(indices, backend)?;
     let num_indices = idx_contig.numel();
-    let gw_buf = backend.embedding_scatter_add_storage(
-        num_embeddings,
-        embedding_dim,
-        idx_contig.storage(),
-        num_indices,
-        go_contig.storage(),
-        padding_idx,
-    )?;
+    let gw_buf = if unchecked {
+        backend.embedding_scatter_add_unchecked_storage(
+            num_embeddings,
+            embedding_dim,
+            idx_contig.storage(),
+            num_indices,
+            go_contig.storage(),
+            padding_idx,
+        )?
+    } else {
+        backend.embedding_scatter_add_storage(
+            num_embeddings,
+            embedding_dim,
+            idx_contig.storage(),
+            num_indices,
+            go_contig.storage(),
+            padding_idx,
+        )?
+    };
     let gw_layout =
         coeus_core::Layout::new(coeus_core::Shape::from(vec![num_embeddings, embedding_dim]));
     Ok(Tensor::from_raw_parts(gw_buf, gw_layout))

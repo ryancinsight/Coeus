@@ -181,3 +181,367 @@ where
 
 #[path = "elementwise/extended.rs"]
 mod extended;
+
+#[test]
+fn metal_elementwise_binary_update_unique_cow_and_aliasing() {
+    if !require_device() {
+        return;
+    }
+
+    let backend = Backend::new();
+    let parent_layout = Layout::new([2, 3].into());
+    let dst_layout = parent_layout.slice(&[(0, 2), (1, 3)]);
+    let rhs_layout = Layout::new([2, 2].into());
+
+    // SAFETY: `copy_to_device` initializes every element before any read.
+    let mut dst = unsafe { backend.allocate::<f32>(6) }.expect("alloc dst");
+    // SAFETY: `copy_to_device` initializes every element before any read.
+    let mut rhs = unsafe { backend.allocate::<f32>(4) }.expect("alloc rhs");
+    backend
+        .copy_to_device(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &mut dst)
+        .expect("upload dst");
+    backend
+        .copy_to_device(&[10.0, 20.0, 30.0, 40.0], &mut rhs)
+        .expect("upload rhs");
+
+    // 1. Unique ownership (`strong_count == 1`): zero copy_buffer / same allocation_id.
+    assert!(dst.is_unique());
+    let id_before = dst.allocation_id();
+    backend
+        .elementwise_binary_update(BinaryOp::Add, &mut dst, &dst_layout, &rhs, &rhs_layout)
+        .expect("metal unique binary update");
+    assert_eq!(
+        dst.allocation_id(),
+        id_before,
+        "unique dst must update in place without reallocating or copying buffer"
+    );
+    let mut actual = [0.0_f32; 6];
+    backend
+        .copy_to_host(&dst, &mut actual)
+        .expect("download dst");
+    assert_close(
+        &actual,
+        &[1.0, 12.0, 23.0, 4.0, 35.0, 46.0],
+        "unique binary_update",
+    );
+
+    // 2. Shared ownership (`strong_count > 1`): COW detaches without mutating shared clone.
+    let shared = dst.clone();
+    assert!(!dst.is_unique());
+    backend
+        .elementwise_binary_update(BinaryOp::Mul, &mut dst, &dst_layout, &rhs, &rhs_layout)
+        .expect("metal shared COW binary update");
+    assert_ne!(dst.allocation_id(), shared.allocation_id());
+    backend
+        .copy_to_host(&dst, &mut actual)
+        .expect("download cow dst");
+    assert_close(
+        &actual,
+        &[1.0, 120.0, 460.0, 4.0, 1050.0, 1840.0],
+        "cow binary_update",
+    );
+    let mut shared_vals = [0.0_f32; 6];
+    backend
+        .copy_to_host(&shared, &mut shared_vals)
+        .expect("download shared");
+    assert_close(
+        &shared_vals,
+        &[1.0, 12.0, 23.0, 4.0, 35.0, 46.0],
+        "shared binary_update untouched",
+    );
+
+    // 3. Aliasing (`dst` and `rhs` sharing backing storage): safe COW detachment.
+    let rhs_alias = shared.clone();
+    let mut dst_alias = shared;
+    backend
+        .elementwise_binary_update(
+            BinaryOp::Sub,
+            &mut dst_alias,
+            &dst_layout,
+            &rhs_alias,
+            &dst_layout,
+        )
+        .expect("metal aliased binary update");
+    backend
+        .copy_to_host(&dst_alias, &mut actual)
+        .expect("download aliased dst");
+    assert_close(
+        &actual,
+        &[1.0, 0.0, 0.0, 4.0, 0.0, 0.0],
+        "aliased binary_update",
+    );
+    backend
+        .copy_to_host(&rhs_alias, &mut shared_vals)
+        .expect("download rhs_alias");
+    assert_close(
+        &shared_vals,
+        &[1.0, 12.0, 23.0, 4.0, 35.0, 46.0],
+        "rhs_alias untouched",
+    );
+}
+
+#[test]
+fn metal_elementwise_identity_and_copy_into_strided_storage() {
+    use coeus_ops::elementwise_identity;
+    use coeus_tensor::Tensor;
+    use eunomia::F16;
+
+    if !require_device() {
+        return;
+    }
+
+    let backend = Backend::new();
+
+    // f32
+    let src_f32 = Tensor::from_slice_on([2, 3], &[1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0], &backend)
+        .expect("f32 src");
+    let id_f32 = elementwise_identity(&src_f32.permute(&[1, 0]), &backend).expect("identity f32");
+    assert!(id_f32.is_contiguous());
+    assert_close(
+        &id_f32.to_vec().expect("to_vec f32"),
+        &[1.0, 4.0, 2.0, 5.0, 3.0, 6.0],
+        "identity f32",
+    );
+
+    // i32 & u32
+    let src_i32 =
+        Tensor::from_slice_on([2, 2], &[10_i32, -20, 30, -40], &backend).expect("i32 src");
+    let id_i32 = elementwise_identity(&src_i32.permute(&[1, 0]), &backend).expect("identity i32");
+    assert_eq!(id_i32.to_vec().expect("to_vec i32"), vec![10, 30, -20, -40]);
+
+    let src_u32 = Tensor::from_slice_on([2, 2], &[7_u32, 8, 9, 10], &backend).expect("u32 src");
+    let id_u32 = elementwise_identity(&src_u32.permute(&[1, 0]), &backend).expect("identity u32");
+    assert_eq!(id_u32.to_vec().expect("to_vec u32"), vec![7, 9, 8, 10]);
+
+    // Strided copy preserving outside elements + COW
+    let dst_parent = Layout::new([2, 3].into());
+    let dst_slice = dst_parent.slice(&[(0, 2), (1, 3)]);
+    let mut dst_u32 = backend.allocate_zeroed::<u32>(6).expect("alloc dst u32");
+    backend
+        .copy_to_device(&[100, 1, 2, 200, 3, 4], &mut dst_u32)
+        .expect("upload dst u32");
+    let shared_u32 = dst_u32.clone();
+    backend
+        .copy_into_strided_storage(
+            src_u32.storage(),
+            src_u32.layout(),
+            &mut dst_u32,
+            &dst_slice,
+        )
+        .expect("copy_into_strided_storage u32");
+    let mut actual_u32 = [0_u32; 6];
+    backend
+        .copy_to_host(&dst_u32, &mut actual_u32)
+        .expect("download dst u32");
+    assert_eq!(actual_u32, [100, 7, 8, 200, 9, 10]);
+    backend
+        .copy_to_host(&shared_u32, &mut actual_u32)
+        .expect("download shared u32");
+    assert_eq!(actual_u32, [100, 1, 2, 200, 3, 4]);
+
+    // F16
+    if coeus_metal::metal_supports_f16().unwrap_or(false) {
+        let vals_f16: Vec<F16> = [1.5_f32, -2.5, 3.25, 4.5, -5.5, 6.25]
+            .into_iter()
+            .map(F16::from_f32)
+            .collect();
+        let src_f16 = Tensor::from_slice_on([2, 3], &vals_f16, &backend).expect("f16 src");
+        let id_f16 =
+            elementwise_identity(&src_f16.permute(&[1, 0]), &backend).expect("identity f16");
+        let got: Vec<f32> = id_f16
+            .to_vec()
+            .expect("to_vec f16")
+            .into_iter()
+            .map(|v| v.to_f32())
+            .collect();
+        assert_close(&got, &[1.5, 4.5, -2.5, -5.5, 3.25, 6.25], "identity f16");
+    }
+}
+
+#[test]
+fn metal_embedding_scatter_add_unchecked_and_quest_select_into() {
+    use coeus_ops::{EmbeddingOps, QuestSelectParams};
+    use coeus_tensor::Tensor;
+    use eunomia::F16;
+
+    if !require_device() {
+        return;
+    }
+
+    let backend = Backend::new();
+
+    // 1. Embedding scatter_add_unchecked parity + OOB no-op
+    let grad_out = Tensor::from_slice_on(
+        [4, 2],
+        &[1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+        &backend,
+    )
+    .expect("grad_out");
+    let indices = Tensor::from_slice_on([4], &[2_u32, 0, 2, 1], &backend).expect("indices");
+    let checked = backend
+        .embedding_scatter_add_storage(4, 2, indices.storage(), 4, grad_out.storage(), Some(1))
+        .expect("checked metal scatter_add");
+    let unchecked = backend
+        .embedding_scatter_add_unchecked_storage(
+            4,
+            2,
+            indices.storage(),
+            4,
+            grad_out.storage(),
+            Some(1),
+        )
+        .expect("unchecked metal scatter_add");
+    let mut checked_host = [0.0_f32; 8];
+    let mut unchecked_host = [0.0_f32; 8];
+    backend
+        .copy_to_host(&checked, &mut checked_host)
+        .expect("download checked");
+    backend
+        .copy_to_host(&unchecked, &mut unchecked_host)
+        .expect("download unchecked");
+    assert_close(&unchecked_host, &checked_host, "scatter_add_unchecked f32");
+
+    // OOB index must be safely ignored by unchecked shader without error/panic/corruption.
+    let oob_idx = Tensor::from_slice_on([2], &[1_u32, 99], &backend).expect("oob idx");
+    let go_2 = Tensor::from_slice_on([2, 2], &[1.5_f32, 2.5, 9.0, 9.0], &backend).expect("go_2");
+    let oob_out = backend
+        .embedding_scatter_add_unchecked_storage(3, 2, oob_idx.storage(), 2, go_2.storage(), None)
+        .expect("metal unchecked oob no-op");
+    let mut oob_host = [0.0_f32; 6];
+    backend
+        .copy_to_host(&oob_out, &mut oob_host)
+        .expect("download oob_out");
+    assert_close(
+        &oob_host,
+        &[0.0, 0.0, 1.5, 2.5, 0.0, 0.0],
+        "scatter_add_unchecked oob",
+    );
+
+    // 2. Quest select blocks _into parity + COW
+    let params = QuestSelectParams {
+        batch: 1,
+        n_q: 4,
+        n_kv: 2,
+        d_head: 8,
+        num_blocks: 6,
+        top_k_blocks: 2,
+        num_sink_blocks: 1,
+        num_recent_blocks: 1,
+        per_kv_head: false,
+    };
+    let q_vals: Vec<f32> = (0..params.batch * params.n_q * params.d_head)
+        .map(|i| ((i as f32) * 0.13).sin())
+        .collect();
+    let k_min_vals: Vec<f32> = (0..params.batch * params.n_kv * params.num_blocks * params.d_head)
+        .map(|i| ((i as f32) * 0.07).cos() - 0.5)
+        .collect();
+    let k_max_vals: Vec<f32> = k_min_vals.iter().map(|&v| v + 0.8).collect();
+    let q = Tensor::from_slice_on([params.batch, params.n_q, params.d_head], &q_vals, &backend)
+        .expect("q");
+    let k_min = Tensor::from_slice_on(
+        [params.batch, params.n_kv, params.num_blocks, params.d_head],
+        &k_min_vals,
+        &backend,
+    )
+    .expect("k_min");
+    let k_max = Tensor::from_slice_on(
+        [params.batch, params.n_kv, params.num_blocks, params.d_head],
+        &k_max_vals,
+        &backend,
+    )
+    .expect("k_max");
+
+    let expected_buf = backend
+        .try_quest_select_blocks_storage(q.storage(), k_min.storage(), k_max.storage(), params)
+        .expect("metal quest_select supported")
+        .expect("metal quest_select ok");
+    let out_len = params.batch * params.n_kv * params.blocks_per_head();
+    let mut into_buf = backend
+        .allocate_zeroed::<u32>(out_len)
+        .expect("alloc out_indices");
+    let id_before = into_buf.allocation_id();
+    backend
+        .try_quest_select_blocks_into_storage(
+            q.storage(),
+            k_min.storage(),
+            k_max.storage(),
+            &mut into_buf,
+            params,
+        )
+        .expect("metal quest_select_into supported")
+        .expect("metal quest_select_into ok");
+    assert_eq!(into_buf.allocation_id(), id_before);
+
+    let mut exp_idx = vec![0_u32; out_len];
+    let mut got_idx = vec![0_u32; out_len];
+    backend
+        .copy_to_host(&expected_buf, &mut exp_idx)
+        .expect("download expected quest indices");
+    backend
+        .copy_to_host(&into_buf, &mut got_idx)
+        .expect("download into quest indices");
+    assert_eq!(got_idx, exp_idx);
+
+    if coeus_metal::metal_supports_f16().unwrap_or(false) {
+        let q16 = Tensor::from_slice_on(
+            [params.batch, params.n_q, params.d_head],
+            &q_vals
+                .iter()
+                .copied()
+                .map(F16::from_f32)
+                .collect::<Vec<_>>(),
+            &backend,
+        )
+        .expect("q16");
+        let k_min16 = Tensor::from_slice_on(
+            [params.batch, params.n_kv, params.num_blocks, params.d_head],
+            &k_min_vals
+                .iter()
+                .copied()
+                .map(F16::from_f32)
+                .collect::<Vec<_>>(),
+            &backend,
+        )
+        .expect("k_min16");
+        let k_max16 = Tensor::from_slice_on(
+            [params.batch, params.n_kv, params.num_blocks, params.d_head],
+            &k_max_vals
+                .iter()
+                .copied()
+                .map(F16::from_f32)
+                .collect::<Vec<_>>(),
+            &backend,
+        )
+        .expect("k_max16");
+        let expected_buf16 = backend
+            .try_quest_select_blocks_storage(
+                q16.storage(),
+                k_min16.storage(),
+                k_max16.storage(),
+                params,
+            )
+            .expect("metal f16 quest_select supported")
+            .expect("metal f16 quest_select ok");
+        let shared_idx = into_buf.clone();
+        backend
+            .try_quest_select_blocks_into_storage(
+                q16.storage(),
+                k_min16.storage(),
+                k_max16.storage(),
+                &mut into_buf,
+                params,
+            )
+            .expect("metal f16 quest_select_into supported")
+            .expect("metal f16 quest_select_into ok");
+        assert_ne!(into_buf.allocation_id(), shared_idx.allocation_id());
+        let mut exp16 = vec![0_u32; out_len];
+        let mut got16 = vec![0_u32; out_len];
+        backend
+            .copy_to_host(&expected_buf16, &mut exp16)
+            .expect("download exp16");
+        backend
+            .copy_to_host(&into_buf, &mut got16)
+            .expect("download got16");
+        assert_eq!(got16, exp16);
+    }
+}

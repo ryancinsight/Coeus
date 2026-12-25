@@ -197,6 +197,14 @@ pub trait BinaryElementwiseDispatch<D: ComputeDevice, T: eunomia::Pod> {
         rhs: RankedOperand<'_, D::Buffer<T>, N>,
         output: RankedOperand<'_, D::Buffer<T>, N>,
     ) -> hephaestus_core::Result<()>;
+
+    /// Execute an in-place non-aliasing strided binary RMW (`dst = op(dst, rhs)`).
+    fn binary_update_inplace<const N: usize>(
+        device: &D,
+        operation: BinaryOp,
+        dst: RankedOperand<'_, D::Buffer<T>, N>,
+        rhs: RankedOperand<'_, D::Buffer<T>, N>,
+    ) -> hephaestus_core::Result<()>;
 }
 
 impl<D, T, E> BinaryElementwiseDispatch<D, T> for E
@@ -239,6 +247,41 @@ where
             | BinaryOp::Gt
             | BinaryOp::Le
             | BinaryOp::Ge => operations.comparison(device, operation, lhs, rhs, output),
+        }
+    }
+
+    fn binary_update_inplace<const N: usize>(
+        device: &D,
+        operation: BinaryOp,
+        dst: RankedOperand<'_, D::Buffer<T>, N>,
+        rhs: RankedOperand<'_, D::Buffer<T>, N>,
+    ) -> hephaestus_core::Result<()> {
+        let operations = E::default();
+        let dst = StridedView::new(dst.buffer, dst.layout);
+        let rhs = StridedView::new(rhs.buffer, rhs.layout);
+        match operation {
+            BinaryOp::Add => {
+                operations.binary_update_inplace_into::<hephaestus_core::AddOp, N>(device, dst, rhs)
+            }
+            BinaryOp::Sub => {
+                operations.binary_update_inplace_into::<hephaestus_core::SubOp, N>(device, dst, rhs)
+            }
+            BinaryOp::Mul => {
+                operations.binary_update_inplace_into::<hephaestus_core::MulOp, N>(device, dst, rhs)
+            }
+            BinaryOp::Div => {
+                operations.binary_update_inplace_into::<hephaestus_core::DivOp, N>(device, dst, rhs)
+            }
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Gt
+            | BinaryOp::Le
+            | BinaryOp::Ge => Err(hephaestus_core::HephaestusError::Unsupported {
+                message: format!(
+                    "in-place binary update does not support comparison operation {operation:?}"
+                ),
+            }),
         }
     }
 }

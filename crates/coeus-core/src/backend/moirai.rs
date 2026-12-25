@@ -158,21 +158,47 @@ unsafe impl Backend for MoiraiBackend {
         // dominates when element counts are below a few thousand.
         //
         // Evidence: the optimizer SEQUENTIAL_THRESHOLD was measured at 65 536
-        // for SGD/Adam steps (memory-only ops).  General compute kernels
-        // (relu, mul, conv accumulation) have slightly more compute per
-        // element, so 4 096 is a conservative crossover that avoids
-        // dispatching for activation layers on small tensors while still
-        // parallelising medium and large tensors.
+        // for SGD/Adam steps (memory-only ops), and `parallel_for` benchmarks
+        // at `len = 4096` showed a ~9.7 us dispatch cliff (`10.71 ms` vs
+        // `1.03 ms` serial) when dispatching light kernels at `4_096`. Raising
+        // the threshold to `32_768` keeps small/medium tensor ops sequential
+        // while still parallelizing large elementwise workloads.
         //
         // (The umbrella `for_each_indexed` uses BlockingTask, which targets
         // I/O-bound work, not compute — we therefore always use `SyncTask`
         // via the `AdaptiveWithThreshold` policy path.)
-        const PARALLEL_THRESHOLD: usize = 4_096;
+        const PARALLEL_THRESHOLD: usize = 32_768;
         moirai::for_each_index_with::<moirai::AdaptiveWithThreshold<PARALLEL_THRESHOLD>, _>(
             len,
             move |i| {
                 f(start + i);
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MoiraiBackend;
+    use crate::backend::Backend;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn parallel_for_visits_every_index_across_threshold() {
+        let backend = MoiraiBackend::new();
+        for len in [0_usize, 1, 4_096, 32_768, 32_769] {
+            let counts: Arc<Vec<AtomicUsize>> =
+                Arc::new((0..len).map(|_| AtomicUsize::new(0)).collect());
+            let counts_ref = Arc::clone(&counts);
+            let offset = 7usize;
+            backend.parallel_for(offset, offset + len, move |idx| {
+                counts_ref[idx - offset].fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(
+                counts.iter().all(|c| c.load(Ordering::Relaxed) == 1),
+                "every index in [0, {len}) must execute exactly once"
+            );
+        }
     }
 }
