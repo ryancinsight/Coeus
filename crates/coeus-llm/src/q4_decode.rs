@@ -393,6 +393,7 @@ fn snapshot_metal_stats() -> (BindGroupCacheStats, StoragePoolStats) {
 }
 
 impl Q4StepScratch {
+    #[allow(clippy::too_many_arguments)]
     fn allocate(
         dev: &MetalDevice,
         batch: usize,
@@ -1605,9 +1606,8 @@ impl Q4FusedMetalLm {
         let decode_start = Instant::now();
         let mut decode_tokens = 0usize;
         let mut decode_steps = 0usize;
-        let mut kv_pos = prompt_u32.len();
 
-        for step_idx in 1..cfg.max_new_tokens {
+        for (kv_pos, step_idx) in (prompt_u32.len()..).zip(1..cfg.max_new_tokens) {
             if kv_pos >= self.config.max_position_embeddings || kv_pos >= ws.kv_stride {
                 break;
             }
@@ -1623,7 +1623,6 @@ impl Q4FusedMetalLm {
                     greedy: use_gpu_greedy,
                 },
             )?;
-            kv_pos += 1;
             decode_steps += 1;
             if step_idx == 1 {
                 bg_after_step1 = snapshot_metal_stats().0;
@@ -2135,12 +2134,11 @@ impl Q4FusedMetalLm {
         let (bg_before, sp_before) = snapshot_metal_stats();
         let mut bg_after_step1 = bg_before;
         let decode_start = Instant::now();
-        let mut kv_pos = prompt_len;
         let mut total_decode_tokens = 0usize;
         let mut decode_steps = 0usize;
         let mut step_u32 = vec![0_u32; batch];
 
-        for step_idx in 1..cfg.max_new_tokens {
+        for (kv_pos, step_idx) in (prompt_len..).zip(1..cfg.max_new_tokens) {
             if finished.iter().all(|&f| f) {
                 break;
             }
@@ -2161,7 +2159,6 @@ impl Q4FusedMetalLm {
                     greedy: use_gpu_greedy,
                 },
             )?;
-            kv_pos += 1;
             decode_steps += 1;
             if step_idx == 1 {
                 bg_after_step1 = snapshot_metal_stats().0;

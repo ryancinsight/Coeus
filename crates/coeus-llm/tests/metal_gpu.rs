@@ -2119,7 +2119,7 @@ fn metal_subgroups_query_and_cli_dtype_f16_smoke() {
     assert!(!bad.status.success());
     let bad_err = String::from_utf8_lossy(&bad.stderr);
     assert!(
-        bad_err.contains("unsupported dtype 'bf16' (expected 'f32' or 'f16')"),
+        bad_err.contains("unsupported dtype 'bf16' (expected 'f32', 'f16', or 'q4')"),
         "unexpected stderr for bad --dtype: {bad_err}"
     );
 
@@ -2164,7 +2164,7 @@ fn metal_subgroups_query_and_cli_dtype_f16_smoke() {
     let no_merge_err = String::from_utf8_lossy(&no_merge_f16.stderr);
     assert!(
         no_merge_err.contains(
-            "--no-merge-adapter requires --dtype f32; F16 adapter inference always merges in f32 before casting"
+            "--no-merge-adapter requires --dtype f32; F16/Q4 adapter inference always merges in f32 before casting/quantizing"
         ),
         "unexpected stderr for --no-merge-adapter --dtype f16: {no_merge_err}"
     );
@@ -7359,14 +7359,14 @@ fn metal_q4_and_fused_decode_backend_seam_matches_cpu_f32_and_f16() {
             let q_off = (h * seq_q + qi) * d_head;
             let mut scores = vec![0.0_f64; max_k];
             let mut max_s = f64::NEG_INFINITY;
-            for ki in 0..max_k {
+            for (ki, score) in scores.iter_mut().enumerate().take(max_k) {
                 let k_off = (kvh * kv_stride + ki) * d_head;
                 let mut dot = 0.0_f64;
                 for d in 0..d_head {
                     dot += f64::from(q_mq[q_off + d]) * f64::from(k_mq[k_off + d]);
                 }
                 let s = dot * f64::from(scale);
-                scores[ki] = s;
+                *score = s;
                 if s > max_s {
                     max_s = s;
                 }
