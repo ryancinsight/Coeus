@@ -2,16 +2,18 @@ use super::unsupported_f16::{
     UnsupportedF16ConvOps, UnsupportedF16PoolOps, UnsupportedF16WindowOps,
 };
 use coeus_accelerator::{
-    argmax_last_dim_u32, fused_flash_decode, fused_flash_decode_paged,
-    fused_flash_decode_paged_two_tier, fused_flash_decode_two_tier, fused_invert_unit_lower_tri,
+    argmax_last_dim_u32, fused_flash_decode, fused_flash_decode_multi_query,
+    fused_flash_decode_paged, fused_flash_decode_paged_two_tier, fused_flash_decode_two_tier,
+    fused_invert_unit_lower_tri, fused_q4_gate_up_swiglu, fused_q4_matmul,
     fused_quest_select_blocks, fused_quest_select_blocks_into, fused_rms_norm,
-    fused_rms_norm_offset, fused_rope, fused_swiglu, ActivationUnaryOperations, ArgReduceProvider,
-    ArithmeticUnaryOperations, AttentionProvider, CatProvider, ConvolutionProvider,
-    CrossEntropyProvider, CrossProductProvider, ElementwiseProvider, EmbeddingProvider,
-    FlashDecodeProvider, HephaestusProvider, LinearAttentionProvider, MatmulProvider,
-    ParameterizedElementwiseProvider, PoolingProvider, RandomInitProvider, ReductionProvider,
-    RmsNormProvider, RotaryEmbeddingProvider, RotateHalfProvider, ScalarPowerProvider,
-    StaggeredProvider, StatefulUpdateProvider, SwiGluProvider, UnfoldFoldProvider,
+    fused_rms_norm_offset, fused_rms_norm_residual, fused_rope, fused_swiglu,
+    ActivationUnaryOperations, ArgReduceProvider, ArithmeticUnaryOperations, AttentionProvider,
+    CatProvider, ConvolutionProvider, CrossEntropyProvider, CrossProductProvider,
+    ElementwiseProvider, EmbeddingProvider, FlashDecodeProvider, HephaestusProvider,
+    LinearAttentionProvider, MatmulProvider, ParameterizedElementwiseProvider, PoolingProvider,
+    QuantizedMatmulProvider, RandomInitProvider, ReductionProvider, RmsNormProvider,
+    RotaryEmbeddingProvider, RotateHalfProvider, ScalarPowerProvider, StaggeredProvider,
+    StatefulUpdateProvider, SwiGluProvider, UnfoldFoldProvider,
 };
 use coeus_core::Scalar;
 use eunomia::F16;
@@ -23,9 +25,9 @@ use hephaestus_metal::{
     MetalArgReduceOps, MetalAttentionOps, MetalAxisReductionOps, MetalCatOps, MetalConvolutionOps,
     MetalCrossEntropyOps, MetalCrossProductOps, MetalDenseProductOps, MetalDevice,
     MetalElementwiseOps, MetalEmbeddingOps, MetalFlashAttentionDecodeOps, MetalLinearAttentionOps,
-    MetalParameterizedUnaryOps, MetalPoolingOps, MetalRandomOps, MetalRmsNormOps,
-    MetalRotaryEmbeddingOps, MetalScanOps, MetalSlidingWindowOps, MetalStaggered3DOps,
-    MetalSwiGluOps, StoragePoolStats,
+    MetalParameterizedUnaryOps, MetalPoolingOps, MetalQuantizedMatmulOps, MetalRandomOps,
+    MetalRmsNormOps, MetalRotaryEmbeddingOps, MetalScanOps, MetalSlidingWindowOps,
+    MetalStaggered3DOps, MetalSwiGluOps, StoragePoolStats,
 };
 use hephaestus_wgpu::BindGroupCacheStats;
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -68,6 +70,17 @@ fn acquire_metal_device() -> hephaestus_core::Result<MetalDevice> {
         }
     }
     MetalDevice::try_default()
+}
+
+/// Return a reference to the process-wide shared [`MetalDevice`], initializing
+/// it lazily on first use with high-memory limits and optional `ShaderF16` /
+/// `Subgroups` features.
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus acquisition error if no Metal device is available.
+pub fn metal_device() -> hephaestus_core::Result<&'static MetalDevice> {
+    MetalProvider::try_device()
 }
 
 /// Return the active Metal device's enabled compute limits, including
@@ -316,6 +329,14 @@ impl LinearAttentionProvider<F16> for MetalProvider {
     type Operations = MetalLinearAttentionOps;
 }
 
+impl QuantizedMatmulProvider<f32> for MetalProvider {
+    type Operations = MetalQuantizedMatmulOps;
+}
+
+impl QuantizedMatmulProvider<F16> for MetalProvider {
+    type Operations = MetalQuantizedMatmulOps;
+}
+
 // SAFETY: Provider kernels overwrite every logical output on success without reading prior contents.
 unsafe impl ElementwiseProvider<f32> for MetalProvider {
     type Operations = MetalElementwiseOps;
@@ -477,6 +498,75 @@ unsafe impl ElementwiseProvider<f32> for MetalProvider {
         hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
     > {
         Some(fused_invert_unit_lower_tri::<Self, f32>(a, batch, n))
+    }
+
+    fn try_rms_norm_residual(
+        x: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        residual: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        weight: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Option<
+        hephaestus_core::Result<(
+            <Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+            <Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        )>,
+    > {
+        Some(fused_rms_norm_residual::<Self, f32>(
+            x, residual, weight, rows, hidden, eps,
+        ))
+    }
+
+    fn try_flash_decode_multi_query(
+        q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        k: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        v: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        cfg: hephaestus_core::FlashDecodeConfig,
+        seq_q: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_flash_decode_multi_query::<Self, f32>(
+            q, k, v, cfg, seq_q,
+        ))
+    }
+
+    fn try_q4_matmul(
+        a: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        q_weights: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        scales_biases: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_q4_matmul::<Self, f32>(
+            a,
+            q_weights,
+            scales_biases,
+            m,
+            n,
+            k,
+        ))
+    }
+
+    fn try_q4_gate_up_swiglu(
+        a: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        gate_q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        gate_sb: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        up_q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        up_sb: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_q4_gate_up_swiglu::<Self, f32>(
+            a, gate_q, gate_sb, up_q, up_sb, m, n, k,
+        ))
     }
 }
 
@@ -641,6 +731,75 @@ unsafe impl ElementwiseProvider<F16> for MetalProvider {
         hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>>,
     > {
         Some(fused_invert_unit_lower_tri::<Self, F16>(a, batch, n))
+    }
+
+    fn try_rms_norm_residual(
+        x: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        residual: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        weight: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Option<
+        hephaestus_core::Result<(
+            <Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+            <Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        )>,
+    > {
+        Some(fused_rms_norm_residual::<Self, F16>(
+            x, residual, weight, rows, hidden, eps,
+        ))
+    }
+
+    fn try_flash_decode_multi_query(
+        q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        k: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        v: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        cfg: hephaestus_core::FlashDecodeConfig,
+        seq_q: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>>,
+    > {
+        Some(fused_flash_decode_multi_query::<Self, F16>(
+            q, k, v, cfg, seq_q,
+        ))
+    }
+
+    fn try_q4_matmul(
+        a: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        q_weights: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        scales_biases: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>>,
+    > {
+        Some(fused_q4_matmul::<Self, F16>(
+            a,
+            q_weights,
+            scales_biases,
+            m,
+            n,
+            k,
+        ))
+    }
+
+    fn try_q4_gate_up_swiglu(
+        a: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>,
+        gate_q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        gate_sb: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        up_q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        up_sb: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<F16>>,
+    > {
+        Some(fused_q4_gate_up_swiglu::<Self, F16>(
+            a, gate_q, gate_sb, up_q, up_sb, m, n, k,
+        ))
     }
 }
 

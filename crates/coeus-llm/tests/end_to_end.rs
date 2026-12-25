@@ -2699,3 +2699,516 @@ fn auto_merged_dora_generation_matches_unmerged_dora_and_cli_flags() {
     }
     let _ = std::fs::remove_file(&ad_path);
 }
+
+#[test]
+fn qwen3_and_llama3_pretokenization_matches_official_regex_rules() {
+    // 1. Qwen3 mode: single-digit \p{N}, leading punct on letters, trailing newlines on punct.
+    let qwen_json = serde_json::json!({
+        "added_tokens": [
+            {"id": 100, "content": "<|im_start|>", "special": true},
+            {"id": 101, "content": "<|im_end|>", "special": true},
+            {"id": 102, "content": "<think>", "special": false},
+            {"id": 103, "content": "</think>", "special": false}
+        ],
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {
+                        "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+                    }
+                },
+                { "type": "ByteLevel" }
+            ]
+        },
+        "model": {
+            "vocab": {
+                "Ġ": 0, "Ċ": 1, "6": 2, "4": 3, "64": 4, "Ġ6": 5, "Ġ64": 6,
+                "0": 7, ".": 8, "5": 9, "05": 10,
+                "K": 11, "V": 12, "KV": 13, "_": 14, "B": 15, "_B": 16,
+                "-": 17, "--": 18, "Ġ--": 19, "l": 20, "s": 21, "ls": 22, "-l": 23, "-ls": 24,
+                ":": 25, ":Ċ": 26
+            },
+            "merges": [
+                "6 4", "Ġ 6", "Ġ6 4", "0 5", "K V", "_ B", "- -", "Ġ --",
+                "- l", "-l s", "l s", ": Ċ"
+            ]
+        }
+    });
+    let qwen = BpeTokenizer::from_hf_json_str(&qwen_json.to_string()).unwrap();
+    assert_eq!(qwen.pre_tokenizer_mode(), coeus_llm::PreTokenizerMode::Qwen);
+    assert_eq!(qwen.suggested_chat_template(), Some(ChatTemplate::ChatMl));
+
+    // In Qwen3, " 64" MUST split as [" ", "6", "4"] — NEVER merge "Ġ64" or "64"!
+    assert_eq!(qwen.encode(" 64"), vec![0, 2, 3]);
+    // "0.05" MUST split digits individually: ["0", ".", "0", "5"] -> never merge "05".
+    assert_eq!(qwen.encode("0.05"), vec![7, 8, 7, 9]);
+    // "KV_B" splits as ["KV", "_B"] (leading '_' attached to letters!), NOT ["KV", "_", "B"].
+    assert_eq!(qwen.encode("KV_B"), vec![13, 16]);
+    // " --ls" splits as [" --", "ls"], while "-ls" attaches leading '-' -> ["-ls"].
+    assert_eq!(qwen.encode(" --ls"), vec![19, 22]);
+    assert_eq!(qwen.encode("-ls"), vec![24]);
+    // ":\n" keeps trailing newline attached to punctuation -> [":Ċ"].
+    assert_eq!(qwen.encode(":\n"), vec![26]);
+    // Atomic non-special <think>/</think> tokens.
+    assert_eq!(qwen.encode("<think>64</think>"), vec![102, 2, 3, 103]);
+
+    // 2. Llama-3 mode: \p{N}{1,3} allows 2-digit "64" to merge, while keeping space separate from digits.
+    let llama_json = serde_json::json!({
+        "added_tokens": [
+            {"id": 100, "content": "<|begin_of_text|>", "special": true},
+            {"id": 101, "content": "<|start_header_id|>", "special": true},
+            {"id": 102, "content": "<|eot_id|>", "special": true}
+        ],
+        "pre_tokenizer": {
+            "type": "Split",
+            "pattern": {
+                "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+            }
+        },
+        "model": {
+            "vocab": { "Ġ": 0, "Ċ": 1, "6": 2, "4": 3, "64": 4, "Ġ64": 6 },
+            "merges": ["6 4", "Ġ 64"]
+        }
+    });
+    let llama = BpeTokenizer::from_hf_json_str(&llama_json.to_string()).unwrap();
+    assert_eq!(
+        llama.pre_tokenizer_mode(),
+        coeus_llm::PreTokenizerMode::Llama3
+    );
+    assert_eq!(llama.suggested_chat_template(), Some(ChatTemplate::Llama3));
+    // Llama-3 splits " 64" as [" ", "64"] (space NOT attached to digits, 64 merged).
+    assert_eq!(llama.encode(" 64"), vec![0, 4]);
+
+    // 3. If a real Qwen3 tokenizer.json exists in the local HF cache, cross-check
+    //    exact Qwen3 single-digit splitting and lossless round-trip on domain prompts.
+    let home = std::env::var("HOME").unwrap_or_default();
+    let real_qwen3 = std::path::PathBuf::from(home).join(
+        ".cache/huggingface/hub/models--unsloth--Qwen3.6-27B-MLX-8bit/snapshots/78067073d2bf9795e5aabcfcd647bd36cf43c0b5/tokenizer.json",
+    );
+    if real_qwen3.exists() {
+        let real_tok = BpeTokenizer::from_hf_json(&real_qwen3).unwrap();
+        assert_eq!(
+            real_tok.pre_tokenizer_mode(),
+            coeus_llm::PreTokenizerMode::Qwen
+        );
+        assert_eq!(
+            real_tok.suggested_chat_template(),
+            Some(ChatTemplate::ChatMl)
+        );
+        // Official Qwen3 splits digits individually: " 64" -> [" ", "6", "4"] (3 tokens)
+        assert_eq!(real_tok.encode(" 64").len(), 3);
+        assert_eq!(real_tok.encode("151936").len(), 6);
+        assert_eq!(real_tok.encode("0.05").len(), 4);
+        for sample in [
+            "coeus-llm distill --dora --lskd --jsd-anneal --lr 2e-4 --rank 8",
+            "KV_BLOCK_SIZE = 64; AdamW::step_external(&mut params);",
+            "Specific acoustic impedance Z = rho * c_0 = 1.48e6 Pa*s/m (Rayl).",
+            "<think>\nCheck (1/c_0^2) d^2p/dt^2 = nabla^2 p.\n</think>\nDone:\n\nOK!",
+        ] {
+            let ids = real_tok.encode(sample);
+            assert_eq!(
+                real_tok.decode(&ids),
+                sample,
+                "round-trip failed for: {sample}"
+            );
+        }
+    }
+}
+
+#[test]
+fn answer_eval_suite_scores_domain_probes_think_tags_and_rustc() {
+    use coeus_llm::continual::{
+        evaluate_answer_suite, score_answer_probe, strip_think_block, AnswerEvalSuite, AnswerProbe,
+        DomainTag,
+    };
+
+    // 1. strip_think_block edge cases
+    assert_eq!(
+        strip_think_block("<think>step 1</think>\nFinal Z = rho * c"),
+        (Some("step 1"), "Final Z = rho * c", true)
+    );
+    assert_eq!(
+        strip_think_block("<think>cut off mid-thought"),
+        (Some("cut off mid-thought"), "", false)
+    );
+    assert_eq!(
+        strip_think_block("orphan close</think>"),
+        (None, "orphan close</think>", false)
+    );
+    assert_eq!(
+        strip_think_block("Direct answer"),
+        (None, "Direct answer", true)
+    );
+    assert_eq!(
+        strip_think_block("<think>outer <think>inner</think>\nFinal"),
+        (Some("outer <think>inner"), "Final", false)
+    );
+
+    // 2. Domain probe scoring: passing + forbidden + unbalanced think
+    let probe = AnswerProbe {
+        id: "cli_flags".to_owned(),
+        domain: DomainTag::Rust,
+        prompt: "List flags".to_owned(),
+        required_all: vec!["--dora".to_owned(), "--lskd".to_owned()],
+        required_any: vec![vec!["--jsd-anneal".to_owned(), "jsd".to_owned()]],
+        forbidden: vec!["--ldora".to_owned(), "--sldora".to_owned()],
+        check_rust_compile: false,
+        require_balanced_think: true,
+        max_new_tokens: 64,
+    };
+    let (ok, ans, fails) = score_answer_probe(
+        &probe,
+        "<think>Recall Atlas flags.</think>\nUse `--dora --lskd --jsd-anneal`.",
+    );
+    assert!(ok, "expected pass, got {fails:?}");
+    assert!(ans.contains("--dora"));
+
+    let (ok_bad, _, fails_bad) =
+        score_answer_probe(&probe, "Use `--ldora --dora --lskd --jsd-anneal`.");
+    assert!(!ok_bad);
+    assert!(fails_bad.iter().any(|f| f.contains("forbidden")));
+
+    let (ok_unclosed, _, fails_unclosed) =
+        score_answer_probe(&probe, "<think>--dora --lskd --jsd-anneal");
+    assert!(!ok_unclosed);
+    assert!(fails_unclosed.iter().any(|f| f.contains("unbalanced")));
+
+    // 3. Real rustc compile check (valid vs invalid Rust snippet)
+    let rust_probe = AnswerProbe {
+        id: "rust_dot".to_owned(),
+        domain: DomainTag::Rust,
+        prompt: "Write dot".to_owned(),
+        required_all: vec!["pub fn dot".to_owned()],
+        required_any: Vec::new(),
+        forbidden: Vec::new(),
+        check_rust_compile: true,
+        require_balanced_think: true,
+        max_new_tokens: 64,
+    };
+    let good_rust = "```rust\npub fn dot(a: &[f32], b: &[f32]) -> f32 {\n    a.iter().zip(b).map(|(x, y)| x * y).sum()\n}\n```";
+    let (r_ok, _, r_fails) = score_answer_probe(&rust_probe, good_rust);
+    assert!(r_ok, "valid rust snippet must pass rustc: {r_fails:?}");
+
+    let bad_rust =
+        "```rust\npub fn dot(a: &[f32], b: &[f32]) -> f32 { let x: usize = \"oops\"; x }\n```";
+    let (r_bad, _, r_bad_fails) = score_answer_probe(&rust_probe, bad_rust);
+    assert!(!r_bad, "invalid rust snippet must fail rustc");
+    assert!(r_bad_fails.iter().any(|f| f.contains("failed rustc")));
+
+    // 4. End-to-end suite execution on a tiny scratch model
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.max_position_embeddings = 128;
+    let model = CausalLm::<f32, MoiraiBackend>::new(cfg, 19).unwrap();
+    let default_suite = AnswerEvalSuite::atlas_default();
+    assert!(default_suite.probes.len() >= 6);
+    let mini_suite = AnswerEvalSuite {
+        probes: vec![AnswerProbe {
+            id: "smoke".to_owned(),
+            domain: DomainTag::Physics,
+            prompt: "hi".to_owned(),
+            required_all: Vec::new(),
+            required_any: Vec::new(),
+            forbidden: Vec::new(),
+            check_rust_compile: false,
+            require_balanced_think: false,
+            max_new_tokens: 6,
+        }],
+    };
+    let report = evaluate_answer_suite(
+        &model,
+        &tok,
+        ChatTemplate::Plain,
+        &mini_suite,
+        Some(6),
+        0.0,
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.total_probes, 1);
+    assert_eq!(report.outcomes[0].tokens_generated, 6);
+}
+
+#[test]
+fn speculative_decoding_packed_weights_and_merge_export_contracts() {
+    use coeus_llm::{
+        generate_speculative_with_metrics, generate_with_metrics, GenerationConfig,
+        SpeculativeConfig,
+    };
+
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.max_position_embeddings = 128;
+    cfg.num_hidden_layers = 2;
+    let mut model = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 42).unwrap();
+    let draft_same = model.clone();
+    let draft_diff = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 99).unwrap();
+
+    // 1. Packed Gate+Up inference weights must match unpacked logits identically.
+    let prompt_ids: Vec<usize> = tok.encode("fn dot(a: &[f32]) { fn dot(a: &[f32])");
+    let gen_cfg = GenerationConfig {
+        max_new_tokens: 20,
+        temperature: 0.0,
+        repetition_penalty: 1.0,
+        ..GenerationConfig::default()
+    };
+    let baseline = generate_with_metrics(&model, &prompt_ids, &gen_cfg).unwrap();
+
+    model.pack_inference_weights().unwrap();
+    let packed = generate_with_metrics(&model, &prompt_ids, &gen_cfg).unwrap();
+    assert_eq!(
+        packed.tokens, baseline.tokens,
+        "packed Gate+Up inference weights must produce identical greedy tokens"
+    );
+
+    // 2. Prompt-lookup speculative decoding must match baseline token-for-token.
+    let spec_cfg = SpeculativeConfig {
+        draft_tokens: 4,
+        ngram_size: 3,
+    };
+    let spec_ngram =
+        generate_speculative_with_metrics(&model, None, &prompt_ids, &gen_cfg, &spec_cfg).unwrap();
+    assert_eq!(
+        spec_ngram.generation.tokens, baseline.tokens,
+        "prompt-lookup speculative decode must be token-for-token identical to greedy decode"
+    );
+
+    // 3. Self-draft (100% acceptance) must match baseline AND accept all proposed drafts!
+    let spec_perfect = generate_speculative_with_metrics(
+        &model,
+        Some(&draft_same),
+        &prompt_ids,
+        &gen_cfg,
+        &spec_cfg,
+    )
+    .unwrap();
+    assert_eq!(spec_perfect.generation.tokens, baseline.tokens);
+    assert!(spec_perfect.draft_proposed > 0);
+    assert_eq!(
+        spec_perfect.draft_accepted, spec_perfect.draft_proposed,
+        "identical draft model must achieve 100% speculative acceptance"
+    );
+    assert!(
+        spec_perfect.verify_steps < baseline.decode_tokens,
+        "perfect speculative decode must execute fewer target forward steps ({} vs {})",
+        spec_perfect.verify_steps,
+        baseline.decode_tokens
+    );
+
+    // 4. Mismatched draft model (heavy KV rollback) must STILL match baseline token-for-token!
+    let spec_mismatch = generate_speculative_with_metrics(
+        &model,
+        Some(&draft_diff),
+        &prompt_ids,
+        &gen_cfg,
+        &spec_cfg,
+    )
+    .unwrap();
+    assert_eq!(
+        spec_mismatch.generation.tokens, baseline.tokens,
+        "mismatched draft model with KV-cache rollback must remain 100% lossless"
+    );
+
+    // 5. SlidingWindow speculative decoding must stay 100% lossless across
+    //    eviction boundaries (both window_size < 64 and window_size >= 64,
+    //    both Absolute and CacheRelative RoPE) with mismatched draft model!
+    for (win_sz, cache_rel) in [(8usize, false), (8usize, true), (64usize, false)] {
+        let mut swa_cfg = cfg.clone();
+        swa_cfg.max_position_embeddings = 192;
+        swa_cfg.sliding_window = Some(win_sz);
+        swa_cfg.num_sink_tokens = 4;
+        swa_cfg.cache_relative_rope = cache_rel;
+        let swa_target = CausalLm::<f32, MoiraiBackend>::new(swa_cfg.clone(), 42).unwrap();
+        let swa_draft = CausalLm::<f32, MoiraiBackend>::new(swa_cfg, 99).unwrap();
+        let long_prompt = if win_sz >= 64 {
+            tok.encode(
+                "fn dot(a: &[f32]) { let s = 0.0; } fn dot(a: &[f32]) { let s = 0.0; } fn dot(a: &[f32]) { let s = 0.0; }",
+            )
+        } else {
+            tok.encode("fn dot(a: &[f32]) { fn dot")
+        };
+        let swa_gen_cfg = GenerationConfig {
+            max_new_tokens: 16,
+            temperature: 0.0,
+            repetition_penalty: 1.0,
+            ..GenerationConfig::default()
+        };
+        let swa_base = generate_with_metrics(&swa_target, &long_prompt, &swa_gen_cfg).unwrap();
+        let swa_spec = generate_speculative_with_metrics(
+            &swa_target,
+            Some(&swa_draft),
+            &long_prompt,
+            &swa_gen_cfg,
+            &spec_cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            swa_spec.generation.tokens, swa_base.tokens,
+            "SlidingWindow(win={win_sz}, cache_relative={cache_rel}) speculative decode diverged across eviction boundary"
+        );
+    }
+
+    // Draft model validation rejects vocab mismatch and prompt > draft max_pos.
+    let mut bad_vocab_cfg = cfg.clone();
+    bad_vocab_cfg.vocab_size = cfg.vocab_size + 8;
+    let bad_vocab_draft = CausalLm::<f32, MoiraiBackend>::new(bad_vocab_cfg, 11).unwrap();
+    assert!(
+        generate_speculative_with_metrics(
+            &model,
+            Some(&bad_vocab_draft),
+            &prompt_ids,
+            &gen_cfg,
+            &spec_cfg
+        )
+        .is_err(),
+        "vocab mismatch between target and draft must error"
+    );
+    let mut tiny_pos_cfg = cfg.clone();
+    tiny_pos_cfg.max_position_embeddings = 4;
+    let tiny_pos_draft = CausalLm::<f32, MoiraiBackend>::new(tiny_pos_cfg, 12).unwrap();
+    assert!(
+        generate_speculative_with_metrics(
+            &model,
+            Some(&tiny_pos_draft),
+            &prompt_ids,
+            &gen_cfg,
+            &spec_cfg
+        )
+        .is_err(),
+        "prompt exceeding draft max_position_embeddings must error"
+    );
+
+    // 6. Merge + save_merged_checkpoint_dir (f16) + same-dir non-truncation + cast_to_f16_on round-trip.
+    let mut lora_model = CausalLm::<f32, MoiraiBackend>::new(cfg, 42).unwrap();
+    lora_model
+        .inject_lora(&coeus_nn::LoraConfig::default(), 7)
+        .unwrap();
+    lora_model.merge_adapters().unwrap();
+    let f16_cpu = lora_model.cast_to_f16_on::<MoiraiBackend>().unwrap();
+    assert_eq!(f16_cpu.config.hidden_size, lora_model.config.hidden_size);
+
+    let out_dir =
+        std::env::temp_dir().join(format!("coeus_llm_merged_ckpt_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out_dir);
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(out_dir.join("config.json"), r#"{"sentinel":true}"#).unwrap();
+    lora_model
+        .save_merged_checkpoint_dir(Some(&out_dir), &out_dir, true)
+        .unwrap();
+    assert!(out_dir.join("model.safetensors").exists());
+    assert_eq!(
+        std::fs::read_to_string(out_dir.join("config.json")).unwrap(),
+        r#"{"sentinel":true}"#,
+        "save_merged_checkpoint_dir must not truncate config.json when source_dir == output_dir"
+    );
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    // 6. CLI smoke test for `eval-answers --scratch --max-new-tokens 4 --json`
+    let bin = env!("CARGO_BIN_EXE_coeus-llm");
+    let eval_cmd = std::process::Command::new(bin)
+        .args([
+            "eval-answers",
+            "--scratch",
+            "--max-new-tokens",
+            "4",
+            "--speculative-draft",
+            "2",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        eval_cmd.status.success(),
+        "eval-answers failed: {}",
+        String::from_utf8_lossy(&eval_cmd.stderr)
+    );
+    let report: coeus_llm::continual::AnswerEvalReport =
+        serde_json::from_slice(&eval_cmd.stdout).unwrap();
+    assert_eq!(report.total_probes, 6);
+}
+
+#[test]
+fn replay_buffer_small_batch_never_starves_lower_weight_domains_and_generation_config_eos_merges() {
+    let domains = [
+        DomainTag::Ultrasound,
+        DomainTag::Physics,
+        DomainTag::Biology,
+        DomainTag::Rust,
+        DomainTag::General,
+    ];
+    let mut replay = ReplayBuffer::new();
+    for (di, &dom) in domains.iter().enumerate() {
+        for k in 0..3 {
+            replay.push(ConversationRecord {
+                conversation_id: format!("dom-{di}-{k}"),
+                source_model: "test".to_owned(),
+                timestamp: None,
+                domain_tags: vec![dom],
+                turns: vec![
+                    ChatTurn {
+                        role: ChatRole::User,
+                        content: "q".to_owned(),
+                        reasoning: None,
+                    },
+                    ChatTurn {
+                        role: ChatRole::Assistant,
+                        content: "a".to_owned(),
+                        reasoning: None,
+                    },
+                ],
+                quality_score: 1.0,
+                verification: VerificationStatus::Unverified,
+            });
+        }
+    }
+    let cfg = ReplayConfig {
+        new_ratio: 0.0,
+        seed: 7,
+        ..ReplayConfig::default()
+    };
+    let mut hits: BTreeMap<DomainTag, usize> = BTreeMap::new();
+    for _ in 0..30 {
+        let batch = replay.next_batch(&[], 2, &cfg);
+        assert_eq!(batch.len(), 2);
+        for rec in batch {
+            *hits.entry(rec.domain_tags[0]).or_insert(0) += 1;
+        }
+    }
+    for dom in domains {
+        assert!(
+            hits.get(&dom).copied().unwrap_or(0) > 0,
+            "domain {dom:?} starved under batch_size=2 across 30 draws: {hits:?}"
+        );
+    }
+
+    // Sibling `generation_config.json` multi-EOS merge (e.g. Qwen3 `[151645, 151643]`).
+    let dir = std::env::temp_dir().join(format!("coeus_llm_gen_eos_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{
+            "model_type": "qwen3",
+            "vocab_size": 1000,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "eos_token_id": 995
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("generation_config.json"),
+        r#"{"eos_token_id": [995, 993]}"#,
+    )
+    .unwrap();
+    let parsed = CausalLmConfig::from_hf_json(&dir.join("config.json")).unwrap();
+    assert_eq!(parsed.eos_token_id, Some(995));
+    assert_eq!(parsed.eos_token_ids, vec![995, 993]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

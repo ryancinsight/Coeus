@@ -85,6 +85,8 @@ impl Tokenizer for ByteTokenizer {
 struct HfTokenizerJson {
     #[serde(default)]
     added_tokens: Vec<HfAddedToken>,
+    #[serde(default)]
+    pre_tokenizer: Option<serde_json::Value>,
     model: HfTokenizerModel,
 }
 
@@ -167,12 +169,249 @@ fn is_code_punct(c: char) -> bool {
     !c.is_alphanumeric() && !c.is_whitespace()
 }
 
-/// Split text into GPT-2 / Llama-3 / Qwen style pre-tokenization chunks so merges do not
-/// cross incompatible categories while keeping English contractions split, digits chunked
-/// to 1–3 digits, and Rust/code punctuation sequences (`::`, `->`, `==`, `!=`, `<=`, `>=`,
-/// `&&`, `||`, `//`, `/*`, `*/`, `=>`, `..`, `...`, triple backticks) grouped with an
-/// optional single leading space.
-fn byte_level_pretokenize(text: &str) -> Vec<&str> {
+/// Pre-tokenization splitting rule used by [`BpeTokenizer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreTokenizerMode {
+    /// Qwen2 / Qwen2.5 / Qwen3 (`\p{N}` single-digit, optional leading punct/space on letters).
+    Qwen,
+    /// Llama-3 / cl100k (`\p{N}{1,3}` up to 3 digits, optional leading punct/space on letters).
+    Llama3,
+    /// GPT-2 ByteLevel (` ?\p{L}+`, ` ?\p{N}+`, ` ?[^\s\p{L}\p{N}]+`).
+    Gpt2,
+}
+
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    )
+}
+
+#[inline]
+fn is_letter_or_mark(c: char) -> bool {
+    c.is_alphabetic() || is_combining_mark(c)
+}
+
+#[inline]
+fn is_punct_non_ws(c: char) -> bool {
+    !c.is_whitespace() && !is_letter_or_mark(c) && !c.is_numeric()
+}
+
+fn collect_pretokenizer_regexes(val: &serde_json::Value, out: &mut Vec<String>) {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::String(r)) = map.get("Regex") {
+                out.push(r.clone());
+            }
+            for v in map.values() {
+                collect_pretokenizer_regexes(v, out);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                collect_pretokenizer_regexes(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn detect_pretokenizer_mode(
+    pre_tokenizer: Option<&serde_json::Value>,
+    token_to_id: &HashMap<String, usize>,
+) -> PreTokenizerMode {
+    if let Some(pt) = pre_tokenizer {
+        let mut regexes = Vec::new();
+        collect_pretokenizer_regexes(pt, &mut regexes);
+        for pat in &regexes {
+            if pat.contains(r"\p{N}{1,3}") {
+                return PreTokenizerMode::Llama3;
+            }
+            if pat.contains(r"[^\r\n\p{L}\p{N}]?") {
+                return PreTokenizerMode::Qwen;
+            }
+            if pat.contains(r" ?\p{L}+") && pat.contains(r" ?\p{N}+") {
+                return PreTokenizerMode::Gpt2;
+            }
+        }
+    }
+    if token_to_id.contains_key("<|start_header_id|>")
+        || token_to_id.contains_key("<|begin_of_text|>")
+    {
+        return PreTokenizerMode::Llama3;
+    }
+    if token_to_id.contains_key("<|im_start|>") || token_to_id.contains_key("<|im_end|>") {
+        return PreTokenizerMode::Qwen;
+    }
+    PreTokenizerMode::Gpt2
+}
+
+/// Exact pure-Rust implementation of the Qwen2/Qwen3 and Llama-3 regex pre-tokenizer:
+///
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}{1,max_digits}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+fn qwen_or_llama3_pretokenize(text: &str, max_digits: usize) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut idx = 0usize;
+    let len = text.len();
+
+    while idx < len {
+        let rest = &text[idx..];
+        // Alt 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        if let Some(clen) = contraction_prefix_len(rest) {
+            chunks.push(&text[idx..idx + clen]);
+            idx += clen;
+            continue;
+        }
+        let mut it = rest.char_indices();
+        let Some((_, c0)) = it.next() else {
+            break;
+        };
+        let c0_end = idx + c0.len_utf8();
+
+        // Alt 2a: [\p{L}\p{M}]+
+        if is_letter_or_mark(c0) {
+            let mut end = c0_end;
+            for (rel, ch) in it {
+                if is_letter_or_mark(ch) {
+                    end = idx + rel + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            chunks.push(&text[idx..end]);
+            idx = end;
+            continue;
+        }
+
+        // Alt 2b: [^\r\n\p{L}\p{N}][\p{L}\p{M}]+
+        if c0 != '\r' && c0 != '\n' && !c0.is_alphabetic() && !c0.is_numeric() {
+            let mut peek_it = text[c0_end..].char_indices();
+            if let Some((_, c1)) = peek_it.next() {
+                if is_letter_or_mark(c1) {
+                    let mut end = c0_end + c1.len_utf8();
+                    for (rel, ch) in peek_it {
+                        if is_letter_or_mark(ch) {
+                            end = c0_end + rel + ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    chunks.push(&text[idx..end]);
+                    idx = end;
+                    continue;
+                }
+            }
+        }
+
+        // Alt 3: \p{N} (Qwen: max_digits=1) or \p{N}{1,3} (Llama3: max_digits=3)
+        if c0.is_numeric() {
+            let mut end = c0_end;
+            let mut count = 1usize;
+            for (rel, ch) in text[c0_end..].char_indices() {
+                if count < max_digits && ch.is_numeric() {
+                    end = c0_end + rel + ch.len_utf8();
+                    count += 1;
+                } else {
+                    break;
+                }
+            }
+            chunks.push(&text[idx..end]);
+            idx = end;
+            continue;
+        }
+
+        // Alt 4: ` ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*`
+        let alt4_start = if c0 == ' ' {
+            text[c0_end..]
+                .chars()
+                .next()
+                .filter(|&c1| is_punct_non_ws(c1))
+                .map(|_| c0_end)
+        } else if is_punct_non_ws(c0) {
+            Some(idx)
+        } else {
+            None
+        };
+        if let Some(pstart) = alt4_start {
+            let mut end = pstart;
+            let mut p_it = text[pstart..].char_indices().peekable();
+            while let Some(&(rel, ch)) = p_it.peek() {
+                if is_punct_non_ws(ch) {
+                    end = pstart + rel + ch.len_utf8();
+                    p_it.next();
+                } else {
+                    break;
+                }
+            }
+            while let Some(&(rel, ch)) = p_it.peek() {
+                if ch == '\r' || ch == '\n' {
+                    end = pstart + rel + ch.len_utf8();
+                    p_it.next();
+                } else {
+                    break;
+                }
+            }
+            chunks.push(&text[idx..end]);
+            idx = end;
+            continue;
+        }
+
+        // Alt 5: \s*[\r\n]+, Alt 6: \s+(?!\S), Alt 7: \s+
+        if c0.is_whitespace() {
+            let mut ws_end = c0_end;
+            let mut last_nl_end: Option<usize> = if c0 == '\r' || c0 == '\n' {
+                Some(c0_end)
+            } else {
+                None
+            };
+            let mut prev_ws_end = idx;
+            let mut ws_count = 1usize;
+            for (rel, ch) in text[c0_end..].char_indices() {
+                if ch.is_whitespace() {
+                    prev_ws_end = ws_end;
+                    ws_end = c0_end + rel + ch.len_utf8();
+                    ws_count += 1;
+                    if ch == '\r' || ch == '\n' {
+                        last_nl_end = Some(ws_end);
+                    }
+                } else {
+                    break;
+                }
+            }
+            let end = if let Some(nl_end) = last_nl_end {
+                nl_end
+            } else if ws_end < len && ws_count >= 2 {
+                // \s+(?!\S) stops one whitespace char before the following \S.
+                prev_ws_end
+            } else {
+                ws_end
+            };
+            chunks.push(&text[idx..end]);
+            idx = end;
+            continue;
+        }
+
+        // Unreachable fallback: advance by one char to guarantee progress.
+        chunks.push(&text[idx..c0_end]);
+        idx = c0_end;
+    }
+    chunks
+}
+
+/// Split text into GPT-2 / Llama-3 / Qwen style pre-tokenization chunks.
+pub(crate) fn byte_level_pretokenize_with_mode(text: &str, mode: PreTokenizerMode) -> Vec<&str> {
+    match mode {
+        PreTokenizerMode::Qwen => qwen_or_llama3_pretokenize(text, 1),
+        PreTokenizerMode::Llama3 => qwen_or_llama3_pretokenize(text, 3),
+        PreTokenizerMode::Gpt2 => byte_level_pretokenize_gpt2(text),
+    }
+}
+
+fn byte_level_pretokenize_gpt2(text: &str) -> Vec<&str> {
     let mut chunks = Vec::new();
     let mut idx = 0usize;
     let len = text.len();
@@ -354,6 +593,7 @@ pub struct BpeTokenizer {
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
     use_byte_level: bool,
+    pre_tokenizer_mode: PreTokenizerMode,
     bos_id: Option<usize>,
     eos_id: Option<usize>,
     unk_id: Option<usize>,
@@ -464,6 +704,8 @@ impl BpeTokenizer {
         }
 
         let use_byte_level = token_to_id.contains_key("Ġ") || token_to_id.contains_key("Ċ");
+        let pre_tokenizer_mode =
+            detect_pretokenizer_mode(parsed.pre_tokenizer.as_ref(), &token_to_id);
 
         Ok(Self {
             token_to_id,
@@ -473,10 +715,29 @@ impl BpeTokenizer {
             byte_to_char: gpt2_byte_to_char(),
             char_to_byte: gpt2_char_to_byte(),
             use_byte_level,
+            pre_tokenizer_mode,
             bos_id,
             eos_id,
             unk_id,
         })
+    }
+
+    /// Return the detected [`PreTokenizerMode`] for this tokenizer.
+    #[must_use]
+    pub const fn pre_tokenizer_mode(&self) -> PreTokenizerMode {
+        self.pre_tokenizer_mode
+    }
+
+    /// Infer the canonical [`ChatTemplate`] from the tokenizer's special vocabulary.
+    #[must_use]
+    pub fn suggested_chat_template(&self) -> Option<ChatTemplate> {
+        if self.token_to_id.contains_key("<|im_start|>") {
+            Some(ChatTemplate::ChatMl)
+        } else if self.token_to_id.contains_key("<|start_header_id|>") {
+            Some(ChatTemplate::Llama3)
+        } else {
+            None
+        }
     }
 
     fn encode_bpe_segment(&self, segment: &str) -> Vec<usize> {
@@ -543,7 +804,7 @@ impl Tokenizer for BpeTokenizer {
                 .unwrap_or(rest.len());
             let chunk = &rest[..next_pos];
             if self.use_byte_level {
-                for piece in byte_level_pretokenize(chunk) {
+                for piece in byte_level_pretokenize_with_mode(chunk, self.pre_tokenizer_mode) {
                     let mapped: String = piece
                         .bytes()
                         .map(|b| self.byte_to_char[b as usize])

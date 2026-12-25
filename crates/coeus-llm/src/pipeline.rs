@@ -172,6 +172,18 @@ pub enum LoadedTokenizer {
     Bpe(Box<BpeTokenizer>),
 }
 
+impl LoadedTokenizer {
+    /// Return the recommended [`ChatTemplate`] for this tokenizer (`ChatMl` for
+    /// Qwen, `Llama3` for Llama-3, `Plain` for byte/scratch tokenizers).
+    #[must_use]
+    pub fn suggested_chat_template(&self) -> ChatTemplate {
+        match self {
+            Self::Byte(_) => ChatTemplate::Plain,
+            Self::Bpe(bpe) => bpe.suggested_chat_template().unwrap_or(ChatTemplate::Plain),
+        }
+    }
+}
+
 impl Tokenizer for LoadedTokenizer {
     fn encode(&self, text: &str) -> Vec<usize> {
         match self {

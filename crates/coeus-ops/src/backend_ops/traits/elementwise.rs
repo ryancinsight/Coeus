@@ -448,6 +448,77 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
     ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
         None
     }
+
+    /// Optional fused residual addition + RMS normalization over compact
+    /// zero-offset `[rows, hidden]` inputs `x`, `residual`, and `[hidden]`
+    /// `weight`, returning `(sum, norm)` where `sum = x + residual` and
+    /// `norm = rms_norm(sum, weight, eps)`.
+    ///
+    /// Returning `None` directs callers to use the standard unfused composition.
+    #[allow(clippy::type_complexity)]
+    fn try_rms_norm_residual_storage(
+        &self,
+        _x: &Self::DeviceBuffer<T>,
+        _residual: &Self::DeviceBuffer<T>,
+        _weight: &Self::DeviceBuffer<T>,
+        _rows: usize,
+        _hidden: usize,
+        _eps: f32,
+    ) -> Option<Result<(Self::DeviceBuffer<T>, Self::DeviceBuffer<T>), Self::Error>> {
+        None
+    }
+
+    /// Optional fused multi-query causal Split-K flash attention decode over
+    /// compact zero-offset `q` (`[B, n_q, seq_q, d_head]`, `1 <= seq_q <= 8`)
+    /// and `k`, `v` (`[B, n_kv, kv_stride, d_head]`).
+    ///
+    /// Returning `None` directs callers to use the standard unfused composition.
+    fn try_flash_decode_multi_query_storage(
+        &self,
+        _q: &Self::DeviceBuffer<T>,
+        _k: &Self::DeviceBuffer<T>,
+        _v: &Self::DeviceBuffer<T>,
+        _params: FlashDecodeParams,
+        _seq_q: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        None
+    }
+
+    /// Optional affine 4-bit group-64 (`Q4Group64`) quantized matrix
+    /// multiplication `out[m, n] = a[m, k] @ dequant(q_weights, scales_biases)^T`.
+    ///
+    /// Returning `None` directs callers to fall back to dense execution.
+    #[allow(clippy::too_many_arguments)]
+    fn try_q4_matmul_storage(
+        &self,
+        _a: &Self::DeviceBuffer<T>,
+        _q_weights: &Self::DeviceBuffer<u32>,
+        _scales_biases: &Self::DeviceBuffer<u32>,
+        _m: usize,
+        _n: usize,
+        _k: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        None
+    }
+
+    /// Optional fused `Q4Group64` gate+up SwiGLU projection
+    /// `out[m, n] = silu(a @ gate^T) * (a @ up^T)`.
+    ///
+    /// Returning `None` directs callers to fall back to unfused execution.
+    #[allow(clippy::too_many_arguments)]
+    fn try_q4_gate_up_swiglu_storage(
+        &self,
+        _a: &Self::DeviceBuffer<T>,
+        _gate_q: &Self::DeviceBuffer<u32>,
+        _gate_sb: &Self::DeviceBuffer<u32>,
+        _up_q: &Self::DeviceBuffer<u32>,
+        _up_sb: &Self::DeviceBuffer<u32>,
+        _m: usize,
+        _n: usize,
+        _k: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        None
+    }
 }
 
 /// Provider-owned scalar exponentiation.

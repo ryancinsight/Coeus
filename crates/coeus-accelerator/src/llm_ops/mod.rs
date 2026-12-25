@@ -5,12 +5,14 @@
 use crate::{storage, HephaestusProvider};
 use coeus_core::Scalar;
 use hephaestus_core::{
-    validate_arg_reduce_shape, validate_flash_decode_config, validate_flash_decode_paged_config,
+    validate_arg_reduce_shape, validate_flash_decode_config,
+    validate_flash_decode_multi_query_config, validate_flash_decode_paged_config,
     validate_flash_decode_paged_two_tier_config, validate_flash_decode_two_tier_config,
-    validate_quest_select_config, validate_rms_norm_shape, validate_rope_shape,
+    validate_q4_gate_up_swiglu_shapes, validate_q4_matmul_shapes, validate_quest_select_config,
+    validate_rms_norm_residual_shape, validate_rms_norm_shape, validate_rope_shape,
     validate_swiglu_shape, validate_unit_lower_tri_shape, ArgReduceOps, ComputeDevice,
     DeviceBuffer, FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError, LinearAttentionOps,
-    QuestSelectConfig, RmsNormOps, RotaryEmbeddingOps, StridedView, SwiGluOps,
+    QuantizedMatmulOps, QuestSelectConfig, RmsNormOps, RotaryEmbeddingOps, StridedView, SwiGluOps,
 };
 use leto::Layout as LetoLayout;
 use themis::MemoryTier;
@@ -51,6 +53,12 @@ pub trait FlashDecodeProvider<T: Scalar>: HephaestusProvider {
 pub trait LinearAttentionProvider<T: Scalar>: HephaestusProvider {
     /// Monomorphized Hephaestus [`LinearAttentionOps`] marker selected by this provider.
     type Operations: LinearAttentionOps<Self::Device, T> + Default;
+}
+
+/// Provider-owned `Q4Group64` quantized matmul and fused gate+up SwiGLU kernel marker.
+pub trait QuantizedMatmulProvider<T: Scalar>: HephaestusProvider {
+    /// Monomorphized Hephaestus [`QuantizedMatmulOps`] marker selected by this provider.
+    type Operations: QuantizedMatmulOps<Self::Device, T> + Default;
 }
 
 /// Dispatch fused RMS normalization over compact zero-offset buffers,
@@ -625,5 +633,189 @@ where
         1,
         StridedView::new(&out, &out_layout),
     )?;
+    Ok(out)
+}
+
+/// Dispatch fused residual add + RMS normalization (`sum = x + residual`,
+/// `norm = rms_norm(sum, weight, eps)`), allocating both compact output buffers
+/// from the provider's device buffer pool.
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus error on shape mismatch, overflow, invalid `eps`,
+/// allocation failure, or dispatch failure.
+#[allow(clippy::type_complexity)]
+pub fn rms_norm_residual<P, T>(
+    x: &DeviceBuf<P, T>,
+    residual: &DeviceBuf<P, T>,
+    weight: &DeviceBuf<P, T>,
+    rows: usize,
+    hidden: usize,
+    eps: f32,
+) -> hephaestus_core::Result<(DeviceBuf<P, T>, DeviceBuf<P, T>)>
+where
+    P: RmsNormProvider<T>,
+    T: Scalar,
+{
+    let expected =
+        rows.checked_mul(hidden)
+            .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                message: "rms_norm_residual rows * hidden overflows usize".to_owned(),
+            })?;
+    validate_rms_norm_residual_shape(
+        x.len(),
+        residual.len(),
+        weight.len(),
+        expected,
+        expected,
+        rows,
+        hidden,
+        eps,
+    )?;
+    let device = P::try_device()?;
+    if expected == 0 {
+        let sum = storage::alloc_pooled_zeroed::<P, T>(device, 0, MemoryTier::Device)?;
+        let norm = storage::alloc_pooled_zeroed::<P, T>(device, 0, MemoryTier::Device)?;
+        return Ok((sum, norm));
+    }
+    let out_sum =
+        storage::alloc_pooled_uninitialized::<P, T>(device, expected, MemoryTier::Device)?;
+    let out_norm =
+        storage::alloc_pooled_uninitialized::<P, T>(device, expected, MemoryTier::Device)?;
+    P::Operations::default().rms_norm_residual_into(
+        device, x, residual, weight, &out_sum, &out_norm, rows, hidden, eps,
+    )?;
+    Ok((out_sum, out_norm))
+}
+
+/// Dispatch fused multi-query causal flash-decode attention over compact
+/// zero-offset `q` (`[B, n_q, seq_q, d_head]`, `1 <= seq_q <= 8`) and `k`, `v`
+/// (`[B, n_kv, kv_stride, d_head]`), allocating the output from the provider's
+/// device buffer pool.
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus error on shape mismatch, `seq_q > 8`, overflow,
+/// allocation failure, or dispatch failure.
+pub fn flash_decode_multi_query<P, T>(
+    q: &DeviceBuf<P, T>,
+    k: &DeviceBuf<P, T>,
+    v: &DeviceBuf<P, T>,
+    cfg: FlashDecodeConfig,
+    seq_q: usize,
+) -> hephaestus_core::Result<DeviceBuf<P, T>>
+where
+    P: FlashDecodeProvider<T>,
+    T: Scalar,
+{
+    let q_len = cfg
+        .batch
+        .checked_mul(cfg.n_q)
+        .and_then(|val| val.checked_mul(seq_q))
+        .and_then(|val| val.checked_mul(cfg.d_head))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "flash_decode_multi_query q dimensions overflow usize".to_owned(),
+        })?;
+    validate_flash_decode_multi_query_config(q.len(), k.len(), v.len(), q_len, cfg, seq_q)?;
+    let device = P::try_device()?;
+    if q_len == 0 {
+        return storage::alloc_pooled_zeroed::<P, T>(device, 0, MemoryTier::Device);
+    }
+    let out = storage::alloc_pooled_uninitialized::<P, T>(device, q_len, MemoryTier::Device)?;
+    P::Operations::default().flash_decode_multi_query_into(device, q, k, v, &out, cfg, seq_q)?;
+    Ok(out)
+}
+
+/// Dispatch affine 4-bit group-64 (`Q4Group64`) quantized matrix
+/// multiplication `out[m, n] = a[m, k] @ dequant(q_weights, scales_biases)^T`,
+/// allocating the output from the provider's device buffer pool.
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus error when `k % 64 != 0`, shapes mismatch,
+/// allocation fails, or dispatch fails.
+pub fn q4_matmul<P, T>(
+    a: &DeviceBuf<P, T>,
+    q_weights: &DeviceBuf<P, u32>,
+    scales_biases: &DeviceBuf<P, u32>,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> hephaestus_core::Result<DeviceBuf<P, T>>
+where
+    P: QuantizedMatmulProvider<T>,
+    T: Scalar,
+{
+    let expected_out = m
+        .checked_mul(n)
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "q4_matmul m * n overflows usize".to_owned(),
+        })?;
+    validate_q4_matmul_shapes(
+        a.len(),
+        q_weights.len(),
+        scales_biases.len(),
+        expected_out,
+        m,
+        n,
+        k,
+    )?;
+    let device = P::try_device()?;
+    if expected_out == 0 {
+        return storage::alloc_pooled_zeroed::<P, T>(device, 0, MemoryTier::Device);
+    }
+    let out =
+        storage::alloc_pooled_uninitialized::<P, T>(device, expected_out, MemoryTier::Device)?;
+    P::Operations::default().q4_matmul_into(device, a, q_weights, scales_biases, &out, m, n, k)?;
+    Ok(out)
+}
+
+/// Dispatch fused `Q4Group64` gate+up SwiGLU projection
+/// `out[m, n] = silu(a @ gate^T) * (a @ up^T)`, allocating the output from the
+/// provider's device buffer pool.
+///
+/// # Errors
+///
+/// Returns a typed Hephaestus error when `k % 64 != 0`, shapes mismatch,
+/// allocation fails, or dispatch fails.
+#[allow(clippy::too_many_arguments)]
+pub fn q4_gate_up_swiglu<P, T>(
+    a: &DeviceBuf<P, T>,
+    gate_q: &DeviceBuf<P, u32>,
+    gate_sb: &DeviceBuf<P, u32>,
+    up_q: &DeviceBuf<P, u32>,
+    up_sb: &DeviceBuf<P, u32>,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> hephaestus_core::Result<DeviceBuf<P, T>>
+where
+    P: QuantizedMatmulProvider<T>,
+    T: Scalar,
+{
+    let expected_out = m
+        .checked_mul(n)
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "q4_gate_up_swiglu m * n overflows usize".to_owned(),
+        })?;
+    validate_q4_gate_up_swiglu_shapes(
+        a.len(),
+        gate_q.len(),
+        gate_sb.len(),
+        up_q.len(),
+        up_sb.len(),
+        expected_out,
+        m,
+        n,
+        k,
+    )?;
+    let device = P::try_device()?;
+    if expected_out == 0 {
+        return storage::alloc_pooled_zeroed::<P, T>(device, 0, MemoryTier::Device);
+    }
+    let out =
+        storage::alloc_pooled_uninitialized::<P, T>(device, expected_out, MemoryTier::Device)?;
+    P::Operations::default()
+        .q4_gate_up_swiglu_into(device, a, gate_q, gate_sb, up_q, up_sb, &out, m, n, k)?;
     Ok(out)
 }

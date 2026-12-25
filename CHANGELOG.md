@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.29.0] - 2026-12-25 - Q4Group64 fused Metal decode engine (1,872 tok/s at B=8 on Qwen3-0.6B), exact Qwen3/Llama-3 pre-tokenizer, lossless speculative decoding, and verified answer-eval continual distillation
+
+### Breaking / SemVer Notes
+
+- Workspace dependencies bumped to `hephaestus-core 0.47.0` and `hephaestus-{wgpu,metal,cuda,rocm} 0.45.0`.
+- `coeus-core` remains `0.16.2` and `coeus-sparse` remains `0.16.1` (zero changes).
+
+### Added / Performance
+
+- [minor] `coeus-ops`, `coeus-accelerator`, `coeus-metal`, `coeus-wgpu`:
+  - Add `QuantizedMatmulProvider`, `fused_q4_matmul`, `fused_q4_gate_up_swiglu`, `fused_rms_norm_residual`, and `fused_flash_decode_multi_query` plus defaulted `ElementwiseOps` seams (`try_rms_norm_residual_storage`, `try_flash_decode_multi_query_storage`, `try_q4_matmul_storage`, `try_q4_gate_up_swiglu_storage`) across Metal (`f32`/`F16`) and WGPU (`f32`).
+  - Expose `coeus_metal::metal_device()` and `coeus_metal::fused_q4` zero-allocation Metal primitives.
+
+- [minor] `coeus-nn`:
+  - Add lossless `KvCache::truncate` (with `SlidingWindow` history preservation and zero-cost tail rollback) for exact speculative KV rollback.
+
+- [minor] `coeus-llm`:
+  - Add zero-allocation fused `Q4Group64` Metal decode engine (`Q4FusedMetalLm`, CLI `--dtype q4`, `--batch-size 1..=8`) packing linear weights at `4.50` bits/weight (`3.56×` vs `F16`), fusing `[q_proj; k_proj; v_proj]` into one Q4 GEMV per layer, reusing persistent per-`seq_len` scratch and KV caches (`+0` steady-state `BindGroupCache` misses, `+0` `StoragePool` allocations), and supporting single-stream (`M=1`), lossless prompt-lookup speculative (`M <= 8`), and lockstep batched (`B = 1..=8`) decoding.
+  - Add exact Qwen3/Llama-3 regex-free byte-level BPE pre-tokenizer, `generation_config.json` multi-EOS merging (`<|im_end|>` + `<|endoftext|>`), `merge-adapter --dtype f16|f32`, `AnswerEvalSuite` / `eval-answers` (`rustc`-checked Rust + `<think>` balance + scientific probes), lossless KV-rollback speculative decoding, and golden-ratio Weyl systematic replay sampling eliminating small-batch domain starvation.
+
+- Live Apple M4 Max Metal verification on real `Qwen/Qwen3-0.6B` weights (`--release --features metal`, 28L, `d=1024`, `V=151,936`):
+  - **Throughput**: `F16 M=1` `87.00 tok/s` -> **`Q4 M=1` `363.48–407.1 tok/s`** (`4.18×`) -> **`Q4 speculative (draft=4)` `429.60–483.1 tok/s`** (`4.94×`, up to `582.6 tok/s`) -> **`Q4 B=4` `1,288.38 tok/s`** (`3.10 ms/step`, `steady_bg_misses=+0`, `pool_misses=+0`) -> **`Q4 B=8` `1,872.60 tok/s`** (`4.27 ms/step`, `steady_bg_misses=+0`, `pool_misses=+0`).
+  - **Packing & Caching**: `1,192.0 MB` F16 linear weights -> `335.2 MB` `Q4Group64` (`4.50` bpw, `3.56×`), `+28,476` bind-group hits / `+0` steady-state misses / `+0` slab-pool allocations.
+  - **Continual Distillation & Answer Correctness (`eval-answers`, 512 max tokens)**: 64-step Metal DoRA (`rank=16`, `lr=3e-4`, `anchor-kl=0.08`) reduced held-out NLL `2.4413 -> 1.5727` (`-0.8686`, `PROMOTED`) and lifted `eval-answers` from **`0/6 (0.0%)`** (base F16 & Q4) to **`6/6 (100.0%)`** on both merged `F16` (`90.0 tok/s`, all 6 verbatim answers textbook-exact) and `Q4` (`407.1 tok/s` `M=1`, `483.1 tok/s` speculative).
+
 ## [0.28.0] - 2026-12-25 - 2D-tiled F16/f32 GEMM, zero-stall backward & RMW, fixed-capacity KvCache tail, Quest buffer reuse, and coeus-llm monomorphization reduction
 
 ### Breaking / SemVer Notes

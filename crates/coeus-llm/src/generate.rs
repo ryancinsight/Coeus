@@ -76,10 +76,10 @@ impl Default for GenerationConfig {
     }
 }
 
-struct SplitMix64(u64);
+pub(crate) struct SplitMix64(pub(crate) u64);
 
 impl SplitMix64 {
-    fn next_f64(&mut self) -> f64 {
+    pub(crate) fn next_f64(&mut self) -> f64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -90,7 +90,7 @@ impl SplitMix64 {
     }
 }
 
-fn validate_generation_config(cfg: &GenerationConfig) -> Result<(), String> {
+pub(crate) fn validate_generation_config(cfg: &GenerationConfig) -> Result<(), String> {
     if !cfg.repetition_penalty.is_finite() || cfg.repetition_penalty <= 0.0 {
         return Err(format!(
             "repetition_penalty must be finite and > 0, got {}",
@@ -158,6 +158,30 @@ fn format_err_chain(err: &dyn std::error::Error) -> String {
     msg
 }
 
+fn maybe_dispatch_gpu_greedy_rows<T, B>(
+    logits: Tensor<T, B>,
+    rows: usize,
+    vocab_size: usize,
+    backend: &B,
+) -> Result<StepOutput<T, B>, String>
+where
+    T: coeus_core::Scalar,
+    B: coeus_ops::ReductionOps<T>,
+{
+    if rows > 0
+        && vocab_size > 0
+        && logits.is_contiguous()
+        && logits.layout().offset() == 0
+        && logits.numel() == rows * vocab_size
+        && logits.storage().len() == rows * vocab_size
+    {
+        if let Some(res) = backend.try_argmax_last_dim_u32(logits.storage(), rows, vocab_size) {
+            return Ok(StepOutput::Argmax(res.map_err(|e| e.to_string())?));
+        }
+    }
+    Ok(StepOutput::Logits(logits))
+}
+
 fn maybe_dispatch_gpu_greedy<T, B>(
     logits: Tensor<T, B>,
     vocab_size: usize,
@@ -187,7 +211,7 @@ where
     Ok(StepOutput::Logits(logits))
 }
 
-fn sample_next_token_f32(
+pub(crate) fn sample_next_token_f32(
     logits: &mut [f32],
     seen_tokens: &HashSet<usize>,
     cfg: &GenerationConfig,
@@ -521,5 +545,518 @@ where
         decode_tokens,
         decode_ms,
         tok_per_sec,
+    })
+}
+
+/// Configuration for lossless speculative decoding ([`generate_speculative_with_metrics`]).
+#[derive(Debug, Clone)]
+pub struct SpeculativeConfig {
+    /// Number of candidate draft tokens to propose per target verification step (`>= 1`).
+    pub draft_tokens: usize,
+    /// Trailing n-gram size for zero-model prompt-lookup self-drafting when no
+    /// external draft model is supplied.
+    pub ngram_size: usize,
+}
+
+impl Default for SpeculativeConfig {
+    fn default() -> Self {
+        Self {
+            draft_tokens: 4,
+            ngram_size: 3,
+        }
+    }
+}
+
+/// Output tokens, timing metrics, and draft acceptance statistics from
+/// [`generate_speculative_with_metrics`].
+#[derive(Debug, Clone)]
+pub struct SpeculativeGenerationOutput {
+    /// Core generation tokens and prefill/decode timing metrics.
+    pub generation: GenerationOutput,
+    /// Total number of speculative draft tokens proposed.
+    pub draft_proposed: usize,
+    /// Total number of speculative draft tokens accepted by the target model.
+    pub draft_accepted: usize,
+    /// Number of target verification forward passes executed during decode.
+    pub verify_steps: usize,
+    /// Fraction of proposed draft tokens accepted (`0.0` when none were proposed).
+    pub acceptance_rate: f64,
+}
+
+/// Zero-cost prompt-lookup / n-gram self-drafter: searches `history` backwards for
+/// the most recent match of its trailing `n`-gram and proposes up to `max_draft`
+/// following tokens.
+#[must_use]
+pub fn prompt_lookup_draft(history: &[usize], ngram_size: usize, max_draft: usize) -> Vec<usize> {
+    if max_draft == 0 || ngram_size == 0 || history.len() <= ngram_size {
+        return Vec::new();
+    }
+    let min_n = ngram_size.min(2);
+    for n in (min_n..=ngram_size).rev() {
+        if history.len() <= n {
+            continue;
+        }
+        let needle = &history[history.len() - n..];
+        let search_limit = history.len() - n;
+        for start in (0..search_limit).rev() {
+            if &history[start..start + n] == needle {
+                let draft_start = start + n;
+                let draft_end = (draft_start + max_draft).min(history.len());
+                if draft_end > draft_start {
+                    return history[draft_start..draft_end].to_vec();
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Lossless speculative decoding with KV-cache rollback.
+///
+/// Supports either an external smaller `draft_model` (`Some(dm)`) or zero-cost
+/// prompt-lookup / n-gram self-drafting (`None`). Verifies `[last_tok, d_0, ..., d_{k-1}]`
+/// in a single batched target forward pass and truncates the KV cache cleanly on
+/// rejection. Under greedy decoding (`temperature <= 1e-6`, `repetition_penalty == 1.0`),
+/// produces token-for-token identical output to [`generate_with_metrics`].
+///
+/// # Errors
+///
+/// Returns an error string on invalid arguments, forward failure, or KV rollback error.
+pub fn generate_speculative_with_metrics<T, B>(
+    model: &CausalLm<T, B>,
+    draft_model: Option<&CausalLm<T, B>>,
+    prompt_ids: &[usize],
+    cfg: &GenerationConfig,
+    spec_cfg: &SpeculativeConfig,
+) -> Result<SpeculativeGenerationOutput, String>
+where
+    T: Float + FloatElement + coeus_cpu::RealScalar + 'static,
+    B: coeus_nn::SdpAttentionDispatch<T>
+        + coeus_ops::RotateHalfOps<T>
+        + coeus_ops::CatOps<T>
+        + coeus_ops::EmbeddingOps<T>
+        + coeus_ops::BatchControlOps
+        + Default
+        + 'static,
+{
+    if prompt_ids.is_empty() {
+        return Err("prompt_ids must be non-empty".to_owned());
+    }
+    if prompt_ids.len() > model.config.max_position_embeddings {
+        return Err(format!(
+            "prompt length {} exceeds max_position_embeddings {}",
+            prompt_ids.len(),
+            model.config.max_position_embeddings
+        ));
+    }
+    if let Some(dm) = draft_model {
+        if dm.config.vocab_size != model.config.vocab_size {
+            return Err(format!(
+                "draft model vocab_size ({}) must match target model vocab_size ({})",
+                dm.config.vocab_size, model.config.vocab_size
+            ));
+        }
+        if prompt_ids.len() > dm.config.max_position_embeddings {
+            return Err(format!(
+                "prompt length {} exceeds draft model max_position_embeddings {}",
+                prompt_ids.len(),
+                dm.config.max_position_embeddings
+            ));
+        }
+    }
+    validate_generation_config(cfg)?;
+    if cfg.max_new_tokens == 0 {
+        return Ok(SpeculativeGenerationOutput {
+            generation: GenerationOutput {
+                tokens: Vec::new(),
+                prefill_ms: 0.0,
+                decode_tokens: 0,
+                decode_ms: 0.0,
+                tok_per_sec: 0.0,
+            },
+            draft_proposed: 0,
+            draft_accepted: 0,
+            verify_steps: 0,
+            acceptance_rate: 0.0,
+        });
+    }
+    // Speculative verification requires exact greedy, repetition-free sampling
+    // AND a non-evicting `KvCachePolicy::Full` cache (SlidingWindow / BlockSparse
+    // change eviction or block-selection boundaries when verifying `k + 1` tokens
+    // in a single batch). Fall back cleanly to exact standard decoding so output
+    // remains 100% token-for-token identical to `generate_with_metrics`.
+    let use_gpu_greedy = cfg.temperature <= 1e-6 && (cfg.repetition_penalty - 1.0).abs() <= 1e-9;
+    let target_is_full = matches!(
+        model.config.kv_cache_policy(),
+        coeus_nn::KvCachePolicy::Full
+    );
+    if !use_gpu_greedy || !target_is_full || spec_cfg.draft_tokens == 0 {
+        let gen = generate_with_metrics(model, prompt_ids, cfg)?;
+        let verify_steps = gen.decode_tokens;
+        return Ok(SpeculativeGenerationOutput {
+            generation: gen,
+            draft_proposed: 0,
+            draft_accepted: 0,
+            verify_steps,
+            acceptance_rate: 0.0,
+        });
+    }
+
+    let is_stop = |tok: usize| -> bool {
+        cfg.stop_token_ids.contains(&tok)
+            || model.config.eos_token_id == Some(tok)
+            || model.config.eos_token_ids.contains(&tok)
+    };
+
+    let _guard = no_grad_guard();
+    let backend = B::default();
+    let mut caches = model.new_kv_caches();
+    let mut draft_caches = draft_model.map(CausalLm::new_kv_caches);
+    let mut generated = Vec::with_capacity(cfg.max_new_tokens);
+    let mut history: Vec<usize> = Vec::with_capacity(prompt_ids.len() + cfg.max_new_tokens);
+    history.extend_from_slice(prompt_ids);
+
+    let v = model.config.vocab_size;
+    let embed_rows = model.embed_tokens.weight.tensor.shape()[0];
+    let mut token_limit = v.min(embed_rows);
+    if let Some(dm) = draft_model {
+        token_limit = token_limit.min(dm.embed_tokens.weight.tensor.shape()[0]);
+    }
+    let prompt_u32: Vec<u32> = prompt_ids
+        .iter()
+        .map(|&id| {
+            if id >= token_limit {
+                return Err(format!(
+                    "prompt token id {id} >= embedding/vocab limit {token_limit}"
+                ));
+            }
+            u32::try_from(id).map_err(|_| format!("token id {id} overflows u32"))
+        })
+        .collect::<Result<_, _>>()?;
+
+    let mut logit_buf = Vec::new();
+    let mut resolve_batch_greedy = |step: StepOutput<T, B>,
+                                    rows: usize|
+     -> Result<Vec<usize>, String> {
+        match step {
+            StepOutput::Argmax(idx_buf) => {
+                let mut host = vec![0_u32; rows];
+                backend
+                    .copy_to_host(&idx_buf, &mut host)
+                    .map_err(|e| e.to_string())?;
+                let mut out = Vec::with_capacity(rows);
+                for id in host {
+                    let tok = id as usize;
+                    if tok >= v {
+                        return Err(format!(
+                            "GPU argmax returned out-of-range token id {tok} >= vocab_size {v}"
+                        ));
+                    }
+                    out.push(tok);
+                }
+                Ok(out)
+            }
+            StepOutput::Logits(logits) => {
+                let host_logits = logits.host_cow_on(&backend).map_err(|e| e.to_string())?;
+                if logit_buf.len() != v {
+                    logit_buf.resize(v, 0.0);
+                }
+                let mut out = Vec::with_capacity(rows);
+                for r in 0..rows {
+                    let start = r * v;
+                    let slice = host_logits
+                        .get(start..start + v)
+                        .ok_or_else(|| format!("logits row {r} out of bounds"))?;
+                    copy_logits_to_f32(slice, &mut logit_buf);
+                    let mut max_val = f32::NEG_INFINITY;
+                    let mut max_idx = 0usize;
+                    for (i, &val) in logit_buf.iter().enumerate() {
+                        if val.is_nan() || val == f32::INFINITY {
+                            return Err(format!("non-finite logit at row {r} token {i}: {val}"));
+                        }
+                        if val > max_val {
+                            max_val = val;
+                            max_idx = i;
+                        }
+                    }
+                    out.push(max_idx);
+                }
+                Ok(out)
+            }
+        }
+    };
+
+    // Prefill target (and optional draft model) on full prompt inside one batch.
+    let prefill_start = Instant::now();
+    let prompt_tensor = Tensor::from_slice_on([1, prompt_u32.len()], &prompt_u32, &backend)
+        .map_err(|e| e.to_string())?;
+    let last_pos = prompt_ids.len() - 1;
+    let d = model.config.hidden_size;
+    let prefill_step = run_in_batch(&backend, || {
+        let hidden_var = model
+            .forward_hidden_u32_unchecked(&prompt_tensor, 0, Some(&mut caches))
+            .map_err(|e| format_err_chain(&e))?;
+        let last_hidden_slice =
+            hidden_var
+                .tensor
+                .slice(&[(0, 1), (last_pos, prompt_ids.len()), (0, d)]);
+        let last_hidden =
+            coeus_autograd::Var::new(last_hidden_slice, false).map_err(|e| e.to_string())?;
+        let logits_var = model
+            .project_lm_head(&last_hidden)
+            .map_err(|e| e.to_string())?;
+        if let (Some(dm), Some(ref mut d_caches)) = (draft_model, &mut draft_caches) {
+            dm.forward_hidden_u32_unchecked(&prompt_tensor, 0, Some(d_caches))
+                .map_err(|e| format_err_chain(&e))?;
+        }
+        maybe_dispatch_gpu_greedy_rows(logits_var.tensor, 1, v, &backend)
+    })?;
+    let mut next_tok = resolve_batch_greedy(prefill_step, 1)?[0];
+    let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1e3;
+    if is_stop(next_tok) {
+        return Ok(SpeculativeGenerationOutput {
+            generation: GenerationOutput {
+                tokens: generated,
+                prefill_ms,
+                decode_tokens: 0,
+                decode_ms: 0.0,
+                tok_per_sec: 0.0,
+            },
+            draft_proposed: 0,
+            draft_accepted: 0,
+            verify_steps: 0,
+            acceptance_rate: 0.0,
+        });
+    }
+    generated.push(next_tok);
+    history.push(next_tok);
+
+    let draft_is_swa = draft_model.is_some_and(|dm| {
+        matches!(
+            dm.config.kv_cache_policy(),
+            coeus_nn::KvCachePolicy::SlidingWindow { .. }
+        )
+    });
+
+    let decode_start = Instant::now();
+    let mut decode_tokens = 0usize;
+    let mut draft_proposed = 0usize;
+    let mut draft_accepted = 0usize;
+    let mut verify_steps = 0usize;
+
+    while generated.len() < cfg.max_new_tokens {
+        let pos = caches[0].total_seen();
+        if !caches[0].is_cache_relative_rope() && pos >= model.config.max_position_embeddings {
+            break;
+        }
+        let rem = cfg.max_new_tokens - generated.len();
+        let max_pos_room = if caches[0].is_cache_relative_rope() {
+            spec_cfg.draft_tokens
+        } else {
+            model.config.max_position_embeddings.saturating_sub(pos + 1)
+        };
+        let k_cap = spec_cfg
+            .draft_tokens
+            .min(rem.saturating_sub(1))
+            .min(max_pos_room);
+
+        // Snapshot draft KV caches before speculative drafting when SlidingWindow
+        // eviction could make post-rejection `truncate()` impossible.
+        let pre_draft_caches = if draft_is_swa && k_cap > 0 {
+            draft_caches.clone()
+        } else {
+            None
+        };
+
+        // Step 1: Propose up to `k_cap` draft tokens.
+        let mut draft: Vec<usize> = Vec::new();
+        if k_cap > 0 {
+            if let (Some(dm), Some(ref mut d_caches)) = (draft_model, &mut draft_caches) {
+                let mut cur_tok = next_tok;
+                for _ in 0..k_cap {
+                    let d_pos = d_caches[0].total_seen();
+                    if !d_caches[0].is_cache_relative_rope()
+                        && d_pos >= dm.config.max_position_embeddings
+                    {
+                        break;
+                    }
+                    let d_step = run_in_batch(&backend, || {
+                        let l = dm
+                            .forward_logits_single_token(cur_tok, d_pos, Some(d_caches))
+                            .map_err(|e| format_err_chain(&e))?;
+                        maybe_dispatch_gpu_greedy_rows(l.tensor, 1, v, &backend)
+                    })?;
+                    let pred = resolve_batch_greedy(d_step, 1)?[0];
+                    if pred >= token_limit {
+                        break;
+                    }
+                    draft.push(pred);
+                    cur_tok = pred;
+                    if is_stop(pred) {
+                        break;
+                    }
+                }
+            } else {
+                for tok in prompt_lookup_draft(&history, spec_cfg.ngram_size, k_cap) {
+                    if tok >= token_limit {
+                        break;
+                    }
+                    draft.push(tok);
+                    if is_stop(tok) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        verify_steps += 1;
+        if draft.is_empty() {
+            let step_out = run_in_batch(&backend, || {
+                let l = model
+                    .forward_logits_single_token(next_tok, pos, Some(&mut caches))
+                    .map_err(|e| format_err_chain(&e))?;
+                maybe_dispatch_gpu_greedy_rows(l.tensor, 1, v, &backend)
+            })?;
+            next_tok = resolve_batch_greedy(step_out, 1)?[0];
+            decode_tokens += 1;
+            if is_stop(next_tok) {
+                break;
+            }
+            generated.push(next_tok);
+            history.push(next_tok);
+            continue;
+        }
+
+        // Step 2: Verify `[next_tok, draft[0], ..., draft[k - 1]]` in ONE batched target pass.
+        let k = draft.len();
+        draft_proposed += k;
+        let mut verify_u32 = Vec::with_capacity(k + 1);
+        verify_u32.push(
+            u32::try_from(next_tok).map_err(|_| format!("token id {next_tok} overflows u32"))?,
+        );
+        for &dt in &draft {
+            verify_u32.push(u32::try_from(dt).map_err(|_| format!("token id {dt} overflows u32"))?);
+        }
+        let verify_tensor =
+            Tensor::from_slice_on([1, k + 1], &verify_u32, &backend).map_err(|e| e.to_string())?;
+        let verify_step = run_in_batch(&backend, || {
+            let hidden = model
+                .forward_hidden_u32_unchecked(&verify_tensor, pos, Some(&mut caches))
+                .map_err(|e| format_err_chain(&e))?;
+            let logits = model.project_lm_head(&hidden).map_err(|e| e.to_string())?;
+            maybe_dispatch_gpu_greedy_rows(logits.tensor, k + 1, v, &backend)
+        })?;
+        let target_preds = resolve_batch_greedy(verify_step, k + 1)?;
+
+        // Step 3: Exact lossless acceptance + KV rollback.
+        let mut accepted = 0usize;
+        let mut hit_stop = false;
+        while accepted < k {
+            let target_tok = target_preds[accepted];
+            if target_tok == draft[accepted] {
+                decode_tokens += 1;
+                if is_stop(target_tok) {
+                    accepted += 1;
+                    hit_stop = true;
+                    break;
+                }
+                generated.push(target_tok);
+                history.push(target_tok);
+                accepted += 1;
+            } else {
+                break;
+            }
+        }
+        draft_accepted += accepted;
+
+        if hit_stop {
+            break;
+        }
+
+        let bonus = target_preds[accepted];
+        // Keep `[0..pos]` + `next_tok` + `draft[0..accepted]` in KV caches.
+        let keep_kv = pos + 1 + accepted;
+        if keep_kv < caches[0].total_seen() {
+            for c in &mut caches {
+                c.truncate(keep_kv).map_err(|e| e.to_string())?;
+            }
+        }
+        if let (Some(dm), Some(ref mut d_caches)) = (draft_model, &mut draft_caches) {
+            let d_seen = d_caches[0].total_seen();
+            if keep_kv < d_seen {
+                let mut rolled_back = true;
+                if draft_is_swa && d_caches[0].seq_len() < d_seen {
+                    rolled_back = false;
+                } else {
+                    for c in d_caches.iter_mut() {
+                        if c.truncate(keep_kv).is_err() {
+                            rolled_back = false;
+                            break;
+                        }
+                    }
+                }
+                if !rolled_back {
+                    let mut restored = pre_draft_caches.ok_or_else(|| {
+                        format!(
+                            "draft KvCache::truncate failed rolling back from {d_seen} to {keep_kv}"
+                        )
+                    })?;
+                    let accepted_u32 = &verify_u32[..=accepted];
+                    let replay_tensor =
+                        Tensor::from_slice_on([1, accepted_u32.len()], accepted_u32, &backend)
+                            .map_err(|e| e.to_string())?;
+                    run_in_batch(&backend, || {
+                        dm.forward_hidden_u32_unchecked(&replay_tensor, pos, Some(&mut restored))
+                            .map_err(|e| format_err_chain(&e))?;
+                        Ok(())
+                    })?;
+                    *d_caches = restored;
+                }
+            } else if keep_kv == d_seen + 1 {
+                if let Some(&last_draft) = draft.last() {
+                    run_in_batch(&backend, || {
+                        dm.forward_hidden_single_token(last_draft, d_seen, Some(d_caches))
+                            .map_err(|e| format_err_chain(&e))?;
+                        Ok(())
+                    })?;
+                }
+            }
+        }
+
+        if generated.len() < cfg.max_new_tokens {
+            decode_tokens += 1;
+            if is_stop(bonus) {
+                break;
+            }
+            generated.push(bonus);
+            history.push(bonus);
+            next_tok = bonus;
+        }
+    }
+
+    let decode_ms = decode_start.elapsed().as_secs_f64() * 1e3;
+    let tok_per_sec = if decode_tokens > 0 && decode_ms > 0.0 {
+        (decode_tokens as f64) / (decode_ms * 1e-3)
+    } else {
+        0.0
+    };
+    let acceptance_rate = if draft_proposed > 0 {
+        (draft_accepted as f64) / (draft_proposed as f64)
+    } else {
+        0.0
+    };
+
+    Ok(SpeculativeGenerationOutput {
+        generation: GenerationOutput {
+            tokens: generated,
+            prefill_ms,
+            decode_tokens,
+            decode_ms,
+            tok_per_sec,
+        },
+        draft_proposed,
+        draft_accepted,
+        verify_steps,
+        acceptance_rate,
     })
 }
