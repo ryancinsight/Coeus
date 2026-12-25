@@ -287,6 +287,50 @@ impl<
         self.mlp.load_parameters(&params[cursor..cursor + n_mlp]);
     }
 
+    /// Collect mutable references to all trainable parameter variables of this
+    /// hybrid block in canonical [`Self::parameters`] order (zero `Arc` clones).
+    pub fn push_trainable_vars_mut<'a>(&'a mut self, out: &mut Vec<&'a mut Var<T, B>>) {
+        fn push_linear_mut<'a, T: coeus_core::Scalar, B: coeus_ops::BackendOps<T> + Default>(
+            lin: &'a mut coeus_nn::Linear<T, B>,
+            out: &mut Vec<&'a mut Var<T, B>>,
+        ) {
+            out.push(&mut lin.weight);
+            if let Some(ref mut bias) = lin.bias {
+                out.push(bias);
+            }
+        }
+
+        out.push(&mut self.input_layernorm.weight);
+        match &mut self.mixer {
+            HybridMixer::Attention(a) => {
+                push_linear_mut(&mut a.q_proj, out);
+                push_linear_mut(&mut a.k_proj, out);
+                push_linear_mut(&mut a.v_proj, out);
+                push_linear_mut(&mut a.o_proj, out);
+                if let Some(ref mut qn) = a.q_norm {
+                    out.push(&mut qn.weight);
+                }
+                if let Some(ref mut kn) = a.k_norm {
+                    out.push(&mut kn.weight);
+                }
+            }
+            HybridMixer::DeltaNet(g) => {
+                push_linear_mut(&mut g.q_proj, out);
+                push_linear_mut(&mut g.k_proj, out);
+                push_linear_mut(&mut g.v_proj, out);
+                push_linear_mut(&mut g.a_proj, out);
+                push_linear_mut(&mut g.b_proj, out);
+                push_linear_mut(&mut g.out_gate_proj, out);
+                push_linear_mut(&mut g.o_proj, out);
+                out.push(&mut g.out_norm.weight);
+            }
+        }
+        out.push(&mut self.post_attention_layernorm.weight);
+        self.mlp.gate_proj.push_trainable_vars_mut(out);
+        self.mlp.up_proj.push_trainable_vars_mut(out);
+        self.mlp.down_proj.push_trainable_vars_mut(out);
+    }
+
     /// Write optimizer-updated parameters back by name (matching [`Self::named_parameters`]).
     ///
     /// # Errors
@@ -597,6 +641,25 @@ impl<
         p
     }
 
+    /// Collect mutable references to all trainable parameter variables in
+    /// canonical [`Self::parameters`] / [`Self::named_parameters`] order without
+    /// cloning parameter `Var` handles (preserving `Arc::strong_count == 1`
+    /// for zero-COW in-place optimizer steps).
+    #[must_use]
+    pub fn trainable_vars_mut(&mut self) -> Vec<&mut Var<T, B>> {
+        let mut out = Vec::new();
+        out.push(&mut self.embed_tokens.weight);
+        for layer in &mut self.layers {
+            layer.push_trainable_vars_mut(&mut out);
+        }
+        out.push(&mut self.norm.weight);
+        out.push(&mut self.lm_head.weight);
+        if let Some(ref mut bias) = self.lm_head.bias {
+            out.push(bias);
+        }
+        out
+    }
+
     /// Write optimizer-updated parameters back into this hybrid model.
     pub fn load_parameters(&mut self, params: &[Var<T, B>]) {
         let mut cursor = 0usize;
@@ -648,5 +711,29 @@ impl<
         let vars: Vec<Var<T, B>> = params.iter().map(|p| p.var.clone()).collect();
         self.load_parameters(&vars);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hybrid_trainable_vars_mut_matches_named_parameters_shapes() {
+        let mut cfg = HybridConfig::three_to_one(64, 32, 64, 1, 2, 2, 16);
+        cfg.max_position_embeddings = 64;
+        cfg.linear_chunk_size = 16;
+        let mut model = HybridCausalLm::<f32, MoiraiBackend>::new(cfg, 11).expect("init hybrid");
+        let named_shapes: Vec<_> = model
+            .named_parameters()
+            .into_iter()
+            .map(|p| p.var.tensor.shape_cloned())
+            .collect();
+        let mut_shapes: Vec<_> = model
+            .trainable_vars_mut()
+            .into_iter()
+            .map(|v| v.tensor.shape_cloned())
+            .collect();
+        assert_eq!(mut_shapes, named_shapes);
     }
 }

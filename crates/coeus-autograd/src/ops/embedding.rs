@@ -138,6 +138,9 @@ pub struct EmbeddingDeviceNode<
     pub num_embeddings: usize,
     /// Optional padding index whose gradient is zeroed.
     pub padding_idx: Option<usize>,
+    /// True only when constructed by [`embedding_device`] after checked forward
+    /// index & padding validation succeeded.
+    pub(crate) indices_validated: bool,
 }
 
 impl<T: Scalar, B: coeus_ops::BackendOps<T> + coeus_ops::EmbeddingOps<T> + Default>
@@ -168,13 +171,23 @@ where
     ) -> Result<(), B::Error> {
         let backend = B::default();
         if let Some(Some(ref gw)) = input_grads.first() {
-            let gw_update = coeus_ops::embedding_backward_on_device(
-                grad_out,
-                &self.indices,
-                self.num_embeddings,
-                self.padding_idx,
-                &backend,
-            )?;
+            let gw_update = if self.indices_validated {
+                coeus_ops::embedding_backward_on_device_unchecked(
+                    grad_out,
+                    &self.indices,
+                    self.num_embeddings,
+                    self.padding_idx,
+                    &backend,
+                )?
+            } else {
+                coeus_ops::embedding_backward_on_device(
+                    grad_out,
+                    &self.indices,
+                    self.num_embeddings,
+                    self.padding_idx,
+                    &backend,
+                )?
+            };
             let gl = gw.write();
             coeus_ops::add_assign(gl, &gw_update, &backend)?;
         }
@@ -234,8 +247,9 @@ where
             output_grad,
             inputs: vec![weight.clone()],
             indices: indices.clone(),
-            num_embeddings: weight.tensor.shape()[0],
+            num_embeddings,
             padding_idx,
+            indices_validated: true,
         };
         Some(Arc::new(node) as Arc<dyn BackwardNode<T, B>>)
     } else {
@@ -267,5 +281,51 @@ mod tests {
         let indices = Tensor::<u32, SequentialBackend>::from_slice_on([2], &[0u32, 1], &backend)
             .expect("invariant: test tensor allocation succeeds");
         assert!(embedding_device(&weight, &indices, Some(3)).is_err());
+    }
+
+    #[test]
+    fn embedding_device_backward_respects_indices_validated_guard() {
+        let backend = SequentialBackend::new();
+        let weight = Var::new(
+            Tensor::<f32, SequentialBackend>::from_slice_on(
+                [3, 2],
+                &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                &backend,
+            )
+            .expect("invariant: test tensor allocation succeeds"),
+            true,
+        )
+        .expect("invariant: test var allocation succeeds");
+        let valid_idx =
+            Tensor::<u32, SequentialBackend>::from_slice_on([3], &[2u32, 0, 2], &backend)
+                .expect("invariant: test tensor allocation succeeds");
+        let out = embedding_device(&weight, &valid_idx, Some(0)).expect("forward");
+        let grad_seed = Tensor::<f32, SequentialBackend>::from_slice_on(
+            [3, 2],
+            &[1.0, 1.0, 9.0, 9.0, 2.0, 3.0],
+            &backend,
+        )
+        .expect("invariant: test tensor allocation succeeds");
+        out.backward_with_seed(grad_seed.clone()).expect("backward");
+        assert_eq!(
+            weight.grad().expect("weight grad").as_slice(),
+            &[0.0, 0.0, 0.0, 0.0, 3.0, 4.0]
+        );
+
+        // Manually constructed node with `indices_validated: false` MUST take the checked path.
+        let oob_idx =
+            Tensor::<u32, SequentialBackend>::from_slice_on([3], &[0u32, 99, 1], &backend)
+                .expect("invariant: test tensor allocation succeeds");
+        let w2 = Var::new(weight.tensor.clone(), true).expect("w2");
+        let node = EmbeddingDeviceNode {
+            output_grad: Arc::new(GradBuffer::new(grad_seed.clone())),
+            inputs: vec![w2.clone()],
+            indices: oob_idx,
+            num_embeddings: 3,
+            padding_idx: None,
+            indices_validated: false,
+        };
+        node.backward(&grad_seed, std::slice::from_ref(&w2.grad))
+            .expect_err("unvalidated EmbeddingDeviceNode must reject OOB indices");
     }
 }

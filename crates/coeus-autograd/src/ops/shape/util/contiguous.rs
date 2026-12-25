@@ -54,10 +54,9 @@ pub fn contiguous<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
         && (1..=8).contains(&x.tensor.ndim())
         && !x.tensor.shape().contains(&0)
     {
-        // Materialize non-contiguous device views on-GPU via unit-broadcast
-        // multiply instead of host-roundtripping through `to_contiguous`.
-        let one = Tensor::full_on([1], T::ONE, &backend)?;
-        coeus_ops::mul(&x.tensor, &one, &backend)?
+        // Materialize non-contiguous device views on-GPU via strided identity
+        // copy instead of scalar-constant uploads or host round-trips.
+        coeus_ops::elementwise_identity(&x.tensor, &backend)?
     } else {
         x.tensor.to_contiguous_on(&backend)?
     };

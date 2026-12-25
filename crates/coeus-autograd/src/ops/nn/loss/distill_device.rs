@@ -121,8 +121,7 @@ fn ensure_compact_contiguous_device<T: Float, B: coeus_ops::BackendOps<T> + Defa
     {
         return Ok(tensor.clone());
     }
-    let one = Tensor::full_on([1], T::ONE, backend)?;
-    coeus_ops::mul(tensor, &one, backend)
+    coeus_ops::elementwise_identity(tensor, backend)
 }
 
 /// Check whether `m * v` fits in `u32` (required by flat `[M*V, 1]` embedding indices).

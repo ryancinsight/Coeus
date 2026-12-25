@@ -5320,7 +5320,7 @@ fn metal_batched_chunkwise_gla_and_gdn_parity_all_lengths() {
 #[test]
 fn bench_metal_hybrid_vs_gqa_distill_and_prefill() {
     use coeus_autograd::{
-        distillation_kl_loss_dense, masked_cross_entropy_loss, no_grad_guard, DivergenceKind, Var,
+        distillation_kl_loss_dense, masked_cross_entropy_loss, no_grad_guard, DivergenceKind,
     };
     use coeus_llm::distill::hidden::{
         compute_hidden_distill_loss, HiddenDistillKind, HiddenDistillProjectors,
@@ -5384,6 +5384,9 @@ fn bench_metal_hybrid_vs_gqa_distill_and_prefill() {
     ) -> (f64, Vec<f32>, HybridCausalLm<f32, MetalBackend>) {
         let named_init = student.named_parameters();
         let mut optimizer = AdamW::new(named_init, 0.01_f32, 0.9, 0.999, 1e-8, 0.0).unwrap();
+        // Drop initial parameter clones so `trainable_vars_mut()` has `Arc::strong_count == 1`
+        // from step 0 onward (matching `DistillationTrainer` zero-COW in-place updates).
+        optimizer.params.clear();
         let mut losses = Vec::with_capacity(6);
         let mut timed_ms = Vec::with_capacity(5);
 
@@ -5391,54 +5394,56 @@ fn bench_metal_hybrid_vs_gqa_distill_and_prefill() {
             let t0 = Instant::now();
             let step_loss = metal
                 .with_batch(|_| {
-                    let mut vars = student.parameters();
-                    for v in &vars {
+                    for v in student.trainable_vars_mut() {
                         v.zero_grad()?;
                     }
-                    let (s_hidden, s_taps) = student
-                        .forward_hidden_with_taps(input_64, 0, None, &[1, 3])
-                        .map_err(|e| coeus_core::BackendError::Storage {
-                            operation: "bench_hybrid_distill_fwd",
-                            reason: e.to_string(),
+                    let loss_val = {
+                        let (s_hidden, s_taps) = student
+                            .forward_hidden_with_taps(input_64, 0, None, &[1, 3])
+                            .map_err(|e| coeus_core::BackendError::Storage {
+                                operation: "bench_hybrid_distill_fwd",
+                                reason: e.to_string(),
+                            })?;
+                        let s_logits = student.lm_head.forward(&s_hidden).map_err(|e| {
+                            coeus_core::BackendError::Storage {
+                                operation: "bench_hybrid_distill_head",
+                                reason: e.to_string(),
+                            }
                         })?;
-                    let s_logits = student.lm_head.forward(&s_hidden).map_err(|e| {
-                        coeus_core::BackendError::Storage {
-                            operation: "bench_hybrid_distill_head",
-                            reason: e.to_string(),
-                        }
-                    })?;
-                    let s_logits_2d = coeus_autograd::reshape(&s_logits, [seq, vocab])?;
-                    let ce = masked_cross_entropy_loss(&s_logits_2d, targets, usize::MAX)?;
-                    let kl = distillation_kl_loss_dense(
-                        &s_logits_2d,
-                        teacher_logits_2d,
-                        2.0,
-                        DivergenceKind::ForwardKl,
-                        None,
-                    )?;
-                    let h_loss = compute_hidden_distill_loss(
-                        &s_taps,
-                        teacher_taps,
-                        mask,
-                        proj,
-                        HiddenDistillKind::Cosine,
-                        1e-6,
-                    )
-                    .map_err(|e| coeus_core::BackendError::Storage {
-                        operation: "bench_hybrid_hidden_loss",
-                        reason: e,
-                    })?;
-                    let total = coeus_autograd::add(&coeus_autograd::add(&ce, &kl)?, &h_loss)?;
-                    let loss_val = total.tensor.to_vec()?[0];
-                    assert!(
-                        loss_val.is_finite(),
-                        "{label} step {step} non-finite loss: {loss_val}"
-                    );
-                    total.backward()?;
-                    let mut live_refs: Vec<&mut Var<f32, MetalBackend>> = vars.iter_mut().collect();
+                        let s_logits_2d = coeus_autograd::reshape(&s_logits, [seq, vocab])?;
+                        let ce = masked_cross_entropy_loss(&s_logits_2d, targets, usize::MAX)?;
+                        let kl = distillation_kl_loss_dense(
+                            &s_logits_2d,
+                            teacher_logits_2d,
+                            2.0,
+                            DivergenceKind::ForwardKl,
+                            None,
+                        )?;
+                        let h_loss = compute_hidden_distill_loss(
+                            &s_taps,
+                            teacher_taps,
+                            mask,
+                            proj,
+                            HiddenDistillKind::Cosine,
+                            1e-6,
+                        )
+                        .map_err(|e| {
+                            coeus_core::BackendError::Storage {
+                                operation: "bench_hybrid_hidden_loss",
+                                reason: e,
+                            }
+                        })?;
+                        let total = coeus_autograd::add(&coeus_autograd::add(&ce, &kl)?, &h_loss)?;
+                        let loss_val = total.tensor.to_vec()?[0];
+                        assert!(
+                            loss_val.is_finite(),
+                            "{label} step {step} non-finite loss: {loss_val}"
+                        );
+                        total.backward()?;
+                        loss_val
+                    };
+                    let mut live_refs = student.trainable_vars_mut();
                     optimizer.step_external(&mut live_refs)?;
-                    drop(live_refs);
-                    student.load_parameters(&vars);
                     Ok(loss_val)
                 })
                 .unwrap();
@@ -5687,6 +5692,165 @@ fn bench_metal_qwen3_telemetry() {
             out.prefill_ms,
             out.decode_ms,
             out.tok_per_sec,
+        );
+    }
+}
+
+#[ignore]
+#[test]
+fn bench_metal_qwen_like_prefill_and_decode() {
+    use coeus_metal::{
+        clear_metal_bind_group_cache, metal_bind_group_cache_stats, metal_storage_pool_stats,
+    };
+    use coeus_tensor::StateDict;
+    use std::io::Write;
+
+    if !metal_supports_f16().unwrap_or(false) {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "skipping bench_metal_qwen_like_prefill_and_decode: Metal ShaderF16 unsupported"
+        );
+        return;
+    }
+
+    let metal = MetalBackend::default();
+    let mut cfg = CausalLmConfig::tiny_scratch(151_936);
+    cfg.hidden_size = 1024;
+    cfg.intermediate_size = 3072;
+    cfg.num_hidden_layers = 28;
+    cfg.num_attention_heads = 16;
+    cfg.num_key_value_heads = 8;
+    cfg.head_dim = 128;
+    cfg.max_position_embeddings = 2048;
+    cfg.rms_norm_eps = 1e-6;
+    cfg.rope_theta = 1_000_000.0;
+    cfg.attention_bias = false;
+    cfg.qk_norm = true;
+    cfg.tie_word_embeddings = true;
+
+    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let max_matrix = cfg.vocab_size * cfg.hidden_size;
+    let w_host: Vec<eunomia::F16> = (0..max_matrix)
+        .map(|i| eunomia::F16::from_f64(((i % 251) as f64 - 125.0) * 0.0002))
+        .collect();
+    let norm_hidden = vec![eunomia::F16::from_f64(1.0); cfg.hidden_size];
+    let norm_head = vec![eunomia::F16::from_f64(1.0); cfg.head_dim];
+
+    let mut state = StateDict::<eunomia::F16, MetalBackend>::default();
+    let make_w = |shape: &[usize]| {
+        let n: usize = shape.iter().product();
+        Tensor::from_slice_on(shape, &w_host[..n], &metal).unwrap()
+    };
+    state.tensors.insert(
+        "model.embed_tokens.weight".to_owned(),
+        make_w(&[cfg.vocab_size, cfg.hidden_size]),
+    );
+    state.tensors.insert(
+        "model.norm.weight".to_owned(),
+        Tensor::from_slice_on([cfg.hidden_size], &norm_hidden, &metal).unwrap(),
+    );
+    for i in 0..cfg.num_hidden_layers {
+        let p = format!("model.layers.{i}");
+        state.tensors.insert(
+            format!("{p}.input_layernorm.weight"),
+            Tensor::from_slice_on([cfg.hidden_size], &norm_hidden, &metal).unwrap(),
+        );
+        state.tensors.insert(
+            format!("{p}.post_attention_layernorm.weight"),
+            Tensor::from_slice_on([cfg.hidden_size], &norm_hidden, &metal).unwrap(),
+        );
+        state.tensors.insert(
+            format!("{p}.self_attn.q_proj.weight"),
+            make_w(&[q_dim, cfg.hidden_size]),
+        );
+        state.tensors.insert(
+            format!("{p}.self_attn.k_proj.weight"),
+            make_w(&[kv_dim, cfg.hidden_size]),
+        );
+        state.tensors.insert(
+            format!("{p}.self_attn.v_proj.weight"),
+            make_w(&[kv_dim, cfg.hidden_size]),
+        );
+        state.tensors.insert(
+            format!("{p}.self_attn.o_proj.weight"),
+            make_w(&[cfg.hidden_size, q_dim]),
+        );
+        state.tensors.insert(
+            format!("{p}.self_attn.q_norm.weight"),
+            Tensor::from_slice_on([cfg.head_dim], &norm_head, &metal).unwrap(),
+        );
+        state.tensors.insert(
+            format!("{p}.self_attn.k_norm.weight"),
+            Tensor::from_slice_on([cfg.head_dim], &norm_head, &metal).unwrap(),
+        );
+        state.tensors.insert(
+            format!("{p}.mlp.gate_proj.weight"),
+            make_w(&[cfg.intermediate_size, cfg.hidden_size]),
+        );
+        state.tensors.insert(
+            format!("{p}.mlp.up_proj.weight"),
+            make_w(&[cfg.intermediate_size, cfg.hidden_size]),
+        );
+        state.tensors.insert(
+            format!("{p}.mlp.down_proj.weight"),
+            make_w(&[cfg.hidden_size, cfg.intermediate_size]),
+        );
+    }
+    drop(w_host);
+
+    let mut model =
+        CausalLm::<eunomia::F16, MetalBackend>::from_state_dict(cfg, &mut state, false).unwrap();
+    let prompt_499: Vec<usize> = (0..499).map(|i| (i * 131 + 7) % 151_936).collect();
+
+    for (label, sliding_window, kv_sparse_top_k, num_sink_tokens) in [
+        ("Full", None, None, 0usize),
+        ("SWA+Sink(128,4)", Some(128), None, 4),
+        ("Quest(top_k=2,s=64)", None, Some(2), 64),
+    ] {
+        model.config.sliding_window = sliding_window;
+        model.config.kv_sparse_top_k = kv_sparse_top_k;
+        model.config.num_sink_tokens = num_sink_tokens;
+
+        clear_metal_bind_group_cache().unwrap();
+        let cb = metal_bind_group_cache_stats().unwrap();
+        let pb = metal_storage_pool_stats().unwrap();
+        let out = generate_with_metrics(
+            &model,
+            &prompt_499,
+            &GenerationConfig {
+                max_new_tokens: 128,
+                temperature: 0.0,
+                repetition_penalty: 1.0,
+                stop_token_ids: Vec::new(),
+                ..GenerationConfig::default()
+            },
+        )
+        .unwrap();
+        let ca = metal_bind_group_cache_stats().unwrap();
+        let pa = metal_storage_pool_stats().unwrap();
+        let c_hits = ca.hits.saturating_sub(cb.hits);
+        let c_misses = ca.misses.saturating_sub(cb.misses);
+        let c_evict = ca.evictions.saturating_sub(cb.evictions);
+        let c_total = c_hits + c_misses;
+        let c_hit_pct = if c_total > 0 {
+            100.0 * (c_hits as f64) / (c_total as f64)
+        } else {
+            0.0
+        };
+        let p_hits = pa.hits.saturating_sub(pb.hits);
+        let p_misses = pa.misses.saturating_sub(pb.misses);
+        let p_evict = pa.evictions.saturating_sub(pb.evictions);
+        let _ = writeln!(
+            std::io::stdout().lock(),
+            "[Qwen-like 499-tok F16 {label}] prefill_ms={:.1} decode_ms={:.1} tok_per_sec={:.2} decode_tokens={} | BindGroupCache +hits={c_hits} +misses={c_misses} hit%={c_hit_pct:.2}% +evictions={c_evict} entries={} | StoragePool +hits={p_hits} +misses={p_misses} +evictions={p_evict} pooled_bytes={} peak_bytes={}",
+            out.prefill_ms,
+            out.decode_ms,
+            out.tok_per_sec,
+            out.decode_tokens,
+            ca.entries,
+            pa.pooled_bytes,
+            pa.peak_bytes,
         );
     }
 }
