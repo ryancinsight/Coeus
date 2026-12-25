@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.28.0] - 2026-12-25 - 2D-tiled F16/f32 GEMM, zero-stall backward & RMW, fixed-capacity KvCache tail, Quest buffer reuse, and coeus-llm monomorphization reduction
+
+### Breaking / SemVer Notes
+
+- Workspace dependencies bumped to `hephaestus-core 0.46.0` and `hephaestus-{wgpu,metal,cuda,rocm} 0.44.0`.
+- `coeus-core` bumped `0.16.1 -> 0.16.2` (patch release; `MoiraiBackend::PARALLEL_THRESHOLD` raised internally with zero public API changes).
+- `coeus-autograd`: removed unused `mnemosyne` crate dependency from `crates/coeus-autograd/Cargo.toml`.
+
+### Performance
+
+- [minor] Workspace dependencies: bump `hephaestus-core` to `0.46.0` and `hephaestus-{wgpu,metal,cuda,rocm}` to `0.44.0`, adopting 2D register-tiled `F16`/`f32` `matmul` & `batched_matmul`, non-aliasing in-place strided RMW (`binary_update_inplace_into`), `copy_strided_into`, unchecked `EmbeddingOps::scatter_add_into_unchecked`, `_into` GPU Quest selection (`quest_select_blocks_into`), and batched uniform arena / pool sizing.
+
+- [patch] `coeus-core`: raise `MoiraiBackend::PARALLEL_THRESHOLD` from `4_096` to `32_768`, eliminating the `10.71 ms` for `1000x` dispatch cliff at `len = 4,096` down to the `~1.03 ms` serial baseline.
+
+- [minor] `coeus-ops`, `coeus-accelerator`, `coeus-metal`, `coeus-wgpu`, `coeus-cpu`:
+  - Fix `elementwise_binary_update` double-clone bug (`destination.make_unique()?` once, preserving COW when shared or aliased, dispatching `binary_update_inplace_into` when unshared/non-aliasing with outside-element preservation).
+  - Add `copy_into_strided_storage`, generic `coeus_ops::elementwise_identity` (no `Tensor::full_on([1], T::ONE)` batch flush), `EmbeddingOps::embedding_scatter_add_unchecked_storage`, and `ElementwiseOps::try_quest_select_blocks_into_storage` (`_into` Quest selection seam), with full parity and COW/alias tests across Metal, WGPU, and CPU.
+
+- [minor] `coeus-autograd`:
+  - Switch `SliceNode::output_grad` to `GradBuffer::lazy(...)` with `ensure_allocated(&backend)?` in `backward` (preventing panics over `ReshapeNode` and overlapping slices).
+  - Add `pub(crate) indices_validated: bool` on `EmbeddingDeviceNode` gating `embedding_backward_on_device_unchecked`.
+  - Replace `Tensor::full_on([1], T::ONE)` + `mul` in `contiguous_operand`, `ensure_compact_contiguous_device`, and `contiguous` with `coeus_ops::elementwise_identity`.
+
+- [minor] `coeus-nn`:
+  - Replace `one_t` + `mul` in `compact_dim2_if_needed`, `reshape_contig_3`, and fused-RoPE prep in `crates/coeus-nn/src/attention/gqa.rs` with `coeus_ops::elementwise_identity`.
+  - Add fixed-capacity `[B, n_kv, tail_capacity, d_head]` `KvCache` tail staging (`tail_len`, `tail_capacity`) for `Full`, `BlockSparse`, and `SlidingWindow` (`window_size >= 64`) with COW-safe in-place single-token updates (`copy_into_strided_storage`), seal-on-`64`, `(tail_stride, tail_len)` fast-decode dispatch (including steps `1..63`), and reusable `quest_block_indices` buffers via `try_quest_select_blocks_into_storage`.
+
+- [minor] `coeus-llm`:
+  - Add `HybridLayer::push_trainable_vars_mut` and `HybridCausalLm::trainable_vars_mut`; switch `bench_metal_hybrid_vs_gqa_distill_and_prefill` to zero-COW `trainable_vars_mut()` + `AdamW::step_external` and add `bench_metal_qwen_like_prefill_and_decode`.
+  - Outline cold CLI/config/JSONL/teacher-cache/reporting paths in `src/bin/coeus_llm.rs` and remove unused `CausalLm<F16, MoiraiBackend>` CPU monomorphization, shrinking `coeus-llm` (`--release --features metal`) binary size (`19M -> 16M`), `__TEXT` (`14.9 MiB -> 13.03 MiB`, `-12.3%`), symbols (`13,685 -> 12,208`, `-10.8%`), and `leto_ops` `__TEXT` (`3,472.9 KiB -> 1,990.5 KiB`, `-42.7%`).
+
+- Live Apple M4 Max Metal benchmarks (`--release --features metal`, `0.28.0` vs `0.27.0` / `0.26.0`):
+  - 4L 3:1 `HybridCausalLm` vs `Pure-GQA` (`d_model=256, n_heads=4, n_kv=4, d_head=64, vocab=512, f32`):
+    - Joint CE+KL+hidden distillation (`seq=64`, `trainable_vars_mut()` + `AdamW::step_external`): `Hybrid 3:1` **`27.43 ms/step`** (**`1.86×`** vs `51.07 ms/step` in `0.27.0`, **`4.36×`** vs `119.47 ms/step` in `0.26.0`; loss `10.0756 -> 3.0249`) vs `Pure-GQA` **`26.56 ms/step`** (**`1.52×`** vs `40.24 ms/step`).
+    - `N=1024` inference prefill: `Hybrid 3:1` **`45.87 ms`** (**`7.87×`** vs `361.03 ms` in `0.26.0`, vs `54.89 ms` in `0.27.0`) vs `Pure-GQA` **`123.85 ms`** (vs `137.50 ms`; `Hybrid` **`2.70×`** faster).
+  - Synthetic Qwen3-0.6B-scale (`d=1024, inter=3072, L=28, n_heads=16, n_kv=8, d_head=128, V=151936`, `499`-tok `F16` + `127` decode):
+    - `Full`: prefill `1203.6 ms` -> **`383.7 ms`** (**`3.14×`**), decode **`91.97 tok/s`**, `BindGroupCache 95.54%` (`+2` evictions vs `+238`/`+1854`).
+    - `SWA+Sink(128,4)`: prefill `1140.1 ms` -> **`249.1 ms`** (**`4.58×`**), decode **`107.65 tok/s`**, `BindGroupCache 93.09%` (`+2` evictions).
+    - `Quest(top_k=2,s=64)`: prefill `1141.5 ms` -> **`248.7 ms`** (**`4.59×`**), decode **`93.01 tok/s`**, `BindGroupCache 91.40%` (`+226` evictions).
+
 ## [0.27.0] - 2026-12-25 - Fused unit-lower-triangular inversion, batched chunkwise GDN/GLA, adaptive Split-K, parallel Quest, and row-order selective_scan
 
 ### Performance
