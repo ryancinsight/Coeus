@@ -1,7 +1,7 @@
 //! Differentiable selective scan — the Mamba/S6 linear state-space recurrence.
 
 use crate::{grad_buffer::GradBuffer, node::BackwardNode, var::Var};
-use coeus_core::{Backend, CpuAddressableStorage, CpuAddressableStorageMut};
+use coeus_core::{Backend, BackendError, CpuAddressableStorage, CpuAddressableStorageMut};
 use coeus_tensor::Tensor;
 use std::sync::Arc;
 
@@ -45,87 +45,160 @@ fn scan_dims(shape: &[usize]) -> (usize, usize, usize) {
     (outer, length, inner)
 }
 
-/// Sequential forward recurrence `h_t = a_bar_t ⊙ h_{t-1} + u_t`, `h_0 = u_0`.
+/// Forward recurrence `h_t = a_bar_t ⊙ h_{t-1} + u_t`, `h_0 = u_0`, for one
+/// batch entry of `[length, inner]` values, in memory order.
+fn scan_rows(a: &[f32], u: &[f32], h: &mut [f32], inner: usize) {
+    let (a, u) = (&a[..h.len()], &u[..h.len()]);
+    h[..inner].copy_from_slice(&u[..inner]);
+    for index in inner..h.len() {
+        h[index] = a[index] * h[index - inner] + u[index];
+    }
+}
+
+/// Reverse recurrence for one batch entry: adds the gradients to whichever of
+/// `grad_a` and `grad_u` is present. `state` holds `g_t` for one row.
+fn reverse_scan_rows(
+    a: &[f32],
+    h: &[f32],
+    grad_output: &[f32],
+    mut grad_a: Option<&mut [f32]>,
+    mut grad_u: Option<&mut [f32]>,
+    state: &mut [f32],
+) {
+    let inner = state.len();
+    for t in (0..a.len() / inner).rev() {
+        let row = t * inner..(t + 1) * inner;
+        // `state` holds g_{t+1}; the feedback into g_t is a_bar_{t+1} ⊙ g_{t+1}.
+        let upstream = &grad_output[row.clone()];
+        if row.end == a.len() {
+            state.copy_from_slice(upstream);
+        } else {
+            let next = &a[row.end..row.end + inner];
+            for ((g, &a), &upstream) in state.iter_mut().zip(next).zip(upstream) {
+                *g = upstream + a * *g;
+            }
+        }
+        if let Some(target) = grad_u.as_deref_mut() {
+            for (target, &g) in target[row.clone()].iter_mut().zip(&*state) {
+                *target += g;
+            }
+        }
+        // ∂h_t/∂a_bar_t = h_{t-1}; a_bar_0 has no effect because h_0 = u_0.
+        if let (Some(target), true) = (grad_a.as_deref_mut(), t >= 1) {
+            let previous = &h[row.start - inner..row.start];
+            for ((target, &g), &previous) in target[row].iter_mut().zip(&*state).zip(previous) {
+                *target += g * previous;
+            }
+        }
+    }
+}
+
+/// Run the forward recurrence straight into the output tensor's storage.
 fn selective_scan_forward<B>(
     a_bar: &Tensor<f32, B>,
     u: &Tensor<f32, B>,
 ) -> Result<Tensor<f32, B>, B::Error>
 where
     B: Backend + Default,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32>,
+    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
 {
     let a_bar = a_bar.to_contiguous()?;
     let u = u.to_contiguous()?;
-    let a = a_bar.as_slice();
-    let u = u.as_slice();
-    let (outer, length, inner) = scan_dims(a_bar.shape());
-
-    let mut h = vec![0.0f32; a.len()];
-    for o in 0..outer {
-        for i in 0..inner {
-            let base = o * length * inner + i;
-            // t = 0: h_0 = u_0 (h_{-1} = 0).
-            h[base] = u[base];
-            for t in 1..length {
-                let idx = base + t * inner;
-                let prev = idx - inner;
-                h[idx] = a[idx] * h[prev] + u[idx];
-            }
+    let (_, length, inner) = scan_dims(a_bar.shape());
+    let mut h = Tensor::zeros_on(a_bar.shape().to_vec(), &B::default())?;
+    let entry = length * inner;
+    if entry > 0 {
+        let entries = h
+            .as_mut_slice()?
+            .chunks_exact_mut(entry)
+            .zip(a_bar.as_slice().chunks_exact(entry))
+            .zip(u.as_slice().chunks_exact(entry));
+        for ((h, a), u) in entries {
+            scan_rows(a, u, h, inner);
         }
     }
-
-    Tensor::from_slice_on(a_bar.shape().to_vec(), &h, &B::default())
+    Ok(h)
 }
 
-/// Reverse pass: gradients for `(a_bar, u)` from the saved transition and the
-/// saved forward output `h`.
-#[expect(
-    clippy::type_complexity,
-    reason = "the reverse pass returns gradients for both differentiable inputs"
-)]
+/// Reverse pass: add the gradients for `(a_bar, u)` to their buffers, from the
+/// saved transition and the saved forward output `h`.
+///
+/// One row of scratch is the only allocation. The buffers are written in
+/// place, and an input that needs no gradient costs nothing. Both buffers are
+/// checked before either is written.
 fn selective_scan_backward<B>(
     a_bar: &Tensor<f32, B>,
     h: &Tensor<f32, B>,
     grad_output: &Tensor<f32, B>,
-) -> Result<(Tensor<f32, B>, Tensor<f32, B>), B::Error>
+    grad_a: Option<&mut Tensor<f32, B>>,
+    grad_u: Option<&mut Tensor<f32, B>>,
+) -> Result<(), B::Error>
 where
     B: Backend + Default,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32>,
+    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
 {
+    let (_, length, inner) = scan_dims(a_bar.shape());
+    let entry = length * inner;
+    if entry == 0 {
+        return Ok(());
+    }
     let a_bar = a_bar.to_contiguous()?;
     let h = h.to_contiguous()?;
     let grad_output = grad_output.to_contiguous()?;
-    let a = a_bar.as_slice();
-    let h = h.as_slice();
-    let go = grad_output.as_slice();
-    let (outer, length, inner) = scan_dims(a_bar.shape());
+    let shape = a_bar.shape();
+    let mut grad_a = grad_a
+        .map(|gradient| contiguous_values_mut(gradient, shape))
+        .transpose()?;
+    let mut grad_u = grad_u
+        .map(|gradient| contiguous_values_mut(gradient, shape))
+        .transpose()?;
 
-    let mut grad_a = vec![0.0f32; a.len()];
-    let mut grad_u = vec![0.0f32; a.len()];
-    for o in 0..outer {
-        for i in 0..inner {
-            let base = o * length * inner + i;
-            // carry = a_bar_{t+1} ⊙ g_{t+1}, the recurrence feedback into g_t.
-            let mut carry = 0.0f32;
-            for t in (0..length).rev() {
-                let idx = base + t * inner;
-                let g_t = go[idx] + carry;
-                grad_u[idx] = g_t;
-                if t >= 1 {
-                    // ∂h_t/∂a_bar_t = h_{t-1}; a_bar_0 has no effect (h_0 = u_0).
-                    grad_a[idx] = g_t * h[idx - inner];
-                }
-                // ∂h_t/∂h_{t-1} = a_bar_t; feed g_t back to step t-1.
-                carry = a[idx] * g_t;
-            }
-        }
+    let mut state = vec![0.0f32; inner];
+    let entries = a_bar
+        .as_slice()
+        .chunks_exact(entry)
+        .zip(h.as_slice().chunks_exact(entry))
+        .zip(grad_output.as_slice().chunks_exact(entry));
+    for (index, ((a, h), upstream)) in entries.enumerate() {
+        let entry = index * entry..(index + 1) * entry;
+        reverse_scan_rows(
+            a,
+            h,
+            upstream,
+            grad_a
+                .as_deref_mut()
+                .map(|values| &mut values[entry.clone()]),
+            grad_u.as_deref_mut().map(|values| &mut values[entry]),
+            &mut state,
+        );
     }
+    Ok(())
+}
 
-    let backend = B::default();
-    Ok((
-        Tensor::from_slice_on(a_bar.shape().to_vec(), &grad_a, &backend)?,
-        Tensor::from_slice_on(a_bar.shape().to_vec(), &grad_u, &backend)?,
-    ))
+/// A gradient's values in logical order, made contiguous first if a caller
+/// installed a strided tensor.
+///
+/// # Errors
+/// If the gradient's shape differs from `shape`. `Var::set_grad` accepts any
+/// shape, and the flat loops could not tell.
+fn contiguous_values_mut<'a, B>(
+    gradient: &'a mut Tensor<f32, B>,
+    shape: &[usize],
+) -> Result<&'a mut [f32], B::Error>
+where
+    B: Backend + Default,
+    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
+{
+    if gradient.shape() != shape {
+        return Err(BackendError::IncompatibleBroadcast {
+            operation: "selective_scan gradient",
+            from: shape.to_vec(),
+            to: gradient.shape().to_vec(),
+        }
+        .into());
+    }
+    gradient.make_contiguous()?;
+    gradient.as_mut_slice()
 }
 
 /// Reverse-mode node for [`selective_scan`].
@@ -162,15 +235,23 @@ where
         grad_out: &Tensor<f32, B>,
         input_grads: &[Option<Arc<GradBuffer<f32, B>>>],
     ) -> Result<(), B::Error> {
-        let (grad_a, grad_u) = selective_scan_backward(&self.a_bar, &self.h, grad_out)?;
-        let backend = B::default();
-        if let Some(Some(gradient)) = input_grads.first() {
-            coeus_ops::add_assign(gradient.write(), &grad_a, &backend)?;
+        // `selective_scan(&x, &x)` hands over one buffer twice, so its two
+        // gradients are added one after the other.
+        let gradient = |input: usize| input_grads.get(input).and_then(Option::as_ref);
+        match (gradient(0), gradient(1)) {
+            (Some(a), Some(u)) if Arc::ptr_eq(a, u) => {
+                let shared = a.write();
+                selective_scan_backward(&self.a_bar, &self.h, grad_out, Some(&mut *shared), None)?;
+                selective_scan_backward(&self.a_bar, &self.h, grad_out, None, Some(shared))
+            }
+            (a, u) => selective_scan_backward(
+                &self.a_bar,
+                &self.h,
+                grad_out,
+                a.map(|buffer| buffer.write()),
+                u.map(|buffer| buffer.write()),
+            ),
         }
-        if let Some(Some(gradient)) = input_grads.get(1) {
-            coeus_ops::add_assign(gradient.write(), &grad_u, &backend)?;
-        }
-        Ok(())
     }
 }
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Performance
+
+- [patch] `coeus-autograd`: `selective_scan` walks memory in order and writes
+  into the output and gradient buffers directly (option A of #751). For `[1, 4096, 512]`
+  the forward pass takes 2.4 ms instead of 26 ms and the backward pass 7.0 ms
+  instead of 52 ms. A backward pass allocates one row instead of four copies
+  of the input, and an input that tracks no gradient costs nothing. Results
+  are unchanged bit for bit.
+
 ## [0.26.0] - 2026-12-24 - Zero-D2H GPU Quest, sharded BindGroupCache, coalesced prefill/materialize, and HybridCausalLm Metal distillation
 
 ### Added

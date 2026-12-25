@@ -157,3 +157,145 @@ fn u_gradient_matches_central_difference() {
         );
     }
 }
+
+/// Reproducible values in `[-0.5, 0.5)` with full mantissas, so that a changed
+/// evaluation order shows in the last bit.
+fn values(count: usize, seed: u32) -> Vec<f32> {
+    let mut state = seed | 1;
+    (0..count)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 8) as f32 / 16_777_216.0 - 0.5
+        })
+        .collect()
+}
+
+/// Output and both gradients of `sum(selective_scan(a, u) ⊙ seed)`, one channel
+/// at a time.
+fn per_channel(
+    [outer, length, inner]: [usize; 3],
+    a: &[f32],
+    u: &[f32],
+    seed: &[f32],
+) -> [Vec<f32>; 3] {
+    let mut h = vec![0.0f32; a.len()];
+    let mut grad_a = vec![0.0f32; a.len()];
+    let mut grad_u = vec![0.0f32; a.len()];
+    let at = |o: usize, t: usize, i: usize| (o * length + t) * inner + i;
+    for o in 0..outer {
+        for i in 0..inner {
+            for t in 0..length {
+                h[at(o, t, i)] = if t == 0 {
+                    u[at(o, t, i)]
+                } else {
+                    a[at(o, t, i)] * h[at(o, t - 1, i)] + u[at(o, t, i)]
+                };
+            }
+            let mut feedback = 0.0f32;
+            for t in (0..length).rev() {
+                let g = seed[at(o, t, i)] + feedback;
+                grad_u[at(o, t, i)] = g;
+                if t > 0 {
+                    grad_a[at(o, t, i)] = g * h[at(o, t - 1, i)];
+                }
+                feedback = a[at(o, t, i)] * g;
+            }
+        }
+    }
+    [h, grad_a, grad_u]
+}
+
+fn tensor(shape: [usize; 3], values: &[f32]) -> Tensor<f32, MoiraiBackend> {
+    Tensor::from_slice_on(shape, values, &MoiraiBackend)
+        .expect("invariant: test backend operation succeeds")
+}
+
+#[test]
+fn memory_order_matches_the_per_channel_recurrence_bit_for_bit() {
+    // Channel counts on both sides of the vector widths, with single-step
+    // sequences and more than one batch entry.
+    for shape in [
+        [1, 1, 5],
+        [2, 7, 1],
+        [2, 6, 3],
+        [3, 5, 4],
+        [2, 9, 17],
+        [1, 33, 64],
+    ] {
+        let count = shape.iter().product();
+        let (a, u, seed) = (values(count, 3), values(count, 5), values(count, 7));
+        let [h, grad_a, grad_u] = per_channel(shape, &a, &u, &seed);
+        for (track_a, track_u) in [(true, true), (true, false), (false, true)] {
+            let a = Var::new(tensor(shape, &a), track_a).expect("invariant: valid fixture");
+            let u = Var::new(tensor(shape, &u), track_u).expect("invariant: valid fixture");
+            let output = selective_scan(&a, &u).expect("invariant: test operation succeeds");
+            assert_eq!(output.tensor.as_slice(), h);
+            output
+                .backward_with_seed(tensor(shape, &seed))
+                .expect("invariant: valid autograd fixture completes backward");
+            for (var, tracked, expected) in [(&a, track_a, &grad_a), (&u, track_u, &grad_u)] {
+                assert_eq!(
+                    var.grad().map(|grad| grad.as_slice().to_vec()),
+                    tracked.then(|| expected.clone())
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn one_variable_as_both_inputs_adds_both_gradients() {
+    let shape = [2, 5, 6];
+    let (x, seed) = (values(60, 11), values(60, 13));
+    let [h, grad_a, grad_u] = per_channel(shape, &x, &x, &seed);
+    let var = Var::new(tensor(shape, &x), true).expect("invariant: valid fixture");
+    let output = selective_scan(&var, &var).expect("invariant: test operation succeeds");
+    assert_eq!(output.tensor.as_slice(), h);
+    output
+        .backward_with_seed(tensor(shape, &seed))
+        .expect("invariant: valid autograd fixture completes backward");
+    let expected: Vec<f32> = grad_a.iter().zip(&grad_u).map(|(a, u)| a + u).collect();
+    assert_eq!(
+        var.grad().expect("tracked gradient").as_slice(),
+        expected.as_slice()
+    );
+}
+
+#[test]
+fn permuted_inputs_scan_in_logical_order() {
+    let stored = [4, 6, 3];
+    let a = tensor(stored, &values(72, 17)).permute(&[2, 1, 0]);
+    let u = tensor(stored, &values(72, 19)).permute(&[2, 1, 0]);
+    let dense = |view: &Tensor<f32, MoiraiBackend>| {
+        view.to_contiguous()
+            .expect("invariant: test backend operation succeeds")
+            .as_slice()
+            .to_vec()
+    };
+    let [h, ..] = per_channel([3, 6, 4], &dense(&a), &dense(&u), &[0.0; 72]);
+    let a = Var::new(a, false).expect("invariant: valid fixture");
+    let u = Var::new(u, false).expect("invariant: valid fixture");
+    let output = selective_scan(&a, &u).expect("invariant: test operation succeeds");
+    assert_eq!(output.tensor.as_slice(), h);
+}
+
+#[test]
+fn a_gradient_of_another_shape_is_refused_and_nothing_is_written() {
+    let shape = [2, 5, 6];
+    for installed in [vec![2, 6, 5], vec![60], vec![1, 5, 6], vec![2, 2, 5, 6]] {
+        let a = Var::new(tensor(shape, &values(60, 3)), true).expect("invariant: valid fixture");
+        let u = Var::new(tensor(shape, &values(60, 5)), true).expect("invariant: valid fixture");
+        let output = selective_scan(&a, &u).expect("invariant: test operation succeeds");
+        u.set_grad(
+            Tensor::zeros_on(installed.clone(), &MoiraiBackend)
+                .expect("invariant: test backend operation succeeds"),
+        );
+        output
+            .backward_with_seed(tensor(shape, &values(60, 7)))
+            .expect_err("the installed gradient has the wrong shape");
+        let grad_a = a.grad().expect("tracked gradient");
+        assert!(grad_a.as_slice().iter().all(|&g| g == 0.0), "{installed:?}");
+    }
+}
