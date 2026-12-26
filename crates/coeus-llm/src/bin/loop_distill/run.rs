@@ -125,7 +125,7 @@ where
     }
     let stats = model.memory_stats(teacher_opt.as_ref().map(CausalLm::total_parameters));
     write_line(&format!(
-        "=== LoopedCausalLm ({device_label}, dtype={:?}, batch={}) [init={:?}, template={resolved_template:?}] ===\n  unique_blocks={} effective_layers={} | params: {} -> {} ({:.2}x)\n  kv_caches: {} -> {} ({:.2}x) | rope_table={:.2} MiB | mol_exit={:.2} mod_cap={:.2}\n  moh={moh_summary} | moe={moe_summary}",
+        "=== LoopedCausalLm ({device_label}) [dtype={:?}, batch={}, init={:?}, template={resolved_template:?}] ===\n  unique_blocks={} effective_layers={} | params: {} -> {} ({:.2}x)\n  kv_caches: {} -> {} ({:.2}x) | rope_table={:.2} MiB | mol_exit={:.2} mod_cap={:.2}\n  moh={moh_summary} | moe={moe_summary}",
         args.dtype,
         args.batch_size,
         args.init,
