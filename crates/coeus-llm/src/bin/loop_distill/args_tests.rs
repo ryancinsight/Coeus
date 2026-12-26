@@ -1,0 +1,159 @@
+use super::args::{build_moe_config, build_moh_config, parse_loop_distill_args};
+use crate::{DeviceKind, DtypeKind};
+use coeus_llm::CausalLmConfig;
+use coeus_nn::MoeUpcycleStrategy;
+
+fn to_vec(slice: &[&str]) -> Vec<String> {
+    slice.iter().map(|s| (*s).to_owned()).collect()
+}
+
+#[test]
+fn parse_loop_distill_accepts_moh_moe_q4_q8_and_batch_flags() {
+    let args = to_vec(&[
+        "--model-dir",
+        "/tmp/qwen",
+        "--device",
+        "metal",
+        "--dtype",
+        "q8",
+        "--batch-size",
+        "8",
+        "--moh",
+        "--moh-shared",
+        "2",
+        "--moh-top-k",
+        "2",
+        "--moh-rezero",
+        "--moe",
+        "--moe-experts",
+        "4",
+        "--moe-top-k",
+        "1",
+        "--moe-shared",
+        "1",
+        "--moe-inter",
+        "1536",
+        "--moe-upcycle",
+        "rezero",
+    ]);
+    let parsed = parse_loop_distill_args(&args)
+        .expect("valid moh+moe+q8+batch flags")
+        .expect("not help");
+    assert_eq!(parsed.device, DeviceKind::Metal);
+    assert_eq!(parsed.dtype, DtypeKind::Q8);
+    assert_eq!(parsed.batch_size, 8);
+    assert!(parsed.moh_enabled);
+    assert_eq!(parsed.moh_shared, Some(2));
+    assert_eq!(parsed.moh_top_k, Some(2));
+    assert!(parsed.moh_rezero);
+    assert!(parsed.moe_enabled);
+    assert_eq!(parsed.moe_experts, Some(4));
+    assert_eq!(parsed.moe_top_k, Some(1));
+    assert_eq!(parsed.moe_shared, Some(1));
+    assert_eq!(parsed.moe_inter, Some(1536));
+    assert_eq!(parsed.moe_upcycle, MoeUpcycleStrategy::ReZeroShared);
+
+    let mut base = CausalLmConfig::tiny_scratch(259);
+    base.num_attention_heads = 16;
+    base.num_key_value_heads = 8;
+    base.hidden_size = 1024;
+    base.intermediate_size = 3072;
+    base.head_dim = 128;
+
+    let moh = build_moh_config(&parsed, &base)
+        .expect("valid moh config")
+        .expect("moh enabled");
+    assert_eq!(moh.num_shared_heads, 2);
+    assert_eq!(moh.top_k_routed, 2);
+    assert_eq!(moh.routed_weight_scale, 0.0);
+    assert!(moh.route_by_kv_group);
+
+    let moe = build_moe_config(&parsed, &base)
+        .expect("valid moe config")
+        .expect("moe enabled");
+    assert_eq!(moe.num_shared_experts, 1);
+    assert_eq!(moe.num_routed_experts, 4);
+    assert_eq!(moe.top_k_experts, 1);
+    assert_eq!(moe.shared_intermediate_size, 3072);
+    assert_eq!(moe.expert_intermediate_size, 1536);
+    assert_eq!(moe.routed_scale_init, 0.0);
+}
+
+#[test]
+fn parse_loop_distill_rejects_invalid_dtype_batch_moh_and_moe() {
+    assert!(parse_loop_distill_args(&to_vec(&["--dtype", "q4"]))
+        .expect_err("q4 on cpu must fail")
+        .contains("--device metal"));
+    assert!(parse_loop_distill_args(&to_vec(&["--dtype", "f16"]))
+        .expect_err("f16 must be rejected")
+        .contains("f32, q4, or q8"));
+    assert!(
+        parse_loop_distill_args(&to_vec(&["--device", "metal", "--batch-size", "4"]))
+            .expect_err("batch-size > 1 with f32 must fail")
+            .contains("--dtype q4 or q8")
+    );
+    assert!(parse_loop_distill_args(&to_vec(&[
+        "--device",
+        "metal",
+        "--dtype",
+        "q4",
+        "--batch-size",
+        "9"
+    ]))
+    .expect_err("batch-size 9 must fail")
+    .contains("1..=8"));
+    assert!(
+        parse_loop_distill_args(&to_vec(&["--moe-shared", "0", "--moe-upcycle", "rezero"]))
+            .expect_err("rezero with 0 shared experts must fail")
+            .contains("incompatible")
+    );
+    assert!(
+        parse_loop_distill_args(&to_vec(&["--moe-experts", "2", "--moe-top-k", "3"]))
+            .expect_err("top-k > experts must fail")
+            .contains("cannot exceed")
+    );
+
+    // Non-64-aligned --moe-inter rejected for q4/q8.
+    let bad_align = parse_loop_distill_args(&to_vec(&[
+        "--device",
+        "metal",
+        "--dtype",
+        "q4",
+        "--moe-inter",
+        "100",
+    ]))
+    .expect("parses args")
+    .expect("not help");
+    let mut scratch_cfg = CausalLmConfig::tiny_scratch(259);
+    scratch_cfg.intermediate_size = 128;
+    assert!(build_moe_config(&bad_align, &scratch_cfg)
+        .expect_err("non-multiple of 64 must fail for q4")
+        .contains("multiple of 64"));
+}
+
+#[test]
+fn parse_loop_distill_defaults_and_split_upcycle() {
+    let parsed = parse_loop_distill_args(&to_vec(&[
+        "--scratch",
+        "--moh-per-head",
+        "--moe-upcycle",
+        "split",
+        "--moe-shared",
+        "0",
+    ]))
+    .expect("split upcycle with 0 shared experts allowed")
+    .expect("not help");
+    assert!(parsed.moh_enabled);
+    assert!(parsed.moh_per_head);
+    assert!(parsed.moe_enabled);
+    assert_eq!(parsed.moe_upcycle, MoeUpcycleStrategy::SplitWidth);
+
+    let cfg = CausalLmConfig::tiny_scratch(259);
+    let moh = build_moh_config(&parsed, &cfg).unwrap().unwrap();
+    assert!(!moh.route_by_kv_group);
+    assert_eq!(moh.num_shared_heads, 1);
+    assert_eq!(moh.top_k_routed, 1);
+    let moe = build_moe_config(&parsed, &cfg).unwrap().unwrap();
+    assert_eq!(moe.num_shared_experts, 0);
+    assert_eq!(moe.num_routed_experts, 4);
+}

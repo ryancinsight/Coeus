@@ -448,3 +448,60 @@ fn metal_long_context_past_rope_cap_mixed_dense_moe_and_full_combo_b8() {
         "B=8 staggered EOS full-combo batched decode must match B=1 identically"
     );
 }
+
+#[test]
+fn metal_cli_loop_distill_q4_q8_moh_moe_batched_smoke() {
+    if !coeus_metal::metal_supports_f16().unwrap_or(false) {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_coeus-llm");
+    for (dtype, batch) in [("q4", "4"), ("q8", "2")] {
+        let out = std::process::Command::new(bin)
+            .args([
+                "loop-distill",
+                "--scratch",
+                "--device",
+                "metal",
+                "--dtype",
+                dtype,
+                "--batch-size",
+                batch,
+                "--prelude",
+                "1",
+                "--core-blocks",
+                "1",
+                "--loops",
+                "2",
+                "--coda",
+                "1",
+                "--moh",
+                "--moe",
+                "--moe-experts",
+                "2",
+                "--moe-top-k",
+                "1",
+                "--distill-steps",
+                "1",
+                "--grpo-steps",
+                "0",
+                "--max-new-tokens",
+                "6",
+            ])
+            .output()
+            .expect("spawn coeus-llm loop-distill metal");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "metal loop-distill --dtype {dtype} --batch-size {batch} failed: stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            stdout.contains(&format!("LoopedQ4FusedMetalLm ({dtype}")),
+            "stdout={stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("({dtype}, B={batch}): agg_tok/s=")),
+            "stdout={stdout}"
+        );
+    }
+}

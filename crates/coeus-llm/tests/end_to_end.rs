@@ -4806,3 +4806,65 @@ fn looped_mod_with_moh_moe_aux_and_non_shared_kv_mol_decode_regressions() {
         seq.push(tok);
     }
 }
+
+#[test]
+fn cli_loop_distill_moh_moe_smoke_and_validation() {
+    let bin = env!("CARGO_BIN_EXE_coeus-llm");
+
+    // Valid scratch CPU run with MoH + SparseMoE enabled.
+    let ok = std::process::Command::new(bin)
+        .args([
+            "loop-distill",
+            "--scratch",
+            "--device",
+            "cpu",
+            "--prelude",
+            "1",
+            "--core-blocks",
+            "1",
+            "--loops",
+            "2",
+            "--coda",
+            "1",
+            "--moh",
+            "--moe",
+            "--moe-experts",
+            "2",
+            "--moe-top-k",
+            "1",
+            "--distill-steps",
+            "1",
+            "--grpo-steps",
+            "0",
+            "--max-new-tokens",
+            "4",
+        ])
+        .output()
+        .expect("spawn coeus-llm loop-distill");
+    let stdout = String::from_utf8_lossy(&ok.stdout);
+    let stderr = String::from_utf8_lossy(&ok.stderr);
+    assert!(
+        ok.status.success(),
+        "loop-distill --moh --moe failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("moh=shared=1+top1"), "stdout={stdout}");
+    assert!(stdout.contains("moe=shared=1("), "stdout={stdout}");
+    assert!(stdout.contains("moh="), "stdout={stdout}");
+    assert!(stdout.contains("Post-distill:"), "stdout={stdout}");
+
+    // Quantized dtype on CPU must fail cleanly with a descriptive error.
+    let bad = std::process::Command::new(bin)
+        .args([
+            "loop-distill",
+            "--scratch",
+            "--device",
+            "cpu",
+            "--dtype",
+            "q4",
+        ])
+        .output()
+        .expect("spawn coeus-llm loop-distill bad");
+    assert!(!bad.status.success());
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(bad_err.contains("--device metal"), "stderr={bad_err}");
+}
