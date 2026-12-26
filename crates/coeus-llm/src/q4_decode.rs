@@ -1,12 +1,15 @@
-//! Zero-allocation fused `Q4Group64` Metal decode engine for decoder-only LLMs.
+//! Zero-allocation fused `Q4Group64` / `Q8Group64` Metal decode engine for
+//! decoder-only LLMs.
 //!
 //! Packs linear weights (`qkv`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`,
-//! `lm_head`) into Hephaestus affine 4-bit group-64 format (`4.50` bits/weight,
-//! `3.56x` smaller than `F16`), fuses `[q_proj; k_proj; v_proj]` into a single
-//! Q4 projection per layer, and executes each decode step inside a single
-//! Metal command buffer (`dev.with_batch`) over persistent pre-allocated
-//! scratch and KV-cache buffers for zero steady-state allocations and near-100%
-//! bind-group cache reuse.
+//! `lm_head`) into Hephaestus affine group-64 format (`Q4Group64` at `4.50`
+//! bits/weight / `3.56x` smaller than `F16`, or `Q8Group64` at `8.50`
+//! bits/weight / `1.88x` smaller than `F16` with near-`F16` fidelity), fuses
+//! `[q_proj; k_proj; v_proj]` into a single quantized projection per layer, and
+//! executes each decode step inside a single Metal command buffer
+//! (`dev.with_batch`) over persistent pre-allocated scratch and KV-cache
+//! buffers with selective bind-group cache eviction on workspace resize or
+//! model drop.
 
 use crate::config::CausalLmConfig;
 use crate::continual::eval::{
@@ -21,12 +24,13 @@ use crate::model::{CausalLm, MaybeLoraLinear};
 use crate::tokenizer::{ChatTemplate, Tokenizer};
 use coeus_core::{Float, FloatElement, MoiraiBackend, NumericElement};
 use coeus_metal::fused_q4::{
-    quantize_q4_group64_f32, ArgReduceOps, ComputeDevice, DenseProductOps, ElementwiseOps,
-    EmbeddingOps, FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError, LetoLayout,
-    MetalArgReduceOps, MetalBuffer, MetalDenseProductOps, MetalDevice, MetalElementwiseOps,
-    MetalEmbeddingOps, MetalFlashAttentionDecodeOps, MetalQuantizedMatmulOps, MetalRmsNormOps,
-    MetalRotaryEmbeddingOps, Q4Group64Packed, QkNormRopeKvWriteConfig, QuantizedMatmulOps,
-    RmsNormOps, RotaryEmbeddingOps, StridedView, FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q, Q4_GROUP_SIZE,
+    quantize_q4_group64_f32, quantize_q8_group64_f32, ArgReduceOps, ComputeDevice, DenseProductOps,
+    ElementwiseOps, EmbeddingOps, FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError,
+    LetoLayout, MetalArgReduceOps, MetalBuffer, MetalDenseProductOps, MetalDevice,
+    MetalElementwiseOps, MetalEmbeddingOps, MetalFlashAttentionDecodeOps, MetalQuantizedMatmulOps,
+    MetalRmsNormOps, MetalRotaryEmbeddingOps, QkNormRopeKvWriteConfig, QuantizedMatmulOps,
+    RawWgpuBuffer, RmsNormOps, RotaryEmbeddingOps, StridedView, FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q,
+    Q4_GROUP_SIZE, Q8_GROUP_SIZE,
 };
 use coeus_metal::{
     metal_bind_group_cache_stats, metal_device, metal_storage_pool_stats, metal_supports_f16,
@@ -42,6 +46,36 @@ use std::time::Instant;
 
 /// Maximum batch size supported by [`Q4FusedMetalLm::generate_batched_with_metrics`].
 pub const Q4_MAX_BATCH_SIZE: usize = FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q;
+
+/// Affine group-64 weight quantization scheme for [`Q4FusedMetalLm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuantScheme {
+    /// Affine 4-bit group-64 (`4.50` bits/weight, `3.56x` smaller than `F16`).
+    #[default]
+    Q4Group64,
+    /// Affine 8-bit group-64 (`8.50` bits/weight, `1.88x` smaller than `F16`, near-`F16` fidelity).
+    Q8Group64,
+}
+
+impl QuantScheme {
+    /// Short display label (`"Q4"` or `"Q8"`).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Q4Group64 => "Q4",
+            Self::Q8Group64 => "Q8",
+        }
+    }
+
+    /// Required input-dimension group alignment (`64` for both schemes).
+    #[must_use]
+    pub const fn group_size(self) -> usize {
+        match self {
+            Self::Q4Group64 => Q4_GROUP_SIZE,
+            Self::Q8Group64 => Q8_GROUP_SIZE,
+        }
+    }
+}
 
 /// Memory footprint and compression statistics for a quantized [`Q4FusedMetalLm`].
 #[derive(Debug, Clone, Copy)]
@@ -159,6 +193,7 @@ struct Q4StepScratch {
 }
 
 struct Q4Workspace {
+    device: &'static MetalDevice,
     batch: usize,
     kv_stride: usize,
     k_caches: Vec<MetalBuffer<F16>>,
@@ -173,8 +208,32 @@ struct Q4Workspace {
     last_argmax_buf: MetalBuffer<u32>,
 }
 
+impl Drop for Q4Workspace {
+    fn drop(&mut self) {
+        let mut victims = Vec::with_capacity(
+            self.k_caches.len()
+                + self.v_caches.len()
+                + 3
+                + (FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q + 1) * 11,
+        );
+        for b in &self.k_caches {
+            victims.push(b.wgpu_buffer().raw());
+        }
+        for b in &self.v_caches {
+            victims.push(b.wgpu_buffer().raw());
+        }
+        victims.push(self.last_normed_buf.wgpu_buffer().raw());
+        victims.push(self.last_logits_buf.wgpu_buffer().raw());
+        victims.push(self.last_argmax_buf.wgpu_buffer().raw());
+        for s in self.scratch_by_seq.iter().flatten() {
+            s.collect_raw_buffers(&mut victims);
+        }
+        self.device.evict_bind_group_cache_buffers(&victims);
+    }
+}
+
 enum LmHeadStorage {
-    Q4 {
+    Quantized {
         q: MetalBuffer<u32>,
         sb: MetalBuffer<u32>,
     },
@@ -182,11 +241,13 @@ enum LmHeadStorage {
     F16Separate(MetalBuffer<F16>),
 }
 
-/// Pre-packed fused `Q4Group64` decoder-only causal language model executing on
-/// Apple Silicon Metal via Hephaestus `Q4Group64` + fused decode kernels.
+/// Pre-packed fused `Q4Group64` / `Q8Group64` decoder-only causal language
+/// model executing on Apple Silicon Metal via Hephaestus quantized + fused
+/// decode kernels.
 pub struct Q4FusedMetalLm {
     /// Model architecture configuration.
     pub config: CausalLmConfig,
+    scheme: QuantScheme,
     device: &'static MetalDevice,
     embed_tokens: MetalBuffer<F16>,
     layers: Vec<Q4Layer>,
@@ -196,6 +257,47 @@ pub struct Q4FusedMetalLm {
     sin_half: MetalBuffer<F16>,
     weight_stats: Q4WeightStats,
     workspace: Mutex<Option<Q4Workspace>>,
+}
+
+impl Drop for Q4FusedMetalLm {
+    fn drop(&mut self) {
+        // Drop workspace first so its KV/scratch entries are selectively evicted.
+        if let Ok(mut guard) = self.workspace.lock() {
+            *guard = None;
+        }
+        let mut victims = Vec::with_capacity(self.layers.len() * 14 + 6);
+        victims.push(self.embed_tokens.wgpu_buffer().raw());
+        victims.push(self.final_norm.wgpu_buffer().raw());
+        victims.push(self.cos_half.wgpu_buffer().raw());
+        victims.push(self.sin_half.wgpu_buffer().raw());
+        match &self.lm_head {
+            LmHeadStorage::Quantized { q, sb } => {
+                victims.push(q.wgpu_buffer().raw());
+                victims.push(sb.wgpu_buffer().raw());
+            }
+            LmHeadStorage::F16Tied => {}
+            LmHeadStorage::F16Separate(b) => {
+                victims.push(b.wgpu_buffer().raw());
+            }
+        }
+        for l in &self.layers {
+            victims.push(l.in_norm.wgpu_buffer().raw());
+            victims.push(l.post_norm.wgpu_buffer().raw());
+            victims.push(l.q_norm.wgpu_buffer().raw());
+            victims.push(l.k_norm.wgpu_buffer().raw());
+            victims.push(l.qkv_q.wgpu_buffer().raw());
+            victims.push(l.qkv_sb.wgpu_buffer().raw());
+            victims.push(l.o_q.wgpu_buffer().raw());
+            victims.push(l.o_sb.wgpu_buffer().raw());
+            victims.push(l.gate_q.wgpu_buffer().raw());
+            victims.push(l.gate_sb.wgpu_buffer().raw());
+            victims.push(l.up_q.wgpu_buffer().raw());
+            victims.push(l.up_sb.wgpu_buffer().raw());
+            victims.push(l.down_q.wgpu_buffer().raw());
+            victims.push(l.down_sb.wgpu_buffer().raw());
+        }
+        self.device.evict_bind_group_cache_buffers(&victims);
+    }
 }
 
 enum LogitMode {
@@ -222,60 +324,89 @@ struct HostLayerRaw {
     down: Vec<f32>,
 }
 
+struct PackedWeights {
+    q_weights: Vec<u32>,
+    scales_biases: Vec<u32>,
+}
+
+fn quantize_matrix(
+    src: &[f32],
+    rows: usize,
+    cols: usize,
+    scheme: QuantScheme,
+) -> Result<PackedWeights, String> {
+    match scheme {
+        QuantScheme::Q4Group64 => {
+            let p = quantize_q4_group64_f32(src, rows, cols).map_err(|e| e.to_string())?;
+            Ok(PackedWeights {
+                q_weights: p.q_weights,
+                scales_biases: p.scales_biases,
+            })
+        }
+        QuantScheme::Q8Group64 => {
+            let p = quantize_q8_group64_f32(src, rows, cols).map_err(|e| e.to_string())?;
+            Ok(PackedWeights {
+                q_weights: p.q_weights,
+                scales_biases: p.scales_biases,
+            })
+        }
+    }
+}
+
 struct HostLayerQuantized {
     in_norm: Vec<F16>,
     post_norm: Vec<F16>,
     q_norm: Vec<F16>,
     k_norm: Vec<F16>,
-    qkv: Q4Group64Packed,
-    o: Q4Group64Packed,
-    gate: Q4Group64Packed,
-    up: Q4Group64Packed,
-    down: Q4Group64Packed,
+    qkv: PackedWeights,
+    o: PackedWeights,
+    gate: PackedWeights,
+    up: PackedWeights,
+    down: PackedWeights,
 }
 
 fn to_f16_vec(src: &[f32]) -> Vec<F16> {
     src.iter().map(|&v| F16::from_f32(v)).collect()
 }
 
-fn validate_q4_config(cfg: &CausalLmConfig) -> Result<(), String> {
+fn validate_q4_config(cfg: &CausalLmConfig, scheme: QuantScheme) -> Result<(), String> {
     cfg.validate().map_err(|e| e.to_string())?;
+    let label = scheme.label();
+    let group_size = scheme.group_size();
     let d = cfg.hidden_size;
     let q_dim = cfg.num_attention_heads * cfg.head_dim;
     let inter = cfg.intermediate_size;
-    if !d.is_multiple_of(Q4_GROUP_SIZE) {
+    if !d.is_multiple_of(group_size) {
         return Err(format!(
-            "Q4 Metal decode requires hidden_size ({d}) to be a multiple of {Q4_GROUP_SIZE}"
+            "{label} Metal decode requires hidden_size ({d}) to be a multiple of {group_size}"
         ));
     }
-    if !q_dim.is_multiple_of(Q4_GROUP_SIZE) {
+    if !q_dim.is_multiple_of(group_size) {
         return Err(format!(
-            "Q4 Metal decode requires num_attention_heads * head_dim ({q_dim}) to be a multiple of {Q4_GROUP_SIZE}"
+            "{label} Metal decode requires num_attention_heads * head_dim ({q_dim}) to be a multiple of {group_size}"
         ));
     }
-    if !inter.is_multiple_of(Q4_GROUP_SIZE) {
+    if !inter.is_multiple_of(group_size) {
         return Err(format!(
-            "Q4 Metal decode requires intermediate_size ({inter}) to be a multiple of {Q4_GROUP_SIZE}"
+            "{label} Metal decode requires intermediate_size ({inter}) to be a multiple of {group_size}"
         ));
     }
     if !cfg.head_dim.is_multiple_of(2) || cfg.head_dim > 256 {
         return Err(format!(
-            "Q4 Metal decode requires even head_dim <= 256, got {}",
+            "{label} Metal decode requires even head_dim <= 256, got {}",
             cfg.head_dim
         ));
     }
     if cfg.attention_bias {
-        return Err(
-            "Q4 fused Metal decode does not support attention_bias=true models yet; use --dtype f16 or f32"
-                .to_owned(),
-        );
+        return Err(format!(
+            "{label} fused Metal decode does not support attention_bias=true models yet; use --dtype f16 or f32"
+        ));
     }
     match metal_supports_f16() {
         Ok(true) => Ok(()),
-        Ok(false) => Err(
-            "Metal device does not support ShaderF16; Q4 fused Metal decode requires ShaderF16"
-                .to_owned(),
-        ),
+        Ok(false) => Err(format!(
+            "Metal device does not support ShaderF16; {label} fused Metal decode requires ShaderF16"
+        )),
         Err(err) => Err(format!("failed to query Metal ShaderF16 capability: {err}")),
     }
 }
@@ -286,12 +417,13 @@ fn quantize_layer_host(
     q_dim: usize,
     d: usize,
     inter: usize,
+    scheme: QuantScheme,
 ) -> Result<HostLayerQuantized, String> {
-    let qkv = quantize_q4_group64_f32(&raw.qkv, qkv_dim, d).map_err(|e| e.to_string())?;
-    let o = quantize_q4_group64_f32(&raw.o, d, q_dim).map_err(|e| e.to_string())?;
-    let gate = quantize_q4_group64_f32(&raw.gate, inter, d).map_err(|e| e.to_string())?;
-    let up = quantize_q4_group64_f32(&raw.up, inter, d).map_err(|e| e.to_string())?;
-    let down = quantize_q4_group64_f32(&raw.down, d, inter).map_err(|e| e.to_string())?;
+    let qkv = quantize_matrix(&raw.qkv, qkv_dim, d, scheme)?;
+    let o = quantize_matrix(&raw.o, d, q_dim, scheme)?;
+    let gate = quantize_matrix(&raw.gate, inter, d, scheme)?;
+    let up = quantize_matrix(&raw.up, inter, d, scheme)?;
+    let down = quantize_matrix(&raw.down, d, inter, scheme)?;
     Ok(HostLayerQuantized {
         in_norm: to_f16_vec(&raw.in_norm),
         post_norm: to_f16_vec(&raw.post_norm),
@@ -305,6 +437,7 @@ fn quantize_layer_host(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn quantize_all_parallel(
     raw_layers: Vec<HostLayerRaw>,
     lm_head_f32: Option<&[f32]>,
@@ -313,7 +446,8 @@ fn quantize_all_parallel(
     q_dim: usize,
     d: usize,
     inter: usize,
-) -> Result<(Vec<HostLayerQuantized>, Option<Q4Group64Packed>), String> {
+    scheme: QuantScheme,
+) -> Result<(Vec<HostLayerQuantized>, Option<PackedWeights>), String> {
     let num_layers = raw_layers.len();
     let workers = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
@@ -324,12 +458,10 @@ fn quantize_all_parallel(
     let mut layer_results: Vec<Result<HostLayerQuantized, String>> = (0..num_layers)
         .map(|_| Err("layer quantization did not run".to_owned()))
         .collect();
-    let mut lm_head_res: Result<Option<Q4Group64Packed>, String> = Ok(None);
+    let mut lm_head_res: Result<Option<PackedWeights>, String> = Ok(None);
 
     std::thread::scope(|s| {
-        let lm_handle = lm_head_f32.map(|w| {
-            s.spawn(move || quantize_q4_group64_f32(w, vocab, d).map_err(|e| e.to_string()))
-        });
+        let lm_handle = lm_head_f32.map(|w| s.spawn(move || quantize_matrix(w, vocab, d, scheme)));
 
         let layer_workers = workers
             .saturating_sub(usize::from(lm_head_f32.is_some()))
@@ -344,7 +476,7 @@ fn quantize_all_parallel(
             handles.push(s.spawn(move || {
                 for (slot, dst) in raw_chunk.iter_mut().zip(out_chunk.iter_mut()) {
                     if let Some(raw) = slot.take() {
-                        *dst = quantize_layer_host(raw, qkv_dim, q_dim, d, inter);
+                        *dst = quantize_layer_host(raw, qkv_dim, q_dim, d, inter, scheme);
                     }
                 }
             }));
@@ -487,16 +619,87 @@ impl Q4StepScratch {
         }
         Ok(())
     }
+
+    fn collect_raw_buffers<'a>(&'a self, out: &mut Vec<&'a RawWgpuBuffer>) {
+        out.push(self.token_ids.wgpu_buffer().raw());
+        out.push(self.h_buf.wgpu_buffer().raw());
+        out.push(self.normed_buf.wgpu_buffer().raw());
+        out.push(self.qkv_buf.wgpu_buffer().raw());
+        out.push(self.q_rot_buf.wgpu_buffer().raw());
+        out.push(self.attn_raw_buf.wgpu_buffer().raw());
+        if let Some(ref b) = self.attn_merged_buf {
+            out.push(b.wgpu_buffer().raw());
+        }
+        out.push(self.proj_buf.wgpu_buffer().raw());
+        out.push(self.mlp_buf.wgpu_buffer().raw());
+        if let Some(ref b) = self.logits_buf {
+            out.push(b.wgpu_buffer().raw());
+        }
+        if let Some(ref b) = self.argmax_buf {
+            out.push(b.wgpu_buffer().raw());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_quant_matmul(
+    dev: &MetalDevice,
+    scheme: QuantScheme,
+    a: &MetalBuffer<F16>,
+    q: &MetalBuffer<u32>,
+    sb: &MetalBuffer<u32>,
+    out: &MetalBuffer<F16>,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<(), HephaestusError> {
+    match scheme {
+        QuantScheme::Q4Group64 => {
+            MetalQuantizedMatmulOps::default().q4_matmul_into(dev, a, q, sb, out, m, n, k)
+        }
+        QuantScheme::Q8Group64 => {
+            MetalQuantizedMatmulOps::default().q8_matmul_into(dev, a, q, sb, out, m, n, k)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_quant_gate_up_swiglu(
+    dev: &MetalDevice,
+    scheme: QuantScheme,
+    a: &MetalBuffer<F16>,
+    gate_q: &MetalBuffer<u32>,
+    gate_sb: &MetalBuffer<u32>,
+    up_q: &MetalBuffer<u32>,
+    up_sb: &MetalBuffer<u32>,
+    out: &MetalBuffer<F16>,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<(), HephaestusError> {
+    match scheme {
+        QuantScheme::Q4Group64 => MetalQuantizedMatmulOps::default()
+            .q4_gate_up_swiglu_into(dev, a, gate_q, gate_sb, up_q, up_sb, out, m, n, k),
+        QuantScheme::Q8Group64 => MetalQuantizedMatmulOps::default()
+            .q8_gate_up_swiglu_into(dev, a, gate_q, gate_sb, up_q, up_sb, out, m, n, k),
+    }
 }
 
 impl Q4FusedMetalLm {
+    /// Return the affine group-64 quantization scheme (`Q4Group64` or `Q8Group64`).
+    #[must_use]
+    pub const fn scheme(&self) -> QuantScheme {
+        self.scheme
+    }
+
     /// Return static weight packing and compression statistics for this model.
     #[must_use]
     pub const fn weight_stats(&self) -> Q4WeightStats {
         self.weight_stats
     }
 
-    /// Release any cached KV/scratch workspace buffers held by this model.
+    /// Release any cached KV/scratch workspace buffers held by this model and
+    /// selectively evict their entries from the Metal bind-group cache.
     pub fn clear_workspace(&self) {
         if let Ok(mut guard) = self.workspace.lock() {
             *guard = None;
@@ -516,7 +719,7 @@ impl Q4FusedMetalLm {
         T: Float + FloatElement + NumericElement + coeus_cpu::RealScalar,
         B: coeus_ops::BackendOps<T> + Default,
     {
-        Self::from_causal_lm_with_options(model, false)
+        Self::from_causal_lm_with_scheme(model, QuantScheme::Q4Group64, false)
     }
 
     /// Quantize a merged (non-LoRA) [`CausalLm`] into a pre-packed fused
@@ -537,12 +740,34 @@ impl Q4FusedMetalLm {
         T: Float + FloatElement + NumericElement + coeus_cpu::RealScalar,
         B: coeus_ops::BackendOps<T> + Default,
     {
+        Self::from_causal_lm_with_scheme(model, QuantScheme::Q4Group64, keep_lm_head_f16)
+    }
+
+    /// Quantize a merged (non-LoRA) [`CausalLm`] into a pre-packed fused
+    /// `Q4Group64` or `Q8Group64` Metal model, optionally keeping `lm_head` in
+    /// `F16`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if LoRA adapters are still active, model dimensions are
+    /// incompatible with `scheme` (`k % 64 != 0` or `attention_bias`),
+    /// Metal `ShaderF16` is unavailable, or quantization/upload fails.
+    pub fn from_causal_lm_with_scheme<T, B>(
+        model: &CausalLm<T, B>,
+        scheme: QuantScheme,
+        keep_lm_head_f16: bool,
+    ) -> Result<Self, String>
+    where
+        T: Float + FloatElement + NumericElement + coeus_cpu::RealScalar,
+        B: coeus_ops::BackendOps<T> + Default,
+    {
         if model.lora_active {
-            return Err(
-                "merge LoRA adapters with `merge_adapters()` before quantizing to Q4".to_owned(),
-            );
+            return Err(format!(
+                "merge LoRA adapters with `merge_adapters()` before quantizing to {}",
+                scheme.label()
+            ));
         }
-        validate_q4_config(&model.config)?;
+        validate_q4_config(&model.config, scheme)?;
 
         let cfg = &model.config;
         let d = cfg.hidden_size;
@@ -568,9 +793,9 @@ impl Q4FusedMetalLm {
 
         let embed_f32 = to_f32_vec(&model.embed_tokens.weight.tensor)?;
         let final_norm_f32 = to_f32_vec(&model.norm.weight.tensor)?;
-        let lm_head_f32 = match model.lm_head {
-            Some(ref head) => to_f32_vec(&head.weight.tensor)?,
-            None => embed_f32.clone(),
+        let separate_lm_head_f32 = match model.lm_head {
+            Some(ref head) => Some(to_f32_vec(&head.weight.tensor)?),
+            None => None,
         };
 
         let ones_head = vec![1.0_f32; cfg.head_dim];
@@ -607,9 +832,10 @@ impl Q4FusedMetalLm {
 
         Self::upload_from_host(
             cfg.clone(),
+            scheme,
             &embed_f32,
             &final_norm_f32,
-            &lm_head_f32,
+            separate_lm_head_f32.as_deref(),
             keep_lm_head_f16,
             raw_layers,
             vocab,
@@ -629,7 +855,7 @@ impl Q4FusedMetalLm {
     /// Returns an error if config/weights/adapter cannot be loaded, dimensions
     /// are incompatible with `Q4Group64`, or Metal upload fails.
     pub fn from_safetensors_dir(dir: &Path, adapter: Option<&Path>) -> Result<Self, String> {
-        Self::from_safetensors_dir_with_options(dir, adapter, false)
+        Self::from_safetensors_dir_with_scheme(dir, adapter, QuantScheme::Q4Group64, false)
     }
 
     /// Load a HuggingFace `safetensors` directory directly into a fused
@@ -644,17 +870,39 @@ impl Q4FusedMetalLm {
         adapter: Option<&Path>,
         keep_lm_head_f16: bool,
     ) -> Result<Self, String> {
+        Self::from_safetensors_dir_with_scheme(
+            dir,
+            adapter,
+            QuantScheme::Q4Group64,
+            keep_lm_head_f16,
+        )
+    }
+
+    /// Load a HuggingFace `safetensors` directory directly into a fused
+    /// `Q4Group64` or `Q8Group64` Metal model with explicit control over
+    /// `scheme` and `keep_lm_head_f16`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if config/weights/adapter cannot be loaded, dimensions
+    /// are incompatible with `scheme`, or Metal upload fails.
+    pub fn from_safetensors_dir_with_scheme(
+        dir: &Path,
+        adapter: Option<&Path>,
+        scheme: QuantScheme,
+        keep_lm_head_f16: bool,
+    ) -> Result<Self, String> {
         if let Some(ad_path) = adapter {
             let mut f32_model =
                 CausalLm::<f32, MoiraiBackend>::from_safetensors_dir_inference(dir)?;
             f32_model.load_adapter_safetensors_with_grad(ad_path, false)?;
             f32_model.merge_adapters().map_err(|e| e.to_string())?;
-            return Self::from_causal_lm_with_options(&f32_model, keep_lm_head_f16);
+            return Self::from_causal_lm_with_scheme(&f32_model, scheme, keep_lm_head_f16);
         }
 
         let cfg =
             CausalLmConfig::from_hf_json(&dir.join("config.json")).map_err(|e| e.to_string())?;
-        validate_q4_config(&cfg)?;
+        validate_q4_config(&cfg, scheme)?;
 
         let mut state: StateDict<f32, MoiraiBackend> =
             load_safetensors_sharded(dir, StateLimits::large_model()).map_err(|e| e.to_string())?;
@@ -685,10 +933,10 @@ impl Q4FusedMetalLm {
 
         let embed_f32 = take_vec(&mut state, "model.embed_tokens.weight", &[vocab, d])?;
         let final_norm_f32 = take_vec(&mut state, "model.norm.weight", &[d])?;
-        let lm_head_f32 = if cfg.tie_word_embeddings {
-            embed_f32.clone()
+        let separate_lm_head_f32 = if cfg.tie_word_embeddings {
+            None
         } else {
-            take_vec(&mut state, "lm_head.weight", &[vocab, d])?
+            Some(take_vec(&mut state, "lm_head.weight", &[vocab, d])?)
         };
 
         let ones_head = vec![1.0_f32; cfg.head_dim];
@@ -770,9 +1018,10 @@ impl Q4FusedMetalLm {
 
         Self::upload_from_host(
             cfg,
+            scheme,
             &embed_f32,
             &final_norm_f32,
-            &lm_head_f32,
+            separate_lm_head_f32.as_deref(),
             keep_lm_head_f16,
             raw_layers,
             vocab,
@@ -786,9 +1035,10 @@ impl Q4FusedMetalLm {
     #[allow(clippy::too_many_arguments)]
     fn upload_from_host(
         cfg: CausalLmConfig,
+        scheme: QuantScheme,
         embed_f32: &[f32],
         final_norm_f32: &[f32],
-        lm_head_f32: &[f32],
+        separate_lm_head_f32: Option<&[f32]>,
         keep_lm_head_f16: bool,
         raw_layers: Vec<HostLayerRaw>,
         vocab: usize,
@@ -798,9 +1048,18 @@ impl Q4FusedMetalLm {
         inter: usize,
     ) -> Result<Self, String> {
         let device = metal_device().map_err(|e| format!("failed to acquire Metal device: {e}"))?;
-        let lm_q4_input = (!keep_lm_head_f16).then_some(lm_head_f32);
-        let (quantized_layers, lm_head_q4) =
-            quantize_all_parallel(raw_layers, lm_q4_input, vocab, qkv_dim, q_dim, d, inter)?;
+        let lm_head_src = separate_lm_head_f32.unwrap_or(embed_f32);
+        let lm_quant_input = (!keep_lm_head_f16).then_some(lm_head_src);
+        let (quantized_layers, lm_head_quant) = quantize_all_parallel(
+            raw_layers,
+            lm_quant_input,
+            vocab,
+            qkv_dim,
+            q_dim,
+            d,
+            inter,
+            scheme,
+        )?;
 
         let rope = RotaryEmbedding::<f32, MoiraiBackend>::with_scaling(
             cfg.max_position_embeddings,
@@ -827,19 +1086,17 @@ impl Q4FusedMetalLm {
             + sin_half_f16.len())
             * 2) as u64;
 
-        let lm_head = if let Some(q4) = lm_head_q4 {
+        let lm_head = if let Some(q) = lm_head_quant {
             linear_weight_count += (vocab as u64) * (d as u64);
-            linear_q4_bytes += ((q4.q_weights.len() + q4.scales_biases.len()) * 4) as u64;
-            LmHeadStorage::Q4 {
-                q: device.upload(&q4.q_weights).map_err(|e| e.to_string())?,
-                sb: device
-                    .upload(&q4.scales_biases)
-                    .map_err(|e| e.to_string())?,
+            linear_q4_bytes += ((q.q_weights.len() + q.scales_biases.len()) * 4) as u64;
+            LmHeadStorage::Quantized {
+                q: device.upload(&q.q_weights).map_err(|e| e.to_string())?,
+                sb: device.upload(&q.scales_biases).map_err(|e| e.to_string())?,
             }
         } else if cfg.tie_word_embeddings {
             LmHeadStorage::F16Tied
         } else {
-            let head_f16 = to_f16_vec(lm_head_f32);
+            let head_f16 = to_f16_vec(lm_head_src);
             non_linear_f16_bytes += (head_f16.len() * 2) as u64;
             LmHeadStorage::F16Separate(device.upload(&head_f16).map_err(|e| e.to_string())?)
         };
@@ -917,6 +1174,7 @@ impl Q4FusedMetalLm {
 
         Ok(Self {
             config: cfg,
+            scheme,
             device,
             embed_tokens,
             layers,
@@ -975,6 +1233,7 @@ impl Q4FusedMetalLm {
                 .alloc_uninitialized::<u32>(batch)
                 .map_err(|e| format!("Q4 last_argmax alloc: {e}"))?;
             *slot = Some(Q4Workspace {
+                device: self.device,
                 batch,
                 kv_stride,
                 k_caches,
@@ -1128,12 +1387,13 @@ impl Q4FusedMetalLm {
                     eps,
                 )?;
 
-                // 3. All decoder layers (fused QKV Q4 + QK-Norm/RoPE/KV-write +
-                //    Flash-Decode + O-proj Q4 + fused Residual+RMSNorm +
-                //    fused Gate+Up SwiGLU Q4 + Down-proj Q4 + fused Residual+NextNorm).
+                // 3. All decoder layers (fused QKV Q4/Q8 + QK-Norm/RoPE/KV-write +
+                //    Flash-Decode + O-proj Q4/Q8 + fused Residual+RMSNorm +
+                //    fused Gate+Up SwiGLU Q4/Q8 + Down-proj Q4/Q8 + fused Residual+NextNorm).
                 for (li, layer) in self.layers.iter().enumerate() {
-                    MetalQuantizedMatmulOps::default().q4_matmul_into(
+                    dispatch_quant_matmul(
                         dev,
+                        self.scheme,
                         &scratch.normed_buf,
                         &layer.qkv_q,
                         &layer.qkv_sb,
@@ -1209,8 +1469,9 @@ impl Q4FusedMetalLm {
                         (Some(ref merged), true) => merged,
                         _ => &scratch.attn_raw_buf,
                     };
-                    MetalQuantizedMatmulOps::default().q4_matmul_into(
+                    dispatch_quant_matmul(
                         dev,
+                        self.scheme,
                         attn_for_o,
                         &layer.o_q,
                         &layer.o_sb,
@@ -1230,8 +1491,9 @@ impl Q4FusedMetalLm {
                         d,
                         eps,
                     )?;
-                    MetalQuantizedMatmulOps::default().q4_gate_up_swiglu_into(
+                    dispatch_quant_gate_up_swiglu(
                         dev,
+                        self.scheme,
                         &scratch.normed_buf,
                         &layer.gate_q,
                         &layer.gate_sb,
@@ -1242,8 +1504,9 @@ impl Q4FusedMetalLm {
                         inter,
                         d,
                     )?;
-                    MetalQuantizedMatmulOps::default().q4_matmul_into(
+                    dispatch_quant_matmul(
                         dev,
+                        self.scheme,
                         &scratch.mlp_buf,
                         &layer.down_q,
                         &layer.down_sb,
@@ -1285,9 +1548,10 @@ impl Q4FusedMetalLm {
                             &scratch.normed_buf
                         };
                         match &self.lm_head {
-                            LmHeadStorage::Q4 { q, sb } => {
-                                MetalQuantizedMatmulOps::default().q4_matmul_into(
+                            LmHeadStorage::Quantized { q, sb } => {
+                                dispatch_quant_matmul(
                                     dev,
+                                    self.scheme,
                                     head_in,
                                     q,
                                     sb,
@@ -1331,9 +1595,10 @@ impl Q4FusedMetalLm {
                             hephaestus_core_err("missing argmax_buf for AllTokensGreedy")
                         })?;
                         match &self.lm_head {
-                            LmHeadStorage::Q4 { q, sb } => {
-                                MetalQuantizedMatmulOps::default().q4_matmul_into(
+                            LmHeadStorage::Quantized { q, sb } => {
+                                dispatch_quant_matmul(
                                     dev,
+                                    self.scheme,
                                     &scratch.normed_buf,
                                     q,
                                     sb,
@@ -2246,7 +2511,7 @@ impl Q4FusedMetalLm {
     ) -> Q4DecodeTelemetry {
         let effective_weight_gb_per_sec = if decode_s > 0.0 && decode_steps > 0 {
             let lm_head_f16_bytes = match self.lm_head {
-                LmHeadStorage::Q4 { .. } => 0.0,
+                LmHeadStorage::Quantized { .. } => 0.0,
                 LmHeadStorage::F16Tied | LmHeadStorage::F16Separate(_) => {
                     (self.config.vocab_size as f64) * (self.config.hidden_size as f64) * 2.0
                 }

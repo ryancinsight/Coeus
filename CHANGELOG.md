@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.30.0] - 2026-12-26 - Q8Group64 fused Metal decode (1,734 tok/s at B=8 with 6/6 F16-identical distilled answers), selective BindGroupCache eviction, and strict behavioral eval-answers
+
+### Breaking / SemVer Notes
+
+- Workspace dependencies bumped to `hephaestus-core 0.48.0` and `hephaestus-{wgpu,metal,cuda,rocm} 0.46.0`.
+- `coeus-core` remains `0.16.2` and `coeus-sparse` remains `0.16.1` (zero changes).
+
+### Added / Fixed / Performance
+
+- [minor] `coeus-ops`, `coeus-accelerator`, `coeus-metal`, `coeus-wgpu`:
+  - Add `fused_q8_matmul`, `fused_q8_gate_up_swiglu`, and defaulted `ElementwiseOps` seams (`try_q8_matmul_storage`, `try_q8_gate_up_swiglu_storage`) across Metal (`f32`/`F16`) and WGPU (`f32`).
+  - Re-export `Q8Group64Packed`, `quantize_q8_group64_{f32,f16}`, `dequantize_q8_group64_f32`, `Q8_GROUP_SIZE`, `Q8_WEIGHTS_PER_U32`, and `RawWgpuBuffer` in `coeus_metal::fused_q4`.
+
+- [minor] `coeus-llm`:
+  - Add `QuantScheme::{Q4Group64, Q8Group64}`, `Q4FusedMetalLm::from_causal_lm_with_scheme`, `Q4FusedMetalLm::from_safetensors_dir_with_scheme`, and CLI `--dtype q8` (`generate`, `--batch-size 1..=8`, `--speculative-draft`, and `eval-answers`) so sub-1B models achieve `F16`-identical accuracy at `1,000–2,000 tok/s`.
+  - Fix GPU VRAM / `BindGroupCache` leak in `Q4Workspace` and `Q4FusedMetalLm`: implement `Drop` on both to call `MetalDevice::evict_bind_group_cache_buffers`, selectively releasing all workspace/weight bind-group handles on `clear_workspace()`, workspace resize, or model drop without disturbing unrelated cached entries.
+  - Eliminate the redundant `622 MiB` host `embed_f32.clone()` during tied-embedding quantized model loading.
+  - Harden `AnswerEvalSuite::atlas_default()` and add sandboxed behavioral Rust verification (`verify_rust_snippet_with_harness` + `AnswerProbe::rust_test_harness`) so physically wrong formulas (`1000 kg/m²/s`, missing `cavitation`, wrong `c_0²/g` wave-equation signs) and stub Rust functions (`pub fn dot(...) -> f32 { 0.0 }`) fail closed.
+
+- Live Apple M4 Max Metal verification on real 96-step distilled `Qwen/Qwen3-0.6B` (`--release --features metal`, 28L, `d=1024`, `V=151,936`):
+  - **Strict `eval-answers` (512 max tokens, including `rustc` behavioral dot-product test harness)**: Base `0/6 (0.0%)` -> Distilled `Q4` `5/6 (83.3%)` (dropped `cavitation`) -> Distilled **`Q8` `6/6 (100.0%)`** (`338.3 tok/s` `M=1`, `375.3` mean / `433.9 tok/s` peak speculative, **6/6 byte-for-byte identical to full `F16`** `6/6` at `101.7 tok/s`).
+  - **128-token Throughput & Efficiency**: `F16 M=1` `101.24 tok/s` -> **`Q8 M=1` `336.84 tok/s`** (`eff_bw=213.3 GB/s`, `633.2 MB` = `8.50 bpw` / `1.88×`) -> **`Q8 spec=4` `376.21 tok/s`** -> **`Q8 B=4` `1,140.01 tok/s`** (`3.51 ms/step`, `steady_misses=+0`, `pool_misses=+0`) -> **`Q8 B=8` `1,733.87 tok/s`** (`4.61 ms/step`, `steady_misses=+0`, `pool_misses=+0`) -> **`Q4 B=8` `1,842.01 tok/s`** (`4.34 ms/step`, `335.2 MB` = `4.50 bpw` / `3.56×`, `steady_misses=+0`, `pool_misses=+0`).
+
 ## [0.29.0] - 2026-12-25 - Q4Group64 fused Metal decode engine (1,872 tok/s at B=8 on Qwen3-0.6B), exact Qwen3/Llama-3 pre-tokenizer, lossless speculative decoding, and verified answer-eval continual distillation
 
 ### Breaking / SemVer Notes

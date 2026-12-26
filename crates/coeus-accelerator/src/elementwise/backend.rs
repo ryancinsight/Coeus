@@ -1286,6 +1286,66 @@ where
             })
         })
     }
+
+    fn try_q8_matmul_storage(
+        &self,
+        a: &Self::DeviceBuffer<T>,
+        q_weights: &Self::DeviceBuffer<u32>,
+        scales_biases: &Self::DeviceBuffer<u32>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        P::try_q8_matmul(
+            a.buffer(),
+            q_weights.buffer(),
+            scales_biases.buffer(),
+            m,
+            n,
+            k,
+        )
+        .map(|res| {
+            res.map(|buffer| {
+                // SAFETY: `q8_matmul_into` initializes all `m * n` output elements
+                // (or returns an empty zeroed buffer).
+                unsafe { HephaestusStorage::from_buffer(buffer) }
+            })
+            .map_err(|source| P::Error::from(HephaestusBackendError::device("q8_matmul", source)))
+        })
+    }
+
+    fn try_q8_gate_up_swiglu_storage(
+        &self,
+        a: &Self::DeviceBuffer<T>,
+        gate_q: &Self::DeviceBuffer<u32>,
+        gate_sb: &Self::DeviceBuffer<u32>,
+        up_q: &Self::DeviceBuffer<u32>,
+        up_sb: &Self::DeviceBuffer<u32>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        P::try_q8_gate_up_swiglu(
+            a.buffer(),
+            gate_q.buffer(),
+            gate_sb.buffer(),
+            up_q.buffer(),
+            up_sb.buffer(),
+            m,
+            n,
+            k,
+        )
+        .map(|res| {
+            res.map(|buffer| {
+                // SAFETY: `q8_gate_up_swiglu_into` initializes all `m * n` output
+                // elements (or returns an empty zeroed buffer).
+                unsafe { HephaestusStorage::from_buffer(buffer) }
+            })
+            .map_err(|source| {
+                P::Error::from(HephaestusBackendError::device("q8_gate_up_swiglu", source))
+            })
+        })
+    }
 }
 
 #[cfg(test)]

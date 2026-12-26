@@ -71,6 +71,7 @@ pub use llm_ops::{
     flash_decode_two_tier as fused_flash_decode_two_tier,
     invert_unit_lower_tri as fused_invert_unit_lower_tri,
     q4_gate_up_swiglu as fused_q4_gate_up_swiglu, q4_matmul as fused_q4_matmul,
+    q8_gate_up_swiglu as fused_q8_gate_up_swiglu, q8_matmul as fused_q8_matmul,
     quest_select_blocks as fused_quest_select_blocks,
     quest_select_blocks_into as fused_quest_select_blocks_into, rms_norm as fused_rms_norm,
     rms_norm_offset as fused_rms_norm_offset, rms_norm_residual as fused_rms_norm_residual,

@@ -302,6 +302,40 @@ where
     ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<T>>> {
         None
     }
+
+    /// Optional affine `Q8Group64` quantized matmul hook returning a newly
+    /// allocated compact output buffer.
+    ///
+    /// Returning `None` directs callers to fall back to dense execution.
+    #[allow(clippy::too_many_arguments)]
+    fn try_q8_matmul(
+        _a: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _q_weights: &<Self::Device as ComputeDevice>::Buffer<u32>,
+        _scales_biases: &<Self::Device as ComputeDevice>::Buffer<u32>,
+        _m: usize,
+        _n: usize,
+        _k: usize,
+    ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<T>>> {
+        None
+    }
+
+    /// Optional fused `Q8Group64` gate+up SwiGLU hook returning a newly
+    /// allocated compact output buffer.
+    ///
+    /// Returning `None` directs callers to fall back to unfused execution.
+    #[allow(clippy::too_many_arguments)]
+    fn try_q8_gate_up_swiglu(
+        _a: &<Self::Device as ComputeDevice>::Buffer<T>,
+        _gate_q: &<Self::Device as ComputeDevice>::Buffer<u32>,
+        _gate_sb: &<Self::Device as ComputeDevice>::Buffer<u32>,
+        _up_q: &<Self::Device as ComputeDevice>::Buffer<u32>,
+        _up_sb: &<Self::Device as ComputeDevice>::Buffer<u32>,
+        _m: usize,
+        _n: usize,
+        _k: usize,
+    ) -> Option<hephaestus_core::Result<<Self::Device as ComputeDevice>::Buffer<T>>> {
+        None
+    }
 }
 
 /// Provider implementation of scalar exponentiation over strided views.

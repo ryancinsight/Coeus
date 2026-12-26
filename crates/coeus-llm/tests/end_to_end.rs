@@ -2855,6 +2855,7 @@ fn answer_eval_suite_scores_domain_probes_think_tags_and_rustc() {
         required_any: vec![vec!["--jsd-anneal".to_owned(), "jsd".to_owned()]],
         forbidden: vec!["--ldora".to_owned(), "--sldora".to_owned()],
         check_rust_compile: false,
+        rust_test_harness: None,
         require_balanced_think: true,
         max_new_tokens: 64,
     };
@@ -2884,6 +2885,7 @@ fn answer_eval_suite_scores_domain_probes_think_tags_and_rustc() {
         required_any: Vec::new(),
         forbidden: Vec::new(),
         check_rust_compile: true,
+        rust_test_harness: None,
         require_balanced_think: true,
         max_new_tokens: 64,
     };
@@ -2903,7 +2905,74 @@ fn answer_eval_suite_scores_domain_probes_think_tags_and_rustc() {
     cfg.max_position_embeddings = 128;
     let model = CausalLm::<f32, MoiraiBackend>::new(cfg, 19).unwrap();
     let default_suite = AnswerEvalSuite::atlas_default();
-    assert!(default_suite.probes.len() >= 6);
+    assert_eq!(default_suite.probes.len(), 6);
+
+    // 3b. Strict atlas_default() probes must PASS textbook-exact answers AND REJECT
+    //     wrong physics/math/stub-Rust answers (including Q4 PTQ drifts).
+    let find_probe = |id: &str| {
+        default_suite
+            .probes
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap_or_else(|| panic!("missing probe {id}"))
+    };
+    let z_probe = find_probe("ultrasound_acoustic_impedance");
+    assert!(
+        score_answer_probe(
+            z_probe,
+            "Specific acoustic impedance is Z = rho * c with SI unit kg/(m²·s) (1 Rayl = 1 kg/(m²·s))."
+        )
+        .0
+    );
+    assert!(
+        !score_answer_probe(z_probe, "Z = rho * c with SI unit 1000 kg/m²/s (Rayl).").0,
+        "wrong 1000 kg/m²/s conversion must be rejected"
+    );
+
+    let mi_probe = find_probe("ultrasound_mechanical_index");
+    assert!(
+        score_answer_probe(
+            mi_probe,
+            "MI = p_r / sqrt(f_c), estimating non-thermal inertial acoustic cavitation."
+        )
+        .0
+    );
+    assert!(
+        !score_answer_probe(
+            mi_probe,
+            "Mechanical Index MI = p_r / sqrt(f_c), estimating inertial acoustic shock at frequency f_c."
+        )
+        .0,
+        "omitting cavitation must be rejected"
+    );
+    assert!(
+        !score_answer_probe(
+            mi_probe,
+            "MI = p_r / sqrt(p_m) where p_m is mean arterial pressure in mmHg, estimating cavitation."
+        )
+        .0,
+        "hallucinated denominator sqrt(p_m) without frequency/MHz must be rejected"
+    );
+
+    let wave_probe = find_probe("physics_wave_equation");
+    assert!(score_answer_probe(wave_probe, "∇²p(r, t) - (1 / c_0²) ∂²p(r, t)/∂t² = 0").0);
+    assert!(
+        !score_answer_probe(wave_probe, "∇²p(r, t) - (c_0² / g) ∂²p(r, t)/∂t² = 0").0,
+        "wrong c_0^2 / g coefficient must be rejected"
+    );
+
+    let dot_probe = find_probe("rust_compile_checked_dot_product");
+    assert!(
+        score_answer_probe(dot_probe, good_rust).0,
+        "valid iterator dot product must pass compile + behavioral harness"
+    );
+    let stub_dot = "```rust\npub fn dot(_a: &[f32], _b: &[f32]) -> f32 { 0.0 }\n```";
+    let (stub_ok, _, stub_fails) = score_answer_probe(dot_probe, stub_dot);
+    assert!(
+        !stub_ok && stub_fails.iter().any(|f| f.contains("behavioral harness")),
+        "stub dot returning 0.0 must fail behavioral harness, got {stub_fails:?}"
+    );
+
     let mini_suite = AnswerEvalSuite {
         probes: vec![AnswerProbe {
             id: "smoke".to_owned(),
@@ -2913,6 +2982,7 @@ fn answer_eval_suite_scores_domain_probes_think_tags_and_rustc() {
             required_any: Vec::new(),
             forbidden: Vec::new(),
             check_rust_compile: false,
+            rust_test_harness: None,
             require_balanced_think: false,
             max_new_tokens: 6,
         }],
