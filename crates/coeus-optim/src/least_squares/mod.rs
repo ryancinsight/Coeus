@@ -14,6 +14,7 @@ mod batch;
 mod config;
 mod diagnostics;
 mod levenberg_marquardt;
+mod model;
 mod problem;
 
 #[cfg(test)]

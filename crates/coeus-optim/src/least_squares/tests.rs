@@ -345,3 +345,123 @@ macro_rules! scalar_suite {
 
 scalar_suite!(single_precision, f32);
 scalar_suite!(double_precision, f64);
+
+#[test]
+fn gain_rejects_an_optimistic_prediction_without_refreshing_the_jacobian() {
+    use std::cell::Cell;
+    struct Flat(Cell<usize>);
+    impl LeastSquaresProblem<f64> for Flat {
+        fn parameter_count(&self) -> usize {
+            1
+        }
+        fn residual_count(&self) -> usize {
+            1
+        }
+        fn residuals(&self, p: &[f64], r: &mut [f64]) -> Result<(), ProblemError> {
+            // Smooth, saturating. At zero the tangent predicts essentially
+            // complete reduction, but any actual decrease is at most 1e-6.
+            r[0] = 1. - 1e-6 * (1e6 * p[0]).tanh();
+            Ok(())
+        }
+        fn jacobian(&self, p: &[f64], j: &mut [f64]) -> Result<(), ProblemError> {
+            self.0.set(self.0.get() + 1);
+            j[0] = (1e6 * p[0]).tanh().powi(2) - 1.;
+            Ok(())
+        }
+    }
+    let model = Flat(Cell::new(0));
+    let fit = levenberg_marquardt(
+        &model,
+        &[0.],
+        &LevenbergMarquardtConfig {
+            max_iterations: 3,
+            ..Default::default()
+        },
+    )
+    .expect("finite trials");
+    assert_eq!(fit.termination, Termination::IterationLimit);
+    assert_eq!(fit.parameters, [0.]);
+    assert_eq!(fit.cost, 0.5);
+    assert_eq!(fit.gradient_norm, 1.);
+    assert_eq!(model.0.get(), 1);
+}
+
+#[test]
+fn extreme_column_units_and_an_inactive_parameter() {
+    // Squaring either nonzero column in JᵀJ loses its scale. Compare in
+    // observation units and disable the absolute stationarity shortcut.
+    let model = LinearProblem::<f64> {
+        parameters: 3,
+        matrix: vec![1e180, 0., 0., 0., 1e-180, 0., 0., 0., 0.],
+        target: vec![2., -3., 0.],
+    };
+    let fit = levenberg_marquardt(
+        &model,
+        &[0., 0., 7.],
+        &LevenbergMarquardtConfig {
+            gradient_tolerance: 0.,
+            ..Default::default()
+        },
+    )
+    .expect("scaled system");
+    assert!(fit.termination.is_converged(), "{fit:?}");
+    assert!((fit.parameters[0] * 1e180 - 2.).abs() < 1e-9);
+    assert!((fit.parameters[1] * 1e-180 + 3.).abs() < 1e-9);
+    assert_eq!(fit.parameters[2], 7.);
+}
+
+#[test]
+fn nearly_dependent_columns_retain_the_distinguishing_direction() {
+    let model = LinearProblem::<f64> {
+        parameters: 2,
+        matrix: vec![1., 1., 1., 1. + 1e-9, 1., 1. - 1e-9],
+        target: vec![0., -1e-9, 1e-9],
+    };
+    let fit = levenberg_marquardt(
+        &model,
+        &[0., 0.],
+        &LevenbergMarquardtConfig {
+            gradient_tolerance: 0.,
+            initial_damping: 1e-22,
+            ..Default::default()
+        },
+    )
+    .expect("near-dependent system");
+    assert!(fit.termination.is_converged(), "{fit:?}");
+    assert!(
+        (fit.parameters[0] - 1.).abs() < 1e-6 && (fit.parameters[1] + 1.).abs() < 1e-6,
+        "{fit:?}"
+    );
+}
+
+#[test]
+fn nonfinite_binary32_trials_do_not_replace_the_accepted_point() {
+    struct Fence;
+    impl LeastSquaresProblem<f32> for Fence {
+        fn parameter_count(&self) -> usize {
+            1
+        }
+        fn residual_count(&self) -> usize {
+            1
+        }
+        fn residuals(&self, p: &[f32], r: &mut [f32]) -> Result<(), ProblemError> {
+            r[0] = if p[0] > 0. { f32::INFINITY } else { -1. };
+            Ok(())
+        }
+        fn jacobian(&self, _: &[f32], j: &mut [f32]) -> Result<(), ProblemError> {
+            j[0] = 1.;
+            Ok(())
+        }
+    }
+    let config = LevenbergMarquardtConfig {
+        max_iterations: 5,
+        ..Default::default()
+    };
+    let fit = levenberg_marquardt(&Fence, &[0.], &config).expect("rejected trials");
+    assert_eq!(fit.parameters, [0.]);
+    assert_eq!(fit.termination, Termination::IterationLimit);
+    assert!(matches!(
+        levenberg_marquardt(&Fence, &[1.], &config),
+        Err(SolverError::NonFinite { iteration: 0, .. })
+    ));
+}
