@@ -5,6 +5,7 @@ members = [
     "crates/coeus-core",
     "crates/coeus-tensor",
     "crates/coeus-ops",
+    "crates/coeus-spatial",
     "crates/coeus-autograd",
     "crates/coeus-nn",
     "crates/coeus-optim",

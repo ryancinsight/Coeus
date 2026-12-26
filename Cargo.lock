@@ -656,6 +656,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "coeus-spatial"
+version = "0.1.0"
+dependencies = [
+ "aequitas",
+ "gaia-cartesian",
+ "moirai-runtime",
+]
+
+[[package]]
 name = "coeus-tensor"
 version = "0.30.0"
 dependencies = [
@@ -902,6 +911,16 @@ dependencies = [
  "futures-task",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "gaia-cartesian"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71315644d78977154cb0b36070c675e01d8a0ca3adf9f57fafd741704eadee48"
+dependencies = [
+ "aequitas",
+ "eunomia",
 ]
 
 [[package]]
