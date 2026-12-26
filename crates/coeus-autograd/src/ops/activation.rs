@@ -57,6 +57,10 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default, Op: UnaryAutogradOp<T, B>
         &self.inputs
     }
 
+    fn validate_saved_tensors(&self) -> Result<(), B::Error> {
+        self.out_tensor.validate_snapshot(self.op_name())
+    }
+
     #[inline]
     fn backward(
         &self,

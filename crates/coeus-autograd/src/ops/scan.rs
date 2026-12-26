@@ -230,6 +230,10 @@ where
         &self.inputs
     }
 
+    fn validate_saved_tensors(&self) -> Result<(), B::Error> {
+        self.h.validate_snapshot(self.op_name())
+    }
+
     fn backward(
         &self,
         grad_out: &Tensor<f32, B>,

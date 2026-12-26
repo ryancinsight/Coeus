@@ -24,6 +24,12 @@ pub fn reset_backward_cache_stats() {
 
 /// A differentiable variable wrapping a tensor and its gradient accumulator.
 ///
+/// Tracked operations retain COW snapshots. A write through a leaf, constant,
+/// intermediate or view after save invalidates the graph, even for an input
+/// whose derivative uses only its shape. Backward checks the live graph before
+/// seeding gradients. Finish backward before optimizer updates or other writes.
+/// Assigning a different tensor to a field is rebinding, not a storage write.
+///
 /// # Examples
 ///
 /// Build a small computation graph, run reverse-mode autodiff, and read back the
@@ -320,6 +326,16 @@ impl<T: Scalar, B: ComputeBackend + Default> Var<T, B> {
         let cache = get_backward_cache();
         let order =
             crate::backward_cache::topological_sort_with_cache(self.creator.as_ref(), &cache);
+
+        // Validate the entire live DAG before touching any gradient, including
+        // on topology cache hits. This prevents partial accumulation on sibling
+        // branches and never materializes lazy gradients or device values.
+        for node in &order {
+            for input in node.inputs() {
+                input.tensor.validate_snapshot(node.op_name())?;
+            }
+            node.validate_saved_tensors()?;
+        }
 
         // Seed with the provided gradient
         let root_grad_ptr = self.grad.as_ref().map(Arc::as_ptr);

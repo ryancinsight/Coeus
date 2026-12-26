@@ -37,6 +37,10 @@ impl<T: Float, B: coeus_ops::BackendOps<T> + Default> BackwardNode<T, B> for Nor
         &self.inputs
     }
 
+    fn validate_saved_tensors(&self) -> Result<(), B::Error> {
+        self.norm_tensor.validate_snapshot(self.op_name())
+    }
+
     fn backward(
         &self,
         grad_out: &Tensor<T, B>,
@@ -128,6 +132,10 @@ impl<T: Float, B: coeus_ops::BackendOps<T> + coeus_ops::ScalarPowerOps<T> + Defa
     #[inline]
     fn inputs(&self) -> &[Var<T, B>] {
         &self.inputs
+    }
+
+    fn validate_saved_tensors(&self) -> Result<(), B::Error> {
+        self.norm_tensor.validate_snapshot(self.op_name())
     }
 
     fn backward(
@@ -236,6 +244,10 @@ impl<T: Float, B: coeus_ops::BackendOps<T> + coeus_ops::ScalarPowerOps<T> + Defa
     #[inline]
     fn inputs(&self) -> &[Var<T, B>] {
         &self.inputs
+    }
+
+    fn validate_saved_tensors(&self) -> Result<(), B::Error> {
+        self.norm_tensor.validate_snapshot(self.op_name())
     }
 
     fn backward(
