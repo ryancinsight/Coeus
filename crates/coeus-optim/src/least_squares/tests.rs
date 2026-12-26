@@ -6,6 +6,7 @@
 //! problem's conditioning, never from what the implementation happens to hit.
 
 mod bounds;
+mod bounds_equivalence;
 mod fixtures;
 
 use self::fixtures::{
