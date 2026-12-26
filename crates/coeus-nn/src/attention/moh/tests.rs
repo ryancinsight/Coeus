@@ -15,7 +15,7 @@ fn moh_forward_backward_and_sparse_shared_kv_decode_match_dense() {
         RotaryEmbedding::<f32, MoiraiBackend>::with_scaling(64, 8, 10_000.0, RopeScaling::None)
             .expect("rope");
 
-    let x_vals: Vec<f32> = (0..1 * 5 * 32)
+    let x_vals: Vec<f32> = (0..5 * 32)
         .map(|i| ((i % 17) as f32 - 8.0) * 0.08)
         .collect();
     let x = Var::new(

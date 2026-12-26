@@ -1,6 +1,4 @@
-use super::super::dispatch::{
-    is_compact_zero_offset, slice_active_kv_dim1, slice_window_kv_dim1,
-};
+use super::super::dispatch::{is_compact_zero_offset, slice_active_kv_dim1, slice_window_kv_dim1};
 use super::softmax::two_segment_online_softmax_unmasked;
 use coeus_autograd::Var;
 use coeus_core::{Float, FloatElement, Scalar};
@@ -233,8 +231,10 @@ where
 /// paged / paged-plus-tail fused Flash-Decoding (reusing `quest_block_indices`
 /// whenever `batch * n_kv * blocks_per_head` is unchanged).
 #[allow(clippy::too_many_arguments)]
-
-pub(in super::super) fn repeat_kv_tracked<T: Scalar + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T> + Default>(
+pub(in super::super) fn repeat_kv_tracked<
+    T: Scalar + coeus_cpu::RealScalar,
+    B: coeus_ops::BackendOps<T> + Default,
+>(
     kv: &Var<T, B>,
     n_rep: usize,
     zeros_rep_t: Option<&Tensor<T, B>>,

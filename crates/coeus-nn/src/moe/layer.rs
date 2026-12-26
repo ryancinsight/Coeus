@@ -10,10 +10,8 @@ use coeus_tensor::Tensor;
 /// Stability-focused **Sparse Mixture of Experts (MoE)** layer combining
 /// always-active shared experts with sparsely routed SwiGLU experts.
 #[derive(Clone)]
-pub struct SparseMoe<
-    T: Float + FloatElement,
-    B: coeus_ops::BackendOps<T> + Default = MoiraiBackend,
-> {
+pub struct SparseMoe<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default = MoiraiBackend>
+{
     /// MoE architecture & stability configuration.
     pub config: MoeConfig,
     /// Stabilized sparse top-K router (`d_model -> num_routed_experts`).
@@ -238,10 +236,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
     /// # Errors
     ///
     /// Returns [`ModuleError`] on invalid rank, non-finite router logits, or backend error.
-    pub fn forward_with_aux(
-        &self,
-        x: &Var<T, B>,
-    ) -> Result<MoeOutput<T, B>, ModuleError<B::Error>>
+    pub fn forward_with_aux(&self, x: &Var<T, B>) -> Result<MoeOutput<T, B>, ModuleError<B::Error>>
     where
         B::Error: From<BackendError>,
     {
@@ -456,8 +451,8 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         for e in &mut self.routed_experts {
             e.set_requires_grad(requires_grad)?;
         }
-        self.routed_scale = Var::new(self.routed_scale.tensor.clone(), requires_grad)
-            .map_err(|e| e.to_string())?;
+        self.routed_scale =
+            Var::new(self.routed_scale.tensor.clone(), requires_grad).map_err(|e| e.to_string())?;
         Ok(())
     }
 

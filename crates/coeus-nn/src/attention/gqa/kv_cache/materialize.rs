@@ -217,7 +217,10 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
 
     /// Gather only the sealed blocks in `selected` plus the active tail (if any)
     /// into contiguous `(K, V)` tensors.
-    pub(crate) fn materialize_selected_blocks(&self, selected: &[usize]) -> Result<KvPair<T, B>, B::Error>
+    pub(crate) fn materialize_selected_blocks(
+        &self,
+        selected: &[usize],
+    ) -> Result<KvPair<T, B>, B::Error>
     where
         B: coeus_ops::CatOps<T>,
         B::Error: From<coeus_core::BackendError>,

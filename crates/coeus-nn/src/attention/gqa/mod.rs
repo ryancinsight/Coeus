@@ -37,4 +37,3 @@ pub fn log_length_attention_scale(kv_len: usize, base_ctx: usize, alpha: f64) ->
         1.0
     }
 }
-

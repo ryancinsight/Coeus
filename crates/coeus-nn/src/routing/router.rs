@@ -1,6 +1,5 @@
 use super::{
-    select_top_k_slots_host, RouterConfig, RouterScoreKind, RouterStabilityMetrics,
-    RoutingDecision,
+    select_top_k_slots_host, RouterConfig, RouterScoreKind, RouterStabilityMetrics, RoutingDecision,
 };
 use crate::activation::{sigmoid, tanh};
 use crate::linear::Linear;
@@ -9,6 +8,8 @@ use crate::normalization::RMSNorm;
 use coeus_autograd::{Parameter, Var};
 use coeus_core::{BackendError, Float, FloatElement, MoiraiBackend, NumericElement};
 use coeus_tensor::Tensor;
+
+type AuxLossPair<T, B> = (Var<T, B>, f64);
 
 /// Monomorphized, stability-hardened sparse top-K router shared by MoH and MoE.
 #[derive(Clone)]
@@ -251,13 +252,16 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         num_tokens: usize,
         num_slots: usize,
         backend: &B,
-    ) -> Result<(Var<T, B>, f64), ModuleError<B::Error>> {
+    ) -> Result<AuxLossPair<T, B>, ModuleError<B::Error>> {
         let logits_2d = coeus_autograd::reshape(logits, [num_tokens, num_slots])?;
         let m_vals: Vec<T> = row_max
             .iter()
             .map(|&m| <T as FloatElement>::from_f64(m))
             .collect();
-        let m_v = Var::new(Tensor::from_slice_on([num_tokens, 1], &m_vals, backend)?, false)?;
+        let m_v = Var::new(
+            Tensor::from_slice_on([num_tokens, 1], &m_vals, backend)?,
+            false,
+        )?;
         let shifted = coeus_autograd::sub(&logits_2d, &m_v)?;
         let exps = coeus_autograd::exp(&shifted)?;
         let sum_exp = coeus_autograd::sum_axis(&exps, 1)?;
@@ -289,18 +293,20 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         num_tokens: usize,
         num_slots: usize,
         backend: &B,
-    ) -> Result<(Var<T, B>, f64), ModuleError<B::Error>> {
+    ) -> Result<AuxLossPair<T, B>, ModuleError<B::Error>> {
         let probs_2d = coeus_autograd::reshape(probs, [num_tokens, num_slots])?;
         let mean_p = coeus_autograd::mean_axis(&probs_2d, 0)?;
         let f_vals: Vec<T> = slot_loads
             .iter()
             .map(|&f| <T as FloatElement>::from_f64(f))
             .collect();
-        let f_v = Var::new(Tensor::from_slice_on([1, num_slots], &f_vals, backend)?, false)?;
+        let f_v = Var::new(
+            Tensor::from_slice_on([1, num_slots], &f_vals, backend)?,
+            false,
+        )?;
         let prod = coeus_autograd::mul(&mean_p, &f_v)?;
         let dot = coeus_autograd::sum(&prod)?;
-        let scale =
-            <f64 as FloatElement>::from_count(num_slots) * self.config.balance_loss_weight;
+        let scale = <f64 as FloatElement>::from_count(num_slots) * self.config.balance_loss_weight;
         let s_v = Var::new(
             Tensor::full_on([1], <T as FloatElement>::from_f64(scale), backend)?,
             false,
@@ -405,10 +411,6 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             .as_ref()
             .map_or(0, |n| n.weight.tensor.numel())
             + self.gate.weight.tensor.numel()
-            + self
-                .gate
-                .bias
-                .as_ref()
-                .map_or(0, |b| b.tensor.numel())
+            + self.gate.bias.as_ref().map_or(0, |b| b.tensor.numel())
     }
 }

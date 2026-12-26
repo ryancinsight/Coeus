@@ -33,9 +33,8 @@ use coeus_autograd::{
 };
 use coeus_core::{Float, FloatElement, MoiraiBackend, NumericElement};
 use coeus_nn::{
-    log_length_attention_scale, sigmoid, Embedding, KvCache, Linear, MixtureOfHeadsConfig,
-    MoeConfig, MoeUpcycleStrategy, Module, ModuleError, RMSNorm, RotaryEmbedding,
-    SdpAttentionDispatch,
+    log_length_attention_scale, sigmoid, Embedding, KvCache, Linear, MixtureOfHeadsConfig, Module,
+    ModuleError, MoeConfig, MoeUpcycleStrategy, RMSNorm, RotaryEmbedding, SdpAttentionDispatch,
 };
 use coeus_optim::{AdamW, AdamWParamGroup, Optimizer, SchedulerStrategy, WarmupCosine};
 use coeus_tensor::Tensor;
@@ -221,10 +220,7 @@ impl LoopedConfig {
             ));
         }
         if let Some(ref moh) = self.moh {
-            moh.validate(
-                self.base.num_attention_heads,
-                self.base.num_key_value_heads,
-            )?;
+            moh.validate(self.base.num_attention_heads, self.base.num_key_value_heads)?;
         }
         if let Some(ref moe) = self.moe {
             moe.validate()?;
@@ -1250,8 +1246,12 @@ impl<
         coda: &mut [DecoderBlock<T, B>],
         seed: u64,
     ) -> Result<(), String> {
-        let mut idx = 0usize;
-        for blk in prelude.iter_mut().chain(core.iter_mut()).chain(coda.iter_mut()) {
+        for (idx, blk) in prelude
+            .iter_mut()
+            .chain(core.iter_mut())
+            .chain(coda.iter_mut())
+            .enumerate()
+        {
             let blk_seed = seed.wrapping_add(50_000 + (idx as u64).wrapping_mul(97));
             if let Some(ref moh_cfg) = config.moh {
                 blk.enable_moh(moh_cfg.clone(), blk_seed)?;
@@ -1263,7 +1263,6 @@ impl<
                     blk_seed.wrapping_add(31),
                 )?;
             }
-            idx += 1;
         }
         Ok(())
     }
@@ -1652,7 +1651,16 @@ impl<
         readonly_cache: Option<&KvCache<T, B>>,
         attn_scale: f64,
         backend: &B,
-    ) -> Result<(Var<T, B>, Option<Var<T, B>>, usize, usize, BlockRoutingAux<T, B>), String> {
+    ) -> Result<
+        (
+            Var<T, B>,
+            Option<Var<T, B>>,
+            usize,
+            usize,
+            BlockRoutingAux<T, B>,
+        ),
+        String,
+    > {
         let block = &self.core[block_idx];
         let sh = h_in.tensor.shape();
         let batch = sh[0];
@@ -2061,39 +2069,40 @@ impl<
         let mut moh_slot_loads: Vec<Option<Vec<f64>>> = vec![None; unique_n];
         let mut moe_slot_loads: Vec<Option<Vec<f64>>> = vec![None; unique_n];
 
-        let mut record_routing_aux = |blk_slot: usize, r_aux: BlockRoutingAux<T, B>| -> Result<(), String> {
-            if let Some(v) = r_aux.moh_balance_loss {
-                add_opt_loss(&mut moh_aux_acc, v)?;
-            }
-            if let Some(v) = r_aux.moe_balance_loss {
-                add_opt_loss(&mut moe_aux_acc, v)?;
-            }
-            if let Some(v) = r_aux.router_z_loss {
-                add_opt_loss(&mut router_z_acc, v)?;
-            }
-            if let Some(r) = r_aux.moh_active_head_ratio {
-                moh_ratio_sum += r;
-                moh_ratio_cnt += 1;
-            }
-            if let Some(cv) = r_aux.moe_load_cv {
-                moe_cv_sum += cv;
-                moe_stat_cnt += 1;
-            }
-            if let Some(ent) = r_aux.moe_routing_entropy {
-                moe_ent_sum += ent;
-            }
-            if let Some(loads) = r_aux.moh_slot_loads {
-                if let Some(slot) = moh_slot_loads.get_mut(blk_slot) {
-                    *slot = Some(loads);
+        let mut record_routing_aux =
+            |blk_slot: usize, r_aux: BlockRoutingAux<T, B>| -> Result<(), String> {
+                if let Some(v) = r_aux.moh_balance_loss {
+                    add_opt_loss(&mut moh_aux_acc, v)?;
                 }
-            }
-            if let Some(loads) = r_aux.moe_slot_loads {
-                if let Some(slot) = moe_slot_loads.get_mut(blk_slot) {
-                    *slot = Some(loads);
+                if let Some(v) = r_aux.moe_balance_loss {
+                    add_opt_loss(&mut moe_aux_acc, v)?;
                 }
-            }
-            Ok(())
-        };
+                if let Some(v) = r_aux.router_z_loss {
+                    add_opt_loss(&mut router_z_acc, v)?;
+                }
+                if let Some(r) = r_aux.moh_active_head_ratio {
+                    moh_ratio_sum += r;
+                    moh_ratio_cnt += 1;
+                }
+                if let Some(cv) = r_aux.moe_load_cv {
+                    moe_cv_sum += cv;
+                    moe_stat_cnt += 1;
+                }
+                if let Some(ent) = r_aux.moe_routing_entropy {
+                    moe_ent_sum += ent;
+                }
+                if let Some(loads) = r_aux.moh_slot_loads {
+                    if let Some(slot) = moh_slot_loads.get_mut(blk_slot) {
+                        *slot = Some(loads);
+                    }
+                }
+                if let Some(loads) = r_aux.moe_slot_loads {
+                    if let Some(slot) = moe_slot_loads.get_mut(blk_slot) {
+                        *slot = Some(loads);
+                    }
+                }
+                Ok(())
+            };
 
         // 1. Prelude layers (executed once).
         for (i, blk) in self.prelude.iter().enumerate() {
@@ -3120,278 +3129,273 @@ impl<
             moe_routing_entropy,
             moh_slot_loads,
             moe_slot_loads,
-        ) = run_in_batch(
-            &backend,
-            || {
-                let aux = model.forward_with_hidden_taps_and_aux(&sample.input_ids, 1, 0, None)?;
-                let vocab = model.config.base.vocab_size;
-                let d_model = aux.hidden.tensor.shape()[2];
-                // Validate teacher/anchor shapes and sparse top-K lengths before chunk slicing.
-                if self.loss_cfg.kd_weight > 0.0 {
-                    if let Some(t_logits) = teacher_logits {
-                        if t_logits.shape() != [seq, vocab] {
+        ) = run_in_batch(&backend, || {
+            let aux = model.forward_with_hidden_taps_and_aux(&sample.input_ids, 1, 0, None)?;
+            let vocab = model.config.base.vocab_size;
+            let d_model = aux.hidden.tensor.shape()[2];
+            // Validate teacher/anchor shapes and sparse top-K lengths before chunk slicing.
+            if self.loss_cfg.kd_weight > 0.0 {
+                if let Some(t_logits) = teacher_logits {
+                    if t_logits.shape() != [seq, vocab] {
+                        return Err(format!(
+                            "teacher_logits shape mismatch: expected [{seq}, {vocab}], got {:?}",
+                            t_logits.shape()
+                        ));
+                    }
+                } else if let (Some(ids), Some(lps)) =
+                    (&sample.teacher_top_ids, &sample.teacher_top_logprobs)
+                {
+                    if sample.top_k > 0 {
+                        let expected = seq
+                            .checked_mul(sample.top_k)
+                            .ok_or_else(|| "seq * top_k overflows usize".to_owned())?;
+                        if ids.len() != expected || lps.len() != expected {
                             return Err(format!(
-                                "teacher_logits shape mismatch: expected [{seq}, {vocab}], got {:?}",
-                                t_logits.shape()
-                            ));
-                        }
-                    } else if let (Some(ids), Some(lps)) =
-                        (&sample.teacher_top_ids, &sample.teacher_top_logprobs)
-                    {
-                        if sample.top_k > 0 {
-                            let expected = seq
-                                .checked_mul(sample.top_k)
-                                .ok_or_else(|| "seq * top_k overflows usize".to_owned())?;
-                            if ids.len() != expected || lps.len() != expected {
-                                return Err(format!(
                                     "sparse teacher top-K length mismatch: expected {expected} (seq={seq}, top_k={}), got ids={} logprobs={}",
                                     sample.top_k,
                                     ids.len(),
                                     lps.len()
                                 ));
-                            }
                         }
                     }
                 }
-                if self.loss_cfg.anchor_kl_weight > 0.0 {
-                    if let Some(a_logits) = anchor_logits {
-                        if a_logits.shape() != [seq, vocab] {
-                            return Err(format!(
-                                "anchor_logits shape mismatch: expected [{seq}, {vocab}], got {:?}",
-                                a_logits.shape()
-                            ));
-                        }
+            }
+            if self.loss_cfg.anchor_kl_weight > 0.0 {
+                if let Some(a_logits) = anchor_logits {
+                    if a_logits.shape() != [seq, vocab] {
+                        return Err(format!(
+                            "anchor_logits shape mismatch: expected [{seq}, {vocab}], got {:?}",
+                            a_logits.shape()
+                        ));
                     }
                 }
-                // Keep `[chunk_toks, vocab] <= 8.4M` elems (`<= 32,768` WGs, `< 34 MiB`)
-                // so WebGPU/Metal 1D dispatch limits (`65,535` WGs) are never exceeded.
-                let chunk_toks =
-                    (8_388_608 / vocab.max(1)).clamp(1, self.max_lm_head_chunk_tokens.max(1));
-                let total_active = sample.assistant_mask.iter().filter(|&&m| m).count();
-                let mut total_var: Option<Var<T, B>> = None;
+            }
+            // Keep `[chunk_toks, vocab] <= 8.4M` elems (`<= 32,768` WGs, `< 34 MiB`)
+            // so WebGPU/Metal 1D dispatch limits (`65,535` WGs) are never exceeded.
+            let chunk_toks =
+                (8_388_608 / vocab.max(1)).clamp(1, self.max_lm_head_chunk_tokens.max(1));
+            let total_active = sample.assistant_mask.iter().filter(|&&m| m).count();
+            let mut total_var: Option<Var<T, B>> = None;
 
-                if total_active > 0 {
-                    let active_f64 = <f64 as FloatElement>::from_count(total_active);
-                    let mut c0 = 0usize;
-                    while c0 < seq {
-                        let c1 = (c0 + chunk_toks).min(seq);
-                        let chunk_mask = &sample.assistant_mask[c0..c1];
-                        let chunk_active = chunk_mask.iter().filter(|&&m| m).count();
-                        if chunk_active == 0 {
-                            c0 = c1;
-                            continue;
-                        }
-                        let clen = c1 - c0;
-                        let frac = <f64 as FloatElement>::from_count(chunk_active) / active_f64;
-                        let h_chunk =
-                            coeus_autograd::slice(&aux.hidden, &[(0, 1), (c0, c1), (0, d_model)])
-                                .map_err(|e| e.to_string())?;
-                        let h_2d = coeus_autograd::reshape(&h_chunk, [clen, d_model])
+            if total_active > 0 {
+                let active_f64 = <f64 as FloatElement>::from_count(total_active);
+                let mut c0 = 0usize;
+                while c0 < seq {
+                    let c1 = (c0 + chunk_toks).min(seq);
+                    let chunk_mask = &sample.assistant_mask[c0..c1];
+                    let chunk_active = chunk_mask.iter().filter(|&&m| m).count();
+                    if chunk_active == 0 {
+                        c0 = c1;
+                        continue;
+                    }
+                    let clen = c1 - c0;
+                    let frac = <f64 as FloatElement>::from_count(chunk_active) / active_f64;
+                    let h_chunk =
+                        coeus_autograd::slice(&aux.hidden, &[(0, 1), (c0, c1), (0, d_model)])
                             .map_err(|e| e.to_string())?;
-                        let logits_chunk =
-                            model.project_lm_head(&h_2d).map_err(|e| e.to_string())?;
+                    let h_2d = coeus_autograd::reshape(&h_chunk, [clen, d_model])
+                        .map_err(|e| e.to_string())?;
+                    let logits_chunk = model.project_lm_head(&h_2d).map_err(|e| e.to_string())?;
 
-                        if self.loss_cfg.ce_weight > 0.0 {
-                            let ce = masked_cross_entropy_loss(
-                                &logits_chunk,
-                                &masked_targets[c0..c1],
-                                IGNORE_INDEX,
+                    if self.loss_cfg.ce_weight > 0.0 {
+                        let ce = masked_cross_entropy_loss(
+                            &logits_chunk,
+                            &masked_targets[c0..c1],
+                            IGNORE_INDEX,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let w = scalar_var(self.loss_cfg.ce_weight * frac, &backend)?;
+                        add_opt_loss(
+                            &mut total_var,
+                            coeus_autograd::mul(&ce, &w).map_err(|e| e.to_string())?,
+                        )?;
+                    }
+
+                    if self.loss_cfg.kd_weight > 0.0 {
+                        let kd_opt = if let Some(t_logits) = teacher_logits {
+                            let t_chunk = t_logits.slice(&[(c0, c1), (0, vocab)]);
+                            Some(
+                                distillation_kl_loss_dense(
+                                    &logits_chunk,
+                                    &t_chunk,
+                                    self.loss_cfg.temperature,
+                                    self.loss_cfg.divergence,
+                                    Some(chunk_mask),
+                                )
+                                .map_err(|e| e.to_string())?,
                             )
-                            .map_err(|e| e.to_string())?;
-                            let w = scalar_var(self.loss_cfg.ce_weight * frac, &backend)?;
-                            add_opt_loss(
-                                &mut total_var,
-                                coeus_autograd::mul(&ce, &w).map_err(|e| e.to_string())?,
-                            )?;
-                        }
-
-                        if self.loss_cfg.kd_weight > 0.0 {
-                            let kd_opt = if let Some(t_logits) = teacher_logits {
-                                let t_chunk = t_logits.slice(&[(c0, c1), (0, vocab)]);
+                        } else if let (Some(ids), Some(lps)) =
+                            (&sample.teacher_top_ids, &sample.teacher_top_logprobs)
+                        {
+                            if sample.top_k > 0 {
+                                let k = sample.top_k;
+                                let ids_chunk = &ids[c0 * k..c1 * k];
+                                let lps_t: Vec<T> = lps[c0 * k..c1 * k]
+                                    .iter()
+                                    .map(|&v| <T as FloatElement>::from_f64(f64::from(v)))
+                                    .collect();
                                 Some(
-                                    distillation_kl_loss_dense(
+                                    distillation_kl_loss_sparse_topk(
                                         &logits_chunk,
-                                        &t_chunk,
+                                        ids_chunk,
+                                        &lps_t,
+                                        k,
                                         self.loss_cfg.temperature,
                                         self.loss_cfg.divergence,
                                         Some(chunk_mask),
                                     )
                                     .map_err(|e| e.to_string())?,
                                 )
-                            } else if let (Some(ids), Some(lps)) =
-                                (&sample.teacher_top_ids, &sample.teacher_top_logprobs)
-                            {
-                                if sample.top_k > 0 {
-                                    let k = sample.top_k;
-                                    let ids_chunk = &ids[c0 * k..c1 * k];
-                                    let lps_t: Vec<T> = lps[c0 * k..c1 * k]
-                                        .iter()
-                                        .map(|&v| <T as FloatElement>::from_f64(f64::from(v)))
-                                        .collect();
-                                    Some(
-                                        distillation_kl_loss_sparse_topk(
-                                            &logits_chunk,
-                                            ids_chunk,
-                                            &lps_t,
-                                            k,
-                                            self.loss_cfg.temperature,
-                                            self.loss_cfg.divergence,
-                                            Some(chunk_mask),
-                                        )
-                                        .map_err(|e| e.to_string())?,
-                                    )
-                                } else {
-                                    None
-                                }
                             } else {
                                 None
-                            };
-                            if let Some(kd) = kd_opt {
-                                let w = scalar_var(self.loss_cfg.kd_weight * frac, &backend)?;
-                                add_opt_loss(
-                                    &mut total_var,
-                                    coeus_autograd::mul(&kd, &w).map_err(|e| e.to_string())?,
-                                )?;
                             }
+                        } else {
+                            None
+                        };
+                        if let Some(kd) = kd_opt {
+                            let w = scalar_var(self.loss_cfg.kd_weight * frac, &backend)?;
+                            add_opt_loss(
+                                &mut total_var,
+                                coeus_autograd::mul(&kd, &w).map_err(|e| e.to_string())?,
+                            )?;
                         }
-
-                        if self.loss_cfg.anchor_kl_weight > 0.0 {
-                            if let Some(a_logits) = anchor_logits {
-                                let a_chunk = a_logits.slice(&[(c0, c1), (0, vocab)]);
-                                let anc = distillation_kl_loss_dense(
-                                    &logits_chunk,
-                                    &a_chunk,
-                                    1.0,
-                                    coeus_autograd::DivergenceKind::ForwardKl,
-                                    Some(chunk_mask),
-                                )
-                                .map_err(|e| e.to_string())?;
-                                let w =
-                                    scalar_var(self.loss_cfg.anchor_kl_weight * frac, &backend)?;
-                                add_opt_loss(
-                                    &mut total_var,
-                                    coeus_autograd::mul(&anc, &w).map_err(|e| e.to_string())?,
-                                )?;
-                            }
-                        }
-                        c0 = c1;
                     }
-                }
 
-                if self.hidden_weight > 0.0 {
-                    if let Some(t_taps) = teacher_hidden_taps {
-                        let n = t_taps.len().min(aux.taps.len());
-                        if n > 0 {
-                            let s_slice = &aux.taps[aux.taps.len() - n..];
-                            let t_slice = &t_taps[t_taps.len() - n..];
-                            let t_dim = t_slice[0].shape()[t_slice[0].shape().len() - 1];
-                            let need_init = self
-                                .projectors
-                                .as_ref()
-                                .is_none_or(|p| p.projectors.len() != n);
-                            if need_init {
-                                if model.config.base.hidden_size != t_dim {
-                                    return Err(format!(
+                    if self.loss_cfg.anchor_kl_weight > 0.0 {
+                        if let Some(a_logits) = anchor_logits {
+                            let a_chunk = a_logits.slice(&[(c0, c1), (0, vocab)]);
+                            let anc = distillation_kl_loss_dense(
+                                &logits_chunk,
+                                &a_chunk,
+                                1.0,
+                                coeus_autograd::DivergenceKind::ForwardKl,
+                                Some(chunk_mask),
+                            )
+                            .map_err(|e| e.to_string())?;
+                            let w = scalar_var(self.loss_cfg.anchor_kl_weight * frac, &backend)?;
+                            add_opt_loss(
+                                &mut total_var,
+                                coeus_autograd::mul(&anc, &w).map_err(|e| e.to_string())?,
+                            )?;
+                        }
+                    }
+                    c0 = c1;
+                }
+            }
+
+            if self.hidden_weight > 0.0 {
+                if let Some(t_taps) = teacher_hidden_taps {
+                    let n = t_taps.len().min(aux.taps.len());
+                    if n > 0 {
+                        let s_slice = &aux.taps[aux.taps.len() - n..];
+                        let t_slice = &t_taps[t_taps.len() - n..];
+                        let t_dim = t_slice[0].shape()[t_slice[0].shape().len() - 1];
+                        let need_init = self
+                            .projectors
+                            .as_ref()
+                            .is_none_or(|p| p.projectors.len() != n);
+                        if need_init {
+                            if model.config.base.hidden_size != t_dim {
+                                return Err(format!(
                                         "cross-dimension hidden distillation (student={}, teacher={t_dim}) requires passing HiddenDistillProjectors via LoopedDistillTrainer::new_with_projectors",
                                         model.config.base.hidden_size
                                     ));
-                                }
-                                let p = HiddenDistillProjectors::new(
-                                    n,
-                                    model.config.base.hidden_size,
-                                    t_dim,
-                                    42,
-                                )?;
-                                self.projectors = Some(p);
                             }
-                            let projs = self
-                                .projectors
-                                .as_ref()
-                                .ok_or("invariant: projectors initialized above")?;
-                            let h_loss = compute_hidden_distill_loss(
-                                s_slice,
-                                t_slice,
-                                &sample.assistant_mask,
-                                projs,
-                                HiddenDistillKind::Cosine,
-                                1e-6,
+                            let p = HiddenDistillProjectors::new(
+                                n,
+                                model.config.base.hidden_size,
+                                t_dim,
+                                42,
                             )?;
-                            let w = scalar_var(self.hidden_weight, &backend)?;
-                            add_opt_loss(
-                                &mut total_var,
-                                coeus_autograd::mul(&h_loss, &w).map_err(|e| e.to_string())?,
-                            )?;
+                            self.projectors = Some(p);
                         }
+                        let projs = self
+                            .projectors
+                            .as_ref()
+                            .ok_or("invariant: projectors initialized above")?;
+                        let h_loss = compute_hidden_distill_loss(
+                            s_slice,
+                            t_slice,
+                            &sample.assistant_mask,
+                            projs,
+                            HiddenDistillKind::Cosine,
+                            1e-6,
+                        )?;
+                        let w = scalar_var(self.hidden_weight, &backend)?;
+                        add_opt_loss(
+                            &mut total_var,
+                            coeus_autograd::mul(&h_loss, &w).map_err(|e| e.to_string())?,
+                        )?;
                     }
                 }
+            }
 
-                let mol_v = aux
-                    .mol_budget_loss
-                    .tensor
-                    .to_vec()
-                    .map_err(|e| e.to_string())?
-                    .first()
-                    .map_or(0.0, |&v| <T as NumericElement>::to_f64(v));
-                let mod_v = aux
-                    .mod_aux_loss
-                    .tensor
-                    .to_vec()
-                    .map_err(|e| e.to_string())?
-                    .first()
-                    .map_or(0.0, |&v| <T as NumericElement>::to_f64(v));
+            let mol_v = aux
+                .mol_budget_loss
+                .tensor
+                .to_vec()
+                .map_err(|e| e.to_string())?
+                .first()
+                .map_or(0.0, |&v| <T as NumericElement>::to_f64(v));
+            let mod_v = aux
+                .mod_aux_loss
+                .tensor
+                .to_vec()
+                .map_err(|e| e.to_string())?
+                .first()
+                .map_or(0.0, |&v| <T as NumericElement>::to_f64(v));
 
-                let moh_v = aux
-                    .moh_aux_loss
-                    .tensor
-                    .to_vec()
-                    .map_err(|e| e.to_string())?
-                    .first()
-                    .map_or(0.0, |&v| <T as NumericElement>::to_f64(v));
-                let moe_v = aux
-                    .moe_aux_loss
-                    .tensor
-                    .to_vec()
-                    .map_err(|e| e.to_string())?
-                    .first()
-                    .map_or(0.0, |&v| <T as NumericElement>::to_f64(v));
-                let z_v = aux
-                    .router_z_loss
-                    .tensor
-                    .to_vec()
-                    .map_err(|e| e.to_string())?
-                    .first()
-                    .map_or(0.0, |&v| <T as NumericElement>::to_f64(v));
+            let moh_v = aux
+                .moh_aux_loss
+                .tensor
+                .to_vec()
+                .map_err(|e| e.to_string())?
+                .first()
+                .map_or(0.0, |&v| <T as NumericElement>::to_f64(v));
+            let moe_v = aux
+                .moe_aux_loss
+                .tensor
+                .to_vec()
+                .map_err(|e| e.to_string())?
+                .first()
+                .map_or(0.0, |&v| <T as NumericElement>::to_f64(v));
+            let z_v = aux
+                .router_z_loss
+                .tensor
+                .to_vec()
+                .map_err(|e| e.to_string())?
+                .first()
+                .map_or(0.0, |&v| <T as NumericElement>::to_f64(v));
 
-                add_opt_loss(&mut total_var, aux.mol_budget_loss)?;
-                add_opt_loss(&mut total_var, aux.mod_aux_loss)?;
-                add_opt_loss(&mut total_var, aux.moh_aux_loss)?;
-                add_opt_loss(&mut total_var, aux.moe_aux_loss)?;
-                add_opt_loss(&mut total_var, aux.router_z_loss)?;
+            add_opt_loss(&mut total_var, aux.mol_budget_loss)?;
+            add_opt_loss(&mut total_var, aux.mod_aux_loss)?;
+            add_opt_loss(&mut total_var, aux.moh_aux_loss)?;
+            add_opt_loss(&mut total_var, aux.moe_aux_loss)?;
+            add_opt_loss(&mut total_var, aux.router_z_loss)?;
 
-                let loss_var = total_var.ok_or("no loss terms active")?;
-                let loss_f64 = loss_var
-                    .tensor
-                    .to_vec()
-                    .map_err(|e| e.to_string())?
-                    .first()
-                    .map_or(0.0, |&v| <T as NumericElement>::to_f64(v));
-                loss_var.backward().map_err(|e| e.to_string())?;
-                Ok((
-                    loss_f64,
-                    mol_v,
-                    mod_v,
-                    moh_v,
-                    moe_v,
-                    z_v,
-                    aux.avg_loops,
-                    aux.mod_tokens_skipped_pct,
-                    aux.moe_load_cv,
-                    aux.moe_routing_entropy,
-                    aux.moh_slot_loads,
-                    aux.moe_slot_loads,
-                ))
-            },
-        )?;
+            let loss_var = total_var.ok_or("no loss terms active")?;
+            let loss_f64 = loss_var
+                .tensor
+                .to_vec()
+                .map_err(|e| e.to_string())?
+                .first()
+                .map_or(0.0, |&v| <T as NumericElement>::to_f64(v));
+            loss_var.backward().map_err(|e| e.to_string())?;
+            Ok((
+                loss_f64,
+                mol_v,
+                mod_v,
+                moh_v,
+                moe_v,
+                z_v,
+                aux.avg_loops,
+                aux.mod_tokens_skipped_pct,
+                aux.moe_load_cv,
+                aux.moe_routing_entropy,
+                aux.moh_slot_loads,
+                aux.moe_slot_loads,
+            ))
+        })?;
 
         let grad_norm_t = self
             .optimizer

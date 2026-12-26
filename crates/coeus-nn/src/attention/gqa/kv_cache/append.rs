@@ -372,7 +372,6 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
             return Ok(());
         }
 
-
         self.append_into_tiers_slow(k_new, v_new, new_len, sink_len, next_total_seen)
     }
 }

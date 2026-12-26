@@ -30,11 +30,11 @@ pub use hephaestus_wgpu::BindGroupCacheStats;
 pub mod fused_q4 {
     pub use hephaestus_core::{
         dequantize_q4_group64_f32, dequantize_q8_group64_f32, quantize_q4_group64_f16,
-        quantize_q4_group64_f32, quantize_q8_group64_f16, quantize_q8_group64_f32, ArgReduceOps,
-        ComputeDevice, DenseProductOps, DeviceBuffer, ElementwiseOps, EmbeddingOps,
-        FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError, Q4Group64Packed,
+        quantize_q4_group64_f32, quantize_q8_group64_f16, quantize_q8_group64_f32, AddOp,
+        ArgReduceOps, ComputeDevice, DenseProductOps, DeviceBuffer, ElementwiseOps, EmbeddingOps,
+        FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError, MulOp, Q4Group64Packed,
         Q8Group64Packed, QkNormRopeKvWriteConfig, QuantizedMatmulOps, RmsNormOps,
-        RotaryEmbeddingOps, StridedView, FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q, Q4_GROUP_SIZE,
+        RotaryEmbeddingOps, StridedView, SubOp, FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q, Q4_GROUP_SIZE,
         Q4_WEIGHTS_PER_U32, Q8_GROUP_SIZE, Q8_WEIGHTS_PER_U32,
     };
     pub use hephaestus_metal::{

@@ -1,6 +1,6 @@
-use super::GroupedQueryAttention;
 use super::super::dispatch::SdpAttentionDispatch;
 use super::super::kv_cache::KvCache;
+use super::GroupedQueryAttention;
 use crate::linear::Linear;
 use crate::module::{prefixed_parameters, Module, ModuleError};
 use crate::normalization::RMSNorm;

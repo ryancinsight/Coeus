@@ -61,7 +61,7 @@ fn dynamic_bias_balancing_reduces_load_cv() {
     let mut probs = Vec::with_capacity(32 * 4);
     for t in 0..32 {
         let phase = (t as f64) / 32.0;
-        let s0 = 0.45 + 0.06 * (phase * 6.28).sin();
+        let s0 = 0.45 + 0.06 * (phase * std::f64::consts::TAU).sin();
         let s1 = 0.22 + 0.08 * phase;
         let s2 = 0.18 + 0.08 * (1.0 - phase);
         let s3 = 0.12 + 0.06 * (phase * 12.56).cos();

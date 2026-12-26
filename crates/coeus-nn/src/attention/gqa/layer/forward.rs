@@ -1,8 +1,8 @@
-use super::GroupedQueryAttention;
 use super::super::dispatch::build_causal_mask_var;
 use super::super::kernels::repeat_kv_tracked;
 use super::super::kv_cache::ops::{compact_dim2_if_needed, concat_dim2};
 use super::super::kv_cache::KvCache;
+use super::GroupedQueryAttention;
 use crate::attention::sparse::KvCachePolicy;
 use crate::module::{Module, ModuleError};
 use crate::positional::RotaryEmbedding;
@@ -293,4 +293,3 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         self.project_heads_with_weights(&merged_perm, head_weights, batch, seq_q)
     }
 }
-

@@ -4,6 +4,7 @@ use super::super::kv_cache::KV_BLOCK_SIZE;
 use coeus_core::{Float, FloatElement};
 use coeus_tensor::Tensor;
 
+#[allow(clippy::too_many_arguments)]
 pub(in super::super) fn unmasked_gpu_quest_attention<
     T: Float + FloatElement + coeus_cpu::RealScalar,
     B: coeus_ops::BackendOps<T> + Default,

@@ -1,0 +1,514 @@
+use super::weights::LmHeadStorage;
+use super::{Q4DecodeTelemetry, Q4WeightStats};
+use crate::config::CausalLmConfig;
+use crate::generate::GenerationConfig;
+use coeus_metal::fused_q4::{
+    ComputeDevice, HephaestusError, MetalBuffer, MetalDevice, Buffer,
+    FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q,
+};
+use coeus_metal::{
+    metal_bind_group_cache_stats, metal_storage_pool_stats, BindGroupCacheStats, StoragePoolStats,
+};
+use eunomia::F16;
+
+pub(crate) enum LogitMode {
+    None,
+    LastTokenOnly { greedy: bool },
+    AllTokensGreedy,
+}
+
+pub(crate) enum StepOutput {
+    None,
+    Argmax(Vec<u32>),
+    Logits(Vec<F16>),
+}
+
+/// Optional scratch buffers allocated ONLY when required by looped adapters,
+/// MoH head routing, or sparse MoE experts (zero overhead for dense models).
+#[derive(Clone, Default)]
+pub(crate) struct ExtraScratchSpec {
+    pub(crate) need_loop_buffers: bool,
+    pub(crate) max_lora_rank: usize,
+    pub(crate) need_moh_weights: bool,
+    pub(crate) need_moe_acc: bool,
+    pub(crate) need_mol_weighted: bool,
+    /// Distinct FFN intermediate widths other than the primary `mlp_buf` width
+    /// (e.g., when routed MoE experts have a different width than shared experts).
+    pub(crate) extra_mlp_inters: Vec<usize>,
+}
+
+pub(crate) struct Q4StepScratch {
+    pub(crate) token_ids: MetalBuffer<u32>,
+    pub(crate) h_buf: MetalBuffer<F16>,
+    pub(crate) normed_buf: MetalBuffer<F16>,
+    pub(crate) qkv_buf: MetalBuffer<F16>,
+    pub(crate) q_rot_buf: MetalBuffer<F16>,
+    pub(crate) attn_raw_buf: MetalBuffer<F16>,
+    pub(crate) attn_merged_buf: Option<MetalBuffer<F16>>,
+    pub(crate) proj_buf: MetalBuffer<F16>,
+    pub(crate) mlp_inter: usize,
+    pub(crate) mlp_buf: MetalBuffer<F16>,
+    pub(crate) extra_mlp_bufs: Vec<(usize, MetalBuffer<F16>)>,
+    pub(crate) logits_buf: Option<MetalBuffer<F16>>,
+    pub(crate) argmax_buf: Option<MetalBuffer<u32>>,
+    // Optional Looped / MoH / MoE scratch buffers:
+    pub(crate) loop_prev_buf: Option<MetalBuffer<F16>>,
+    pub(crate) prelude_ctx_buf: Option<MetalBuffer<F16>>,
+    pub(crate) mol_weighted_buf: Option<MetalBuffer<F16>>,
+    pub(crate) mol_row_weights_buf: Option<MetalBuffer<F16>>,
+    pub(crate) lora_mid_buf: Option<MetalBuffer<F16>>,
+    pub(crate) moh_weights_buf: Option<MetalBuffer<F16>>,
+    pub(crate) moe_acc_buf: Option<MetalBuffer<F16>>,
+    pub(crate) moe_tmp_buf: Option<MetalBuffer<F16>>,
+}
+
+impl Q4StepScratch {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn allocate(
+        dev: &MetalDevice,
+        batch: usize,
+        seq_len: usize,
+        d: usize,
+        qkv_dim: usize,
+        q_dim: usize,
+        n_q: usize,
+        inter: usize,
+        vocab: usize,
+        need_full_logits: bool,
+        extra: ExtraScratchSpec,
+    ) -> Result<Self, String> {
+        let m = batch * seq_len;
+        let token_ids = dev
+            .alloc_zeroed::<u32>(m)
+            .map_err(|e| format!("Q4 scratch alloc token_ids({m}): {e}"))?;
+        let h_buf = dev
+            .alloc_uninitialized::<F16>(m * d)
+            .map_err(|e| format!("Q4 scratch alloc h_buf: {e}"))?;
+        let normed_buf = dev
+            .alloc_uninitialized::<F16>(m * d)
+            .map_err(|e| format!("Q4 scratch alloc normed_buf: {e}"))?;
+        let qkv_buf = dev
+            .alloc_uninitialized::<F16>(m * qkv_dim)
+            .map_err(|e| format!("Q4 scratch alloc qkv_buf: {e}"))?;
+        let q_rot_buf = dev
+            .alloc_uninitialized::<F16>(m * q_dim)
+            .map_err(|e| format!("Q4 scratch alloc q_rot_buf: {e}"))?;
+        let attn_raw_buf = dev
+            .alloc_uninitialized::<F16>(m * q_dim)
+            .map_err(|e| format!("Q4 scratch alloc attn_raw_buf: {e}"))?;
+        let attn_merged_buf = if seq_len > 1 {
+            Some(
+                dev.alloc_uninitialized::<F16>(m * q_dim)
+                    .map_err(|e| format!("Q4 scratch alloc attn_merged_buf: {e}"))?,
+            )
+        } else {
+            None
+        };
+        let proj_buf = dev
+            .alloc_uninitialized::<F16>(m * d)
+            .map_err(|e| format!("Q4 scratch alloc proj_buf: {e}"))?;
+        let mlp_buf = dev
+            .alloc_uninitialized::<F16>(m * inter)
+            .map_err(|e| format!("Q4 scratch alloc mlp_buf: {e}"))?;
+        let mut extra_mlp_bufs = Vec::new();
+        for w in extra.extra_mlp_inters {
+            if w != inter && !extra_mlp_bufs.iter().any(|&(ew, _)| ew == w) {
+                let buf = dev
+                    .alloc_uninitialized::<F16>(m * w)
+                    .map_err(|e| format!("Q4 scratch alloc extra_mlp_buf({w}): {e}"))?;
+                extra_mlp_bufs.push((w, buf));
+            }
+        }
+        let (logits_buf, argmax_buf) = if need_full_logits {
+            (
+                Some(
+                    dev.alloc_uninitialized::<F16>(m * vocab)
+                        .map_err(|e| format!("Q4 scratch alloc logits_buf: {e}"))?,
+                ),
+                Some(
+                    dev.alloc_uninitialized::<u32>(m)
+                        .map_err(|e| format!("Q4 scratch alloc argmax_buf: {e}"))?,
+                ),
+            )
+        } else {
+            (None, None)
+        };
+        let loop_prev_buf = if extra.need_loop_buffers {
+            Some(
+                dev.alloc_uninitialized::<F16>(m * d)
+                    .map_err(|e| format!("Q4 scratch alloc loop_prev_buf: {e}"))?,
+            )
+        } else {
+            None
+        };
+        let prelude_ctx_buf = if extra.need_loop_buffers {
+            Some(
+                dev.alloc_uninitialized::<F16>(m * d)
+                    .map_err(|e| format!("Q4 scratch alloc prelude_ctx_buf: {e}"))?,
+            )
+        } else {
+            None
+        };
+        let (mol_weighted_buf, mol_row_weights_buf) = if extra.need_mol_weighted {
+            (
+                Some(
+                    dev.alloc_uninitialized::<F16>(m * d)
+                        .map_err(|e| format!("Q4 scratch alloc mol_weighted_buf: {e}"))?,
+                ),
+                Some(
+                    dev.alloc_uninitialized::<F16>(m)
+                        .map_err(|e| format!("Q4 scratch alloc mol_row_weights_buf: {e}"))?,
+                ),
+            )
+        } else {
+            (None, None)
+        };
+        let lora_mid_buf = if extra.max_lora_rank > 0 {
+            Some(
+                dev.alloc_uninitialized::<F16>(m * extra.max_lora_rank)
+                    .map_err(|e| format!("Q4 scratch alloc lora_mid_buf: {e}"))?,
+            )
+        } else {
+            None
+        };
+        let moh_weights_buf = if extra.need_moh_weights {
+            Some(
+                dev.alloc_uninitialized::<F16>(m * n_q)
+                    .map_err(|e| format!("Q4 scratch alloc moh_weights_buf: {e}"))?,
+            )
+        } else {
+            None
+        };
+        let (moe_acc_buf, moe_tmp_buf) = if extra.need_moe_acc {
+            (
+                Some(
+                    dev.alloc_uninitialized::<F16>(m * d)
+                        .map_err(|e| format!("Q4 scratch alloc moe_acc_buf: {e}"))?,
+                ),
+                Some(
+                    dev.alloc_uninitialized::<F16>(m * d)
+                        .map_err(|e| format!("Q4 scratch alloc moe_tmp_buf: {e}"))?,
+                ),
+            )
+        } else {
+            (None, None)
+        };
+
+        Ok(Self {
+            token_ids,
+            h_buf,
+            normed_buf,
+            qkv_buf,
+            q_rot_buf,
+            attn_raw_buf,
+            attn_merged_buf,
+            proj_buf,
+            mlp_inter: inter,
+            mlp_buf,
+            extra_mlp_bufs,
+            logits_buf,
+            argmax_buf,
+            loop_prev_buf,
+            prelude_ctx_buf,
+            mol_weighted_buf,
+            mol_row_weights_buf,
+            lora_mid_buf,
+            moh_weights_buf,
+            moe_acc_buf,
+            moe_tmp_buf,
+        })
+    }
+
+    pub(crate) fn ensure_full_logits(
+        &mut self,
+        dev: &MetalDevice,
+        m: usize,
+        vocab: usize,
+    ) -> Result<(), String> {
+        if self.logits_buf.is_none() {
+            self.logits_buf = Some(
+                dev.alloc_uninitialized::<F16>(m * vocab)
+                    .map_err(|e| format!("Q4 scratch alloc logits_buf({m}x{vocab}): {e}"))?,
+            );
+        }
+        if self.argmax_buf.is_none() {
+            self.argmax_buf = Some(
+                dev.alloc_uninitialized::<u32>(m)
+                    .map_err(|e| format!("Q4 scratch alloc argmax_buf({m}): {e}"))?,
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn collect_raw_buffers<'a>(&'a self, out: &mut Vec<&'a Buffer>) {
+        out.push(self.token_ids.wgpu_buffer().raw());
+        out.push(self.h_buf.wgpu_buffer().raw());
+        out.push(self.normed_buf.wgpu_buffer().raw());
+        out.push(self.qkv_buf.wgpu_buffer().raw());
+        out.push(self.q_rot_buf.wgpu_buffer().raw());
+        out.push(self.attn_raw_buf.wgpu_buffer().raw());
+        for opt in [
+            &self.attn_merged_buf,
+            &self.logits_buf,
+            &self.loop_prev_buf,
+            &self.prelude_ctx_buf,
+            &self.mol_weighted_buf,
+            &self.mol_row_weights_buf,
+            &self.lora_mid_buf,
+            &self.moh_weights_buf,
+            &self.moe_acc_buf,
+            &self.moe_tmp_buf,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            out.push(opt.wgpu_buffer().raw());
+        }
+        out.push(self.proj_buf.wgpu_buffer().raw());
+        out.push(self.mlp_buf.wgpu_buffer().raw());
+        for (_, buf) in &self.extra_mlp_bufs {
+            out.push(buf.wgpu_buffer().raw());
+        }
+        if let Some(ref b) = self.argmax_buf {
+            out.push(b.wgpu_buffer().raw());
+        }
+    }
+
+    /// Return the exact-sized `[m, inter]` FFN scratch buffer for `inter`.
+    pub(crate) fn mlp_buf_for(&self, inter: usize) -> Result<&MetalBuffer<F16>, HephaestusError> {
+        if inter == self.mlp_inter {
+            return Ok(&self.mlp_buf);
+        }
+        for (w, buf) in &self.extra_mlp_bufs {
+            if *w == inter {
+                return Ok(buf);
+            }
+        }
+        Err(hephaestus_core_err(&format!(
+            "missing exact-sized mlp_buf for intermediate_size={inter} (primary={})",
+            self.mlp_inter
+        )))
+    }
+}
+
+pub(crate) struct Q4Workspace {
+    pub(crate) device: &'static MetalDevice,
+    pub(crate) batch: usize,
+    pub(crate) kv_stride: usize,
+    pub(crate) k_caches: Vec<MetalBuffer<F16>>,
+    pub(crate) v_caches: Vec<MetalBuffer<F16>>,
+    /// Indexed by `seq_len` (`1..=8`); each entry is sized for `m = batch * seq_len`.
+    pub(crate) scratch_by_seq: [Option<Q4StepScratch>; FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q + 1],
+    /// Compact `[batch, d]` staging buffer for extracting the last prefill token row.
+    pub(crate) last_normed_buf: MetalBuffer<F16>,
+    /// Compact `[batch, vocab]` logits buffer for `LastTokenOnly` steps.
+    pub(crate) last_logits_buf: MetalBuffer<F16>,
+    /// Compact `[batch]` argmax output buffer for `LastTokenOnly` steps.
+    pub(crate) last_argmax_buf: MetalBuffer<u32>,
+}
+
+impl Drop for Q4Workspace {
+    fn drop(&mut self) {
+        let mut victims = Vec::with_capacity(
+            self.k_caches.len()
+                + self.v_caches.len()
+                + 3
+                + (FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q + 1) * 18,
+        );
+        for b in &self.k_caches {
+            victims.push(b.wgpu_buffer().raw());
+        }
+        for b in &self.v_caches {
+            victims.push(b.wgpu_buffer().raw());
+        }
+        victims.push(self.last_normed_buf.wgpu_buffer().raw());
+        victims.push(self.last_logits_buf.wgpu_buffer().raw());
+        victims.push(self.last_argmax_buf.wgpu_buffer().raw());
+        for s in self.scratch_by_seq.iter().flatten() {
+            s.collect_raw_buffers(&mut victims);
+        }
+        self.device.evict_bind_group_cache_buffers(&victims);
+    }
+}
+
+pub(crate) fn next_kv_stride(required: usize, max_pos: usize) -> usize {
+    let min_stride = 512usize.min(max_pos.max(required));
+    let target = required.max(min_stride);
+    let pow2 = target.checked_next_power_of_two().unwrap_or(max_pos);
+    pow2.min(max_pos.max(required))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ensure_workspace_generic<'a>(
+    device: &'static MetalDevice,
+    cfg: &CausalLmConfig,
+    num_kv_caches: usize,
+    max_kv_pos: usize,
+    slot: &'a mut Option<Q4Workspace>,
+    batch: usize,
+    required_kv_len: usize,
+) -> Result<&'a mut Q4Workspace, String> {
+    let needs_alloc = match slot.as_ref() {
+        Some(ws) => ws.batch != batch || ws.kv_stride < required_kv_len,
+        None => true,
+    };
+    if needs_alloc {
+        *slot = None;
+        let kv_stride = next_kv_stride(required_kv_len, max_kv_pos);
+        let n_kv = cfg.num_key_value_heads;
+        let d_head = cfg.head_dim;
+        let d = cfg.hidden_size;
+        let vocab = cfg.vocab_size;
+        let kv_elems = batch * n_kv * kv_stride * d_head;
+        let mut k_caches = Vec::with_capacity(num_kv_caches);
+        let mut v_caches = Vec::with_capacity(num_kv_caches);
+        for _ in 0..num_kv_caches {
+            k_caches.push(
+                device
+                    .alloc_uninitialized::<F16>(kv_elems)
+                    .map_err(|e| format!("Q4 KV cache K alloc({kv_elems}): {e}"))?,
+            );
+            v_caches.push(
+                device
+                    .alloc_uninitialized::<F16>(kv_elems)
+                    .map_err(|e| format!("Q4 KV cache V alloc({kv_elems}): {e}"))?,
+            );
+        }
+        let last_normed_buf = device
+            .alloc_uninitialized::<F16>(batch * d)
+            .map_err(|e| format!("Q4 last_normed alloc: {e}"))?;
+        let last_logits_buf = device
+            .alloc_uninitialized::<F16>(batch * vocab)
+            .map_err(|e| format!("Q4 last_logits alloc: {e}"))?;
+        let last_argmax_buf = device
+            .alloc_uninitialized::<u32>(batch)
+            .map_err(|e| format!("Q4 last_argmax alloc: {e}"))?;
+        *slot = Some(Q4Workspace {
+            device,
+            batch,
+            kv_stride,
+            k_caches,
+            v_caches,
+            scratch_by_seq: std::array::from_fn(|_| None),
+            last_normed_buf,
+            last_logits_buf,
+            last_argmax_buf,
+        });
+    }
+    slot.as_mut()
+        .ok_or_else(|| "Q4 workspace initialization invariant violated".to_owned())
+}
+
+pub(crate) fn snapshot_metal_stats() -> (BindGroupCacheStats, StoragePoolStats) {
+    let bg = metal_bind_group_cache_stats().unwrap_or(BindGroupCacheStats {
+        entries: 0,
+        hits: 0,
+        misses: 0,
+        evictions: 0,
+    });
+    let sp = metal_storage_pool_stats().unwrap_or(StoragePoolStats {
+        pooled_bytes: 0,
+        peak_bytes: 0,
+        hits: 0,
+        misses: 0,
+        evictions: 0,
+    });
+    (bg, sp)
+}
+
+pub(crate) const fn empty_telemetry(weights: Q4WeightStats) -> Q4DecodeTelemetry {
+    Q4DecodeTelemetry {
+        weights,
+        decode_bind_group_hits: 0,
+        decode_bind_group_misses: 0,
+        decode_bind_group_evictions: 0,
+        steady_bind_group_hits: 0,
+        steady_bind_group_misses: 0,
+        decode_storage_pool_hits: 0,
+        decode_storage_pool_misses: 0,
+        decode_storage_pool_evictions: 0,
+        decode_steps: 0,
+        effective_weight_gb_per_sec: 0.0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_telemetry(
+    cfg: &CausalLmConfig,
+    weights: Q4WeightStats,
+    lm_head: &LmHeadStorage,
+    bg_before: BindGroupCacheStats,
+    bg_after_step1: BindGroupCacheStats,
+    bg_after: BindGroupCacheStats,
+    sp_before: StoragePoolStats,
+    sp_after: StoragePoolStats,
+    decode_steps: usize,
+    decode_s: f64,
+) -> Q4DecodeTelemetry {
+    let effective_weight_gb_per_sec = if decode_s > 0.0 && decode_steps > 0 {
+        let lm_head_f16_bytes = match lm_head {
+            LmHeadStorage::Quantized(_) => 0.0,
+            LmHeadStorage::F16Tied | LmHeadStorage::F16Separate(_) => {
+                (cfg.vocab_size as f64) * (cfg.hidden_size as f64) * 2.0
+            }
+        };
+        let bytes_per_step = (weights.linear_q4_bytes as f64) + lm_head_f16_bytes;
+        (bytes_per_step * (decode_steps as f64)) / decode_s / 1e9
+    } else {
+        0.0
+    };
+    Q4DecodeTelemetry {
+        weights,
+        decode_bind_group_hits: bg_after.hits.saturating_sub(bg_before.hits),
+        decode_bind_group_misses: bg_after.misses.saturating_sub(bg_before.misses),
+        decode_bind_group_evictions: bg_after.evictions.saturating_sub(bg_before.evictions),
+        steady_bind_group_hits: bg_after.hits.saturating_sub(bg_after_step1.hits),
+        steady_bind_group_misses: bg_after.misses.saturating_sub(bg_after_step1.misses),
+        decode_storage_pool_hits: sp_after.hits.saturating_sub(sp_before.hits),
+        decode_storage_pool_misses: sp_after.misses.saturating_sub(sp_before.misses),
+        decode_storage_pool_evictions: sp_after.evictions.saturating_sub(sp_before.evictions),
+        decode_steps,
+        effective_weight_gb_per_sec,
+    }
+}
+
+pub(crate) fn validate_prompt_u32(
+    cfg: &CausalLmConfig,
+    max_pos: usize,
+    prompt_ids: &[usize],
+) -> Result<Vec<u32>, String> {
+    if prompt_ids.is_empty() {
+        return Err("prompt_ids must be non-empty".to_owned());
+    }
+    if prompt_ids.len() > max_pos {
+        return Err(format!(
+            "prompt length {} exceeds max supported context {}",
+            prompt_ids.len(),
+            max_pos
+        ));
+    }
+    let vocab = cfg.vocab_size;
+    prompt_ids
+        .iter()
+        .map(|&id| {
+            if id >= vocab {
+                return Err(format!(
+                    "prompt token id {id} out of range for vocab size {vocab}"
+                ));
+            }
+            u32::try_from(id).map_err(|_| format!("prompt token id {id} exceeds u32::MAX"))
+        })
+        .collect()
+}
+
+pub(crate) fn is_stop_token(cfg: &CausalLmConfig, gen_cfg: &GenerationConfig, tok: usize) -> bool {
+    gen_cfg.stop_token_ids.contains(&tok)
+        || cfg.eos_token_id == Some(tok)
+        || cfg.eos_token_ids.contains(&tok)
+}
+
+pub(crate) fn hephaestus_core_err(msg: &str) -> HephaestusError {
+    HephaestusError::InvalidConfiguration {
+        message: msg.to_owned(),
+    }
+}

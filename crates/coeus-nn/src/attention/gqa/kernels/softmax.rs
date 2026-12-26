@@ -53,7 +53,6 @@ where
 
 /// Repeat key/value heads `n_rep` times along axis 1 (`[B, n_kv, S, D] -> [B, n_kv * n_rep, S, D]`)
 /// using purely tracked, backend-generic reshape + broadcast-add operations.
-
 pub(in super::super) fn two_segment_online_softmax_attention<
     T: Float + FloatElement + coeus_cpu::RealScalar,
     B: coeus_ops::BackendOps<T> + Default,

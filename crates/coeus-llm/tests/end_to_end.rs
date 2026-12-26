@@ -4601,7 +4601,12 @@ fn looped_moh_and_moe_stability_distill_bias_update_and_decode_parity() {
 
     let (logits0, aux0) = model.forward_logits_and_aux(&seq, 1).unwrap();
     assert_eq!(logits0.tensor.shape(), &[1, seq.len(), 64]);
-    assert!(logits0.tensor.to_vec().unwrap().iter().all(|v| v.is_finite()));
+    assert!(logits0
+        .tensor
+        .to_vec()
+        .unwrap()
+        .iter()
+        .all(|v| v.is_finite()));
     assert!((aux0.moh_active_head_ratio - 0.5).abs() < 1e-9);
     assert!(aux0.moe_routing_entropy.is_finite() && aux0.moe_routing_entropy > 0.0);
 
@@ -4622,10 +4627,14 @@ fn looped_moh_and_moe_stability_distill_bias_update_and_decode_parity() {
     )
     .unwrap();
 
-    let m1 = trainer.train_step(&mut model, &sample, None, None, None).unwrap();
+    let m1 = trainer
+        .train_step(&mut model, &sample, None, None, None)
+        .unwrap();
     let mut m_last = m1.clone();
     for _ in 0..5 {
-        m_last = trainer.train_step(&mut model, &sample, None, None, None).unwrap();
+        m_last = trainer
+            .train_step(&mut model, &sample, None, None, None)
+            .unwrap();
     }
     assert!(m1.total_loss.is_finite() && m_last.total_loss.is_finite());
     assert!(m1.moh_aux_loss >= 0.0 && m1.moe_aux_loss >= 0.0 && m1.router_z_loss >= 0.0);

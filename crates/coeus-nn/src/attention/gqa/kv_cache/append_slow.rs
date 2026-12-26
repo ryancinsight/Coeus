@@ -387,5 +387,4 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
         self.total_seen = next_total_seen;
         Ok(())
     }
-
 }

@@ -55,7 +55,6 @@ pub struct GroupedQueryAttention<
     pub(super) zeros_rep_t: Option<Tensor<T, B>>,
 }
 
-
 impl<
         T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar,
         B: coeus_ops::BackendOps<T> + coeus_ops::AttentionOps<T> + Default,
@@ -339,5 +338,3 @@ impl<
         Ok(())
     }
 }
-
-

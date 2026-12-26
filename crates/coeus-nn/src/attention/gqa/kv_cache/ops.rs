@@ -3,7 +3,10 @@ use coeus_core::Scalar;
 use coeus_tensor::Tensor;
 use std::collections::VecDeque;
 
-pub(crate) fn concat_slice_dim2<T: Scalar, B: coeus_ops::BackendOps<T> + coeus_ops::CatOps<T> + Default>(
+pub(crate) fn concat_slice_dim2<
+    T: Scalar,
+    B: coeus_ops::BackendOps<T> + coeus_ops::CatOps<T> + Default,
+>(
     parts: &[&Tensor<T, B>],
 ) -> Result<Tensor<T, B>, B::Error>
 where
@@ -100,7 +103,10 @@ pub(crate) fn alloc_padded_tail<T: Scalar, B: coeus_ops::BackendOps<T> + Default
 }
 
 /// Rebuild contiguous `(sink + blocks)` committed `(k, v)` for `Absolute` `SlidingWindow`.
-pub(crate) fn rebuild_swa_committed<T: Scalar, B: coeus_ops::BackendOps<T> + coeus_ops::CatOps<T> + Default>(
+pub(crate) fn rebuild_swa_committed<
+    T: Scalar,
+    B: coeus_ops::BackendOps<T> + coeus_ops::CatOps<T> + Default,
+>(
     sink_k: &Option<Tensor<T, B>>,
     sink_v: &Option<Tensor<T, B>>,
     blocks: &VecDeque<KvBlock<T, B>>,

@@ -43,10 +43,10 @@ pub mod linear;
 pub mod lora;
 /// Loss functions (cross-entropy, MSE, etc.).
 pub mod loss;
-/// Stability-focused Sparse Mixture of Experts (MoE) feed-forward layers.
-pub mod moe;
 /// Core `Module` trait for neural network layers.
 pub mod module;
+/// Stability-focused Sparse Mixture of Experts (MoE) feed-forward layers.
+pub mod moe;
 /// Normalization layers (LayerNorm, BatchNorm, GroupNorm, etc.).
 pub mod normalization;
 /// Learnable parameter wrapper.
@@ -107,8 +107,8 @@ pub use loss::{
     multi_margin, nanmean, nansum, nll_loss, pairwise_distance, poisson_nll, smooth_l1_loss,
     soft_margin, triplet_margin_loss, triplet_margin_with_distance_loss, DivergenceKind,
 };
-pub use moe::{MoeConfig, MoeMemoryStats, MoeOutput, MoeUpcycleStrategy, SparseMoe, SwiGluExpert};
 pub use module::{Module, ModuleError, ModuleResult, ParameterLoadError};
+pub use moe::{MoeConfig, MoeMemoryStats, MoeOutput, MoeUpcycleStrategy, SparseMoe, SwiGluExpert};
 pub use normalization::{
     group_norm, layer_norm, rms_norm, BatchNorm1d, BatchNorm2d, BatchNorm3d, GroupNorm,
     InstanceNorm1d, InstanceNorm2d, InstanceNorm3d, LayerNorm, NormalizedShape, RMSNorm,

@@ -91,7 +91,10 @@ where
 
 /// Build an upper-triangular causal additive mask `[1, seq_q, seq_k]` where
 /// query `qi` may attend to keys `0..=position_offset + qi`.
-pub(crate) fn build_causal_mask_var<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default>(
+pub(crate) fn build_causal_mask_var<
+    T: Float + FloatElement,
+    B: coeus_ops::BackendOps<T> + Default,
+>(
     seq_q: usize,
     seq_k: usize,
     position_offset: usize,
@@ -206,7 +209,9 @@ pub(crate) fn reshape_contig_3<T: Scalar, B: coeus_ops::BackendOps<T> + Default>
 
 /// Check whether a tensor has compact, zero-offset storage matching `numel()`.
 #[inline]
-pub(crate) fn is_compact_zero_offset<T: Scalar, B: coeus_ops::BackendOps<T>>(t: &Tensor<T, B>) -> bool {
+pub(crate) fn is_compact_zero_offset<T: Scalar, B: coeus_ops::BackendOps<T>>(
+    t: &Tensor<T, B>,
+) -> bool {
     use coeus_core::Storage;
     t.is_contiguous() && t.layout().offset() == 0 && t.storage().len() == t.numel()
 }
@@ -231,7 +236,10 @@ pub(crate) fn slice_active_kv_dim1<T: Scalar, B: coeus_ops::BackendOps<T> + Defa
 
 /// Apply the disjoint `[0..sink_end) ∪ [win_start..seq_k)` sliding-window mask
 /// by slicing rank-3 `[bh, seq_k, d_head]` tensors along axis 1.
-pub(crate) fn slice_window_kv_dim1<T: Scalar, B: coeus_ops::BackendOps<T> + coeus_ops::CatOps<T> + Default>(
+pub(crate) fn slice_window_kv_dim1<
+    T: Scalar,
+    B: coeus_ops::BackendOps<T> + coeus_ops::CatOps<T> + Default,
+>(
     k: &Tensor<T, B>,
     v: &Tensor<T, B>,
     window_size: Option<usize>,

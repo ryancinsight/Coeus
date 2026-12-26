@@ -1,4 +1,3 @@
-use super::GroupedQueryAttention;
 use super::super::dispatch::{
     build_positions_causal_mask_var, reshape_contig_3, SdpAttentionDispatch,
 };
@@ -8,6 +7,7 @@ use super::super::kernels::{
 };
 use super::super::kv_cache::ops::compact_dim2_if_needed;
 use super::super::kv_cache::KvCache;
+use super::GroupedQueryAttention;
 use crate::attention::sparse::{KvCachePolicy, SinkRopeMode};
 use crate::module::{Module, ModuleError};
 use crate::positional::RotaryEmbedding;
@@ -490,9 +490,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         } else {
             heads_bshd
         };
-        let merged =
-            coeus_autograd::reshape(to_merge, [batch, seq_q, self.n_heads * self.d_head])?;
+        let merged = coeus_autograd::reshape(to_merge, [batch, seq_q, self.n_heads * self.d_head])?;
         self.o_proj.forward(&merged)
     }
-
 }

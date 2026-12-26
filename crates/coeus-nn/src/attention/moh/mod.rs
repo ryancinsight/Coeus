@@ -1,10 +1,10 @@
 //! Stability-focused **Mixture of Heads (MoH)** attention built on the shared
-//! [`SparseRouter`] and [`crate::GroupedQueryAttention`].
+//! [`crate::SparseRouter`] and [`crate::GroupedQueryAttention`].
 //!
 //! Partitions attention heads (or GQA KV-head groups) into:
 //! - **Shared heads** (`num_shared_heads >= 1`): always active on every token to preserve
 //!   attention sinks, local syntax, induction heads, and residual rank over long contexts.
-//! - **Routed heads**: sparse top-K selection via [`SparseRouter`] with pre-router
+//! - **Routed heads**: sparse top-K selection via [`crate::SparseRouter`] with pre-router
 //!   RMSNorm, bounded logit soft-capping, ST-MoE router Z-loss, auxiliary-loss-free
 //!   dynamic bias balancing, and optional Switch load-balancing loss.
 //!
@@ -340,9 +340,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             }
         }
 
-        let active_head_ratio = self
-            .config
-            .active_head_ratio(self.n_heads, self.n_kv_heads);
+        let active_head_ratio = self.config.active_head_ratio(self.n_heads, self.n_kv_heads);
 
         Ok(MohHeadDecision {
             head_weights,
@@ -367,8 +365,8 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
     /// Returns an error string if updating gradient state fails.
     pub fn set_requires_grad(&mut self, requires_grad: bool) -> Result<(), String> {
         self.router.set_requires_grad(requires_grad)?;
-        self.routed_scale = Var::new(self.routed_scale.tensor.clone(), requires_grad)
-            .map_err(|e| e.to_string())?;
+        self.routed_scale =
+            Var::new(self.routed_scale.tensor.clone(), requires_grad).map_err(|e| e.to_string())?;
         Ok(())
     }
 

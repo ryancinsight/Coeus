@@ -67,19 +67,11 @@ fn rezero_upcycle_matches_dense_swiglu_at_step_zero() {
     let dense = SwiGluExpert::from_parts(gate.clone(), up.clone(), down.clone());
 
     let cfg = MoeConfig::with_shared_expert(4, 2, 32, 16);
-    let moe = SparseMoe::from_dense_swiglu(
-        &gate,
-        &up,
-        &down,
-        cfg,
-        MoeUpcycleStrategy::ReZeroShared,
-        7,
-    )
-    .expect("upcycle");
+    let moe =
+        SparseMoe::from_dense_swiglu(&gate, &up, &down, cfg, MoeUpcycleStrategy::ReZeroShared, 7)
+            .expect("upcycle");
 
-    let x_vals: Vec<f32> = (0..1 * 5 * 16)
-        .map(|i| ((i % 7) as f32 - 3.0) * 0.2)
-        .collect();
+    let x_vals: Vec<f32> = (0..5 * 16).map(|i| ((i % 7) as f32 - 3.0) * 0.2).collect();
     let x = Var::new(
         Tensor::from_slice_on([1, 5, 16], &x_vals, &backend).expect("x"),
         false,
