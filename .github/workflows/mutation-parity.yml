@@ -47,4 +47,6 @@ jobs:
         with:
           toolchain: 1.97.0
       - run: cargo test --locked -p coeus-autograd --test mutation --test index_select_adjoint
-      - run: cargo test --locked -p coeus-core -p coeus-accelerator --lib storage::
+      - run: cargo test --locked -p coeus-core -p coeus-accelerator --lib storage
+      - run: cargo test --locked -p coeus-autograd --lib --tests checkpoint
+      - run: cargo clippy --locked -p coeus-autograd -p coeus-core -p coeus-tensor -p coeus-accelerator -p coeus-nn --all-targets -- -D warnings
