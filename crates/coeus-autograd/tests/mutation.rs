@@ -177,6 +177,20 @@ fn stale_checkpoint_never_replays_even_for_constant_boundary() -> Result {
 }
 
 #[test]
+fn checkpoint_rejects_alias_writes_during_forward() -> Result {
+    let inputs = [leaf(&[1., 2.])?];
+    let saved = inputs[0].tensor.storage_version();
+    let result = checkpoint(&inputs, |args| {
+        let mut alias = args[0].tensor.clone();
+        alias.set(&[0], 9.)?;
+        mul(&args[0], &args[0])
+    });
+    mismatch(result.map(drop), saved);
+    assert_eq!(inputs[0].tensor.as_slice(), &[1., 2.]);
+    Ok(())
+}
+
+#[test]
 fn saved_output_and_non_differentiable_index_are_checked() -> Result {
     let x = leaf(&[1., 2.])?;
     let mut y = exp(&x)?;

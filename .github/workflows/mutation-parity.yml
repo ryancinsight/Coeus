@@ -26,7 +26,8 @@ concurrency:
 
 jobs:
   reference:
-    runs-on: ubuntu-latest
+    # Keep the reference on Python 3.12, supported by the pinned CPU wheel.
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -34,7 +35,7 @@ jobs:
           persist-credentials: false
       - name: Check the Rust fixture against independent CPU PyTorch
         run: |
-          python3 -m venv "$RUNNER_TEMP/oracle"
+          python3.12 -m venv "$RUNNER_TEMP/oracle"
           "$RUNNER_TEMP/oracle/bin/python" -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.8.0
           "$RUNNER_TEMP/oracle/bin/python" crates/coeus-autograd/tests/mutation/pytorch.py
 

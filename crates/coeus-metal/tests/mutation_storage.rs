@@ -41,9 +41,14 @@ fn synchronized_snapshot_cost() -> Result<(), Box<dyn std::error::Error>> {
 
         let mut timings = [[0_u128; SAMPLES]; 2];
         let mut reused = 0;
-        for sample in 0..SAMPLES {
+        let [unique_ns, shared_ns] = &mut timings;
+        for (sample, (u, s)) in unique_ns.iter_mut().zip(shared_ns).enumerate() {
             // Alternate order to reduce sensitivity to changing device load.
-            for shared in [sample % 2 == 0, sample % 2 != 0] {
+            let mut trials = [(false, u), (true, s)];
+            if sample % 2 == 0 {
+                trials.reverse();
+            }
+            for (shared, elapsed) in trials {
                 let mut detached;
                 let writer = if shared {
                     detached = base.clone();
@@ -58,7 +63,7 @@ fn synchronized_snapshot_cost() -> Result<(), Box<dyn std::error::Error>> {
                 let start = Instant::now();
                 backend.fill_zero(writer.storage_mut()?)?;
                 device.synchronize()?;
-                timings[usize::from(shared)][sample] = start.elapsed().as_nanos();
+                *elapsed = start.elapsed().as_nanos();
                 let now = metal_storage_pool_stats()?;
                 let hits = now.hits - pool.hits;
                 let misses = now.misses - pool.misses;
@@ -78,6 +83,14 @@ fn synchronized_snapshot_cost() -> Result<(), Box<dyn std::error::Error>> {
             row.sort_unstable();
         }
         let stats = metal_storage_pool_stats()?;
+        assert_eq!(
+            reused, SAMPLES as u64,
+            "warm shared writes should reuse the slab"
+        );
+        assert_eq!(
+            stats.pooled_bytes, before.pooled_bytes,
+            "idle pool grew after warmup"
+        );
         println!(
             "Metal bytes={} samples={SAMPLES} save_validate_ns={save_ns} unique_clear_median_ns={} shared_clear_median_ns={} unique_slab_requests=0 shared_slab_requests={SAMPLES} shared_reused={reused} pooled_bytes={} peak_pooled_bytes={}",
             len * size_of::<f32>(), timings[0][SAMPLES / 2], timings[1][SAMPLES / 2],

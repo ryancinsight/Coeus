@@ -233,31 +233,32 @@ impl<T: Copy + Send + Sync + 'static> CpuStorage<T> {
         Arc::strong_count(&self.block) == 1
     }
 
-    fn prepare_write(&mut self) -> Result<(), crate::BackendError> {
-        if self.is_unique() {
+    fn prepare_write(&mut self, preserve: bool) -> Result<(), crate::BackendError> {
+        // Acquire exclusive ownership after any readers on other threads
+        // have dropped their handles. A reference count is only diagnostic.
+        if let Some(block) = Arc::get_mut(&mut self.block) {
             // The first fill of uninitialized storage constructs its value.
             if self.initialized {
-                self.block.generation.advance();
+                block.generation.advance();
             }
             return Ok(());
         }
 
         let mut replacement = Self::allocate_uninitialized(self.len)?;
-        // SAFETY: `MaybeUninit<T>` accepts every bit pattern. Both allocations
-        // have the same alignment and `len`-element extent, and the source and
-        // destination blocks are distinct. This copies initialized and
-        // uninitialized elements without forming a reference to either.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.block.as_ptr().cast::<std::mem::MaybeUninit<T>>(),
-                replacement
-                    .block
-                    .as_mut_ptr()
-                    .cast::<std::mem::MaybeUninit<T>>(),
-                self.len,
-            );
+        // Whole-buffer uploads and fills overwrite every element. Avoid
+        // reading the old payload or copying uninitialized bytes.
+        if preserve && self.initialized {
+            // SAFETY: both allocations are aligned for T, cover self.len
+            // elements, and are distinct. The source is initialized.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.block.as_ptr().cast::<T>(),
+                    replacement.block.as_mut_ptr().cast::<T>(),
+                    self.len,
+                );
+            }
+            replacement.initialized = true;
         }
-        replacement.initialized = self.initialized;
         Arc::get_mut(&mut replacement.block)
             .expect("new block is exclusively owned")
             .generation = self.block.generation.fork();
@@ -267,7 +268,7 @@ impl<T: Copy + Send + Sync + 'static> CpuStorage<T> {
 
     /// Fill storage directly, including an uninitialized allocation.
     pub(crate) fn fill_cow(&mut self, value: T) -> Result<(), crate::BackendError> {
-        self.prepare_write()?;
+        self.prepare_write(false)?;
         let destination = self.block.as_mut_ptr().cast::<T>();
         for index in 0..self.len {
             // SAFETY: the block is aligned and allocated for `self.len`
@@ -288,7 +289,7 @@ impl<T: Copy + Send + Sync + 'static> CpuStorage<T> {
                 destination_len: self.len,
             });
         }
-        self.prepare_write()?;
+        self.prepare_write(false)?;
         // SAFETY: the destination is aligned and allocated for `self.len`
         // elements; the source is a valid slice of the same length; COW made
         // the destination allocation unique; and `T: Copy` permits bitwise
@@ -354,7 +355,7 @@ impl<T: Copy + Send + Sync + 'static> CpuStorage<T> {
     where
         T: crate::Scalar,
     {
-        self.prepare_write()?;
+        self.prepare_write(true)?;
         if !self.initialized {
             self.initialize_zeroed();
         }
@@ -391,7 +392,7 @@ impl<T: crate::Scalar> StorageMut<T> for CpuStorage<T> {
 
     #[inline]
     fn make_unique(&mut self) -> Result<(), Self::Error> {
-        self.prepare_write()
+        self.prepare_write(true)
     }
 }
 
