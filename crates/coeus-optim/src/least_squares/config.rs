@@ -16,11 +16,11 @@ pub enum Termination {
     /// optimality, or local identifiability. The others say only that progress stopped.
     GradientTolerance,
 
-    /// `‖Dδ‖ ≤ step_tolerance · (‖Dp‖ + step_tolerance)`: the step is negligible
+    /// `‖δ‖ ≤ step_tolerance · (‖p‖ + step_tolerance)`: the step is negligible
     /// relative to the parameter scale.
     StepTolerance,
 
-    /// Both actual and predicted relative cost reductions fell below `cost_tolerance`.
+    /// The relative reduction in `0.5‖r‖²` fell below `cost_tolerance`.
     CostTolerance,
 
     /// The iteration cap was reached with no criterion met.
@@ -54,15 +54,15 @@ pub struct LevenbergMarquardtConfig<T> {
     pub gradient_tolerance: T,
     /// Stop when the relative parameter step falls to or below this.
     pub step_tolerance: T,
-    /// Stop when both actual and predicted relative cost reductions are this small.
+    /// Stop when the relative cost reduction falls to or below this.
     pub cost_tolerance: T,
-    /// Maximum trial steps, including rejections, before reporting [`Termination::IterationLimit`].
+    /// Maximum iterations before reporting [`Termination::IterationLimit`].
     pub max_iterations: usize,
-    /// Initial damping factor `λ`, bounded to `[ε², 1/ε]`.
+    /// Initial damping factor `λ`.
     pub initial_damping: T,
-    /// Maximum damping multiplier on repeated rejections (starts at two).
+    /// Factor damping is multiplied by on a rejected step.
     pub damping_increase: T,
-    /// Maximum damping divisor on agreement with the local model.
+    /// Factor damping is divided by on an accepted step.
     pub damping_decrease: T,
 }
 
@@ -79,8 +79,68 @@ impl<T: Scalar + FloatElement> Default for LevenbergMarquardtConfig<T> {
             max_iterations: 100,
             initial_damping: <T as FloatElement>::from_f64(1e-3),
             damping_increase: <T as FloatElement>::from_f64(10.0),
-            damping_decrease: <T as FloatElement>::from_f64(3.0),
+            damping_decrease: <T as FloatElement>::from_f64(10.0),
         }
+    }
+}
+
+/// Which side of a box bound a parameter terminated on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActiveBound {
+    /// The parameter sits on its lower bound.
+    Lower,
+    /// The parameter sits on its upper bound.
+    Upper,
+}
+
+/// Per-parameter box bounds for
+/// [`levenberg_marquardt_bounded`](super::levenberg_marquardt_bounded).
+///
+/// Entry `i` of the lower and upper vectors fences parameter `i` to
+/// `lower[i] ≤ p[i] ≤ upper[i]`. An infinite entry is an open side: a
+/// parameter fenced only by infinities is unconstrained, and
+/// [`Self::unbounded`] — infinities everywhere — makes the bounded solver
+/// reproduce the unbounded one bit for bit. A finite bound may equal its
+/// counterpart, pinning the parameter at that value.
+///
+/// Validation is the solver's, at entry: a length that disagrees with the
+/// problem, a lower entry above its upper entry, or a NaN entry is refused
+/// with [`super::SolverError::InvalidBounds`]. NaN in particular fences
+/// nothing — every comparison against it is false — so it is an error, not
+/// an open side.
+#[derive(Clone, Debug)]
+pub struct ParameterBounds<T> {
+    lower: Vec<T>,
+    upper: Vec<T>,
+}
+
+impl<T: Scalar + FloatElement> ParameterBounds<T> {
+    /// Bounds from explicit lower and upper vectors, one entry per
+    /// parameter; use `±∞` for an open side.
+    pub fn new(lower: Vec<T>, upper: Vec<T>) -> Self {
+        Self { lower, upper }
+    }
+
+    /// No constraint on any of the `parameter_count` parameters.
+    pub fn unbounded(parameter_count: usize) -> Self {
+        Self {
+            lower: vec![<T as FloatElement>::from_f64(f64::NEG_INFINITY); parameter_count],
+            upper: vec![<T as FloatElement>::from_f64(f64::INFINITY); parameter_count],
+        }
+    }
+}
+
+impl<T> ParameterBounds<T> {
+    /// The lower fence, one entry per parameter.
+    #[must_use]
+    pub fn lower(&self) -> &[T] {
+        &self.lower
+    }
+
+    /// The upper fence, one entry per parameter.
+    #[must_use]
+    pub fn upper(&self) -> &[T] {
+        &self.upper
     }
 }
 
@@ -92,9 +152,19 @@ pub struct LeastSquaresReport<T> {
     /// `0.5‖r‖²` at [`Self::parameters`].
     pub cost: T,
     /// `‖Jᵀr‖_∞` at [`Self::parameters`].
+    ///
+    /// This is the unconstrained gradient even for a bounded solve: at a
+    /// bound-active optimum it is generally nonzero, because the bound, not
+    /// stationarity, is what holds the parameter. [`Self::active_bounds`]
+    /// carries that side of the result.
     pub gradient_norm: T,
-    /// Trial steps executed, including rejected steps.
+    /// Iterations executed.
     pub iterations: usize,
     /// Why the solver stopped.
     pub termination: Termination,
+    /// Bounds active at [`Self::parameters`], one entry per parameter:
+    /// `Some(side)` when the parameter sits on that side of its box.
+    ///
+    /// Empty when the solve ran without bounds.
+    pub active_bounds: Vec<Option<ActiveBound>>,
 }
