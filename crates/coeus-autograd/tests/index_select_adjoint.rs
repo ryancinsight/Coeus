@@ -213,3 +213,30 @@ fn adjoint_allocation_volume_is_independent_of_selection_length() {
         assert_eq!(small.bytes, large.bytes);
     });
 }
+
+#[test]
+fn saving_index_views_and_checking_generations_allocates_nothing() {
+    let _trace = trace();
+    for length in [4, 65_536] {
+        let mut indices = CpuTensor::zeros([length]).unwrap();
+        let source = indices.as_slice().as_ptr();
+        ALLOCATIONS.set(Some(AllocationCount::default()));
+        for _ in 0..256 {
+            let saved = std::hint::black_box(indices.clone());
+            assert!(saved.shares_storage_with(&indices));
+            saved.validate_snapshot("index_select").unwrap();
+            drop(saved);
+            indices.set_flat(0, 1.).unwrap();
+        }
+        let count = ALLOCATIONS.replace(None).unwrap();
+        assert_eq!((count.calls, count.bytes), (0, 0));
+        assert_eq!(indices.as_slice().as_ptr(), source);
+        let saved = indices.clone();
+        indices.set_flat(0, 2.).unwrap();
+        let detached = indices.as_slice().as_ptr();
+        assert_ne!(detached, source);
+        assert!(saved.validate_snapshot("index_select").is_err());
+        indices.set_flat(1, 3.).unwrap();
+        assert_eq!(indices.as_slice().as_ptr(), detached);
+    }
+}
