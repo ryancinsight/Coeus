@@ -6,6 +6,7 @@ use crate::storage::{CpuAddressableStorage, CpuAddressableStorageMut, Storage, S
 
 /// A single aligned memory block from Mnemosyne.
 struct RawBlock {
+    generation: super::StorageGeneration,
     ptr: *mut u8,
     layout: AllocLayout,
 }
@@ -16,6 +17,7 @@ impl RawBlock {
         let layout = AllocLayout::from_size_align(size, align)?;
         if size == 0 {
             return Ok(Some(Self {
+                generation: super::StorageGeneration::default(),
                 ptr: std::ptr::without_provenance_mut(align),
                 layout,
             }));
@@ -25,7 +27,11 @@ impl RawBlock {
         if ptr.is_null() {
             Ok(None)
         } else {
-            Ok(Some(Self { ptr, layout }))
+            Ok(Some(Self {
+                generation: super::StorageGeneration::default(),
+                ptr,
+                layout,
+            }))
         }
     }
 
@@ -227,8 +233,12 @@ impl<T: Copy + Send + Sync + 'static> CpuStorage<T> {
         Arc::strong_count(&self.block) == 1
     }
 
-    fn detach_shared_allocation(&mut self) -> Result<(), crate::BackendError> {
+    fn prepare_write(&mut self) -> Result<(), crate::BackendError> {
         if self.is_unique() {
+            // The first fill of uninitialized storage constructs its value.
+            if self.initialized {
+                self.block.generation.advance();
+            }
             return Ok(());
         }
 
@@ -248,13 +258,16 @@ impl<T: Copy + Send + Sync + 'static> CpuStorage<T> {
             );
         }
         replacement.initialized = self.initialized;
+        Arc::get_mut(&mut replacement.block)
+            .expect("new block is exclusively owned")
+            .generation = self.block.generation.fork();
         *self = replacement;
         Ok(())
     }
 
     /// Fill storage directly, including an uninitialized allocation.
     pub(crate) fn fill_cow(&mut self, value: T) -> Result<(), crate::BackendError> {
-        self.detach_shared_allocation()?;
+        self.prepare_write()?;
         let destination = self.block.as_mut_ptr().cast::<T>();
         for index in 0..self.len {
             // SAFETY: the block is aligned and allocated for `self.len`
@@ -275,7 +288,7 @@ impl<T: Copy + Send + Sync + 'static> CpuStorage<T> {
                 destination_len: self.len,
             });
         }
-        self.detach_shared_allocation()?;
+        self.prepare_write()?;
         // SAFETY: the destination is aligned and allocated for `self.len`
         // elements; the source is a valid slice of the same length; COW made
         // the destination allocation unique; and `T: Copy` permits bitwise
@@ -341,7 +354,7 @@ impl<T: Copy + Send + Sync + 'static> CpuStorage<T> {
     where
         T: crate::Scalar,
     {
-        self.detach_shared_allocation()?;
+        self.prepare_write()?;
         if !self.initialized {
             self.initialize_zeroed();
         }
@@ -352,6 +365,11 @@ impl<T: Copy + Send + Sync + 'static> CpuStorage<T> {
 }
 
 impl<T: crate::Scalar> Storage<T> for CpuStorage<T> {
+    #[inline]
+    fn generation(&self) -> &super::StorageGeneration {
+        &self.block.generation
+    }
+
     #[inline]
     fn len(&self) -> usize {
         self.len
@@ -373,7 +391,7 @@ impl<T: crate::Scalar> StorageMut<T> for CpuStorage<T> {
 
     #[inline]
     fn make_unique(&mut self) -> Result<(), Self::Error> {
-        self.detach_shared_allocation()
+        self.prepare_write()
     }
 }
 
@@ -395,6 +413,39 @@ impl<T: crate::Scalar> CpuAddressableStorageMut<T> for CpuStorage<T> {
 mod tests {
     use super::CpuStorage;
     use crate::BackendError;
+
+    #[test]
+    fn concurrent_detaches_invalidate_each_snapshot_and_keep_borrowed_bytes() {
+        use crate::storage::{CpuAddressableStorage, Storage};
+        let base = CpuStorage::from_slice(&[1_u32, 2, 3, 4]).expect("small allocation");
+        let retained = base.as_slice();
+        std::thread::scope(|scope| {
+            for value in 10..18 {
+                let mut writer = base.clone();
+                scope.spawn(move || {
+                    writer.raw_slice_mut_cow().expect("detach")[0] = value;
+                    assert_eq!(writer.as_slice()[0], value);
+                    assert!(writer.is_unique());
+                });
+            }
+        });
+        assert_eq!(retained, &[1, 2, 3, 4]);
+        assert_eq!(base.generation().current(), 8);
+    }
+
+    #[test]
+    fn fill_and_copy_invalidate_only_successful_writes() {
+        use crate::storage::Storage;
+        let mut writer = CpuStorage::from_slice(&[1_u32, 2]).expect("small allocation");
+        let retained = writer.clone();
+        assert!(writer.copy_from_slice_cow(&[5]).is_err());
+        assert_eq!(retained.generation().current(), 0);
+        writer.fill_cow(3).expect("detach");
+        assert_eq!(retained.generation().current(), 1);
+        writer.copy_from_slice_cow(&[5, 7]).expect("unique write");
+        assert_eq!(writer.generation().current(), 2);
+        assert_eq!(retained.generation().current(), 1);
+    }
 
     #[test]
     fn allocation_size_overflow_is_reported() {

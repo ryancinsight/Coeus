@@ -584,6 +584,7 @@ where
     P: HephaestusProvider,
     T: eunomia::Pod,
 {
+    generation: coeus_core::storage::StorageGeneration,
     buffer: Option<<P::Device as ComputeDevice>::Buffer<T>>,
     marker: PhantomData<P>,
 }
@@ -596,6 +597,7 @@ where
     #[inline]
     fn new(buffer: <P::Device as ComputeDevice>::Buffer<T>) -> Self {
         Self {
+            generation: coeus_core::storage::StorageGeneration::default(),
             buffer: Some(buffer),
             marker: PhantomData,
         }
@@ -785,6 +787,10 @@ where
     P: HephaestusProvider,
     T: Scalar,
 {
+    fn generation(&self) -> &coeus_core::storage::StorageGeneration {
+        &self.buffer.generation
+    }
+
     fn len(&self) -> usize {
         self.buffer().len()
     }
@@ -807,6 +813,7 @@ where
 
     fn make_unique(&mut self) -> Result<(), Self::Error> {
         if Arc::strong_count(&self.buffer) <= 1 {
+            self.buffer.generation.advance();
             return Ok(());
         }
         // COW detachment is a storage operation, so preserve the provider's
@@ -835,7 +842,9 @@ where
                     source,
                 ))
             })?;
-        self.buffer = Arc::new(PooledBuffer::new(replacement));
+        let mut detached = PooledBuffer::new(replacement);
+        detached.generation = self.buffer.generation.fork();
+        self.buffer = Arc::new(detached);
         Ok(())
     }
 }

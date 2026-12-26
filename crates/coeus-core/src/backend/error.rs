@@ -10,6 +10,16 @@ use crate::ReductionOp;
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BackendError {
+    /// An allocation saved for backward was subsequently borrowed for writing.
+    #[error("{operation}: saved tensor version mismatch (saved {saved}, current {current})")]
+    VersionMismatch {
+        /// Operation retaining the snapshot.
+        operation: &'static str,
+        /// Generation observed at save time.
+        saved: usize,
+        /// Generation of the retained allocation at validation.
+        current: usize,
+    },
     /// Sequence length arrays do not each describe every batch sample.
     #[error(
         "sequence length counts must equal batch {batch}, got inputs {inputs}, targets {targets}"

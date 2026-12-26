@@ -6,6 +6,38 @@ pub mod private {
     pub trait Sealed {}
 }
 
+/// Mutation clock embedded in the shared allocation record. Its address
+/// identifies a live allocation even for empty buffers and pooled devices.
+/// This tracks write access only. COW still supplies exclusivity for data.
+#[derive(Default)]
+pub struct StorageGeneration(std::sync::atomic::AtomicUsize);
+
+impl StorageGeneration {
+    /// Read the generation without touching tensor data.
+    #[inline]
+    pub fn current(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Invalidate snapshots before granting write access. A checked increment
+    /// prevents a stale snapshot becoming valid again after wraparound.
+    #[inline]
+    pub fn advance(&self) -> usize {
+        use std::sync::atomic::Ordering;
+        self.0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .expect("storage generation exhausted")
+            + 1
+    }
+
+    /// After a successful COW copy, invalidate the old snapshots and start
+    /// the new, independent allocation at the same generation.
+    #[inline]
+    pub fn fork(&self) -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(self.advance()))
+    }
+}
+
 /// Immutable storage access.
 ///
 /// # Examples
@@ -19,6 +51,10 @@ pub mod private {
 /// # Ok::<(), coeus_core::BackendError>(())
 /// ```
 pub trait Storage<T>: private::Sealed + Clone + Send + Sync + 'static {
+    /// Clock shared by all handles to this allocation. Mutable access must
+    /// advance it, including on the old allocation when a write detaches.
+    fn generation(&self) -> &StorageGeneration;
+
     /// Number of elements stored.
     fn len(&self) -> usize;
 

@@ -57,6 +57,11 @@ where
 
 impl<S: Storage<T>, T> Storage<T> for CowStorage<S> {
     #[inline]
+    fn generation(&self) -> &super::StorageGeneration {
+        self.inner.generation()
+    }
+
+    #[inline]
     fn len(&self) -> usize {
         self.inner.len()
     }
