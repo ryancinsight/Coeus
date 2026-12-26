@@ -12,8 +12,9 @@ use coeus_llm::continual::{
 };
 use coeus_llm::distill::{
     extract_teacher_topk_logits, extract_teacher_topk_logits_chunked_with_lskd,
-    DistillationTrainer, DivergenceSchedule, HybridDistillationConfig, TeacherExampleRecord,
-    TeacherShardReader, TeacherShardWriter, TrainerConfig, TrainingSample,
+    DistillationTrainer, DivergenceSchedule, GrpoConfig, GrpoPrompt, GrpoTrainer,
+    GrpoVerifierKind, HybridDistillationConfig, TeacherExampleRecord, TeacherShardReader,
+    TeacherShardWriter, TrainerConfig, TrainingSample,
 };
 use coeus_llm::pipeline::{
     load_tokenizer, run_continual_distillation_cycle, split_train_and_benchmark,
@@ -22,7 +23,8 @@ use coeus_llm::pipeline::{
 use coeus_llm::{
     generate, generate_speculative_with_metrics, generate_with_metrics, ByteTokenizer, CausalLm,
     CausalLmConfig, ChatRole, ChatTemplate, ChatTurn, GenerationConfig, GenerationOutput,
-    SpeculativeConfig, Tokenizer,
+    LoopInitStrategy, LoopedCausalLm, LoopedConfig, LoopedDistillSample, LoopedDistillTrainer,
+    ModConfig, MolConfig, SpeculativeConfig, Tokenizer,
 };
 use coeus_nn::LoraConfig;
 use coeus_tensor::{inspect_safetensors, StateLimits};
@@ -1973,6 +1975,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Err(err) => Err(err),
         },
+        "loop-distill" => match parse_loop_distill_args(&args[2..]) {
+            Ok(Some(la)) => match la.device {
+                DeviceKind::Cpu => run_loop_distill_on::<MoiraiBackend>(&la, "cpu"),
+                DeviceKind::Metal => {
+                    #[cfg(feature = "metal")]
+                    {
+                        run_loop_distill_on::<coeus_metal::MetalBackend>(&la, "metal")
+                    }
+                    #[cfg(not(feature = "metal"))]
+                    {
+                        Err(
+                            "Metal backend not compiled in; rebuild with `--features metal`"
+                                .to_owned(),
+                        )
+                    }
+                }
+            },
+            Ok(None) => write_line(
+                "usage: coeus-llm loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--shared-kv] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--distill-steps 24] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain]",
+            )
+            .map_err(|e| e.to_string()),
+            Err(err) => Err(err),
+        },
         "distill-scratch-demo" => match parse_device_flag(&args[2..]) {
             Ok(Some(device)) => run_scratch_demo(device),
             Ok(None) => write_line("usage: coeus-llm distill-scratch-demo [--device cpu|metal]")
@@ -1980,7 +2005,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => Err(err),
         },
         "help" | "--help" | "-h" => write_line(
-            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  merge-adapter --model-dir <dir> --adapter <path> --output-dir <dir> [--dtype f32|f16]\n  eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal] [--json]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=8>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal]",
+            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--shared-kv] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--distill-steps 24] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  merge-adapter --model-dir <dir> --adapter <path> --output-dir <dir> [--dtype f32|f16]\n  eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal] [--json]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=8>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal]",
         )
         .map_err(|e| e.to_string()),
         other => Err(format!(
@@ -1990,6 +2015,451 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(err) = result {
         let _ = writeln!(std::io::stderr().lock(), "error: {err}");
         std::process::exit(1);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct LoopDistillArgs {
+    model_dir: Option<PathBuf>,
+    scratch: bool,
+    device: DeviceKind,
+    prelude: usize,
+    core_blocks: usize,
+    loops: usize,
+    coda: usize,
+    shared_kv: bool,
+    lora_rank: usize,
+    mol_target: f64,
+    mol_exit_threshold: f64,
+    mod_capacity: f64,
+    distill_steps: usize,
+    grpo_steps: usize,
+    group_size: usize,
+    lr: f64,
+    eval_answers: bool,
+    prompt: String,
+    max_new_tokens: usize,
+    template: ChatTemplate,
+}
+
+fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDistillArgs>, String> {
+    let mut model_dir = None;
+    let mut scratch = false;
+    let mut device = None;
+    let mut prelude = None;
+    let mut core_blocks = None;
+    let mut loops = None;
+    let mut coda = None;
+    let mut shared_kv = false;
+    let mut lora_rank = None;
+    let mut mol_target = None;
+    let mut mol_exit_threshold = None;
+    let mut mod_capacity = None;
+    let mut distill_steps = None;
+    let mut grpo_steps = None;
+    let mut group_size = None;
+    let mut lr = None;
+    let mut eval_answers = false;
+    let mut prompt = None;
+    let mut max_new_tokens = None;
+    let mut template = None;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(args[i].as_str());
+        match flag {
+            "--help" | "-h" => return Ok(None),
+            "--model-dir" => {
+                set_once(
+                    &mut model_dir,
+                    PathBuf::from(take_flag_value(args, &mut i, flag, inline)?),
+                    flag,
+                )?;
+            }
+            "--scratch" => {
+                if inline.is_some() {
+                    return Err("--scratch does not take a value".to_owned());
+                }
+                scratch = true;
+                i += 1;
+            }
+            "--shared-kv" => {
+                if inline.is_some() {
+                    return Err("--shared-kv does not take a value".to_owned());
+                }
+                shared_kv = true;
+                i += 1;
+            }
+            "--eval-answers" => {
+                if inline.is_some() {
+                    return Err("--eval-answers does not take a value".to_owned());
+                }
+                eval_answers = true;
+                i += 1;
+            }
+            "--device" => {
+                set_once(
+                    &mut device,
+                    parse_device_value(take_flag_value(args, &mut i, flag, inline)?)?,
+                    flag,
+                )?;
+            }
+            "--prelude" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                let v = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid usize for {flag}: '{raw}'"))?;
+                set_once(&mut prelude, v, flag)?;
+            }
+            "--core-blocks" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut core_blocks, parse_pos_usize(raw, flag)?, flag)?;
+            }
+            "--loops" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut loops, parse_pos_usize(raw, flag)?, flag)?;
+            }
+            "--coda" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                let v = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid usize for {flag}: '{raw}'"))?;
+                set_once(&mut coda, v, flag)?;
+            }
+            "--lora-rank" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                let v = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid usize for {flag}: '{raw}'"))?;
+                set_once(&mut lora_rank, v, flag)?;
+            }
+            "--mol-target" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut mol_target, parse_nonneg_f64(raw, flag)?, flag)?;
+            }
+            "--mol-exit-threshold" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut mol_exit_threshold, parse_nonneg_f64(raw, flag)?, flag)?;
+            }
+            "--mod-capacity" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut mod_capacity, parse_nonneg_f64(raw, flag)?, flag)?;
+            }
+            "--distill-steps" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                let v = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid usize for {flag}: '{raw}'"))?;
+                set_once(&mut distill_steps, v, flag)?;
+            }
+            "--grpo-steps" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                let v = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid usize for {flag}: '{raw}'"))?;
+                set_once(&mut grpo_steps, v, flag)?;
+            }
+            "--group-size" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut group_size, parse_pos_usize(raw, flag)?, flag)?;
+            }
+            "--lr" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut lr, parse_nonneg_f64(raw, flag)?, flag)?;
+            }
+            "--prompt" => {
+                set_once(
+                    &mut prompt,
+                    take_flag_value(args, &mut i, flag, inline)?.to_owned(),
+                    flag,
+                )?;
+            }
+            "--max-new-tokens" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut max_new_tokens, parse_pos_usize(raw, flag)?, flag)?;
+            }
+            "--template" => {
+                set_once(
+                    &mut template,
+                    parse_template_value(take_flag_value(args, &mut i, flag, inline)?)?,
+                    flag,
+                )?;
+            }
+            other => return Err(format!("unknown loop-distill flag '{other}'")),
+        }
+    }
+    if model_dir.is_some() && scratch {
+        return Err("--model-dir and --scratch are mutually exclusive".to_owned());
+    }
+    let eff_loops = loops.unwrap_or(6);
+    Ok(Some(LoopDistillArgs {
+        scratch: scratch || model_dir.is_none(),
+        model_dir,
+        device: device.unwrap_or(DeviceKind::Cpu),
+        prelude: prelude.unwrap_or(2),
+        core_blocks: core_blocks.unwrap_or(4),
+        loops: eff_loops,
+        coda: coda.unwrap_or(2),
+        shared_kv,
+        lora_rank: lora_rank.unwrap_or(8),
+        mol_target: mol_target.unwrap_or((3.5_f64).min(eff_loops as f64)),
+        mol_exit_threshold: mol_exit_threshold.unwrap_or(0.85),
+        mod_capacity: mod_capacity.unwrap_or(0.5),
+        distill_steps: distill_steps.unwrap_or(24),
+        grpo_steps: grpo_steps.unwrap_or(4),
+        group_size: group_size.unwrap_or(2),
+        lr: lr.unwrap_or(3e-4),
+        eval_answers,
+        prompt: prompt.unwrap_or_else(|| {
+            "State the formula for specific acoustic impedance Z in terms of density and sound speed."
+                .to_owned()
+        }),
+        max_new_tokens: max_new_tokens.unwrap_or(256),
+        template: template.unwrap_or(ChatTemplate::Plain),
+    }))
+}
+
+fn run_loop_distill_on<B>(args: &LoopDistillArgs, device_label: &str) -> Result<(), String>
+where
+    B: coeus_ops::BackendOps<f32>
+        + coeus_nn::SdpAttentionDispatch<f32>
+        + coeus_ops::AttentionOps<f32>
+        + coeus_ops::RotateHalfOps<f32>
+        + coeus_ops::RandomInitOps<f32>
+        + coeus_ops::OptimizerOps<f32>
+        + coeus_ops::CatOps<f32>
+        + coeus_ops::EmbeddingOps<f32>
+        + coeus_ops::BatchControlOps
+        + Default
+        + 'static,
+{
+    let (teacher_opt, tokenizer, base_cfg) = if args.scratch {
+        let tok = ByteTokenizer;
+        let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+        cfg.num_hidden_layers = args.prelude + args.core_blocks * 2 + args.coda;
+        cfg.max_position_embeddings = 1_048_576;
+        let teacher = CausalLm::<f32, B>::new(cfg.clone(), 42)?;
+        (Some(teacher), LoadedTokenizer::Byte(tok), cfg)
+    } else {
+        let dir = args
+            .model_dir
+            .as_ref()
+            .ok_or("missing --model-dir when --scratch is false")?;
+        let teacher = CausalLm::<f32, B>::from_safetensors_dir(dir)?;
+        let cfg = teacher.config.clone();
+        let tok = load_tokenizer(Some(dir))?;
+        (Some(teacher), tok, cfg)
+    };
+
+    let looped_cfg = LoopedConfig {
+        base: base_cfg,
+        prelude_layers: args.prelude,
+        core_blocks: args.core_blocks,
+        num_loops: args.loops,
+        coda_layers: args.coda,
+        shared_kv_across_loops: args.shared_kv,
+        use_prelude_injection: true,
+        log_length_scale_alpha: 0.1,
+        rope_table_cap: 4096,
+        mol: MolConfig {
+            enabled: true,
+            target_avg_loops: args.mol_target.clamp(1.0, args.loops as f64),
+            budget_loss_weight: 0.05,
+            exit_threshold: args.mol_exit_threshold.clamp(0.01, 1.0),
+            min_loops: 1,
+        },
+        mod_cfg: ModConfig {
+            enabled: args.mod_capacity < 1.0,
+            capacity_ratio: args.mod_capacity.clamp(0.05, 1.0),
+            min_seq_len: 8,
+            aux_loss_weight: 0.02,
+        },
+    };
+
+    let mut model = if let Some(ref teacher) = teacher_opt {
+        LoopedCausalLm::<f32, B>::from_causal_lm(
+            teacher,
+            looped_cfg,
+            LoopInitStrategy::LayerAverage,
+            args.lora_rank,
+            7,
+        )?
+    } else {
+        LoopedCausalLm::<f32, B>::new(looped_cfg, args.lora_rank, 7)?
+    };
+    let stats = model.memory_stats(teacher_opt.as_ref().map(CausalLm::total_parameters));
+    write_line(&format!(
+        "=== LoopedCausalLm ({device_label}) ===\n  unique_blocks={} effective_layers={} | params: {} -> {} ({:.2}x)\n  kv_caches: {} -> {} ({:.2}x) | rope_table={:.2} MiB",
+        stats.unique_blocks,
+        stats.effective_layers,
+        stats.teacher_params,
+        stats.looped_params,
+        stats.param_compression_ratio,
+        stats.teacher_kv_caches,
+        stats.unique_kv_caches,
+        stats.kv_compression_ratio,
+        (stats.rope_table_bytes as f64) / (1024.0 * 1024.0),
+    ))
+    .map_err(|e| e.to_string())?;
+
+    let (prompt_ids, gen_cfg) = prepare_generate_inputs(
+        &tokenizer,
+        &args.prompt,
+        args.max_new_tokens
+            .min(if args.scratch { 16 } else { args.max_new_tokens }),
+        0.0,
+        1.0,
+        args.template,
+    );
+
+    let pre_gen = model.generate_with_metrics(&prompt_ids, &gen_cfg, 256)?;
+    let pre_text = tokenizer.decode(&pre_gen.token_ids);
+    write_line(&format!(
+        "Pre-distill: tok/s={:.1} avg_loops={:.2} hist={:?} mod_skip={:.1}%\n  output: {:?}",
+        pre_gen.tok_per_sec,
+        pre_gen.avg_loops_per_token,
+        pre_gen.loop_exit_histogram,
+        pre_gen.mod_tokens_skipped_pct,
+        pre_text
+    ))
+    .map_err(|e| e.to_string())?;
+
+    if args.eval_answers {
+        let suite = AnswerEvalSuite::atlas_default();
+        let mut pre_pass = 0usize;
+        for probe in &suite.probes {
+            let p_ids = tokenizer.encode(&probe.prompt);
+            let g = model.generate_with_metrics(
+                &p_ids,
+                &GenerationConfig {
+                    max_new_tokens: probe.max_new_tokens.min(if args.scratch { 16 } else { probe.max_new_tokens }),
+                    temperature: 0.0,
+                    ..gen_cfg.clone()
+                },
+                256,
+            )?;
+            let txt = tokenizer.decode(&g.token_ids);
+            if coeus_llm::continual::eval::score_answer_probe(probe, &txt).0 {
+                pre_pass += 1;
+            }
+        }
+        write_line(&format!(
+            "Pre-distill eval-answers: {pre_pass}/{}",
+            suite.probes.len()
+        ))
+        .map_err(|e| e.to_string())?;
+    }
+
+    // Stage 1: Distillation loop.
+    if args.distill_steps > 0 {
+        let demo_turns = scratch_demo_turns();
+        let enc = args
+            .template
+            .encode_conversation(&demo_turns, &tokenizer);
+        let sample = LoopedDistillSample {
+            input_ids: enc.input_ids,
+            target_ids: enc.target_ids,
+            assistant_mask: enc.assistant_mask,
+            teacher_top_ids: None,
+            teacher_top_logprobs: None,
+            top_k: 0,
+        };
+        let mut trainer = LoopedDistillTrainer::new(
+            &model,
+            args.lr,
+            0.0,
+            1.0,
+            1,
+            args.distill_steps,
+            HybridDistillationConfig {
+                ce_weight: 1.0,
+                kd_weight: 0.0,
+                anchor_kl_weight: 0.0,
+                ..HybridDistillationConfig::default()
+            },
+            0.0,
+        )?;
+        write_line("--- Stage 1: Distillation ---").map_err(|e| e.to_string())?;
+        for _ in 0..args.distill_steps {
+            let m = trainer.train_step(&mut model, &sample, None, None, None)?;
+            if m.step == 1 || m.step == args.distill_steps || m.step % 4 == 0 {
+                write_line(&format!(
+                    "  step {:>3}: loss={:.4} mol={:.4} mod={:.4} avg_loops={:.2} mod_skip={:.1}% gnorm={:.3}",
+                    m.step, m.total_loss, m.mol_budget_loss, m.mod_aux_loss, m.avg_loops, m.mod_tokens_skipped_pct, m.grad_norm
+                ))
+                .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
+    // Stage 2: GRPO verifiable-reward RL.
+    if args.grpo_steps > 0 {
+        let grpo_cfg = GrpoConfig {
+            group_size: args.group_size,
+            kl_beta: 0.04,
+            clip_eps: 0.2,
+            max_new_tokens: if args.scratch { 12 } else { 64 },
+            temperature: 0.8,
+            mol_budget_weight: 0.02,
+            loop_efficiency_bonus: 0.15,
+            lr: args.lr * 0.25,
+            grad_clip: 1.0,
+            top_k_cap: 32,
+        };
+        let mut grpo = GrpoTrainer::new(&model, grpo_cfg, 123)?;
+        let prompt = GrpoPrompt {
+            id: "ultrasound_acoustic_impedance".to_owned(),
+            prompt: args.prompt.clone(),
+            domain: "ultrasound".to_owned(),
+            verifier: GrpoVerifierKind::BalancedThink,
+        };
+        write_line("--- Stage 2: GRPO ---").map_err(|e| e.to_string())?;
+        for _ in 0..args.grpo_steps {
+            let (m, _rollouts) = grpo.train_step(&mut model, None, &tokenizer, &prompt, &[])?;
+            write_line(&format!(
+                "  grpo {:>3}: reward={:.3} (max={:.3}) pass={:.2} kl={:.4} loops={:.2} loss={:.4} gnorm={:.3}",
+                m.step, m.mean_reward, m.max_reward, m.pass_rate, m.mean_kl, m.mean_loops, m.policy_loss, m.grad_norm
+            ))
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
+    let post_gen = model.generate_with_metrics(&prompt_ids, &gen_cfg, 256)?;
+    let post_text = tokenizer.decode(&post_gen.token_ids);
+    write_line(&format!(
+        "Post-distill: tok/s={:.1} avg_loops={:.2} hist={:?} mod_skip={:.1}%\n  output: {:?}",
+        post_gen.tok_per_sec,
+        post_gen.avg_loops_per_token,
+        post_gen.loop_exit_histogram,
+        post_gen.mod_tokens_skipped_pct,
+        post_text
+    ))
+    .map_err(|e| e.to_string())?;
+
+    if args.eval_answers {
+        let suite = AnswerEvalSuite::atlas_default();
+        let mut post_pass = 0usize;
+        for probe in &suite.probes {
+            let p_ids = tokenizer.encode(&probe.prompt);
+            let g = model.generate_with_metrics(
+                &p_ids,
+                &GenerationConfig {
+                    max_new_tokens: probe.max_new_tokens.min(if args.scratch { 16 } else { probe.max_new_tokens }),
+                    temperature: 0.0,
+                    ..gen_cfg.clone()
+                },
+                256,
+            )?;
+            let txt = tokenizer.decode(&g.token_ids);
+            if coeus_llm::continual::eval::score_answer_probe(probe, &txt).0 {
+                post_pass += 1;
+            }
+        }
+        write_line(&format!(
+            "Post-distill eval-answers: {post_pass}/{}",
+            suite.probes.len()
+        ))
+        .map_err(|e| e.to_string())?;
     }
     Ok(())
 }

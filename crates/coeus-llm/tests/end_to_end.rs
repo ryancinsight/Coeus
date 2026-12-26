@@ -3282,3 +3282,443 @@ fn replay_buffer_small_batch_never_starves_lower_weight_domains_and_generation_c
     assert_eq!(parsed.eos_token_ids, vec![995, 993]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn looped_from_causal_lm_init_strategies_compression_and_1m_rope() {
+    use coeus_llm::{
+        LoopInitStrategy, LoopedCausalLm, LoopedConfig, ModConfig, MolConfig,
+    };
+
+    let mut base = CausalLmConfig::tiny_scratch(ByteTokenizer.vocab_size());
+    base.num_hidden_layers = 8;
+    base.max_position_embeddings = 1_048_576;
+    base.rope_scaling = coeus_nn::RopeScaling::DualChunkYarn {
+        factor: 256.0,
+        original_max_position_embeddings: 4096,
+        beta_fast: 32.0,
+        beta_slow: 1.0,
+        chunk_size: 4096,
+        local_window: 512,
+    };
+    let teacher = CausalLm::<f32, MoiraiBackend>::new(base.clone(), 11).unwrap();
+
+    for init in [
+        LoopInitStrategy::StridedFirst,
+        LoopInitStrategy::MiddleSlice,
+        LoopInitStrategy::LayerAverage,
+    ] {
+        let cfg = LoopedConfig {
+            base: base.clone(),
+            prelude_layers: 1,
+            core_blocks: 2,
+            num_loops: 3,
+            coda_layers: 1,
+            shared_kv_across_loops: true,
+            use_prelude_injection: true,
+            log_length_scale_alpha: 0.1,
+            rope_table_cap: 1024,
+            mol: MolConfig {
+                enabled: true,
+                target_avg_loops: 2.0,
+                budget_loss_weight: 0.05,
+                exit_threshold: 0.85,
+                min_loops: 1,
+            },
+            mod_cfg: ModConfig::default(),
+        };
+        let looped =
+            LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(&teacher, cfg, init, 4, 23)
+                .unwrap();
+        let stats = looped.memory_stats(Some(teacher.total_parameters()));
+        assert_eq!(stats.unique_blocks, 4);
+        assert_eq!(stats.effective_layers, 8);
+        assert!(
+            stats.param_compression_ratio > 1.0,
+            "expected weight compression > 1.0, got {}",
+            stats.param_compression_ratio
+        );
+        assert_eq!(stats.unique_kv_caches, 4);
+        assert_eq!(stats.teacher_kv_caches, 8);
+        assert!((stats.kv_compression_ratio - 2.0).abs() < 1e-9);
+        assert!(
+            stats.rope_table_bytes <= 6 * 1024 * 1024,
+            "1M RoPE table must fit <= 6 MiB, got {}",
+            stats.rope_table_bytes
+        );
+
+        let logits = looped.forward_logits(&[1, 2, 3, 4], 1).unwrap();
+        assert_eq!(logits.tensor.shape(), &[1, 4, ByteTokenizer.vocab_size()]);
+        let vals = logits.tensor.to_vec().unwrap();
+        assert!(vals.iter().all(|v| v.is_finite()));
+    }
+}
+
+#[test]
+fn looped_shared_kv_chunked_prefill_mol_early_exit_and_mod_causality() {
+    use coeus_llm::{
+        LoopInitStrategy, LoopedCausalLm, LoopedConfig, ModConfig, MolConfig,
+    };
+
+    let mut base = CausalLmConfig::tiny_scratch(ByteTokenizer.vocab_size());
+    base.num_hidden_layers = 4;
+    base.max_position_embeddings = 256;
+    let teacher = CausalLm::<f32, MoiraiBackend>::new(base.clone(), 17).unwrap();
+
+    // 1. Chunked prefill parity vs unchunked prefill (Shared-KV, MoL/MoD disabled for exact match).
+    let cfg_exact = LoopedConfig {
+        base: base.clone(),
+        prelude_layers: 1,
+        core_blocks: 1,
+        num_loops: 3,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: false,
+        log_length_scale_alpha: 0.0,
+        rope_table_cap: 256,
+        mol: MolConfig {
+            enabled: false,
+            target_avg_loops: 2.0,
+            budget_loss_weight: 0.0,
+            exit_threshold: 0.99,
+            min_loops: 1,
+        },
+        mod_cfg: ModConfig {
+            enabled: false,
+            capacity_ratio: 1.0,
+            min_seq_len: 4,
+            aux_loss_weight: 0.0,
+        },
+    };
+    let looped_exact = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
+        &teacher,
+        cfg_exact,
+        LoopInitStrategy::StridedFirst,
+        0,
+        5,
+    )
+    .unwrap();
+    let seq = [3_usize, 7, 11, 15, 19, 23, 27, 31];
+    let mut c_full = looped_exact.allocate_kv_caches();
+    let mut c_chunk = looped_exact.allocate_kv_caches();
+    let out_full = looped_exact
+        .forward_with_hidden_taps_and_aux(&seq, 1, 0, Some(&mut c_full))
+        .unwrap();
+    let last_chunk_h = looped_exact
+        .prefill_chunked(&seq, 3, &mut c_chunk)
+        .unwrap();
+    assert_eq!(c_full[0].total_seen(), seq.len());
+    assert_eq!(c_full[1].total_seen(), seq.len());
+    assert_eq!(c_chunk[1].total_seen(), seq.len());
+    let d = base.hidden_size;
+    let full_last = out_full
+        .hidden
+        .tensor
+        .slice(&[(0, 1), (seq.len() - 1, seq.len()), (0, d)])
+        .to_vec()
+        .unwrap();
+    let chunk_last = last_chunk_h.tensor.to_vec().unwrap();
+    let max_diff = full_last
+        .iter()
+        .zip(chunk_last.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(max_diff < 1e-4, "chunked prefill max_diff={max_diff}");
+
+    // 2. MoL hard early-exit skips loops when halting gates fire above exit_threshold.
+    let cfg_mol = LoopedConfig {
+        mol: MolConfig {
+            enabled: true,
+            target_avg_loops: 1.5,
+            budget_loss_weight: 0.05,
+            exit_threshold: 0.5,
+            min_loops: 1,
+        },
+        ..looped_exact.config.clone()
+    };
+    let mut looped_mol = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
+        &teacher,
+        cfg_mol,
+        LoopInitStrategy::StridedFirst,
+        4,
+        13,
+    )
+    .unwrap();
+    // Force gate 0 bias high so sigmoid(gate_0) > 0.5 triggers loop-0 early exit.
+    let high_bias = coeus_tensor::Tensor::full_on([1], 6.0_f32, &MoiraiBackend).unwrap();
+    looped_mol.mol_halting_gates[0].bias =
+        Some(coeus_autograd::Var::new(high_bias, true).unwrap());
+    let gen_out = looped_mol
+        .generate_with_metrics(
+            &[1, 2, 3, 4],
+            &GenerationConfig {
+                max_new_tokens: 6,
+                temperature: 0.0,
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.0,
+                repetition_penalty: 1.0,
+                seed: 7,
+                stop_token_ids: Vec::new(),
+            },
+            4,
+        )
+        .unwrap();
+    assert_eq!(gen_out.decode_tokens, 5);
+    assert!(
+        gen_out.avg_loops_per_token < 2.0,
+        "expected early exit < 2.0 loops, got {} (hist={:?})",
+        gen_out.avg_loops_per_token,
+        gen_out.loop_exit_histogram
+    );
+    assert!(gen_out.loop_exit_histogram[0] > 0);
+
+    // 3. MoD prefill routing exact causality + router gradient flow + skipped % telemetry.
+    let cfg_mod = LoopedConfig {
+        mod_cfg: ModConfig {
+            enabled: true,
+            capacity_ratio: 0.5,
+            min_seq_len: 4,
+            aux_loss_weight: 0.05,
+        },
+        ..looped_exact.config.clone()
+    };
+    let looped_mod = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
+        &teacher,
+        cfg_mod,
+        LoopInitStrategy::StridedFirst,
+        4,
+        29,
+    )
+    .unwrap();
+    let seq_a = [2_usize, 5, 8, 11, 14, 17, 20, 23];
+    let seq_b = [2_usize, 5, 8, 11, 14, 17, 20, 61]; // perturb ONLY final token t=7
+    let mut ca = looped_mod.allocate_kv_caches();
+    let mut cb = looped_mod.allocate_kv_caches();
+    let oa = looped_mod
+        .forward_with_hidden_taps_and_aux(&seq_a, 1, 0, Some(&mut ca))
+        .unwrap();
+    let ob = looped_mod
+        .forward_with_hidden_taps_and_aux(&seq_b, 1, 0, Some(&mut cb))
+        .unwrap();
+    assert!(
+        oa.mod_tokens_skipped_pct > 0.0,
+        "expected MoD skipped % > 0, got {}",
+        oa.mod_tokens_skipped_pct
+    );
+    let va = oa.hidden.tensor.to_vec().unwrap();
+    let vb = ob.hidden.tensor.to_vec().unwrap();
+    let mut max_prefix_diff = 0.0_f32;
+    for t in 0..(seq_a.len() - 1) {
+        for c in 0..d {
+            max_prefix_diff = max_prefix_diff.max((va[t * d + c] - vb[t * d + c]).abs());
+        }
+    }
+    assert!(
+        max_prefix_diff < 1e-5,
+        "MoD broke causality: prefix max_diff={max_prefix_diff}"
+    );
+    oa.mod_aux_loss.backward().unwrap();
+    let router_grad = looped_mod.mod_routers[0].weight.grad().unwrap();
+    let rg_norm: f32 = router_grad
+        .to_vec()
+        .unwrap()
+        .iter()
+        .map(|v| v * v)
+        .sum::<f32>()
+        .sqrt();
+    assert!(rg_norm > 0.0 && rg_norm.is_finite(), "router grad norm={rg_norm}");
+}
+
+#[test]
+fn looped_stage1_distill_and_stage2_grpo_cpu() {
+    use coeus_llm::continual::eval::AnswerEvalSuite;
+    use coeus_llm::distill::{
+        compute_group_advantages, schulman_kl_scalar, score_grpo_completion, GrpoConfig,
+        GrpoPrompt, GrpoTrainer, GrpoVerifierKind,
+    };
+    use coeus_llm::{
+        LoopInitStrategy, LoopedCausalLm, LoopedConfig, LoopedDistillSample, LoopedDistillTrainer,
+        ModConfig, MolConfig,
+    };
+
+    // GRPO pure math checks.
+    let (zero_adv, skipped) = compute_group_advantages(&[1.0, 1.0, 1.0]);
+    assert!(skipped);
+    assert_eq!(zero_adv, vec![0.0, 0.0, 0.0]);
+    let (adv, skipped2) = compute_group_advantages(&[0.0, 1.0]);
+    assert!(!skipped2);
+    assert!(adv[1] > 0.0 && adv[0] < 0.0);
+    assert!((adv[0] + adv[1]).abs() < 1e-6);
+    assert!(schulman_kl_scalar(100.0, -100.0).is_finite());
+    assert!(schulman_kl_scalar(0.0, 0.0).abs() < 1e-12);
+
+    // Loop efficiency bonus ONLY applies when passed == true.
+    let suite = AnswerEvalSuite::atlas_default();
+    let (p_fail, r_fail) = score_grpo_completion(
+        &GrpoVerifierKind::ExactSubstring("impedance".to_owned()),
+        &suite,
+        "wrong answer",
+        1.0,
+        4,
+        0.25,
+    );
+    assert!(!p_fail && r_fail == 0.0);
+    let (p_ok, r_ok) = score_grpo_completion(
+        &GrpoVerifierKind::ExactSubstring("impedance".to_owned()),
+        &suite,
+        "acoustic impedance is rho * c",
+        1.0,
+        4,
+        0.25,
+    );
+    assert!(p_ok && r_ok > 1.0);
+
+    // Stage-1 distillation reduces loss.
+    let mut base = CausalLmConfig::tiny_scratch(ByteTokenizer.vocab_size());
+    base.num_hidden_layers = 4;
+    base.max_position_embeddings = 128;
+    let teacher = CausalLm::<f32, MoiraiBackend>::new(base.clone(), 42).unwrap();
+    let cfg = LoopedConfig {
+        base,
+        prelude_layers: 1,
+        core_blocks: 1,
+        num_loops: 3,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: true,
+        log_length_scale_alpha: 0.05,
+        rope_table_cap: 64,
+        mol: MolConfig {
+            enabled: true,
+            target_avg_loops: 2.0,
+            budget_loss_weight: 0.05,
+            exit_threshold: 0.85,
+            min_loops: 1,
+        },
+        mod_cfg: ModConfig {
+            enabled: true,
+            capacity_ratio: 0.5,
+            min_seq_len: 4,
+            aux_loss_weight: 0.02,
+        },
+    };
+    let mut model = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
+        &teacher,
+        cfg,
+        LoopInitStrategy::LayerAverage,
+        4,
+        9,
+    )
+    .unwrap();
+    let sample = LoopedDistillSample {
+        input_ids: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        target_ids: vec![2, 3, 4, 5, 6, 7, 8, 9],
+        assistant_mask: vec![false, false, true, true, true, true, true, true],
+        teacher_top_ids: None,
+        teacher_top_logprobs: None,
+        top_k: 0,
+    };
+    let mut trainer = LoopedDistillTrainer::new(
+        &model,
+        5e-3,
+        0.0,
+        1.0,
+        1,
+        8,
+        HybridDistillationConfig {
+            ce_weight: 1.0,
+            kd_weight: 0.0,
+            anchor_kl_weight: 0.0,
+            ..HybridDistillationConfig::default()
+        },
+        0.0,
+    )
+    .unwrap();
+    let m1 = trainer
+        .train_step(&mut model, &sample, None, None, None)
+        .unwrap();
+    let mut last_loss = m1.total_loss;
+    for _ in 0..7 {
+        let m = trainer
+            .train_step(&mut model, &sample, None, None, None)
+            .unwrap();
+        last_loss = m.total_loss;
+    }
+    assert!(
+        last_loss < m1.total_loss,
+        "expected looped distill loss to decrease: start={} end={last_loss}",
+        m1.total_loss
+    );
+
+    // Stage-2 GRPO step executes cleanly on CPU.
+    let mut tok_base = model.config.clone();
+    tok_base.base.vocab_size = ByteTokenizer.vocab_size();
+    tok_base.base.max_position_embeddings = 128;
+    let mut grpo_model =
+        LoopedCausalLm::<f32, MoiraiBackend>::new(tok_base, 2, 77).unwrap();
+    let mut grpo = GrpoTrainer::new(
+        &grpo_model,
+        GrpoConfig {
+            group_size: 2,
+            max_new_tokens: 6,
+            lr: 1e-4,
+            ..GrpoConfig::default()
+        },
+        55,
+    )
+    .unwrap();
+    let prompt = GrpoPrompt {
+        id: "think".to_owned(),
+        prompt: "hi".to_owned(),
+        domain: "test".to_owned(),
+        verifier: GrpoVerifierKind::BalancedThink,
+    };
+    let (gm, rollouts) = grpo
+        .train_step(&mut grpo_model, None, &ByteTokenizer, &prompt, &[])
+        .unwrap();
+    assert_eq!(rollouts.len(), 2);
+    assert!(gm.mean_kl.is_finite());
+    assert!(gm.policy_loss.is_finite());
+}
+
+#[test]
+fn cli_loop_distill_scratch_smoke() {
+    let bin = env!("CARGO_BIN_EXE_coeus-llm");
+    let out = std::process::Command::new(bin)
+        .args([
+            "loop-distill",
+            "--scratch",
+            "--device",
+            "cpu",
+            "--prelude",
+            "1",
+            "--core-blocks",
+            "1",
+            "--loops",
+            "3",
+            "--coda",
+            "1",
+            "--shared-kv",
+            "--lora-rank",
+            "2",
+            "--distill-steps",
+            "2",
+            "--grpo-steps",
+            "1",
+            "--group-size",
+            "2",
+            "--max-new-tokens",
+            "8",
+        ])
+        .output()
+        .expect("spawn coeus-llm loop-distill");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "loop-distill failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("LoopedCausalLm (cpu)"));
+    assert!(stdout.contains("Stage 1: Distillation"));
+    assert!(stdout.contains("Stage 2: GRPO"));
+}
