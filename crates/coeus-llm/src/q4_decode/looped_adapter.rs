@@ -6,9 +6,8 @@ use crate::generate::GenerationOutput;
 use crate::looped::LoopStepAdapter;
 use coeus_core::{Float, FloatElement, NumericElement};
 use coeus_metal::fused_q4::{
-    AddOp, ComputeDevice, DenseProductOps, ElementwiseOps, HephaestusError, Layout,
-    MetalBuffer, MetalDenseProductOps, MetalDevice, MetalElementwiseOps, MulOp, Buffer,
-    StridedView, SubOp,
+    AddOp, Buffer, ComputeDevice, DenseProductOps, ElementwiseOps, HephaestusError, Layout,
+    MetalBuffer, MetalDenseProductOps, MetalDevice, MetalElementwiseOps, MulOp, StridedView, SubOp,
 };
 use eunomia::F16;
 

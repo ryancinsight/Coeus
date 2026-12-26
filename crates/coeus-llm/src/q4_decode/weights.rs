@@ -4,8 +4,8 @@ use crate::config::CausalLmConfig;
 use crate::model::{DecoderBlock, MaybeLoraLinear};
 use coeus_core::{Float, FloatElement, NumericElement};
 use coeus_metal::fused_q4::{
-    quantize_q4_group64_f32, quantize_q8_group64_f32, ComputeDevice, MetalBuffer, MetalDevice,
-    Buffer,
+    quantize_q4_group64_f32, quantize_q8_group64_f32, Buffer, ComputeDevice, MetalBuffer,
+    MetalDevice,
 };
 use coeus_metal::metal_supports_f16;
 use coeus_nn::{MixtureOfHeadsConfig, RouterConfig, SdpAttentionDispatch};

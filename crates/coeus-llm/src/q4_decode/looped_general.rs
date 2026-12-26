@@ -8,8 +8,8 @@ use super::weights::{Q4Layer, QuantizedFfn};
 use super::workspace::{hephaestus_core_err, LogitMode, Q4StepScratch, Q4Workspace};
 use super::QuantKernel;
 use coeus_metal::fused_q4::{
-    AddOp, ComputeDevice, ElementwiseOps, EmbeddingOps, Layout, MetalBuffer,
-    MetalElementwiseOps, MetalEmbeddingOps, MetalRmsNormOps, MulOp, RmsNormOps, StridedView,
+    AddOp, ComputeDevice, ElementwiseOps, EmbeddingOps, Layout, MetalBuffer, MetalElementwiseOps,
+    MetalEmbeddingOps, MetalRmsNormOps, MulOp, RmsNormOps, StridedView,
 };
 use eunomia::F16;
 

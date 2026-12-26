@@ -76,8 +76,8 @@ impl StepLayouts {
                 0,
             )
             .map_err(|e| e.to_string())?;
-            let dst = Layout::c_contiguous([batch, seq_len, n_q, d_head])
-                .map_err(|e| e.to_string())?;
+            let dst =
+                Layout::c_contiguous([batch, seq_len, n_q, d_head]).map_err(|e| e.to_string())?;
             Some((src, dst))
         } else {
             None
@@ -96,17 +96,16 @@ impl StepLayouts {
                 0,
             )
             .map_err(|e| e.to_string())?;
-            let dst = Layout::c_contiguous([batch, n_q, seq_len, d_head])
-                .map_err(|e| e.to_string())?;
+            let dst =
+                Layout::c_contiguous([batch, n_q, seq_len, d_head]).map_err(|e| e.to_string())?;
             Some((src, dst))
         } else {
             None
         };
 
         let last_row = if seq_len > 1 && matches!(mode, LogitMode::LastTokenOnly { .. }) {
-            let src =
-                Layout::try_new([batch, d], [(seq_len * d) as isize, 1], (seq_len - 1) * d)
-                    .map_err(|e| e.to_string())?;
+            let src = Layout::try_new([batch, d], [(seq_len * d) as isize, 1], (seq_len - 1) * d)
+                .map_err(|e| e.to_string())?;
             let dst = Layout::c_contiguous([batch, d]).map_err(|e| e.to_string())?;
             Some((src, dst))
         } else {
@@ -135,8 +134,7 @@ impl StepLayouts {
             all_argmax: Layout::c_contiguous([m, 1]).map_err(|e| e.to_string())?,
             head_in_batch: Layout::c_contiguous([batch, d]).map_err(|e| e.to_string())?,
             head_in_all: Layout::c_contiguous([m, d]).map_err(|e| e.to_string())?,
-            head_w_t: Layout::try_new([d, vocab], [1, d as isize], 0)
-                .map_err(|e| e.to_string())?,
+            head_w_t: Layout::try_new([d, vocab], [1, d as isize], 0).map_err(|e| e.to_string())?,
             md_2d: Layout::c_contiguous([m, d]).map_err(|e| e.to_string())?,
         })
     }

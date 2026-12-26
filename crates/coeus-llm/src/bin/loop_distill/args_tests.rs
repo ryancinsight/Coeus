@@ -149,11 +149,15 @@ fn parse_loop_distill_defaults_and_split_upcycle() {
     assert_eq!(parsed.moe_upcycle, MoeUpcycleStrategy::SplitWidth);
 
     let cfg = CausalLmConfig::tiny_scratch(259);
-    let moh = build_moh_config(&parsed, &cfg).unwrap().unwrap();
+    let moh = build_moh_config(&parsed, &cfg)
+        .expect("valid per-head moh config")
+        .expect("moh enabled");
     assert!(!moh.route_by_kv_group);
     assert_eq!(moh.num_shared_heads, 1);
     assert_eq!(moh.top_k_routed, 1);
-    let moe = build_moe_config(&parsed, &cfg).unwrap().unwrap();
+    let moe = build_moe_config(&parsed, &cfg)
+        .expect("valid split moe config")
+        .expect("moe enabled");
     assert_eq!(moe.num_shared_experts, 0);
     assert_eq!(moe.num_routed_experts, 4);
 }

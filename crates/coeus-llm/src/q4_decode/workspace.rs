@@ -3,7 +3,7 @@ use super::{Q4DecodeTelemetry, Q4WeightStats};
 use crate::config::CausalLmConfig;
 use crate::generate::GenerationConfig;
 use coeus_metal::fused_q4::{
-    ComputeDevice, HephaestusError, MetalBuffer, MetalDevice, Buffer,
+    Buffer, ComputeDevice, HephaestusError, MetalBuffer, MetalDevice,
     FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q,
 };
 use coeus_metal::{
