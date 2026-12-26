@@ -22,5 +22,9 @@ themis = { workspace = true }
 smallvec   = { workspace = true }
 thiserror  = { workspace = true }
 
+[dev-dependencies]
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt"] }
+
 [lints]
 workspace = true
