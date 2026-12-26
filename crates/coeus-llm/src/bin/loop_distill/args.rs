@@ -2,13 +2,11 @@ use crate::{
     parse_device_value, parse_dtype_value, parse_f64_with, parse_pos_usize, parse_template_value,
     set_once, split_flag, take_flag_value, DeviceKind, DtypeKind,
 };
-use coeus_llm::{CausalLmConfig, ChatTemplate, LoopInitStrategy};
-use coeus_nn::{MixtureOfHeadsConfig, MoeConfig, MoeUpcycleStrategy};
+use coeus_llm::{ChatTemplate, LoopInitStrategy};
+use coeus_nn::MoeUpcycleStrategy;
 use std::path::PathBuf;
 
 pub(crate) const LOOP_DISTILL_USAGE: &str = "loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--dtype f32|q4|q8] [--batch-size <1..=8>] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--init strided|average|middle] [--shared-kv | --no-shared-kv] [--no-mol] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--moh] [--moh-shared <n>] [--moh-top-k <k>] [--moh-per-head] [--moh-rezero] [--moe] [--moe-experts <n>] [--moe-top-k <k>] [--moe-shared <n>] [--moe-inter <d>] [--moe-upcycle rezero|split] [--replay <jsonl>] [--distill-steps 24] [--adapter-warmup-steps 0] [--kd-weight 0.5] [--hidden-weight 0.5] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain|llama3]";
-
-const QUANT_GROUP_SIZE: usize = 64;
 
 #[derive(Debug, Clone)]
 pub(crate) struct LoopDistillArgs {
@@ -100,7 +98,7 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
     let mut loops = None;
     let mut coda = None;
     let mut init = None;
-    let mut shared_kv = true;
+    let mut shared_kv: Option<bool> = None;
     let mut mol_enabled = true;
     let mut lora_rank = None;
     let mut mol_target = None;
@@ -162,12 +160,18 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
             }
             "--shared-kv" => {
                 reject_inline_value(inline, flag)?;
-                shared_kv = true;
+                if shared_kv == Some(false) {
+                    return Err("--shared-kv and --no-shared-kv are mutually exclusive".to_owned());
+                }
+                shared_kv = Some(true);
                 i += 1;
             }
             "--no-shared-kv" => {
                 reject_inline_value(inline, flag)?;
-                shared_kv = false;
+                if shared_kv == Some(true) {
+                    return Err("--shared-kv and --no-shared-kv are mutually exclusive".to_owned());
+                }
+                shared_kv = Some(false);
                 i += 1;
             }
             "--no-mol" => {
@@ -431,7 +435,7 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
         loops: eff_loops,
         coda: coda.unwrap_or(2),
         init: init.unwrap_or(LoopInitStrategy::StridedFirst),
-        shared_kv,
+        shared_kv: shared_kv.unwrap_or(true),
         mol_enabled,
         lora_rank: lora_rank.unwrap_or(8),
         mol_target: eff_mol_target,
@@ -463,88 +467,4 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
         max_new_tokens,
         template,
     }))
-}
-
-pub(crate) fn build_moh_config(
-    args: &LoopDistillArgs,
-    base_cfg: &CausalLmConfig,
-) -> Result<Option<MixtureOfHeadsConfig>, String> {
-    if !args.moh_enabled {
-        return Ok(None);
-    }
-    let total_slots = if args.moh_per_head {
-        base_cfg.num_attention_heads
-    } else {
-        base_cfg.num_key_value_heads
-    };
-    let num_shared = args
-        .moh_shared
-        .unwrap_or_else(|| (total_slots / 4).max(1).min(total_slots.saturating_sub(1)));
-    if num_shared >= total_slots {
-        return Err(format!(
-            "--moh-shared ({num_shared}) must be < total routable {} ({total_slots})",
-            if args.moh_per_head {
-                "query heads"
-            } else {
-                "KV groups"
-            }
-        ));
-    }
-    let routed_slots = total_slots - num_shared;
-    let top_k = args.moh_top_k.unwrap_or_else(|| (routed_slots / 2).max(1));
-    let mut cfg = if args.moh_per_head {
-        MixtureOfHeadsConfig::per_query_head(base_cfg.num_attention_heads, num_shared, top_k)
-    } else {
-        MixtureOfHeadsConfig::kv_grouped(base_cfg.num_key_value_heads, num_shared, top_k)
-    };
-    if args.moh_rezero {
-        cfg.routed_weight_scale = 0.0;
-    }
-    cfg.validate(base_cfg.num_attention_heads, base_cfg.num_key_value_heads)?;
-    Ok(Some(cfg))
-}
-
-pub(crate) fn build_moe_config(
-    args: &LoopDistillArgs,
-    base_cfg: &CausalLmConfig,
-) -> Result<Option<MoeConfig>, String> {
-    if !args.moe_enabled {
-        return Ok(None);
-    }
-    let num_routed = args.moe_experts.unwrap_or(4);
-    let top_k = args.moe_top_k.unwrap_or(1);
-    let num_shared = args.moe_shared.unwrap_or(1);
-    let quant_align = matches!(args.dtype, DtypeKind::Q4 | DtypeKind::Q8);
-
-    let default_half = if quant_align {
-        let half = (base_cfg.intermediate_size / 2).max(QUANT_GROUP_SIZE);
-        (half / QUANT_GROUP_SIZE).max(1) * QUANT_GROUP_SIZE
-    } else {
-        (base_cfg.intermediate_size / 2).max(16)
-    };
-    let expert_inter = args.moe_inter.unwrap_or(default_half);
-    let shared_inter = if args.moe_upcycle == MoeUpcycleStrategy::ReZeroShared {
-        base_cfg.intermediate_size
-    } else {
-        args.moe_inter.unwrap_or(default_half)
-    };
-    if quant_align {
-        if !expert_inter.is_multiple_of(QUANT_GROUP_SIZE) {
-            return Err(format!(
-                "--moe-inter ({expert_inter}) must be a multiple of {QUANT_GROUP_SIZE} when using --dtype q4/q8"
-            ));
-        }
-        if num_shared > 0 && !shared_inter.is_multiple_of(QUANT_GROUP_SIZE) {
-            return Err(format!(
-                "MoE shared intermediate size ({shared_inter}) must be a multiple of {QUANT_GROUP_SIZE} when using --dtype q4/q8"
-            ));
-        }
-    }
-    let mut cfg = MoeConfig::with_shared_expert(num_routed, top_k, shared_inter, expert_inter);
-    cfg.num_shared_experts = num_shared;
-    if args.moe_upcycle == MoeUpcycleStrategy::ReZeroShared {
-        cfg.routed_scale_init = 0.0;
-    }
-    cfg.validate()?;
-    Ok(Some(cfg))
 }

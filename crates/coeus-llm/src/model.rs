@@ -520,8 +520,12 @@ impl<
     ///
     /// # Errors
     ///
-    /// Returns an error string if `cfg` is incompatible with this block's head counts.
+    /// Returns an error string if LoRA is active on this block or `cfg` is incompatible
+    /// with this block's head counts.
     pub fn enable_moh(&mut self, cfg: MixtureOfHeadsConfig, seed: u64) -> Result<(), String> {
+        if self.has_lora() {
+            return Err("merge LoRA adapters before enabling MoH".to_owned());
+        }
         let d_model = self.self_attn.q_proj.weight.tensor.shape()[1];
         let gate = MohHeadGate::new(
             d_model,
@@ -1271,7 +1275,8 @@ impl<
     ///
     /// # Errors
     ///
-    /// Returns [`coeus_nn::init::InitializationError`] if LoRA rank is zero or init fails.
+    /// Returns [`coeus_nn::init::InitializationError`] if LoRA rank is zero, MoH/MoE is
+    /// already active on this block, or init fails.
     pub fn inject_lora(
         &mut self,
         cfg: &LoraConfig,
@@ -1281,6 +1286,12 @@ impl<
     where
         B: coeus_ops::RandomInitOps<T>,
     {
+        if self.moh_gate.is_some() || self.moe.is_some() {
+            return Err(coeus_nn::init::InitializationError::InvalidFan {
+                parameter: "lora_on_moh_or_moe_block",
+                value: 0,
+            });
+        }
         let base_seed = seed.wrapping_add((layer_idx as u64).wrapping_mul(31));
         // Freeze norms when LoRA is injected.
         self.input_layernorm.weight = Var::new(self.input_layernorm.weight.tensor.clone(), false)?;
@@ -2132,6 +2143,15 @@ impl<
                 "LoRA target_modules {:?} matched zero projections",
                 cfg.target_modules
             ));
+        }
+        if self
+            .layers
+            .iter()
+            .any(|layer| layer.moh_gate.is_some() || layer.moe.is_some())
+        {
+            return Err(
+                "cannot inject LoRA into a CausalLm with active MoH or SparseMoe layers".to_owned(),
+            );
         }
         let mut any_lora = false;
         for (i, layer) in self.layers.iter_mut().enumerate() {

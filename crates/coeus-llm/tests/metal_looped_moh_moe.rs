@@ -624,40 +624,43 @@ fn bench_metal_looped_q4_q8_0_6b_scale_throughput() {
         ..GenerationConfig::default()
     };
 
-    // 1. Standard 28-layer Q4FusedMetalLm baseline.
-    let std_cpu = CausalLm::<f32, MoiraiBackend>::new(base_28.clone(), 11).unwrap();
-    let std_q4 =
-        Q4FusedMetalLm::from_causal_lm_with_scheme(&std_cpu, QuantScheme::Q4Group64, false)
-            .unwrap();
-    let _ = std_q4.generate_with_metrics(&prompt, &gen_cfg).unwrap();
-    let std_b1 = std_q4.generate_with_metrics(&prompt, &gen_cfg).unwrap();
     let prompts_b4: Vec<&[usize]> = vec![prompt.as_slice(); 4];
     let prompts_b8: Vec<&[usize]> = vec![prompt.as_slice(); 8];
-    let _ = std_q4
-        .generate_batched_with_metrics(&prompts_b4, &gen_cfg)
-        .unwrap();
-    let std_b4 = std_q4
-        .generate_batched_with_metrics(&prompts_b4, &gen_cfg)
-        .unwrap();
-    let _ = std_q4
-        .generate_batched_with_metrics(&prompts_b8, &gen_cfg)
-        .unwrap();
-    let std_b8 = std_q4
-        .generate_batched_with_metrics(&prompts_b8, &gen_cfg)
-        .unwrap();
-    eprintln!(
-        "[STD 28L Q4] weight={:.1} MiB ({:.2} bpw) | B=1: {:.1} tok/s (bg_miss={}, pool_miss={}) | B=4: {:.1} tok/s | B=8: {:.1} tok/s",
-        (std_q4.weight_stats().total_device_bytes as f64) / (1024.0 * 1024.0),
-        std_q4.weight_stats().bits_per_linear_weight,
-        std_b1.generation.tok_per_sec,
-        std_b1.telemetry.steady_bind_group_misses,
-        std_b1.telemetry.decode_storage_pool_misses,
-        std_b4.aggregate_tok_per_sec,
-        std_b8.aggregate_tok_per_sec,
-    );
-    drop(std_q4);
 
-    // 2. Looped 2+4x6+2 (28 eff layers, 8 unique KV caches = 3.5x KV reduction) with full 6 loops.
+    // 1. Standard 28-layer Q4FusedMetalLm baseline (Q4 & Q8).
+    let std_cpu = CausalLm::<f32, MoiraiBackend>::new(base_28.clone(), 11).unwrap();
+    for (tag, scheme) in [
+        ("Q4", QuantScheme::Q4Group64),
+        ("Q8", QuantScheme::Q8Group64),
+    ] {
+        let std_q = Q4FusedMetalLm::from_causal_lm_with_scheme(&std_cpu, scheme, false).unwrap();
+        let _ = std_q.generate_with_metrics(&prompt, &gen_cfg).unwrap();
+        let std_b1 = std_q.generate_with_metrics(&prompt, &gen_cfg).unwrap();
+        let _ = std_q
+            .generate_batched_with_metrics(&prompts_b4, &gen_cfg)
+            .unwrap();
+        let std_b4 = std_q
+            .generate_batched_with_metrics(&prompts_b4, &gen_cfg)
+            .unwrap();
+        let _ = std_q
+            .generate_batched_with_metrics(&prompts_b8, &gen_cfg)
+            .unwrap();
+        let std_b8 = std_q
+            .generate_batched_with_metrics(&prompts_b8, &gen_cfg)
+            .unwrap();
+        eprintln!(
+            "[STD 28L {tag}] weight={:.1} MiB ({:.2} bpw) | B=1: {:.1} tok/s (bg_miss={}, pool_miss={}) | B=4: {:.1} tok/s | B=8: {:.1} tok/s",
+            (std_q.weight_stats().total_device_bytes as f64) / (1024.0 * 1024.0),
+            std_q.weight_stats().bits_per_linear_weight,
+            std_b1.generation.tok_per_sec,
+            std_b1.telemetry.steady_bind_group_misses,
+            std_b1.telemetry.decode_storage_pool_misses,
+            std_b4.aggregate_tok_per_sec,
+            std_b8.aggregate_tok_per_sec,
+        );
+    }
+
+    // 2. Looped 2+4x6+2 (28 eff layers, 8 unique KV caches = 3.5x KV reduction) with full 6 loops (Q4 & Q8).
     let looped_cfg = LoopedConfig {
         base: base_28.clone(),
         prelude_layers: 2,
@@ -696,38 +699,39 @@ fn bench_metal_looped_q4_q8_0_6b_scale_throughput() {
                 Tensor::from_slice_on([1], &[1.0_f32], &mb).unwrap();
         }
     }
-    let looped_q4 = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
-        &looped_cpu,
-        QuantScheme::Q4Group64,
-        false,
-    )
-    .unwrap();
-    let _ = looped_q4.generate_with_metrics(&prompt, &gen_cfg).unwrap();
-    let lp_b1 = looped_q4.generate_with_metrics(&prompt, &gen_cfg).unwrap();
-    let _ = looped_q4
-        .generate_batched_with_metrics(&prompts_b4, &gen_cfg)
-        .unwrap();
-    let lp_b4 = looped_q4
-        .generate_batched_with_metrics(&prompts_b4, &gen_cfg)
-        .unwrap();
-    let _ = looped_q4
-        .generate_batched_with_metrics(&prompts_b8, &gen_cfg)
-        .unwrap();
-    let lp_b8 = looped_q4
-        .generate_batched_with_metrics(&prompts_b8, &gen_cfg)
-        .unwrap();
-    eprintln!(
-        "[LOOPED 2+4x6+2 Q4 Shared-KV (28 eff L, 8 KV)] weight={:.1} MiB | B=1: {:.1} tok/s (bg_miss={}, pool_miss={}) | B=4: {:.1} tok/s | B=8: {:.1} tok/s",
-        (looped_q4.weight_stats().total_device_bytes as f64) / (1024.0 * 1024.0),
-        lp_b1.generation.tok_per_sec,
-        lp_b1.telemetry.steady_bind_group_misses,
-        lp_b1.telemetry.decode_storage_pool_misses,
-        lp_b4.aggregate_tok_per_sec,
-        lp_b8.aggregate_tok_per_sec,
-    );
-    drop(looped_q4);
+    for (tag, scheme) in [
+        ("Q4", QuantScheme::Q4Group64),
+        ("Q8", QuantScheme::Q8Group64),
+    ] {
+        let looped_q =
+            LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(&looped_cpu, scheme, false)
+                .unwrap();
+        let _ = looped_q.generate_with_metrics(&prompt, &gen_cfg).unwrap();
+        let lp_b1 = looped_q.generate_with_metrics(&prompt, &gen_cfg).unwrap();
+        let _ = looped_q
+            .generate_batched_with_metrics(&prompts_b4, &gen_cfg)
+            .unwrap();
+        let lp_b4 = looped_q
+            .generate_batched_with_metrics(&prompts_b4, &gen_cfg)
+            .unwrap();
+        let _ = looped_q
+            .generate_batched_with_metrics(&prompts_b8, &gen_cfg)
+            .unwrap();
+        let lp_b8 = looped_q
+            .generate_batched_with_metrics(&prompts_b8, &gen_cfg)
+            .unwrap();
+        eprintln!(
+            "[LOOPED 2+4x6+2 {tag} Shared-KV (28 eff L, 8 KV)] weight={:.1} MiB | B=1: {:.1} tok/s (bg_miss={}, pool_miss={}) | B=4: {:.1} tok/s | B=8: {:.1} tok/s",
+            (looped_q.weight_stats().total_device_bytes as f64) / (1024.0 * 1024.0),
+            lp_b1.generation.tok_per_sec,
+            lp_b1.telemetry.steady_bind_group_misses,
+            lp_b1.telemetry.decode_storage_pool_misses,
+            lp_b4.aggregate_tok_per_sec,
+            lp_b8.aggregate_tok_per_sec,
+        );
+    }
 
-    // 3. Looped 2+4x6+2 with MoL early-exit (~2 loops = 12 eff layers) -> pushing 600-900+ tok/s!
+    // 3. Looped 2+4x6+2 with MoL early-exit (~2 loops = 12 eff layers, Q4 & Q8).
     looped_cpu.config.mol = MolConfig {
         enabled: true,
         target_avg_loops: 2.0,
@@ -738,41 +742,44 @@ fn bench_metal_looped_q4_q8_0_6b_scale_throughput() {
     if let Some(ref mut bias) = looped_cpu.mol_halting_gates[1].bias {
         bias.tensor = Tensor::from_slice_on([1], &[2.5_f32], &mb).unwrap();
     }
-    let looped_mol_q4 = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
-        &looped_cpu,
-        QuantScheme::Q4Group64,
-        false,
-    )
-    .unwrap();
-    let _ = looped_mol_q4
-        .generate_with_metrics(&prompt, &gen_cfg)
-        .unwrap();
-    let lpm_b1 = looped_mol_q4
-        .generate_with_metrics(&prompt, &gen_cfg)
-        .unwrap();
-    let _ = looped_mol_q4
-        .generate_batched_with_metrics(&prompts_b4, &gen_cfg)
-        .unwrap();
-    let lpm_b4 = looped_mol_q4
-        .generate_batched_with_metrics(&prompts_b4, &gen_cfg)
-        .unwrap();
-    let _ = looped_mol_q4
-        .generate_batched_with_metrics(&prompts_b8, &gen_cfg)
-        .unwrap();
-    let lpm_b8 = looped_mol_q4
-        .generate_batched_with_metrics(&prompts_b8, &gen_cfg)
-        .unwrap();
-    eprintln!(
-        "[LOOPED 2+4x6+2 Q4 MoL Early-Exit (avg_loops={:.2})] weight={:.1} MiB | B=1: {:.1} tok/s | B=4: {:.1} tok/s | B=8: {:.1} tok/s",
-        lpm_b1.avg_loops_per_token,
-        (looped_mol_q4.weight_stats().total_device_bytes as f64) / (1024.0 * 1024.0),
-        lpm_b1.generation.tok_per_sec,
-        lpm_b4.aggregate_tok_per_sec,
-        lpm_b8.aggregate_tok_per_sec,
-    );
-    drop(looped_mol_q4);
+    for (tag, scheme) in [
+        ("Q4", QuantScheme::Q4Group64),
+        ("Q8", QuantScheme::Q8Group64),
+    ] {
+        let looped_mol_q =
+            LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(&looped_cpu, scheme, false)
+                .unwrap();
+        let _ = looped_mol_q
+            .generate_with_metrics(&prompt, &gen_cfg)
+            .unwrap();
+        let lpm_b1 = looped_mol_q
+            .generate_with_metrics(&prompt, &gen_cfg)
+            .unwrap();
+        let _ = looped_mol_q
+            .generate_batched_with_metrics(&prompts_b4, &gen_cfg)
+            .unwrap();
+        let lpm_b4 = looped_mol_q
+            .generate_batched_with_metrics(&prompts_b4, &gen_cfg)
+            .unwrap();
+        let _ = looped_mol_q
+            .generate_batched_with_metrics(&prompts_b8, &gen_cfg)
+            .unwrap();
+        let lpm_b8 = looped_mol_q
+            .generate_batched_with_metrics(&prompts_b8, &gen_cfg)
+            .unwrap();
+        eprintln!(
+            "[LOOPED 2+4x6+2 {tag} MoL Early-Exit (avg_loops={:.2})] weight={:.1} MiB | B=1: {:.1} tok/s (bg_miss={}, pool_miss={}) | B=4: {:.1} tok/s | B=8: {:.1} tok/s",
+            lpm_b1.avg_loops_per_token,
+            (looped_mol_q.weight_stats().total_device_bytes as f64) / (1024.0 * 1024.0),
+            lpm_b1.generation.tok_per_sec,
+            lpm_b1.telemetry.steady_bind_group_misses,
+            lpm_b1.telemetry.decode_storage_pool_misses,
+            lpm_b4.aggregate_tok_per_sec,
+            lpm_b8.aggregate_tok_per_sec,
+        );
+    }
 
-    // 4. Looped 2+4x3+2 with MoH + SparseMoE (1 shared 1536 + 4 routed 1536 top-1).
+    // 4. Looped 2+4x3+2 with MoH + SparseMoE (1 shared 1536 + 4 routed 1536 top-1, Q4 & Q8).
     let moh_moe_cfg = LoopedConfig {
         base: base_28,
         prelude_layers: 2,
@@ -841,26 +848,35 @@ fn bench_metal_looped_q4_q8_0_6b_scale_throughput() {
                 Tensor::from_slice_on([1], &[1.0_f32], &mb).unwrap();
         }
     }
-    let moh_moe_q4 = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
-        &moh_moe_cpu,
-        QuantScheme::Q4Group64,
-        false,
-    )
-    .unwrap();
-    let _ = moh_moe_q4.generate_with_metrics(&prompt, &gen_cfg).unwrap();
-    let mm_b1 = moh_moe_q4.generate_with_metrics(&prompt, &gen_cfg).unwrap();
-    let _ = moh_moe_q4
-        .generate_batched_with_metrics(&prompts_b4, &gen_cfg)
-        .unwrap();
-    let mm_b4 = moh_moe_q4
-        .generate_batched_with_metrics(&prompts_b4, &gen_cfg)
-        .unwrap();
-    eprintln!(
-        "[LOOPED 2+4x3+2 Q4 MoH+SparseMoE (16 eff L, 8 KV)] weight={:.1} MiB | B=1: {:.1} tok/s (bg_miss={}, pool_miss={}) | B=4: {:.1} tok/s",
-        (moh_moe_q4.weight_stats().total_device_bytes as f64) / (1024.0 * 1024.0),
-        mm_b1.generation.tok_per_sec,
-        mm_b1.telemetry.steady_bind_group_misses,
-        mm_b1.telemetry.decode_storage_pool_misses,
-        mm_b4.aggregate_tok_per_sec,
-    );
+    for (tag, scheme) in [
+        ("Q4", QuantScheme::Q4Group64),
+        ("Q8", QuantScheme::Q8Group64),
+    ] {
+        let moh_moe_q =
+            LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(&moh_moe_cpu, scheme, false)
+                .unwrap();
+        let _ = moh_moe_q.generate_with_metrics(&prompt, &gen_cfg).unwrap();
+        let mm_b1 = moh_moe_q.generate_with_metrics(&prompt, &gen_cfg).unwrap();
+        let _ = moh_moe_q
+            .generate_batched_with_metrics(&prompts_b4, &gen_cfg)
+            .unwrap();
+        let mm_b4 = moh_moe_q
+            .generate_batched_with_metrics(&prompts_b4, &gen_cfg)
+            .unwrap();
+        let _ = moh_moe_q
+            .generate_batched_with_metrics(&prompts_b8, &gen_cfg)
+            .unwrap();
+        let mm_b8 = moh_moe_q
+            .generate_batched_with_metrics(&prompts_b8, &gen_cfg)
+            .unwrap();
+        eprintln!(
+            "[LOOPED 2+4x3+2 {tag} MoH+SparseMoE (16 eff L, 8 KV)] weight={:.1} MiB | B=1: {:.1} tok/s (bg_miss={}, pool_miss={}) | B=4: {:.1} tok/s | B=8: {:.1} tok/s",
+            (moh_moe_q.weight_stats().total_device_bytes as f64) / (1024.0 * 1024.0),
+            mm_b1.generation.tok_per_sec,
+            mm_b1.telemetry.steady_bind_group_misses,
+            mm_b1.telemetry.decode_storage_pool_misses,
+            mm_b4.aggregate_tok_per_sec,
+            mm_b8.aggregate_tok_per_sec,
+        );
+    }
 }

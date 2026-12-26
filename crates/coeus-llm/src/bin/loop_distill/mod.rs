@@ -7,7 +7,9 @@
 mod args;
 #[cfg(test)]
 mod args_tests;
+mod config;
 mod eval;
+mod grpo;
 mod run;
 mod teacher;
 

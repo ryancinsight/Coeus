@@ -21,6 +21,7 @@ eunomia        = { workspace = true }
 leto-ops       = { workspace = true }
 smallvec       = { workspace = true }
 thiserror      = { workspace = true }
+tyche-core     = { workspace = true }
 
 [dev-dependencies]
 coeus-autograd = { path = "../coeus-autograd", default-features = false }

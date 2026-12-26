@@ -317,7 +317,50 @@ pub struct GrpoTrainer<
     pub seed: u64,
 }
 
-type TokenLogprobList<T, B> = (Vec<Var<T, B>>, Var<T, B>);
+struct SequenceLogprobsAux<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> {
+    chosen_lps: Vec<Var<T, B>>,
+    mol_budget_loss: Var<T, B>,
+    routing_aux_loss: Var<T, B>,
+    moh_slot_loads: Vec<Option<Vec<f64>>>,
+    moe_slot_loads: Vec<Option<Vec<f64>>>,
+}
+
+fn accumulate_slot_loads(
+    acc: &mut Vec<Option<Vec<f64>>>,
+    counts: &mut Vec<usize>,
+    incoming: &[Option<Vec<f64>>],
+) {
+    if acc.len() < incoming.len() {
+        acc.resize(incoming.len(), None);
+        counts.resize(incoming.len(), 0);
+    }
+    for (i, loads_opt) in incoming.iter().enumerate() {
+        if let Some(loads) = loads_opt {
+            match acc[i] {
+                Some(ref mut dst) if dst.len() == loads.len() => {
+                    for (d, s) in dst.iter_mut().zip(loads.iter()) {
+                        *d += *s;
+                    }
+                }
+                _ => acc[i] = Some(loads.clone()),
+            }
+            counts[i] += 1;
+        }
+    }
+}
+
+fn finalize_slot_loads(acc: &mut [Option<Vec<f64>>], counts: &[usize]) {
+    for (slot, &cnt) in acc.iter_mut().zip(counts.iter()) {
+        if cnt > 1 {
+            if let Some(ref mut v) = slot {
+                let inv = 1.0 / <f64 as FloatElement>::from_count(cnt);
+                for x in v.iter_mut() {
+                    *x *= inv;
+                }
+            }
+        }
+    }
+}
 
 impl<
         T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar + 'static,
@@ -390,7 +433,7 @@ impl<
         model: &LoopedCausalLm<T, B>,
         token_ids: &[usize],
         prompt_len: usize,
-    ) -> Result<TokenLogprobList<T, B>, String> {
+    ) -> Result<SequenceLogprobsAux<T, B>, String> {
         let total = token_ids.len();
         if prompt_len == 0 || prompt_len >= total {
             return Err(format!(
@@ -435,7 +478,18 @@ impl<
             }
             c0 = c1;
         }
-        Ok((chosen_lps, aux.mol_budget_loss))
+        let r1 =
+            coeus_autograd::add(&aux.mod_aux_loss, &aux.moh_aux_loss).map_err(|e| e.to_string())?;
+        let r2 = coeus_autograd::add(&r1, &aux.moe_aux_loss).map_err(|e| e.to_string())?;
+        let routing_aux_loss =
+            coeus_autograd::add(&r2, &aux.router_z_loss).map_err(|e| e.to_string())?;
+        Ok(SequenceLogprobsAux {
+            chosen_lps,
+            mol_budget_loss: aux.mol_budget_loss,
+            routing_aux_loss,
+            moh_slot_loads: aux.moh_slot_loads,
+            moe_slot_loads: aux.moe_slot_loads,
+        })
     }
 
     /// Execute one GRPO optimization step on `prompt`, sampling `group_size` rollouts,
@@ -618,9 +672,9 @@ impl<
                     old_lps.push(None);
                     continue;
                 }
-                let (rlp, _) = Self::sequence_completion_logprobs(ref_src, seq, prompt_len)?;
+                let rlp = Self::sequence_completion_logprobs(ref_src, seq, prompt_len)?.chosen_lps;
                 let olp = if reference_model.is_some() {
-                    Self::sequence_completion_logprobs(model, seq, prompt_len)?.0
+                    Self::sequence_completion_logprobs(model, seq, prompt_len)?.chosen_lps
                 } else {
                     rlp.clone()
                 };
@@ -661,6 +715,10 @@ impl<
 
         let mut total_loss_f64 = 0.0_f64;
         let mut total_kl_f64 = 0.0_f64;
+        let mut moh_load_acc: Vec<Option<Vec<f64>>> = Vec::new();
+        let mut moh_load_cnt: Vec<usize> = Vec::new();
+        let mut moe_load_acc: Vec<Option<Vec<f64>>> = Vec::new();
+        let mut moe_load_cnt: Vec<usize> = Vec::new();
 
         for g in 0..g_size {
             if raw_seqs[g].len() <= prompt_len {
@@ -673,9 +731,11 @@ impl<
                 continue;
             };
             let adv_val = advantages[g];
-            let (loss_f64, kl_f64) = run_in_batch(&backend, || {
-                let (pol_vec, mol_loss) =
-                    Self::sequence_completion_logprobs(model, &raw_seqs[g], prompt_len)?;
+            let (loss_f64, kl_f64, g_moh, g_moe) = run_in_batch(&backend, || {
+                let seq_aux = Self::sequence_completion_logprobs(model, &raw_seqs[g], prompt_len)?;
+                let pol_vec = seq_aux.chosen_lps;
+                let mol_loss = seq_aux.mol_budget_loss;
+                let routing_aux = seq_aux.routing_aux_loss;
                 let comp_len = pol_vec.len();
                 let inv_c = scalar_var(
                     1.0 / <f64 as FloatElement>::from_count(comp_len.max(1)),
@@ -737,8 +797,9 @@ impl<
                     coeus_autograd::mul(&mol_loss, &mol_w_v).map_err(|e| e.to_string())?;
                 let sum1 = coeus_autograd::add(&ppo_mean, &kl_scaled).map_err(|e| e.to_string())?;
                 let sum2 = coeus_autograd::add(&sum1, &mol_scaled).map_err(|e| e.to_string())?;
+                let sum3 = coeus_autograd::add(&sum2, &routing_aux).map_err(|e| e.to_string())?;
                 let scaled_total =
-                    coeus_autograd::mul(&sum2, &inv_g_v).map_err(|e| e.to_string())?;
+                    coeus_autograd::mul(&sum3, &inv_g_v).map_err(|e| e.to_string())?;
 
                 let lv = scaled_total
                     .tensor
@@ -754,10 +815,12 @@ impl<
                     .map_or(0.0, |&v| <T as NumericElement>::to_f64(v));
 
                 scaled_total.backward().map_err(|e| e.to_string())?;
-                Ok((lv, kv))
+                Ok((lv, kv, seq_aux.moh_slot_loads, seq_aux.moe_slot_loads))
             })?;
             total_loss_f64 += loss_f64;
             total_kl_f64 += kl_f64 * inv_g;
+            accumulate_slot_loads(&mut moh_load_acc, &mut moh_load_cnt, &g_moh);
+            accumulate_slot_loads(&mut moe_load_acc, &mut moe_load_cnt, &g_moe);
         }
 
         let grad_norm_t = self
@@ -789,6 +852,9 @@ impl<
             .step_external(&mut live_vars)
             .map_err(|e| e.to_string())?;
         drop(live_vars);
+        finalize_slot_loads(&mut moh_load_acc, &moh_load_cnt);
+        finalize_slot_loads(&mut moe_load_acc, &moe_load_cnt);
+        model.update_load_balance_biases(&moh_load_acc, &moe_load_acc);
         self.step_count = next_step;
 
         Ok((
@@ -817,7 +883,7 @@ impl<
         prompt_len: usize,
     ) -> Result<f64, String> {
         let _ng = no_grad_guard();
-        let (lps, _) = Self::sequence_completion_logprobs(model, token_ids, prompt_len)?;
+        let lps = Self::sequence_completion_logprobs(model, token_ids, prompt_len)?.chosen_lps;
         let mut sum = 0.0_f64;
         for v in &lps {
             let d = v.tensor.to_vec().map_err(|e| e.to_string())?;

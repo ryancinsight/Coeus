@@ -1,15 +1,14 @@
-use super::args::{build_moe_config, build_moh_config, LoopDistillArgs};
+use super::args::LoopDistillArgs;
+use super::config::{build_moe_config, build_moh_config};
 #[cfg(feature = "metal")]
 use super::eval::run_looped_quant_eval_and_bench;
-use super::eval::{loop_distill_domain_corpus, loop_distill_grpo_prompts, run_looped_eval_answers};
+use super::eval::{loop_distill_domain_corpus, run_looped_eval_answers};
+use super::grpo::run_loop_distill_grpo_stage;
 use super::teacher::extract_teacher_taps_and_topk;
 use crate::{prepare_generate_inputs, scratch_demo_turns, write_line, DtypeKind};
 use coeus_autograd::DivergenceKind;
 use coeus_llm::continual::ReplayBuffer;
-use coeus_llm::distill::{
-    GrpoConfig, GrpoPrompt, GrpoTrainer, GrpoVerifierKind, HiddenDistillProjectors,
-    HybridDistillationConfig,
-};
+use coeus_llm::distill::{HiddenDistillProjectors, HybridDistillationConfig};
 use coeus_llm::pipeline::{load_tokenizer, LoadedTokenizer};
 use coeus_llm::{
     ByteTokenizer, CausalLm, CausalLmConfig, ChatTurn, LoopedCausalLm, LoopedConfig,
@@ -419,75 +418,13 @@ where
     }
 
     // Stage 2: GRPO verifiable-reward RL.
-    if args.grpo_steps > 0 {
-        let grpo_cfg = GrpoConfig {
-            group_size: args.group_size,
-            kl_beta: 0.04,
-            clip_eps: 0.2,
-            max_new_tokens: if args.scratch { 12 } else { 96 },
-            temperature: 0.8,
-            mol_budget_weight: 0.02,
-            loop_efficiency_bonus: 0.15,
-            lr: args.lr * 0.25,
-            grad_clip: 1.0,
-            top_k_cap: 32,
-        };
-        let mut grpo = GrpoTrainer::new(&model, grpo_cfg, 123)?;
-        type GrpoStageBundle<Bk> = (
-            Option<LoopedCausalLm<f32, Bk>>,
-            Vec<(GrpoPrompt, Vec<usize>)>,
-            Vec<usize>,
-        );
-        let (ref_model_opt, prompts, stop_ids): GrpoStageBundle<B> = if args.scratch {
-            let gp = GrpoPrompt {
-                id: "ultrasound_acoustic_impedance".to_owned(),
-                prompt: args.prompt.clone(),
-                domain: "ultrasound".to_owned(),
-                verifier: GrpoVerifierKind::BalancedThink,
-            };
-            let (p_ids, _gcfg) =
-                prepare_generate_inputs(&tokenizer, &gp.prompt, 12, 0.8, 1.0, resolved_template);
-            (None, vec![(gp, p_ids)], Vec::new())
-        } else {
-            let ps = loop_distill_grpo_prompts()
-                .into_iter()
-                .map(|gp| {
-                    let (p_ids, _gcfg) = prepare_generate_inputs(
-                        &tokenizer,
-                        &gp.prompt,
-                        96,
-                        0.8,
-                        1.0,
-                        resolved_template,
-                    );
-                    (gp, p_ids)
-                })
-                .collect();
-            (Some(model.clone()), ps, gen_cfg.stop_token_ids.clone())
-        };
-        write_line(&format!(
-            "--- Stage 2: GRPO ({} non-leaked prompts, ref={}) ---",
-            prompts.len(),
-            ref_model_opt.is_some()
-        ))
-        .map_err(|e| e.to_string())?;
-        for step_idx in 0..args.grpo_steps {
-            let (prompt, p_ids) = &prompts[step_idx % prompts.len()];
-            let (m, _rollouts) = grpo.train_step_with_prompt_ids(
-                &mut model,
-                ref_model_opt.as_ref(),
-                &tokenizer,
-                prompt,
-                p_ids,
-                &stop_ids,
-            )?;
-            write_line(&format!(
-                "  grpo {:>3} [{}]: reward={:.3} (max={:.3}) pass={:.2} kl={:.4} loops={:.2} loss={:.4} gnorm={:.3}",
-                m.step, prompt.id, m.mean_reward, m.max_reward, m.pass_rate, m.mean_kl, m.mean_loops, m.policy_loss, m.grad_norm
-            ))
-            .map_err(|e| e.to_string())?;
-        }
-    }
+    run_loop_distill_grpo_stage(
+        args,
+        &mut model,
+        &tokenizer,
+        resolved_template,
+        &gen_cfg.stop_token_ids,
+    )?;
 
     if quant_eval {
         #[cfg(feature = "metal")]
