@@ -439,7 +439,7 @@ impl<
         self.forward_with_mask(x, rope, position_offset, kv_cache, None)
     }
 
-    fn forward_with_mask(
+    pub(crate) fn forward_with_mask(
         &self,
         x: &Var<T, B>,
         rope: &RotaryEmbedding<T, B>,
@@ -447,26 +447,184 @@ impl<
         kv_cache: Option<&mut KvCache<T, B>>,
         prebuilt_mask: Option<&Var<T, B>>,
     ) -> Result<Var<T, B>, ModuleError<B::Error>> {
+        self.forward_with_mask_and_scale(x, rope, position_offset, kv_cache, prebuilt_mask, 1.0)
+    }
+
+    /// Run self-attention + residual and MLP + residual with an explicit
+    /// multiplicative attention scale factor (`1.0` = standard `1 / sqrt(d_head)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on shape mismatch or backend failure.
+    pub fn forward_with_mask_and_scale(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        kv_cache: Option<&mut KvCache<T, B>>,
+        prebuilt_mask: Option<&Var<T, B>>,
+        attn_scale_multiplier: f64,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>> {
+        let attn_out = self.forward_attn_delta_with_scale(
+            x,
+            rope,
+            position_offset,
+            kv_cache,
+            prebuilt_mask,
+            attn_scale_multiplier,
+        )?;
+        let h = coeus_autograd::add(x, &attn_out)?;
+        let mlp_out = self.forward_mlp_delta(&h)?;
+        Ok(coeus_autograd::add(&h, &mlp_out)?)
+    }
+
+    /// Compute only the pre-normed self-attention delta `attn(input_layernorm(x))`
+    /// with an explicit multiplicative attention scale factor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on shape mismatch or backend failure.
+    pub fn forward_attn_delta_with_scale(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        kv_cache: Option<&mut KvCache<T, B>>,
+        prebuilt_mask: Option<&Var<T, B>>,
+        attn_scale_multiplier: f64,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>> {
         let normed = self.input_layernorm.forward(x)?;
-        let attn_out = if self.attn_q_lora.is_some()
+        if self.attn_q_lora.is_some()
             || self.attn_k_lora.is_some()
             || self.attn_v_lora.is_some()
             || self.attn_o_lora.is_some()
         {
-            self.forward_attn_with_lora(&normed, rope, position_offset, kv_cache, prebuilt_mask)?
+            self.forward_attn_with_lora(&normed, rope, position_offset, kv_cache, prebuilt_mask)
         } else {
-            self.self_attn.forward_with_rope_cache_and_mask_dispatched(
-                &normed,
-                rope,
-                position_offset,
-                kv_cache,
-                prebuilt_mask,
-            )?
-        };
+            self.self_attn
+                .forward_with_rope_cache_mask_and_scale_dispatched(
+                    &normed,
+                    rope,
+                    position_offset,
+                    kv_cache,
+                    prebuilt_mask,
+                    attn_scale_multiplier,
+                )
+        }
+    }
+
+    /// Compute only the pre-normed SwiGLU MLP delta `mlp(post_attention_layernorm(h))`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on shape mismatch or backend failure.
+    pub fn forward_mlp_delta(&self, h: &Var<T, B>) -> Result<Var<T, B>, ModuleError<B::Error>> {
+        let normed2 = self.post_attention_layernorm.forward(h)?;
+        self.mlp.forward(&normed2)
+    }
+
+    /// Compute the pre-normed read-only Shared-KV attention delta
+    /// `attn_shared_kv(input_layernorm(x), shared_cache)` without mutating `shared_cache`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] if `shared_cache` is empty, shapes disagree, or backend ops fail.
+    pub fn forward_attn_shared_kv_delta(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        positions: Option<&[usize]>,
+        shared_cache: &KvCache<T, B>,
+        attn_scale_multiplier: f64,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>>
+    where
+        B: coeus_ops::EmbeddingOps<T>,
+    {
+        let normed = self.input_layernorm.forward(x)?;
+        self.self_attn.forward_with_rope_shared_kv(
+            &normed,
+            rope,
+            position_offset,
+            positions,
+            shared_cache,
+            attn_scale_multiplier,
+        )
+    }
+
+    /// Run a full decoder block using read-only Shared-KV attention (zero cache mutation).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] if `shared_cache` is empty, shapes disagree, or backend ops fail.
+    pub fn forward_with_shared_kv(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        positions: Option<&[usize]>,
+        shared_cache: &KvCache<T, B>,
+        attn_scale_multiplier: f64,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>>
+    where
+        B: coeus_ops::EmbeddingOps<T>,
+    {
+        let attn_out = self.forward_attn_shared_kv_delta(
+            x,
+            rope,
+            position_offset,
+            positions,
+            shared_cache,
+            attn_scale_multiplier,
+        )?;
         let h = coeus_autograd::add(x, &attn_out)?;
-        let normed2 = self.post_attention_layernorm.forward(&h)?;
-        let mlp_out = self.mlp.forward(&normed2)?;
+        let mlp_out = self.forward_mlp_delta(&h)?;
         Ok(coeus_autograd::add(&h, &mlp_out)?)
+    }
+
+    /// Set `requires_grad` on all base parameters in this decoder block
+    /// (used for adapter-first recovery staging).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if creating gradient buffers fails.
+    pub fn set_base_requires_grad(&mut self, requires_grad: bool) -> Result<(), String> {
+        let set_var = |v: &mut Var<T, B>| -> Result<(), String> {
+            *v = Var::new(v.tensor.clone(), requires_grad).map_err(|e| e.to_string())?;
+            Ok(())
+        };
+        set_var(&mut self.input_layernorm.weight)?;
+        for lin in [
+            &mut self.self_attn.q_proj,
+            &mut self.self_attn.k_proj,
+            &mut self.self_attn.v_proj,
+            &mut self.self_attn.o_proj,
+        ] {
+            set_var(&mut lin.weight)?;
+            if let Some(ref mut b) = lin.bias {
+                set_var(b)?;
+            }
+        }
+        if let Some(ref mut qn) = self.self_attn.q_norm {
+            set_var(&mut qn.weight)?;
+        }
+        if let Some(ref mut kn) = self.self_attn.k_norm {
+            set_var(&mut kn.weight)?;
+        }
+        set_var(&mut self.post_attention_layernorm.weight)?;
+        for proj in [
+            &mut self.mlp.gate_proj,
+            &mut self.mlp.up_proj,
+            &mut self.mlp.down_proj,
+        ] {
+            if let MaybeLoraLinear::Base(ref mut lin) = proj {
+                set_var(&mut lin.weight)?;
+                if let Some(ref mut b) = lin.bias {
+                    set_var(b)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn forward_attn_with_lora(
@@ -1681,27 +1839,7 @@ impl<
                 actual: vec![end],
             });
         }
-        Ok(RotaryEmbedding {
-            cos: self
-                .rope
-                .cos
-                .slice(&[(position_offset, end), (0, self.rope.d_head)]),
-            sin: self
-                .rope
-                .sin
-                .slice(&[(position_offset, end), (0, self.rope.d_head)]),
-            cos_half: self
-                .rope
-                .cos_half
-                .slice(&[(position_offset, end), (0, self.rope.d_head / 2)]),
-            sin_half: self
-                .rope
-                .sin_half
-                .slice(&[(position_offset, end), (0, self.rope.d_head / 2)]),
-            max_len: seq_q,
-            d_head: self.rope.d_head,
-            scaling: self.rope.scaling,
-        })
+        self.rope.slice_window(position_offset, end)
     }
 
     fn build_chunked_prefill_mask(
@@ -2079,6 +2217,52 @@ impl<
     {
         let hidden = self.forward_hidden_u32(input_ids, position_offset, kv_caches)?;
         self.project_lm_head(&hidden)
+    }
+
+    /// Total number of scalar parameters held by this model.
+    #[must_use]
+    pub fn total_parameters(&self) -> usize {
+        let mut n = self.embed_tokens.weight.tensor.numel() + self.norm.weight.tensor.numel();
+        if let Some(ref h) = self.lm_head {
+            n += h.weight.tensor.numel() + h.bias.as_ref().map_or(0, |b| b.tensor.numel());
+        }
+        for blk in &self.layers {
+            n += blk.input_layernorm.weight.tensor.numel()
+                + blk.post_attention_layernorm.weight.tensor.numel()
+                + blk.self_attn.q_proj.weight.tensor.numel()
+                + blk.self_attn.k_proj.weight.tensor.numel()
+                + blk.self_attn.v_proj.weight.tensor.numel()
+                + blk.self_attn.o_proj.weight.tensor.numel();
+            for b in [
+                &blk.self_attn.q_proj.bias,
+                &blk.self_attn.k_proj.bias,
+                &blk.self_attn.v_proj.bias,
+                &blk.self_attn.o_proj.bias,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                n += b.tensor.numel();
+            }
+            if let Some(ref qn) = blk.self_attn.q_norm {
+                n += qn.weight.tensor.numel();
+            }
+            if let Some(ref kn) = blk.self_attn.k_norm {
+                n += kn.weight.tensor.numel();
+            }
+            for proj in [
+                &blk.mlp.gate_proj,
+                &blk.mlp.up_proj,
+                &blk.mlp.down_proj,
+            ] {
+                n += proj
+                    .parameters()
+                    .iter()
+                    .map(|v| v.tensor.numel())
+                    .sum::<usize>();
+            }
+        }
+        n
     }
 
     /// Collect all trainable named parameters (only LoRA adapters if LoRA is active).

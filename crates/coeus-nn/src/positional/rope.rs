@@ -408,6 +408,64 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
         &self.inv_freqs
     }
 
+    /// Return a sliced [`RotaryEmbedding`] covering positions `[start..end)`.
+    ///
+    /// Zero-copy when `end <= self.cached_len()`; evaluates exact `f64` trig
+    /// tables on demand when `end` extends past the cached table cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError::ShapeMismatch`] if `start > end` or `end > self.max_len`.
+    pub fn slice_window(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> Result<Self, ModuleError<B::Error>> {
+        if start > end || end > self.max_len {
+            return Err(ModuleError::ShapeMismatch {
+                module: "RotaryEmbedding",
+                parameter: "slice_window range",
+                expected: vec![self.max_len],
+                actual: vec![end],
+            });
+        }
+        let seq_len = end - start;
+        let half_dim = self.d_head / 2;
+        if end <= self.cached_len() {
+            Ok(Self {
+                cos: self.cos.slice(&[(start, end), (0, self.d_head)]),
+                sin: self.sin.slice(&[(start, end), (0, self.d_head)]),
+                cos_half: self.cos_half.slice(&[(start, end), (0, half_dim)]),
+                sin_half: self.sin_half.slice(&[(start, end), (0, half_dim)]),
+                inv_freqs: self.inv_freqs.clone(),
+                pos_scale: self.pos_scale,
+                mscale: self.mscale,
+                table_cap: seq_len.max(1),
+                max_len: seq_len,
+                d_head: self.d_head,
+                scaling: self.scaling,
+            })
+        } else {
+            let backend = B::default();
+            let (cos, sin) = self.compute_cos_sin_range(start, seq_len, &backend)?;
+            let cos_half = cos.slice(&[(0, seq_len), (0, half_dim)]);
+            let sin_half = sin.slice(&[(0, seq_len), (0, half_dim)]);
+            Ok(Self {
+                cos,
+                sin,
+                cos_half,
+                sin_half,
+                inv_freqs: self.inv_freqs.clone(),
+                pos_scale: self.pos_scale,
+                mscale: self.mscale,
+                table_cap: seq_len.max(1),
+                max_len: seq_len,
+                d_head: self.d_head,
+                scaling: self.scaling,
+            })
+        }
+    }
+
     /// Effective rotary position mapped for `pos`.
     ///
     /// Returns `pos as f64 * pos_scale` for standard scalings. For

@@ -1,0 +1,2598 @@
+//! Looped / Recurrent-Depth causal language model (`LoopedCausalLm`) with:
+//!
+//! - **Weight-tied core recurrence**: `prelude -> (core[0..K] + LoopStepAdapter[r, b]) × R -> coda`
+//! - **Read-only Shared-KV across loops**: loop `0` populates K/V for every token;
+//!   loops `1..R` attend read-only against the exact same cache (zero duplicate KV,
+//!   zero holes under early exit).
+//! - **MoL (Mixture of Loops)**: differentiable PonderNet/ACT soft halting during
+//!   training and hard early-exit decoding with loop-exit histogram telemetry.
+//! - **MoD (Mixture of Depths)**: KV-exact fixed-capacity top-`C` prefill routing
+//!   preserving causal order via sorted indices and universal matrix gather/scatter
+//!   autograd across CPU, WGPU, and Metal.
+//! - **1M-context paged/DCA RoPE + chunked prefill** (`prefill_chunked`) and
+//!   log-length attention scaling.
+//! - **Stage-1 distillation trainer** (`LoopedDistillTrainer`) combining CE + KD +
+//!   optional hidden-state taps + `mol_budget_loss` + `mod_aux_loss`.
+
+use crate::config::CausalLmConfig;
+use crate::distill::hidden::{compute_hidden_distill_loss, HiddenDistillKind, HiddenDistillProjectors};
+use crate::distill::{HybridDistillationConfig, IGNORE_INDEX};
+use crate::generate::{
+    copy_logits_to_f32, sample_next_token_f32, validate_generation_config, GenerationConfig,
+    SplitMix64,
+};
+use crate::model::{CausalLm, DecoderBlock, MaybeLoraLinear};
+use coeus_autograd::{
+    distillation_kl_loss_dense, distillation_kl_loss_sparse_topk, masked_cross_entropy_loss,
+    no_grad_guard, Parameter, Var,
+};
+use coeus_core::{Float, FloatElement, MoiraiBackend, NumericElement};
+use coeus_nn::{
+    log_length_attention_scale, sigmoid, Embedding, KvCache, Linear, Module, ModuleError, RMSNorm,
+    RotaryEmbedding, SdpAttentionDispatch,
+};
+use coeus_optim::{AdamW, AdamWParamGroup, Optimizer, SchedulerStrategy, WarmupCosine};
+use coeus_tensor::Tensor;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::time::Instant;
+
+/// Strategy for initializing shared `core` blocks from a pretrained [`CausalLm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopInitStrategy {
+    /// Copy the first block of each core slot directly (`teacher.layers[prelude + b]`).
+    #[default]
+    StridedFirst,
+    /// Average weights (in `f64`) across each slot's assigned teacher layer group.
+    LayerAverage,
+    /// Copy a contiguous middle slice of teacher layers into `core`.
+    MiddleSlice,
+}
+
+/// Configuration for **Mixture of Loops (MoL)** adaptive-depth halting.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MolConfig {
+    /// Enable adaptive-depth halting gates and budget loss.
+    pub enabled: bool,
+    /// Target expected number of executed loops during training (`[1, num_loops]`).
+    pub target_avg_loops: f64,
+    /// Weight on `mean((E[r] - target_avg_loops)^2)` budget loss.
+    pub budget_loss_weight: f64,
+    /// Cumulative halting probability threshold triggering hard early exit at decode time.
+    pub exit_threshold: f64,
+    /// Minimum number of loops executed before decode early exit is permitted (`>= 1`).
+    pub min_loops: usize,
+}
+
+impl Default for MolConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            target_avg_loops: 3.0,
+            budget_loss_weight: 0.05,
+            exit_threshold: 0.85,
+            min_loops: 1,
+        }
+    }
+}
+
+/// Configuration for **Mixture of Depths (MoD)** KV-exact fixed-capacity prefill routing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModConfig {
+    /// Enable top-`cap` token routing during prefill (`seq_len >= min_seq_len`).
+    pub enabled: bool,
+    /// Fraction of tokens routed through heavy compute (`(0.0, 1.0]`).
+    pub capacity_ratio: f64,
+    /// Minimum prompt/chunk length required before MoD activates.
+    pub min_seq_len: usize,
+    /// Weight on router MSE load-balance auxiliary loss `mean((sigmoid(s) - is_selected)^2)`.
+    pub aux_loss_weight: f64,
+}
+
+impl Default for ModConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            capacity_ratio: 0.5,
+            min_seq_len: 8,
+            aux_loss_weight: 0.02,
+        }
+    }
+}
+
+/// Architecture configuration for [`LoopedCausalLm`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoopedConfig {
+    /// Base decoder-block architecture (hidden width, heads, vocab, RoPE scaling, etc.).
+    pub base: CausalLmConfig,
+    /// Number of unshared leading decoder blocks executed once before the loop.
+    pub prelude_layers: usize,
+    /// Number of unique decoder blocks inside the recurrent core.
+    pub core_blocks: usize,
+    /// Maximum number of recurrent passes over `core`.
+    pub num_loops: usize,
+    /// Number of unshared trailing decoder blocks executed once after the loop.
+    pub coda_layers: usize,
+    /// Share each core block's KV cache across all loop iterations (`true` = zero duplicate KV).
+    pub shared_kv_across_loops: bool,
+    /// Inject a gated prelude hidden state into each loop iteration.
+    pub use_prelude_injection: bool,
+    /// Coefficient `alpha` for [`log_length_attention_scale`] (`0.0` disables).
+    pub log_length_scale_alpha: f64,
+    /// Maximum rows materialized in the device RoPE `cos`/`sin` table.
+    pub rope_table_cap: usize,
+    /// Mixture-of-Loops adaptive halting settings.
+    pub mol: MolConfig,
+    /// Mixture-of-Depths prefill routing settings.
+    pub mod_cfg: ModConfig,
+}
+
+impl LoopedConfig {
+    /// Total effective transformer depth (`prelude + core_blocks * num_loops + coda`).
+    #[must_use]
+    pub fn effective_layers(&self) -> usize {
+        self.prelude_layers + self.core_blocks * self.num_loops + self.coda_layers
+    }
+
+    /// Number of unique physical decoder blocks held in memory.
+    #[must_use]
+    pub fn unique_blocks(&self) -> usize {
+        self.prelude_layers + self.core_blocks + self.coda_layers
+    }
+
+    /// Validate structural and hyperparameter invariants for scratch or teacher conversion.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string if any field is out of range.
+    pub fn validate(&self) -> Result<(), String> {
+        self.base.validate().map_err(|e| e.to_string())?;
+        if self.core_blocks == 0 {
+            return Err("LoopedConfig requires core_blocks >= 1".to_owned());
+        }
+        if self.num_loops == 0 {
+            return Err("LoopedConfig requires num_loops >= 1".to_owned());
+        }
+        if self.rope_table_cap == 0 {
+            return Err("LoopedConfig requires rope_table_cap >= 1".to_owned());
+        }
+        if !self.log_length_scale_alpha.is_finite() || self.log_length_scale_alpha < 0.0 {
+            return Err(format!(
+                "log_length_scale_alpha must be finite and >= 0, got {}",
+                self.log_length_scale_alpha
+            ));
+        }
+        if !self.mol.exit_threshold.is_finite()
+            || self.mol.exit_threshold <= 0.0
+            || self.mol.exit_threshold > 1.0
+        {
+            return Err(format!(
+                "mol.exit_threshold must be in (0.0, 1.0], got {}",
+                self.mol.exit_threshold
+            ));
+        }
+        if self.mol.min_loops == 0 || self.mol.min_loops > self.num_loops {
+            return Err(format!(
+                "mol.min_loops ({}) must be in 1..={}",
+                self.mol.min_loops, self.num_loops
+            ));
+        }
+        if !self.mol.target_avg_loops.is_finite()
+            || self.mol.target_avg_loops < 1.0
+            || self.mol.target_avg_loops > <f64 as FloatElement>::from_count(self.num_loops)
+        {
+            return Err(format!(
+                "mol.target_avg_loops ({}) must be in [1.0, {}]",
+                self.mol.target_avg_loops, self.num_loops
+            ));
+        }
+        if !self.mol.budget_loss_weight.is_finite() || self.mol.budget_loss_weight < 0.0 {
+            return Err(format!(
+                "mol.budget_loss_weight must be finite and >= 0, got {}",
+                self.mol.budget_loss_weight
+            ));
+        }
+        if !self.mod_cfg.capacity_ratio.is_finite()
+            || self.mod_cfg.capacity_ratio <= 0.0
+            || self.mod_cfg.capacity_ratio > 1.0
+        {
+            return Err(format!(
+                "mod_cfg.capacity_ratio must be in (0.0, 1.0], got {}",
+                self.mod_cfg.capacity_ratio
+            ));
+        }
+        if !self.mod_cfg.aux_loss_weight.is_finite() || self.mod_cfg.aux_loss_weight < 0.0 {
+            return Err(format!(
+                "mod_cfg.aux_loss_weight must be finite and >= 0, got {}",
+                self.mod_cfg.aux_loss_weight
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate compatibility with a teacher stack of `teacher_layers` blocks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the prelude + core + coda partition does not fit.
+    pub fn validate_for_teacher(&self, teacher_layers: usize) -> Result<(), String> {
+        self.validate()?;
+        if self.prelude_layers + self.coda_layers >= teacher_layers {
+            return Err(format!(
+                "prelude_layers ({}) + coda_layers ({}) must be < teacher_layers ({teacher_layers})",
+                self.prelude_layers, self.coda_layers
+            ));
+        }
+        if self.prelude_layers + self.core_blocks + self.coda_layers > teacher_layers {
+            return Err(format!(
+                "prelude_layers ({}) + core_blocks ({}) + coda_layers ({}) exceeds teacher_layers ({teacher_layers})",
+                self.prelude_layers, self.core_blocks, self.coda_layers
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Memory and compression statistics comparing a [`LoopedCausalLm`] against its
+/// unrolled/teacher equivalent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopedMemoryStats {
+    /// Number of unique decoder blocks stored in memory.
+    pub unique_blocks: usize,
+    /// Effective depth when all loops run (`prelude + core_blocks * num_loops + coda`).
+    pub effective_layers: usize,
+    /// Total parameter count of the unrolled/teacher model.
+    pub teacher_params: usize,
+    /// Total parameter count of this looped model (including adapters/gates/routers).
+    pub looped_params: usize,
+    /// Parameter compression ratio (`teacher_params / looped_params`).
+    pub param_compression_ratio: f64,
+    /// Number of unique KV cache slots allocated.
+    pub unique_kv_caches: usize,
+    /// Number of KV cache slots required by the unrolled/teacher stack.
+    pub teacher_kv_caches: usize,
+    /// KV cache compression ratio (`teacher_kv_caches / unique_kv_caches`).
+    pub kv_compression_ratio: f64,
+    /// Total bytes occupied by the device RoPE `cos`/`sin`/`cos_half`/`sin_half` tables.
+    pub rope_table_bytes: usize,
+}
+
+/// Output and runtime telemetry produced by [`LoopedCausalLm::generate_with_metrics`].
+#[derive(Debug, Clone)]
+pub struct LoopedGenerationOutput {
+    /// Newly generated token IDs (excluding the prompt).
+    pub token_ids: Vec<usize>,
+    /// Wall-clock prefill duration in milliseconds.
+    pub prefill_ms: f64,
+    /// Wall-clock incremental decode duration in milliseconds.
+    pub decode_ms: f64,
+    /// Number of incremental decode steps executed.
+    pub decode_tokens: usize,
+    /// Pure incremental decode throughput (tokens/sec).
+    pub tok_per_sec: f64,
+    /// Mean number of loops executed per decode token.
+    pub avg_loops_per_token: f64,
+    /// Histogram of decode token exits indexed by 0-based loop index (`len == num_loops`).
+    pub loop_exit_histogram: Vec<usize>,
+    /// Percentage of prefill `(block, loop, token)` slots skipped by MoD routing.
+    pub mod_tokens_skipped_pct: f64,
+    /// Memory compression summary for this model configuration.
+    pub memory_stats: LoopedMemoryStats,
+}
+
+/// Output pair returned by [`LoopedCausalLm::forward_logits_and_aux`].
+pub type LoopedLogitsAndAux<T, B> = (Var<T, B>, LoopedAuxOutput<T, B>);
+
+/// Output of [`LoopedCausalLm::forward_with_hidden_taps_and_aux`].
+pub struct LoopedAuxOutput<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> {
+    /// Final RMS-normalized hidden states `[batch, seq_len, hidden_size]`.
+    pub hidden: Var<T, B>,
+    /// Intermediate hidden-state taps collected after prelude, each loop iteration, and coda.
+    pub taps: Vec<Var<T, B>>,
+    /// Differentiable MoL compute-budget loss (`[1]`).
+    pub mol_budget_loss: Var<T, B>,
+    /// Differentiable MoD router load-balance loss (`[1]`).
+    pub mod_aux_loss: Var<T, B>,
+    /// Mean expected loop count across tokens on this forward pass.
+    pub avg_loops: f64,
+    /// Percentage of prefill `(block, loop, token)` slots skipped by MoD routing.
+    pub mod_tokens_skipped_pct: f64,
+}
+
+/// Lightweight per-`(loop, core_block)` specialization adapter.
+///
+/// Initialized as an exact identity over the shared [`DecoderBlock`]:
+/// `residual_scale = 1.0`, `prelude_gate = 0.0`, `norm_bias_scale = 1.0`, `lora_b = 0.0`.
+#[derive(Clone)]
+pub struct LoopStepAdapter<
+    T: Float + FloatElement,
+    B: coeus_ops::BackendOps<T> + Default = MoiraiBackend,
+> {
+    /// Trainable scalar multiplier on the block residual delta (`[1]`, init `1.0`).
+    pub residual_scale: Var<T, B>,
+    /// Optional trainable scalar gate injecting the prelude hidden state (`[1]`, init `0.0`).
+    pub prelude_gate: Option<Var<T, B>>,
+    /// Optional trainable per-channel modulation vector (`[d_model]`, init `1.0`).
+    pub norm_bias_scale: Option<Var<T, B>>,
+    /// Optional low-rank residual adapter `(A: [r, d_model], B: [d_model, r])`.
+    pub loop_lora: Option<(Var<T, B>, Var<T, B>)>,
+}
+
+impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T> + Default>
+    LoopStepAdapter<T, B>
+{
+    /// Construct an identity-initialized [`LoopStepAdapter`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if tensor initialization fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        d_model: usize,
+        use_prelude_injection: bool,
+        lora_rank: usize,
+        seed: u64,
+    ) -> Result<Self, String> {
+        let backend = B::default();
+        let residual_scale = Var::new(
+            Tensor::full_on([1], T::ONE, &backend).map_err(|e| e.to_string())?,
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+        let prelude_gate = if use_prelude_injection {
+            Some(
+                Var::new(
+                    Tensor::zeros_on([1], &backend).map_err(|e| e.to_string())?,
+                    true,
+                )
+                .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        let norm_bias_scale = Some(
+            Var::new(
+                Tensor::ones_on([d_model], &backend).map_err(|e| e.to_string())?,
+                true,
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        let loop_lora = if lora_rank > 0 {
+            let mut rng = SplitMix64(seed);
+            let scale = 0.02 / (<f64 as FloatElement>::from_count(lora_rank).sqrt());
+            let mut a_vals = Vec::with_capacity(lora_rank * d_model);
+            for _ in 0..(lora_rank * d_model) {
+                let u = rng.next_f64() * 2.0 - 1.0;
+                a_vals.push(<T as FloatElement>::from_f64(u * scale));
+            }
+            let a = Var::new(
+                Tensor::from_slice_on([lora_rank, d_model], &a_vals, &backend)
+                    .map_err(|e| e.to_string())?,
+                true,
+            )
+            .map_err(|e| e.to_string())?;
+            let b = Var::new(
+                Tensor::zeros_on([d_model, lora_rank], &backend).map_err(|e| e.to_string())?,
+                true,
+            )
+            .map_err(|e| e.to_string())?;
+            Some((a, b))
+        } else {
+            None
+        };
+        Ok(Self {
+            residual_scale,
+            prelude_gate,
+            norm_bias_scale,
+            loop_lora,
+        })
+    }
+
+    /// Apply per-loop specialization over `(h_prev, h_block)` with optional `prelude_ctx`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on shape mismatch or backend failure.
+    pub fn apply(
+        &self,
+        h_prev: &Var<T, B>,
+        h_block: &Var<T, B>,
+        prelude_ctx: Option<&Var<T, B>>,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>> {
+        let delta = coeus_autograd::sub(h_block, h_prev)?;
+        let scaled_delta = coeus_autograd::mul(&delta, &self.residual_scale)?;
+        let mut h = coeus_autograd::add(h_prev, &scaled_delta)?;
+        if let Some((ref a, ref b)) = self.loop_lora {
+            let a_t = coeus_autograd::permute(a, &[1, 0])?;
+            let b_t = coeus_autograd::permute(b, &[1, 0])?;
+            let low = coeus_autograd::matmul(h_prev, &a_t)?;
+            let upd = coeus_autograd::matmul(&low, &b_t)?;
+            h = coeus_autograd::add(&h, &upd)?;
+        }
+        if let (Some(ref gate), Some(pctx)) = (&self.prelude_gate, prelude_ctx) {
+            let gated = coeus_autograd::mul(pctx, gate)?;
+            h = coeus_autograd::add(&h, &gated)?;
+        }
+        if let Some(ref s) = self.norm_bias_scale {
+            h = coeus_autograd::mul(&h, s)?;
+        }
+        Ok(h)
+    }
+
+    /// Collect named trainable parameters for this adapter.
+    #[must_use]
+    pub fn named_parameters(&self, prefix: &str) -> Vec<Parameter<T, B>> {
+        let mut out = vec![Parameter::new(
+            self.residual_scale.clone(),
+            format!("{prefix}.residual_scale"),
+        )];
+        if let Some(ref g) = self.prelude_gate {
+            out.push(Parameter::new(g.clone(), format!("{prefix}.prelude_gate")));
+        }
+        if let Some(ref s) = self.norm_bias_scale {
+            out.push(Parameter::new(
+                s.clone(),
+                format!("{prefix}.norm_bias_scale"),
+            ));
+        }
+        if let Some((ref a, ref b)) = self.loop_lora {
+            out.push(Parameter::new(a.clone(), format!("{prefix}.lora_a")));
+            out.push(Parameter::new(b.clone(), format!("{prefix}.lora_b")));
+        }
+        out
+    }
+
+    /// Push mutable references to trainable [`Var`]s matching [`Self::named_parameters`].
+    pub fn push_trainable_vars_mut<'a>(&'a mut self, out: &mut Vec<&'a mut Var<T, B>>) {
+        out.push(&mut self.residual_scale);
+        if let Some(ref mut g) = self.prelude_gate {
+            out.push(g);
+        }
+        if let Some(ref mut s) = self.norm_bias_scale {
+            out.push(s);
+        }
+        if let Some((ref mut a, ref mut b)) = self.loop_lora {
+            out.push(a);
+            out.push(b);
+        }
+    }
+
+    /// Total scalar parameter count inside this adapter.
+    #[must_use]
+    pub fn numel(&self) -> usize {
+        let mut n = self.residual_scale.tensor.numel();
+        if let Some(ref g) = self.prelude_gate {
+            n += g.tensor.numel();
+        }
+        if let Some(ref s) = self.norm_bias_scale {
+            n += s.tensor.numel();
+        }
+        if let Some((ref a, ref b)) = self.loop_lora {
+            n += a.tensor.numel() + b.tensor.numel();
+        }
+        n
+    }
+}
+
+/// Recurrent-depth **Looped Causal Language Model** supporting Shared-KV across
+/// loops, Mixture-of-Loops (MoL) adaptive halting, Mixture-of-Depths (MoD)
+/// prefill routing, and 1M-context capped/DCA RoPE + chunked prefill.
+#[derive(Clone)]
+pub struct LoopedCausalLm<
+    T: Float + FloatElement,
+    B: coeus_ops::BackendOps<T> + Default = MoiraiBackend,
+> {
+    /// Looped architecture configuration.
+    pub config: LoopedConfig,
+    /// Token embedding table (`[vocab_size, hidden_size]`).
+    pub embed_tokens: Embedding<T, B>,
+    /// Unshared leading decoder blocks executed once before looping.
+    pub prelude: Vec<DecoderBlock<T, B>>,
+    /// Weight-tied recurrent core blocks executed up to `num_loops` times.
+    pub core: Vec<DecoderBlock<T, B>>,
+    /// Unshared trailing decoder blocks executed once after looping.
+    pub coda: Vec<DecoderBlock<T, B>>,
+    /// Per-`(loop, core_block)` specialization adapters (`[num_loops][core_blocks]`).
+    pub loop_adapters: Vec<Vec<LoopStepAdapter<T, B>>>,
+    /// Per-loop MoL halting gate linear heads (`[num_loops]`, `hidden_size -> 1`).
+    pub mol_halting_gates: Vec<Linear<T, B>>,
+    /// Per-core-block MoD router linear heads (`[core_blocks]`, `hidden_size -> 1`).
+    pub mod_routers: Vec<Linear<T, B>>,
+    /// Final RMSNorm layer.
+    pub norm: RMSNorm<T, B>,
+    /// Optional untied LM head (`None` when `tie_word_embeddings == true`).
+    pub lm_head: Option<Linear<T, B>>,
+    /// Capped/DCA Rotary Positional Embedding shared across all blocks.
+    pub rope: RotaryEmbedding<T, B>,
+    /// Parameter count of the source teacher model (when converted via [`Self::from_causal_lm`]).
+    teacher_param_count: Option<usize>,
+    /// Layer count of the source teacher model (when converted via [`Self::from_causal_lm`]).
+    teacher_layer_count: Option<usize>,
+}
+
+fn average_var<T, B>(vars: &[&Var<T, B>], requires_grad: bool) -> Result<Var<T, B>, String>
+where
+    T: Float + FloatElement + coeus_cpu::RealScalar,
+    B: coeus_ops::BackendOps<T> + Default,
+{
+    if vars.is_empty() {
+        return Err("cannot average empty slice of Vars".to_owned());
+    }
+    if vars.len() == 1 {
+        return Var::new(vars[0].tensor.clone(), requires_grad).map_err(|e| e.to_string());
+    }
+    let shape = vars[0].tensor.shape().to_vec();
+    let mut acc = vec![0.0_f64; vars[0].tensor.numel()];
+    for v in vars {
+        if v.tensor.shape() != shape.as_slice() {
+            return Err(format!(
+                "layer average shape mismatch: expected {shape:?}, got {:?}",
+                v.tensor.shape()
+            ));
+        }
+        let data = v.tensor.to_vec().map_err(|e| e.to_string())?;
+        for (dst, src) in acc.iter_mut().zip(data.iter()) {
+            *dst += <T as NumericElement>::to_f64(*src);
+        }
+    }
+    let inv = 1.0 / <f64 as FloatElement>::from_count(vars.len());
+    let averaged: Vec<T> = acc
+        .into_iter()
+        .map(|s| <T as FloatElement>::from_f64(s * inv))
+        .collect();
+    let backend = B::default();
+    let t = Tensor::from_slice_on(shape, &averaged, &backend).map_err(|e| e.to_string())?;
+    Var::new(t, requires_grad).map_err(|e| e.to_string())
+}
+
+fn average_linear<T, B>(lins: &[&Linear<T, B>]) -> Result<Linear<T, B>, String>
+where
+    T: Float + FloatElement + coeus_cpu::RealScalar,
+    B: coeus_ops::BackendOps<T> + Default,
+{
+    let ws: Vec<&Var<T, B>> = lins.iter().map(|l| &l.weight).collect();
+    let weight = average_var(&ws, true)?;
+    let bias = if lins[0].bias.is_some() {
+        let bs: Vec<&Var<T, B>> = lins
+            .iter()
+            .filter_map(|l| l.bias.as_ref())
+            .collect();
+        if bs.len() != lins.len() {
+            return Err("inconsistent bias presence during LayerAverage".to_owned());
+        }
+        Some(average_var(&bs, true)?)
+    } else {
+        None
+    };
+    Ok(Linear { weight, bias })
+}
+
+fn average_maybe_lora<T, B>(lins: &[&MaybeLoraLinear<T, B>]) -> Result<MaybeLoraLinear<T, B>, String>
+where
+    T: Float + FloatElement + coeus_cpu::RealScalar,
+    B: coeus_ops::BackendOps<T> + Default,
+{
+    let mut bases = Vec::with_capacity(lins.len());
+    for l in lins {
+        match l {
+            MaybeLoraLinear::Base(b) => bases.push(b.as_ref()),
+            MaybeLoraLinear::Lora(ll) => bases.push(&ll.base),
+        }
+    }
+    Ok(MaybeLoraLinear::Base(Box::new(average_linear(&bases)?)))
+}
+
+fn average_decoder_blocks<T, B>(
+    blocks: &[&DecoderBlock<T, B>],
+    cfg: &CausalLmConfig,
+) -> Result<DecoderBlock<T, B>, String>
+where
+    T: Float + FloatElement + coeus_cpu::RealScalar,
+    B: SdpAttentionDispatch<T> + coeus_ops::RotateHalfOps<T> + coeus_ops::CatOps<T> + Default,
+{
+    if blocks.is_empty() {
+        return Err("cannot average zero DecoderBlocks".to_owned());
+    }
+    if blocks.len() == 1 {
+        let mut cloned = blocks[0].clone();
+        cloned.set_base_requires_grad(true)?;
+        return Ok(cloned);
+    }
+    let in_norms: Vec<&Var<T, B>> = blocks.iter().map(|b| &b.input_layernorm.weight).collect();
+    let input_layernorm = RMSNorm::from_parts(average_var(&in_norms, true)?, cfg.rms_norm_eps)
+        .map_err(|e| e.to_string())?;
+    let post_norms: Vec<&Var<T, B>> = blocks
+        .iter()
+        .map(|b| &b.post_attention_layernorm.weight)
+        .collect();
+    let post_attention_layernorm =
+        RMSNorm::from_parts(average_var(&post_norms, true)?, cfg.rms_norm_eps)
+            .map_err(|e| e.to_string())?;
+
+    let qs: Vec<&Linear<T, B>> = blocks.iter().map(|b| &b.self_attn.q_proj).collect();
+    let ks: Vec<&Linear<T, B>> = blocks.iter().map(|b| &b.self_attn.k_proj).collect();
+    let vs: Vec<&Linear<T, B>> = blocks.iter().map(|b| &b.self_attn.v_proj).collect();
+    let os: Vec<&Linear<T, B>> = blocks.iter().map(|b| &b.self_attn.o_proj).collect();
+    let q_norm = if blocks[0].self_attn.q_norm.is_some() {
+        let qns: Vec<&Var<T, B>> = blocks
+            .iter()
+            .filter_map(|b| b.self_attn.q_norm.as_ref().map(|n| &n.weight))
+            .collect();
+        Some(
+            RMSNorm::from_parts(average_var(&qns, true)?, cfg.rms_norm_eps)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let k_norm = if blocks[0].self_attn.k_norm.is_some() {
+        let kns: Vec<&Var<T, B>> = blocks
+            .iter()
+            .filter_map(|b| b.self_attn.k_norm.as_ref().map(|n| &n.weight))
+            .collect();
+        Some(
+            RMSNorm::from_parts(average_var(&kns, true)?, cfg.rms_norm_eps)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let self_attn = coeus_nn::GroupedQueryAttention::from_parts_general(
+        average_linear(&qs)?,
+        average_linear(&ks)?,
+        average_linear(&vs)?,
+        average_linear(&os)?,
+        q_norm,
+        k_norm,
+        cfg.hidden_size,
+        cfg.num_attention_heads,
+        cfg.num_key_value_heads,
+        cfg.head_dim,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let gates: Vec<&MaybeLoraLinear<T, B>> = blocks.iter().map(|b| &b.mlp.gate_proj).collect();
+    let ups: Vec<&MaybeLoraLinear<T, B>> = blocks.iter().map(|b| &b.mlp.up_proj).collect();
+    let downs: Vec<&MaybeLoraLinear<T, B>> = blocks.iter().map(|b| &b.mlp.down_proj).collect();
+    let mlp = crate::model::SwiGluMlp {
+        gate_proj: average_maybe_lora(&gates)?,
+        up_proj: average_maybe_lora(&ups)?,
+        down_proj: average_maybe_lora(&downs)?,
+        packed_gate_up: None,
+    };
+    Ok(DecoderBlock {
+        input_layernorm,
+        self_attn,
+        attn_q_lora: None,
+        attn_k_lora: None,
+        attn_v_lora: None,
+        attn_o_lora: None,
+        post_attention_layernorm,
+        mlp,
+    })
+}
+
+fn init_scalar_gate<T, B>(
+    d_model: usize,
+    bias_init: f64,
+    seed: u64,
+) -> Result<Linear<T, B>, String>
+where
+    T: Float + FloatElement + coeus_cpu::RealScalar,
+    B: coeus_ops::BackendOps<T> + Default,
+{
+    let backend = B::default();
+    let mut rng = SplitMix64(seed);
+    let mut w_vals = Vec::with_capacity(d_model);
+    let scale = 0.02 / (<f64 as FloatElement>::from_count(d_model).sqrt());
+    for _ in 0..d_model {
+        w_vals.push(<T as FloatElement>::from_f64(
+            (rng.next_f64() * 2.0 - 1.0) * scale,
+        ));
+    }
+    let weight = Var::new(
+        Tensor::from_slice_on([1, d_model], &w_vals, &backend).map_err(|e| e.to_string())?,
+        true,
+    )
+    .map_err(|e| e.to_string())?;
+    let bias = Some(
+        Var::new(
+            Tensor::full_on([1], <T as FloatElement>::from_f64(bias_init), &backend)
+                .map_err(|e| e.to_string())?,
+            true,
+        )
+        .map_err(|e| e.to_string())?,
+    );
+    Ok(Linear { weight, bias })
+}
+
+fn count_block_params<T, B>(block: &DecoderBlock<T, B>) -> usize
+where
+    T: Float + FloatElement + coeus_cpu::RealScalar,
+    B: SdpAttentionDispatch<T> + coeus_ops::RotateHalfOps<T> + coeus_ops::CatOps<T> + Default,
+{
+    let mut n = block.input_layernorm.weight.tensor.numel()
+        + block.post_attention_layernorm.weight.tensor.numel()
+        + block.self_attn.q_proj.weight.tensor.numel()
+        + block.self_attn.k_proj.weight.tensor.numel()
+        + block.self_attn.v_proj.weight.tensor.numel()
+        + block.self_attn.o_proj.weight.tensor.numel();
+    for b in [
+        &block.self_attn.q_proj.bias,
+        &block.self_attn.k_proj.bias,
+        &block.self_attn.v_proj.bias,
+        &block.self_attn.o_proj.bias,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        n += b.tensor.numel();
+    }
+    if let Some(ref qn) = block.self_attn.q_norm {
+        n += qn.weight.tensor.numel();
+    }
+    if let Some(ref kn) = block.self_attn.k_norm {
+        n += kn.weight.tensor.numel();
+    }
+    for proj in [
+        &block.mlp.gate_proj,
+        &block.mlp.up_proj,
+        &block.mlp.down_proj,
+    ] {
+        n += proj.parameters().iter().map(|v| v.tensor.numel()).sum::<usize>();
+    }
+    n
+}
+
+fn scalar_var<T, B>(val: f64, backend: &B) -> Result<Var<T, B>, String>
+where
+    T: Float + FloatElement,
+    B: coeus_ops::BackendOps<T> + Default,
+{
+    Var::new(
+        Tensor::full_on([1], <T as FloatElement>::from_f64(val), backend)
+            .map_err(|e| e.to_string())?,
+        false,
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn add_opt_loss<T, B>(acc: &mut Option<Var<T, B>>, term: Var<T, B>) -> Result<(), String>
+where
+    T: Float + FloatElement,
+    B: coeus_ops::BackendOps<T> + Default,
+{
+    *acc = Some(match acc.take() {
+        Some(prev) => coeus_autograd::add(&prev, &term).map_err(|e| e.to_string())?,
+        None => term,
+    });
+    Ok(())
+}
+
+/// Top-`cap` ascending index selection per batch row from `[B, S]` router scores.
+fn select_mod_indices_host(scores: &[f64], batch: usize, seq: usize, cap: usize) -> Vec<Vec<usize>> {
+    let mut out = Vec::with_capacity(batch);
+    let mut ranked: Vec<(usize, f64)> = Vec::with_capacity(seq);
+    for b in 0..batch {
+        ranked.clear();
+        let row = &scores[b * seq..(b + 1) * seq];
+        for (i, &s) in row.iter().enumerate() {
+            ranked.push((i, s));
+        }
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ranked.truncate(cap);
+        let mut idxs: Vec<usize> = ranked.iter().map(|(i, _)| *i).collect();
+        // Sort ascending to preserve exact causal token order.
+        idxs.sort_unstable();
+        out.push(idxs);
+    }
+    out
+}
+
+/// Build differentiable matrix gather/scatter operators `P: [B, cap, S]`,
+/// `P^T: [B, S, cap]`, and binary target mask `is_selected: [B, S, 1]`.
+type ModMatrices<T, B> = (Tensor<T, B>, Tensor<T, B>, Tensor<T, B>);
+
+fn build_mod_matrices<T, B>(
+    selected: &[Vec<usize>],
+    seq: usize,
+    cap: usize,
+    backend: &B,
+) -> Result<ModMatrices<T, B>, String>
+where
+    T: Float + FloatElement,
+    B: coeus_ops::BackendOps<T> + Default,
+{
+    let batch = selected.len();
+    let mut p_vals = vec![T::ZERO; batch * cap * seq];
+    let mut pt_vals = vec![T::ZERO; batch * seq * cap];
+    let mut sel_vals = vec![T::ZERO; batch * seq];
+    for (b, row) in selected.iter().enumerate() {
+        for (k, &orig_idx) in row.iter().enumerate() {
+            p_vals[(b * cap + k) * seq + orig_idx] = T::ONE;
+            pt_vals[(b * seq + orig_idx) * cap + k] = T::ONE;
+            sel_vals[b * seq + orig_idx] = T::ONE;
+        }
+    }
+    let p_t = Tensor::from_slice_on([batch, cap, seq], &p_vals, backend)
+        .map_err(|e| e.to_string())?;
+    let pt_t = Tensor::from_slice_on([batch, seq, cap], &pt_vals, backend)
+        .map_err(|e| e.to_string())?;
+    let sel_t = Tensor::from_slice_on([batch, seq, 1], &sel_vals, backend)
+        .map_err(|e| e.to_string())?;
+    Ok((p_t, pt_t, sel_t))
+}
+
+impl<
+        T: Float + FloatElement + coeus_cpu::RealScalar + 'static,
+        B: SdpAttentionDispatch<T>
+            + coeus_ops::RotateHalfOps<T>
+            + coeus_ops::CatOps<T>
+            + coeus_ops::EmbeddingOps<T>
+            + Default
+            + 'static,
+    > LoopedCausalLm<T, B>
+{
+    /// Construct a randomly initialized [`LoopedCausalLm`] from scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if validation or backend initialization fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(config: LoopedConfig, lora_rank: usize, seed: u64) -> Result<Self, String>
+    where
+        T: coeus_ops::AttentionScalar,
+        B: coeus_ops::AttentionOps<T> + coeus_ops::RandomInitOps<T>,
+    {
+        config.validate()?;
+        let base = &config.base;
+        let embed_tokens = Embedding::new_normal(base.vocab_size, base.hidden_size, 0.02, seed)
+            .map_err(|e| e.to_string())?;
+        let mut prelude = Vec::with_capacity(config.prelude_layers);
+        for i in 0..config.prelude_layers {
+            prelude.push(
+                DecoderBlock::new(base, i, seed.wrapping_add(100)).map_err(|e| e.to_string())?,
+            );
+        }
+        let mut core = Vec::with_capacity(config.core_blocks);
+        for b in 0..config.core_blocks {
+            core.push(
+                DecoderBlock::new(base, config.prelude_layers + b, seed.wrapping_add(1000))
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        let mut coda = Vec::with_capacity(config.coda_layers);
+        for i in 0..config.coda_layers {
+            coda.push(
+                DecoderBlock::new(
+                    base,
+                    config.prelude_layers + config.core_blocks + i,
+                    seed.wrapping_add(5000),
+                )
+                .map_err(|e| e.to_string())?,
+            );
+        }
+        let norm = RMSNorm::<T, B>::new(base.hidden_size, base.rms_norm_eps)
+            .map_err(|e| e.to_string())?;
+        let lm_head = if base.tie_word_embeddings {
+            None
+        } else {
+            Some(
+                Linear::with_seed(
+                    base.hidden_size,
+                    base.vocab_size,
+                    false,
+                    seed.wrapping_add(9999),
+                )
+                .map_err(|e| e.to_string())?,
+            )
+        };
+        let rope = RotaryEmbedding::with_scaling_capped(
+            base.max_position_embeddings,
+            config.rope_table_cap,
+            base.head_dim,
+            base.rope_theta,
+            base.rope_scaling,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let (loop_adapters, mol_halting_gates, mod_routers) =
+            Self::build_loop_modules(&config, lora_rank, seed)?;
+
+        Ok(Self {
+            config,
+            embed_tokens,
+            prelude,
+            core,
+            coda,
+            loop_adapters,
+            mol_halting_gates,
+            mod_routers,
+            norm,
+            lm_head,
+            rope,
+            teacher_param_count: None,
+            teacher_layer_count: None,
+        })
+    }
+
+    /// Convert a pretrained [`CausalLm`] into a weight-tied [`LoopedCausalLm`].
+    ///
+    /// Copies `embed_tokens`, `prelude` (`0..prelude_layers`), `coda`
+    /// (`L - coda_layers..L`), `norm`, and `lm_head` verbatim, and initializes
+    /// `core[0..core_blocks]` via `init`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if config validation fails or weight averaging fails.
+    pub fn from_causal_lm(
+        teacher: &CausalLm<T, B>,
+        config: LoopedConfig,
+        init: LoopInitStrategy,
+        lora_rank: usize,
+        seed: u64,
+    ) -> Result<Self, String> {
+        let teacher_layers = teacher.layers.len();
+        config.validate_for_teacher(teacher_layers)?;
+
+        let teacher_param_count = teacher.total_parameters();
+        let embed_tokens = Embedding {
+            weight: Var::new(teacher.embed_tokens.weight.tensor.clone(), true)
+                .map_err(|e| e.to_string())?,
+            num_embeddings: teacher.embed_tokens.num_embeddings,
+            embedding_dim: teacher.embed_tokens.embedding_dim,
+            padding_idx: teacher.embed_tokens.padding_idx,
+        };
+        let norm = RMSNorm::from_parts(
+            Var::new(teacher.norm.weight.tensor.clone(), true).map_err(|e| e.to_string())?,
+            config.base.rms_norm_eps,
+        )
+        .map_err(|e| e.to_string())?;
+        let lm_head = match teacher.lm_head {
+            Some(ref h) => Some(Linear {
+                weight: Var::new(h.weight.tensor.clone(), true).map_err(|e| e.to_string())?,
+                bias: match h.bias {
+                    Some(ref b) => {
+                        Some(Var::new(b.tensor.clone(), true).map_err(|e| e.to_string())?)
+                    }
+                    None => None,
+                },
+            }),
+            None => None,
+        };
+
+        let mut prelude = Vec::with_capacity(config.prelude_layers);
+        for layer in teacher.layers.iter().take(config.prelude_layers) {
+            let mut blk = layer.clone();
+            blk.set_base_requires_grad(true)?;
+            prelude.push(blk);
+        }
+
+        let mid_start = config.prelude_layers;
+        let mid_end = teacher_layers - config.coda_layers;
+        let mid_len = mid_end - mid_start;
+        let k = config.core_blocks;
+        let mut core = Vec::with_capacity(k);
+        match init {
+            LoopInitStrategy::StridedFirst => {
+                for b in 0..k {
+                    let src_idx = mid_start + (b * mid_len) / k;
+                    let mut blk = teacher.layers[src_idx].clone();
+                    blk.set_base_requires_grad(true)?;
+                    core.push(blk);
+                }
+            }
+            LoopInitStrategy::MiddleSlice => {
+                let offset = mid_start + (mid_len - k) / 2;
+                for b in 0..k {
+                    let mut blk = teacher.layers[offset + b].clone();
+                    blk.set_base_requires_grad(true)?;
+                    core.push(blk);
+                }
+            }
+            LoopInitStrategy::LayerAverage => {
+                for b in 0..k {
+                    let mut group = Vec::new();
+                    for idx in (mid_start + b..mid_end).step_by(k) {
+                        group.push(&teacher.layers[idx]);
+                    }
+                    if group.is_empty() {
+                        group.push(&teacher.layers[mid_start + (b % mid_len)]);
+                    }
+                    core.push(average_decoder_blocks(&group, &config.base)?);
+                }
+            }
+        }
+
+        let mut coda = Vec::with_capacity(config.coda_layers);
+        for layer in teacher.layers.iter().skip(mid_end) {
+            let mut blk = layer.clone();
+            blk.set_base_requires_grad(true)?;
+            coda.push(blk);
+        }
+
+        let rope = RotaryEmbedding::with_scaling_capped(
+            config.base.max_position_embeddings,
+            config.rope_table_cap,
+            config.base.head_dim,
+            config.base.rope_theta,
+            config.base.rope_scaling,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let (loop_adapters, mol_halting_gates, mod_routers) =
+            Self::build_loop_modules(&config, lora_rank, seed)?;
+
+        Ok(Self {
+            config,
+            embed_tokens,
+            prelude,
+            core,
+            coda,
+            loop_adapters,
+            mol_halting_gates,
+            mod_routers,
+            norm,
+            lm_head,
+            rope,
+            teacher_param_count: Some(teacher_param_count),
+            teacher_layer_count: Some(teacher_layers),
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn build_loop_modules(
+        config: &LoopedConfig,
+        lora_rank: usize,
+        seed: u64,
+    ) -> Result<(Vec<Vec<LoopStepAdapter<T, B>>>, Vec<Linear<T, B>>, Vec<Linear<T, B>>), String>
+    {
+        let d_model = config.base.hidden_size;
+        let mut loop_adapters = Vec::with_capacity(config.num_loops);
+        for r in 0..config.num_loops {
+            let mut row = Vec::with_capacity(config.core_blocks);
+            for b in 0..config.core_blocks {
+                let s = seed.wrapping_add(((r * config.core_blocks + b) as u64).wrapping_mul(37));
+                row.push(LoopStepAdapter::new(
+                    d_model,
+                    config.use_prelude_injection,
+                    lora_rank,
+                    s,
+                )?);
+            }
+            loop_adapters.push(row);
+        }
+        // Slight negative bias init encourages exploring multiple loops before halting.
+        let mut mol_halting_gates = Vec::with_capacity(config.num_loops);
+        for r in 0..config.num_loops {
+            let init_bias = if r + 1 == config.num_loops { 1.0 } else { -0.5 };
+            mol_halting_gates.push(init_scalar_gate(
+                d_model,
+                init_bias,
+                seed.wrapping_add(10_000 + r as u64 * 13),
+            )?);
+        }
+        let mut mod_routers = Vec::with_capacity(config.core_blocks);
+        for b in 0..config.core_blocks {
+            mod_routers.push(init_scalar_gate(
+                d_model,
+                0.0,
+                seed.wrapping_add(20_000 + b as u64 * 17),
+            )?);
+        }
+        Ok((loop_adapters, mol_halting_gates, mod_routers))
+    }
+
+    /// Total number of scalar parameters stored inside this looped model.
+    #[must_use]
+    pub fn total_parameters(&self) -> usize {
+        let mut n = self.embed_tokens.weight.tensor.numel() + self.norm.weight.tensor.numel();
+        if let Some(ref h) = self.lm_head {
+            n += h.weight.tensor.numel() + h.bias.as_ref().map_or(0, |b| b.tensor.numel());
+        }
+        for blk in self
+            .prelude
+            .iter()
+            .chain(self.core.iter())
+            .chain(self.coda.iter())
+        {
+            n += count_block_params(blk);
+        }
+        for row in &self.loop_adapters {
+            for ad in row {
+                n += ad.numel();
+            }
+        }
+        for g in self.mol_halting_gates.iter().chain(self.mod_routers.iter()) {
+            n += g.weight.tensor.numel() + g.bias.as_ref().map_or(0, |b| b.tensor.numel());
+        }
+        n
+    }
+
+    /// Compute exact weight, KV-cache, and RoPE table memory statistics.
+    #[must_use]
+    pub fn memory_stats(&self, teacher_params_override: Option<usize>) -> LoopedMemoryStats {
+        let looped_params = self.total_parameters();
+        let unrolled_core_params: usize = self.core.iter().map(count_block_params).sum();
+        let teacher_params = teacher_params_override
+            .or(self.teacher_param_count)
+            .unwrap_or_else(|| {
+                let extra_loops = self.config.num_loops.saturating_sub(1);
+                looped_params.saturating_add(unrolled_core_params.saturating_mul(extra_loops))
+            });
+        let unique_blocks = self.config.unique_blocks();
+        let effective_layers = self.config.effective_layers();
+        let teacher_kv_caches = self.teacher_layer_count.unwrap_or(effective_layers);
+        let unique_kv_caches = if self.config.shared_kv_across_loops {
+            unique_blocks
+        } else {
+            effective_layers
+        };
+        let rope_table_bytes = (self.rope.cos.numel()
+            + self.rope.sin.numel()
+            + self.rope.cos_half.numel()
+            + self.rope.sin_half.numel())
+            * std::mem::size_of::<T>();
+        let param_compression_ratio = if looped_params > 0 {
+            <f64 as FloatElement>::from_count(teacher_params)
+                / <f64 as FloatElement>::from_count(looped_params)
+        } else {
+            1.0
+        };
+        let kv_compression_ratio = if unique_kv_caches > 0 {
+            <f64 as FloatElement>::from_count(teacher_kv_caches)
+                / <f64 as FloatElement>::from_count(unique_kv_caches)
+        } else {
+            1.0
+        };
+        LoopedMemoryStats {
+            unique_blocks,
+            effective_layers,
+            teacher_params,
+            looped_params,
+            param_compression_ratio,
+            unique_kv_caches,
+            teacher_kv_caches,
+            kv_compression_ratio,
+            rope_table_bytes,
+        }
+    }
+
+    /// Pre-allocate KV caches for this model (`prelude + core + coda` when
+    /// `shared_kv_across_loops`, or `prelude + num_loops * core + coda` otherwise).
+    #[must_use]
+    pub fn allocate_kv_caches(&self) -> Vec<KvCache<T, B>> {
+        let count = if self.config.shared_kv_across_loops {
+            self.prelude.len() + self.core.len() + self.coda.len()
+        } else {
+            self.prelude.len() + self.config.num_loops * self.core.len() + self.coda.len()
+        };
+        (0..count).map(|_| KvCache::new()).collect()
+    }
+
+    /// Freeze `embed_tokens`, `prelude`, `core`, `coda`, `norm`, and `lm_head`
+    /// while leaving per-loop adapters, MoL halting gates, and MoD routers trainable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if updating `requires_grad` fails.
+    pub fn freeze_core_for_adapter_stage(&mut self) -> Result<(), String> {
+        self.set_backbone_requires_grad(false)
+    }
+
+    /// Unfreeze `embed_tokens`, `prelude`, `core`, `coda`, `norm`, and `lm_head`
+    /// for low-LR full recovery fine-tuning.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if updating `requires_grad` fails.
+    pub fn unfreeze_core(&mut self) -> Result<(), String> {
+        self.set_backbone_requires_grad(true)
+    }
+
+    fn set_backbone_requires_grad(&mut self, requires_grad: bool) -> Result<(), String> {
+        self.embed_tokens.weight =
+            Var::new(self.embed_tokens.weight.tensor.clone(), requires_grad)
+                .map_err(|e| e.to_string())?;
+        for blk in self
+            .prelude
+            .iter_mut()
+            .chain(self.core.iter_mut())
+            .chain(self.coda.iter_mut())
+        {
+            blk.set_base_requires_grad(requires_grad)?;
+        }
+        self.norm.weight =
+            Var::new(self.norm.weight.tensor.clone(), requires_grad).map_err(|e| e.to_string())?;
+        if let Some(ref mut h) = self.lm_head {
+            h.weight = Var::new(h.weight.tensor.clone(), requires_grad).map_err(|e| e.to_string())?;
+            if let Some(ref mut b) = h.bias {
+                *b = Var::new(b.tensor.clone(), requires_grad).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Project normalized hidden states `[..., D]` into vocabulary logits `[..., V]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on shape mismatch or backend failure.
+    pub fn project_lm_head(&self, hidden: &Var<T, B>) -> Result<Var<T, B>, ModuleError<B::Error>> {
+        match self.lm_head {
+            Some(ref head) => head.forward(hidden),
+            None => {
+                let w_t = coeus_autograd::permute(&self.embed_tokens.weight, &[1, 0])?;
+                Ok(coeus_autograd::matmul(hidden, &w_t)?)
+            }
+        }
+    }
+
+    /// Collect all trainable named parameters (filtering `requires_grad`).
+    #[must_use]
+    pub fn trainable_named_parameters(&self) -> Vec<Parameter<T, B>> {
+        let mut out = Vec::new();
+        if self.embed_tokens.weight.grad.is_some() {
+            out.push(Parameter::new(
+                self.embed_tokens.weight.clone(),
+                "model.embed_tokens.weight".to_owned(),
+            ));
+        }
+        for (i, blk) in self.prelude.iter().enumerate() {
+            for p in blk.trainable_named_parameters(i) {
+                if p.var.grad.is_some() {
+                    out.push(Parameter::new(p.var, format!("prelude.{}", p.name)));
+                }
+            }
+        }
+        for (b, blk) in self.core.iter().enumerate() {
+            for p in blk.trainable_named_parameters(b) {
+                if p.var.grad.is_some() {
+                    out.push(Parameter::new(p.var, format!("core.{}", p.name)));
+                }
+            }
+        }
+        for (i, blk) in self.coda.iter().enumerate() {
+            for p in blk.trainable_named_parameters(i) {
+                if p.var.grad.is_some() {
+                    out.push(Parameter::new(p.var, format!("coda.{}", p.name)));
+                }
+            }
+        }
+        for (r, row) in self.loop_adapters.iter().enumerate() {
+            for (b, ad) in row.iter().enumerate() {
+                for p in ad.named_parameters(&format!("loop_adapters.{r}.{b}")) {
+                    if p.var.grad.is_some() {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        for (r, gate) in self.mol_halting_gates.iter().enumerate() {
+            for p in gate.named_parameters() {
+                if p.var.grad.is_some() {
+                    out.push(p.with_prefix(&format!("mol_halting_gates.{r}")));
+                }
+            }
+        }
+        for (b, router) in self.mod_routers.iter().enumerate() {
+            for p in router.named_parameters() {
+                if p.var.grad.is_some() {
+                    out.push(p.with_prefix(&format!("mod_routers.{b}")));
+                }
+            }
+        }
+        if self.norm.weight.grad.is_some() {
+            out.push(Parameter::new(
+                self.norm.weight.clone(),
+                "model.norm.weight".to_owned(),
+            ));
+        }
+        if let Some(ref h) = self.lm_head {
+            for p in h.named_parameters() {
+                if p.var.grad.is_some() {
+                    out.push(p.with_prefix("lm_head"));
+                }
+            }
+        }
+        out
+    }
+
+    /// Collect mutable references to trainable [`Var`]s in exact canonical order
+    /// matching [`Self::trainable_named_parameters`].
+    pub fn trainable_vars_mut(&mut self) -> Vec<&mut Var<T, B>> {
+        let mut out: Vec<&mut Var<T, B>> = Vec::new();
+        if self.embed_tokens.weight.grad.is_some() {
+            out.push(&mut self.embed_tokens.weight);
+        }
+        for blk in &mut self.prelude {
+            let mut slot = Vec::new();
+            blk.push_trainable_vars_mut(&mut slot);
+            for v in slot {
+                if v.grad.is_some() {
+                    out.push(v);
+                }
+            }
+        }
+        for blk in &mut self.core {
+            let mut slot = Vec::new();
+            blk.push_trainable_vars_mut(&mut slot);
+            for v in slot {
+                if v.grad.is_some() {
+                    out.push(v);
+                }
+            }
+        }
+        for blk in &mut self.coda {
+            let mut slot = Vec::new();
+            blk.push_trainable_vars_mut(&mut slot);
+            for v in slot {
+                if v.grad.is_some() {
+                    out.push(v);
+                }
+            }
+        }
+        for row in &mut self.loop_adapters {
+            for ad in row {
+                let mut slot = Vec::new();
+                ad.push_trainable_vars_mut(&mut slot);
+                for v in slot {
+                    if v.grad.is_some() {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+        for gate in &mut self.mol_halting_gates {
+            if gate.weight.grad.is_some() {
+                out.push(&mut gate.weight);
+            }
+            if let Some(ref mut b) = gate.bias {
+                if b.grad.is_some() {
+                    out.push(b);
+                }
+            }
+        }
+        for router in &mut self.mod_routers {
+            if router.weight.grad.is_some() {
+                out.push(&mut router.weight);
+            }
+            if let Some(ref mut b) = router.bias {
+                if b.grad.is_some() {
+                    out.push(b);
+                }
+            }
+        }
+        if self.norm.weight.grad.is_some() {
+            out.push(&mut self.norm.weight);
+        }
+        if let Some(ref mut h) = self.lm_head {
+            if h.weight.grad.is_some() {
+                out.push(&mut h.weight);
+            }
+            if let Some(ref mut b) = h.bias {
+                if b.grad.is_some() {
+                    out.push(b);
+                }
+            }
+        }
+        out
+    }
+
+    fn attn_scale_multiplier(&self, kv_len: usize) -> f64 {
+        let log_s = log_length_attention_scale(
+            kv_len,
+            self.config.rope_table_cap,
+            self.config.log_length_scale_alpha,
+        );
+        self.rope.mscale() * log_s
+    }
+
+    fn embed_input_ids(&self, input_ids: &[usize], batch_size: usize) -> Result<Var<T, B>, String> {
+        if batch_size == 0 || !input_ids.len().is_multiple_of(batch_size) {
+            return Err(format!(
+                "input_ids length {} is not divisible by batch_size {batch_size}",
+                input_ids.len()
+            ));
+        }
+        let seq_len = input_ids.len() / batch_size;
+        if seq_len == 0 {
+            return Err("input_ids cannot be empty".to_owned());
+        }
+        let vocab_limit = self
+            .config
+            .base
+            .vocab_size
+            .min(self.embed_tokens.weight.tensor.shape()[0]);
+        let mut ids_u32 = Vec::with_capacity(input_ids.len());
+        for &id in input_ids {
+            if id >= vocab_limit {
+                return Err(format!(
+                    "token id {id} out of range for vocab_size {vocab_limit}"
+                ));
+            }
+            ids_u32.push(u32::try_from(id).map_err(|_| format!("token id {id} overflows u32"))?);
+        }
+        let backend = B::default();
+        let idx_t = Tensor::from_slice_on([batch_size, seq_len], &ids_u32, &backend)
+            .map_err(|e| e.to_string())?;
+        coeus_autograd::embedding_device(&self.embed_tokens.weight, &idx_t, None)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Execute one core block with optional MoD routing (returning `(h_next, aux_loss_opt, skipped, total)`).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn run_core_block(
+        &self,
+        block_idx: usize,
+        loop_idx: usize,
+        h_in: &Var<T, B>,
+        position_offset: usize,
+        cache_opt: Option<&mut KvCache<T, B>>,
+        readonly_cache: Option<&KvCache<T, B>>,
+        attn_scale: f64,
+        backend: &B,
+    ) -> Result<(Var<T, B>, Option<Var<T, B>>, usize, usize), String> {
+        let block = &self.core[block_idx];
+        let sh = h_in.tensor.shape();
+        let batch = sh[0];
+        let seq = sh[1];
+        let d_model = sh[2];
+        let mod_cfg = &self.config.mod_cfg;
+        let mod_active =
+            mod_cfg.enabled && seq >= mod_cfg.min_seq_len && mod_cfg.capacity_ratio < 1.0 && seq > 1;
+
+        if !mod_active {
+            let h_out = if let Some(ro_cache) = readonly_cache {
+                block
+                    .forward_with_shared_kv(
+                        h_in,
+                        &self.rope,
+                        position_offset,
+                        None,
+                        ro_cache,
+                        attn_scale,
+                    )
+                    .map_err(|e| e.to_string())?
+            } else {
+                block
+                    .forward_with_mask_and_scale(
+                        h_in,
+                        &self.rope,
+                        position_offset,
+                        cache_opt,
+                        None,
+                        attn_scale,
+                    )
+                    .map_err(|e| e.to_string())?
+            };
+            return Ok((h_out, None, 0, batch * seq));
+        }
+
+        let cap = ((<f64 as FloatElement>::from_count(seq) * mod_cfg.capacity_ratio).ceil()
+            as usize)
+            .clamp(1, seq);
+        if cap == seq {
+            let h_out = if let Some(ro_cache) = readonly_cache {
+                block
+                    .forward_with_shared_kv(
+                        h_in,
+                        &self.rope,
+                        position_offset,
+                        None,
+                        ro_cache,
+                        attn_scale,
+                    )
+                    .map_err(|e| e.to_string())?
+            } else {
+                block
+                    .forward_with_mask_and_scale(
+                        h_in,
+                        &self.rope,
+                        position_offset,
+                        cache_opt,
+                        None,
+                        attn_scale,
+                    )
+                    .map_err(|e| e.to_string())?
+            };
+            return Ok((h_out, None, 0, batch * seq));
+        }
+
+        let router = &self.mod_routers[block_idx];
+        let route_on = |x: &Var<T, B>| -> Result<
+            (Var<T, B>, Var<T, B>, Vec<Vec<usize>>, Var<T, B>, Var<T, B>),
+            String,
+        > {
+            let logits = router.forward(x).map_err(|e| e.to_string())?;
+            let probs = sigmoid(&logits).map_err(|e| e.to_string())?;
+            let scores_raw = logits.tensor.to_vec().map_err(|e| e.to_string())?;
+            let scores_f64: Vec<f64> = scores_raw
+                .iter()
+                .map(|&v| <T as NumericElement>::to_f64(v))
+                .collect();
+            let selected = select_mod_indices_host(&scores_f64, batch, seq, cap);
+            let (p_t, pt_t, sel_t) = build_mod_matrices::<T, B>(&selected, seq, cap, backend)?;
+            let sel_v = Var::new(sel_t, false).map_err(|e| e.to_string())?;
+            let diff = coeus_autograd::sub(&probs, &sel_v).map_err(|e| e.to_string())?;
+            let sq = coeus_autograd::mul(&diff, &diff).map_err(|e| e.to_string())?;
+            let mse = coeus_autograd::mean(&sq).map_err(|e| e.to_string())?;
+            let aux = if mod_cfg.aux_loss_weight > 0.0 {
+                let w = scalar_var(mod_cfg.aux_loss_weight, backend)?;
+                coeus_autograd::mul(&mse, &w).map_err(|e| e.to_string())?
+            } else {
+                mse
+            };
+            let p_v = Var::new(p_t, false).map_err(|e| e.to_string())?;
+            let pt_v = Var::new(pt_t, false).map_err(|e| e.to_string())?;
+            Ok((probs, aux, selected, p_v, pt_v))
+        };
+
+        // Branch 1: Loop 0 (or non-shared-KV) — run FULL attention for all S tokens
+        // so Shared-KV holds 100% of tokens with zero holes, then route heavy SwiGLU MLP
+        // exclusively over the top-`cap` tokens!
+        let skipped = batch * (seq - cap);
+        let total = batch * seq;
+        if readonly_cache.is_none() || loop_idx == 0 {
+            let attn_delta = block
+                .forward_attn_delta_with_scale(
+                    h_in,
+                    &self.rope,
+                    position_offset,
+                    cache_opt,
+                    None,
+                    attn_scale,
+                )
+                .map_err(|e| e.to_string())?;
+            let h_mid = coeus_autograd::add(h_in, &attn_delta).map_err(|e| e.to_string())?;
+            let (probs, aux, _selected, p_v, pt_v) = route_on(&h_mid)?;
+
+            let h_sub = coeus_autograd::matmul(&p_v, &h_mid).map_err(|e| e.to_string())?;
+            let g_sub = coeus_autograd::matmul(&p_v, &probs).map_err(|e| e.to_string())?;
+            let mlp_sub = block.forward_mlp_delta(&h_sub).map_err(|e| e.to_string())?;
+            let gated_sub = coeus_autograd::mul(&mlp_sub, &g_sub).map_err(|e| e.to_string())?;
+            let scattered = coeus_autograd::matmul(&pt_v, &gated_sub).map_err(|e| e.to_string())?;
+            let h_out = coeus_autograd::add(&h_mid, &scattered).map_err(|e| e.to_string())?;
+            return Ok((h_out, Some(aux), skipped, total));
+        }
+
+        // Branch 2: Loops 1..R with Shared-KV — route BOTH attention AND SwiGLU MLP
+        // strictly over the top-`cap` tokens, using each token's exact original position!
+        let ro_cache = readonly_cache.ok_or("missing read-only cache for MoD loop > 0")?;
+        let (probs, aux, selected, p_v, pt_v) = route_on(h_in)?;
+
+        let h_sub = coeus_autograd::matmul(&p_v, h_in).map_err(|e| e.to_string())?;
+        let g_sub = coeus_autograd::matmul(&p_v, &probs).map_err(|e| e.to_string())?;
+
+        let h_out = if batch == 1 {
+            let abs_pos: Vec<usize> = selected[0].iter().map(|&i| position_offset + i).collect();
+            let attn_sub = block
+                .forward_attn_shared_kv_delta(
+                    &h_sub,
+                    &self.rope,
+                    position_offset,
+                    Some(&abs_pos),
+                    ro_cache,
+                    attn_scale,
+                )
+                .map_err(|e| e.to_string())?;
+            let h_mid_sub = coeus_autograd::add(&h_sub, &attn_sub).map_err(|e| e.to_string())?;
+            let mlp_sub = block
+                .forward_mlp_delta(&h_mid_sub)
+                .map_err(|e| e.to_string())?;
+            let total_delta_sub =
+                coeus_autograd::add(&attn_sub, &mlp_sub).map_err(|e| e.to_string())?;
+            let gated_sub =
+                coeus_autograd::mul(&total_delta_sub, &g_sub).map_err(|e| e.to_string())?;
+            let scattered = coeus_autograd::matmul(&pt_v, &gated_sub).map_err(|e| e.to_string())?;
+            coeus_autograd::add(h_in, &scattered).map_err(|e| e.to_string())?
+        } else {
+            // Per-batch-row exact causal positions and universal matrix gather/scatter
+            // (keeps full autograd connectivity across CPU, WGPU, and Metal).
+            let mut acc = h_in.clone();
+            for (b, row_sel) in selected.iter().enumerate() {
+                let mut e_vals = vec![T::ZERO; batch];
+                e_vals[b] = T::ONE;
+                let e_row = Var::new(
+                    Tensor::from_slice_on([1, batch], &e_vals, backend)
+                        .map_err(|e| e.to_string())?,
+                    false,
+                )
+                .map_err(|e| e.to_string())?;
+                // Select row `b` via differentiable matrix multiply: `[1, B] @ [B, S*D] -> [1, S, D]`
+                let h_flat =
+                    coeus_autograd::reshape(h_in, [batch, seq * d_model]).map_err(|e| e.to_string())?;
+                let row_full = coeus_autograd::matmul(&e_row, &h_flat).map_err(|e| e.to_string())?;
+                let row_full =
+                    coeus_autograd::reshape(&row_full, [1, seq, d_model]).map_err(|e| e.to_string())?;
+                let p_flat = coeus_autograd::reshape(&probs, [batch, seq]).map_err(|e| e.to_string())?;
+                let row_p_full =
+                    coeus_autograd::matmul(&e_row, &p_flat).map_err(|e| e.to_string())?;
+                let row_p_full =
+                    coeus_autograd::reshape(&row_p_full, [1, seq, 1]).map_err(|e| e.to_string())?;
+
+                let row_p = Var::new(
+                    p_v.tensor.slice(&[(b, b + 1), (0, cap), (0, seq)]),
+                    false,
+                )
+                .map_err(|e| e.to_string())?;
+                let row_pt = Var::new(
+                    pt_v.tensor.slice(&[(b, b + 1), (0, seq), (0, cap)]),
+                    false,
+                )
+                .map_err(|e| e.to_string())?;
+                let row_h = coeus_autograd::matmul(&row_p, &row_full).map_err(|e| e.to_string())?;
+                let row_g =
+                    coeus_autograd::matmul(&row_p, &row_p_full).map_err(|e| e.to_string())?;
+
+                let abs_pos: Vec<usize> = row_sel.iter().map(|&i| position_offset + i).collect();
+                let row_attn = block
+                    .forward_attn_shared_kv_delta(
+                        &row_h,
+                        &self.rope,
+                        position_offset,
+                        Some(&abs_pos),
+                        ro_cache,
+                        attn_scale,
+                    )
+                    .map_err(|e| e.to_string())?;
+                let row_mid = coeus_autograd::add(&row_h, &row_attn).map_err(|e| e.to_string())?;
+                let row_mlp = block
+                    .forward_mlp_delta(&row_mid)
+                    .map_err(|e| e.to_string())?;
+                let row_delta =
+                    coeus_autograd::add(&row_attn, &row_mlp).map_err(|e| e.to_string())?;
+                let row_gated = coeus_autograd::mul(&row_delta, &row_g).map_err(|e| e.to_string())?;
+                let row_scat =
+                    coeus_autograd::matmul(&row_pt, &row_gated).map_err(|e| e.to_string())?;
+                let e_v = Var::new(
+                    Tensor::from_slice_on([batch, 1, 1], &e_vals, backend)
+                        .map_err(|e| e.to_string())?,
+                    false,
+                )
+                .map_err(|e| e.to_string())?;
+                let full_scat = coeus_autograd::mul(&row_scat, &e_v).map_err(|e| e.to_string())?;
+                acc = coeus_autograd::add(&acc, &full_scat).map_err(|e| e.to_string())?;
+            }
+            acc
+        };
+        Ok((h_out, Some(aux), skipped, total))
+    }
+
+    /// Run full forward pass returning final normalized hidden states, intermediate
+    /// distillation taps, differentiable MoL budget loss, and MoD aux loss.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on shape mismatch, invalid cache slice length, or backend failure.
+    pub fn forward_with_hidden_taps_and_aux(
+        &self,
+        input_ids: &[usize],
+        batch_size: usize,
+        position_offset: usize,
+        caches: Option<&mut [KvCache<T, B>]>,
+    ) -> Result<LoopedAuxOutput<T, B>, String> {
+        self.forward_internal(input_ids, batch_size, position_offset, caches, false)
+            .map(|(out, _)| out)
+    }
+
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn forward_internal(
+        &self,
+        input_ids: &[usize],
+        batch_size: usize,
+        position_offset: usize,
+        mut caches: Option<&mut [KvCache<T, B>]>,
+        decode_early_exit: bool,
+    ) -> Result<(LoopedAuxOutput<T, B>, usize), String> {
+        let backend = B::default();
+        let seq_len = input_ids.len() / batch_size.max(1);
+        let expected_caches = if self.config.shared_kv_across_loops {
+            self.prelude.len() + self.core.len() + self.coda.len()
+        } else {
+            self.prelude.len() + self.config.num_loops * self.core.len() + self.coda.len()
+        };
+        if let Some(ref c) = caches {
+            if c.len() != expected_caches {
+                return Err(format!(
+                    "expected {expected_caches} KV caches, got {}",
+                    c.len()
+                ));
+            }
+        }
+        let kv_len_est = position_offset.saturating_add(seq_len);
+        let attn_scale = self.attn_scale_multiplier(kv_len_est);
+
+        let mut h = self.embed_input_ids(input_ids, batch_size)?;
+        let mut taps: Vec<Var<T, B>> = Vec::new();
+        let mut mod_aux_acc: Option<Var<T, B>> = None;
+        let mut mod_skipped = 0usize;
+        let mut mod_total = 0usize;
+
+        // 1. Prelude layers (executed once).
+        for (i, blk) in self.prelude.iter().enumerate() {
+            let c_opt = caches.as_deref_mut().map(|cs| &mut cs[i]);
+            h = blk
+                .forward_with_mask_and_scale(
+                    &h,
+                    &self.rope,
+                    position_offset,
+                    c_opt,
+                    None,
+                    attn_scale,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let prelude_ctx = h.clone();
+        taps.push(h.clone());
+
+        // 2. Recurrent core loops.
+        let core_cache_base = self.prelude.len();
+        let num_loops = self.config.num_loops;
+        let use_mol_soft = self.config.mol.enabled && !decode_early_exit;
+        let use_mol_hard = self.config.mol.enabled && decode_early_exit && seq_len == 1;
+
+        let mut remain: Option<Var<T, B>> = if use_mol_soft {
+            Some(
+                Var::new(
+                    Tensor::ones_on([batch_size, seq_len, 1], &backend)
+                        .map_err(|e| e.to_string())?,
+                    false,
+                )
+                .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        let mut h_weighted: Option<Var<T, B>> = None;
+        let mut expected_loops_var: Option<Var<T, B>> = None;
+        let mut cum_halt_scalar = 0.0_f64;
+        let mut executed_loops = 0usize;
+
+        for r in 0..num_loops {
+            for b in 0..self.core.len() {
+                let h_prev = h.clone();
+                let (h_blk, aux_opt, sk, tot) = if self.config.shared_kv_across_loops {
+                    let c_idx = core_cache_base + b;
+                    if r == 0 {
+                        let c_opt = caches.as_deref_mut().map(|cs| &mut cs[c_idx]);
+                        self.run_core_block(
+                            b,
+                            r,
+                            &h,
+                            position_offset,
+                            c_opt,
+                            None,
+                            attn_scale,
+                            &backend,
+                        )?
+                    } else {
+                        let ro_opt = caches.as_deref().map(|cs| &cs[c_idx]);
+                        self.run_core_block(
+                            b,
+                            r,
+                            &h,
+                            position_offset,
+                            None,
+                            ro_opt,
+                            attn_scale,
+                            &backend,
+                        )?
+                    }
+                } else {
+                    let c_idx = core_cache_base + r * self.core.len() + b;
+                    let c_opt = caches.as_deref_mut().map(|cs| &mut cs[c_idx]);
+                    self.run_core_block(
+                        b,
+                        r,
+                        &h,
+                        position_offset,
+                        c_opt,
+                        None,
+                        attn_scale,
+                        &backend,
+                    )?
+                };
+                if let Some(aux) = aux_opt {
+                    add_opt_loss(&mut mod_aux_acc, aux)?;
+                }
+                mod_skipped += sk;
+                mod_total += tot;
+                let p_ctx = if self.config.use_prelude_injection {
+                    Some(&prelude_ctx)
+                } else {
+                    None
+                };
+                h = self.loop_adapters[r][b]
+                    .apply(&h_prev, &h_blk, p_ctx)
+                    .map_err(|e| e.to_string())?;
+            }
+            executed_loops = r + 1;
+            taps.push(h.clone());
+
+            if use_mol_soft {
+                let rem = remain
+                    .take()
+                    .ok_or("invariant: remain initialized when use_mol_soft")?;
+                let w_r = if r + 1 == num_loops {
+                    rem.clone()
+                } else {
+                    let nh = self.norm.forward(&h).map_err(|e| e.to_string())?;
+                    let g_r = self.mol_halting_gates[r]
+                        .forward(&nh)
+                        .map_err(|e| e.to_string())?;
+                    let p_r = sigmoid(&g_r).map_err(|e| e.to_string())?;
+                    let one_v = scalar_var(1.0, &backend)?;
+                    let one_minus_p =
+                        coeus_autograd::sub(&one_v, &p_r).map_err(|e| e.to_string())?;
+                    remain = Some(
+                        coeus_autograd::mul(&rem, &one_minus_p).map_err(|e| e.to_string())?,
+                    );
+                    coeus_autograd::mul(&rem, &p_r).map_err(|e| e.to_string())?
+                };
+                let term_h = coeus_autograd::mul(&h, &w_r).map_err(|e| e.to_string())?;
+                add_opt_loss(&mut h_weighted, term_h)?;
+                let r_scalar = scalar_var(<f64 as FloatElement>::from_count(r + 1), &backend)?;
+                let term_e = coeus_autograd::mul(&w_r, &r_scalar).map_err(|e| e.to_string())?;
+                add_opt_loss(&mut expected_loops_var, term_e)?;
+            } else if use_mol_hard {
+                let nh = self.norm.forward(&h).map_err(|e| e.to_string())?;
+                let g_r = self.mol_halting_gates[r]
+                    .forward(&nh)
+                    .map_err(|e| e.to_string())?;
+                let p_r = sigmoid(&g_r).map_err(|e| e.to_string())?;
+                let p_vals = p_r.tensor.to_vec().map_err(|e| e.to_string())?;
+                let p_mean = if p_vals.is_empty() {
+                    0.0
+                } else {
+                    p_vals
+                        .iter()
+                        .map(|&v| <T as NumericElement>::to_f64(v))
+                        .sum::<f64>()
+                        / <f64 as FloatElement>::from_count(p_vals.len())
+                };
+                cum_halt_scalar += (1.0 - cum_halt_scalar) * p_mean;
+                if r + 1 >= self.config.mol.min_loops
+                    && cum_halt_scalar >= self.config.mol.exit_threshold
+                {
+                    break;
+                }
+            }
+        }
+
+        if let Some(hw) = h_weighted {
+            h = hw;
+        }
+
+        let (mol_budget_loss, avg_loops) = if let Some(exp_l) = expected_loops_var {
+            let exp_vals = exp_l.tensor.to_vec().map_err(|e| e.to_string())?;
+            let avg = if exp_vals.is_empty() {
+                <f64 as FloatElement>::from_count(executed_loops)
+            } else {
+                exp_vals
+                    .iter()
+                    .map(|&v| <T as NumericElement>::to_f64(v))
+                    .sum::<f64>()
+                    / <f64 as FloatElement>::from_count(exp_vals.len())
+            };
+            let target_v = scalar_var(self.config.mol.target_avg_loops, &backend)?;
+            let diff = coeus_autograd::sub(&exp_l, &target_v).map_err(|e| e.to_string())?;
+            let sq = coeus_autograd::mul(&diff, &diff).map_err(|e| e.to_string())?;
+            let mse = coeus_autograd::mean(&sq).map_err(|e| e.to_string())?;
+            let w_v = scalar_var(self.config.mol.budget_loss_weight, &backend)?;
+            let loss = coeus_autograd::mul(&mse, &w_v).map_err(|e| e.to_string())?;
+            (loss, avg)
+        } else {
+            (
+                Var::new(
+                    Tensor::zeros_on([1], &backend).map_err(|e| e.to_string())?,
+                    false,
+                )
+                .map_err(|e| e.to_string())?,
+                <f64 as FloatElement>::from_count(executed_loops),
+            )
+        };
+
+        let mod_aux_loss = match mod_aux_acc {
+            Some(v) => v,
+            None => Var::new(
+                Tensor::zeros_on([1], &backend).map_err(|e| e.to_string())?,
+                false,
+            )
+            .map_err(|e| e.to_string())?,
+        };
+        let mod_tokens_skipped_pct = if mod_total > 0 {
+            100.0 * <f64 as FloatElement>::from_count(mod_skipped)
+                / <f64 as FloatElement>::from_count(mod_total)
+        } else {
+            0.0
+        };
+
+        // 3. Coda layers (executed once).
+        let coda_cache_base = if self.config.shared_kv_across_loops {
+            self.prelude.len() + self.core.len()
+        } else {
+            self.prelude.len() + self.config.num_loops * self.core.len()
+        };
+        for (i, blk) in self.coda.iter().enumerate() {
+            let c_opt = caches.as_deref_mut().map(|cs| &mut cs[coda_cache_base + i]);
+            h = blk
+                .forward_with_mask_and_scale(
+                    &h,
+                    &self.rope,
+                    position_offset,
+                    c_opt,
+                    None,
+                    attn_scale,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+
+        let hidden = self.norm.forward(&h).map_err(|e| e.to_string())?;
+        Ok((
+            LoopedAuxOutput {
+                hidden,
+                taps,
+                mol_budget_loss,
+                mod_aux_loss,
+                avg_loops,
+                mod_tokens_skipped_pct,
+            },
+            executed_loops,
+        ))
+    }
+
+    /// Forward pass returning vocabulary logits `[batch_size, seq_len, vocab_size]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if forward or LM-head projection fails.
+    pub fn forward_logits(
+        &self,
+        input_ids: &[usize],
+        batch_size: usize,
+    ) -> Result<Var<T, B>, String> {
+        let aux = self.forward_with_hidden_taps_and_aux(input_ids, batch_size, 0, None)?;
+        self.project_lm_head(&aux.hidden).map_err(|e| e.to_string())
+    }
+
+    /// Forward pass returning `(logits, aux_output)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if forward or LM-head projection fails.
+    pub fn forward_logits_and_aux(
+        &self,
+        input_ids: &[usize],
+        batch_size: usize,
+    ) -> Result<LoopedLogitsAndAux<T, B>, String> {
+        let aux = self.forward_with_hidden_taps_and_aux(input_ids, batch_size, 0, None)?;
+        let logits = self
+            .project_lm_head(&aux.hidden)
+            .map_err(|e| e.to_string())?;
+        Ok((logits, aux))
+    }
+
+    /// Stream a long token sequence through `caches` in bounded chunks of `chunk_size`,
+    /// keeping peak activation memory proportional to `[1, chunk_size, d_model]`
+    /// even for 1M-token contexts.
+    ///
+    /// Returns the final normalized hidden state `[1, 1, hidden_size]` for the last
+    /// token in `ids`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `ids` is empty, `chunk_size == 0`, or forward fails.
+    pub fn prefill_chunked(
+        &self,
+        ids: &[usize],
+        chunk_size: usize,
+        caches: &mut [KvCache<T, B>],
+    ) -> Result<Var<T, B>, String> {
+        let (last_h, _skipped_pct) = self.prefill_chunked_with_stats(ids, chunk_size, caches)?;
+        Ok(last_h)
+    }
+
+    fn prefill_chunked_with_stats(
+        &self,
+        ids: &[usize],
+        chunk_size: usize,
+        caches: &mut [KvCache<T, B>],
+    ) -> Result<(Var<T, B>, f64), String> {
+        if ids.is_empty() {
+            return Err("prefill_chunked requires non-empty ids".to_owned());
+        }
+        if chunk_size == 0 {
+            return Err("prefill_chunked requires chunk_size >= 1".to_owned());
+        }
+        let mut pos_offset = 0usize;
+        let mut last_hidden: Option<Var<T, B>> = None;
+        let mut skipped_sum = 0.0_f64;
+        let mut chunk_count = 0usize;
+        while pos_offset < ids.len() {
+            let end = (pos_offset + chunk_size).min(ids.len());
+            let chunk = &ids[pos_offset..end];
+            let (out, _) =
+                self.forward_internal(chunk, 1, pos_offset, Some(caches), false)?;
+            skipped_sum += out.mod_tokens_skipped_pct;
+            chunk_count += 1;
+            let clen = chunk.len();
+            let d = out.hidden.tensor.shape()[2];
+            let last_slice = out.hidden.tensor.slice(&[(0, 1), (clen - 1, clen), (0, d)]);
+            last_hidden = Some(Var::new(last_slice, false).map_err(|e| e.to_string())?);
+            pos_offset = end;
+        }
+        let last = last_hidden.ok_or("prefill_chunked produced no hidden state")?;
+        let avg_skip = if chunk_count > 0 {
+            skipped_sum / <f64 as FloatElement>::from_count(chunk_count)
+        } else {
+            0.0
+        };
+        Ok((last, avg_skip))
+    }
+
+    /// Autoregressive text generation using pre-allocated (optionally Shared-KV)
+    /// caches, chunked prefill, log-length + `mscale` attention scaling, and
+    /// hard MoL early-exit decoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `prompt_ids` is empty, config is invalid, or forward fails.
+    pub fn generate_with_metrics(
+        &self,
+        prompt_ids: &[usize],
+        cfg: &GenerationConfig,
+        prefill_chunk_size: usize,
+    ) -> Result<LoopedGenerationOutput, String>
+    where
+        B: coeus_ops::BatchControlOps,
+    {
+        if prompt_ids.is_empty() {
+            return Err("generate_with_metrics requires at least 1 prompt token".to_owned());
+        }
+        validate_generation_config(cfg)?;
+        let _ng = no_grad_guard();
+        let backend = B::default();
+        let memory_stats = self.memory_stats(None);
+        let mut caches = self.allocate_kv_caches();
+        let stop_set: HashSet<usize> = cfg.stop_token_ids.iter().copied().collect();
+        let mut seen: HashSet<usize> = prompt_ids.iter().copied().collect();
+        let mut rng = SplitMix64(cfg.seed);
+        let mut candidates: Vec<(usize, f32)> = Vec::new();
+        let mut logits_buf = vec![0.0_f32; self.config.base.vocab_size];
+        let mut generated = Vec::with_capacity(cfg.max_new_tokens);
+        let mut loop_exit_histogram = vec![0usize; self.config.num_loops];
+        let mut total_decode_loops = 0usize;
+
+        let t_pre = Instant::now();
+        let chunk = prefill_chunk_size.max(1);
+        let (last_h, mod_tokens_skipped_pct) =
+            self.prefill_chunked_with_stats(prompt_ids, chunk, &mut caches)?;
+        let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+        if cfg.max_new_tokens == 0 {
+            return Ok(LoopedGenerationOutput {
+                token_ids: generated,
+                prefill_ms,
+                decode_ms: 0.0,
+                decode_tokens: 0,
+                tok_per_sec: 0.0,
+                avg_loops_per_token: 0.0,
+                loop_exit_histogram,
+                mod_tokens_skipped_pct,
+                memory_stats,
+            });
+        }
+
+        let first_logits = self
+            .project_lm_head(&last_h)
+            .map_err(|e| e.to_string())?;
+        let first_vec = first_logits.tensor.to_vec().map_err(|e| e.to_string())?;
+        copy_logits_to_f32(&first_vec, &mut logits_buf);
+        let mut next_tok =
+            sample_next_token_f32(&mut logits_buf, &seen, cfg, &mut rng, &mut candidates)?;
+        if stop_set.contains(&next_tok) {
+            return Ok(LoopedGenerationOutput {
+                token_ids: generated,
+                prefill_ms,
+                decode_ms: 0.0,
+                decode_tokens: 0,
+                tok_per_sec: 0.0,
+                avg_loops_per_token: 0.0,
+                loop_exit_histogram,
+                mod_tokens_skipped_pct,
+                memory_stats,
+            });
+        }
+        generated.push(next_tok);
+        seen.insert(next_tok);
+
+        let t_dec = Instant::now();
+        let mut pos = prompt_ids.len();
+        let mut decode_tokens = 0usize;
+        while generated.len() < cfg.max_new_tokens && pos < self.config.base.max_position_embeddings
+        {
+            let tok_in = [next_tok];
+            let (raw_logits, executed) = run_in_batch(&backend, || {
+                let (out, executed) =
+                    self.forward_internal(&tok_in, 1, pos, Some(&mut caches), true)?;
+                let logits = self
+                    .project_lm_head(&out.hidden)
+                    .map_err(|e| e.to_string())?;
+                let vals = logits.tensor.to_vec().map_err(|e| e.to_string())?;
+                Ok((vals, executed))
+            })?;
+            decode_tokens += 1;
+            total_decode_loops += executed;
+            if let Some(slot) = loop_exit_histogram.get_mut(executed.saturating_sub(1)) {
+                *slot += 1;
+            }
+            copy_logits_to_f32(&raw_logits, &mut logits_buf);
+            next_tok =
+                sample_next_token_f32(&mut logits_buf, &seen, cfg, &mut rng, &mut candidates)?;
+            pos += 1;
+            if stop_set.contains(&next_tok) {
+                break;
+            }
+            generated.push(next_tok);
+            seen.insert(next_tok);
+        }
+        let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+        let tok_per_sec = if decode_ms > 0.0 {
+            <f64 as FloatElement>::from_count(decode_tokens) / (decode_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let avg_loops_per_token = if decode_tokens > 0 {
+            <f64 as FloatElement>::from_count(total_decode_loops)
+                / <f64 as FloatElement>::from_count(decode_tokens)
+        } else {
+            0.0
+        };
+
+        Ok(LoopedGenerationOutput {
+            token_ids: generated,
+            prefill_ms,
+            decode_ms,
+            decode_tokens,
+            tok_per_sec,
+            avg_loops_per_token,
+            loop_exit_histogram,
+            mod_tokens_skipped_pct,
+            memory_stats,
+        })
+    }
+}
+
+fn run_in_batch<B, R>(backend: &B, f: impl FnOnce() -> Result<R, String>) -> Result<R, String>
+where
+    B: coeus_ops::BatchControlOps,
+{
+    let mut inner_err: Option<String> = None;
+    let batch_res = backend.with_batch(|_| match f() {
+        Ok(value) => Ok(Some(value)),
+        Err(err) => {
+            inner_err = Some(err);
+            Ok(None)
+        }
+    });
+    match (inner_err, batch_res) {
+        (Some(err), Ok(_)) => Err(err),
+        (Some(err), Err(flush_err)) => Err(format!("{err} (batch flush also failed: {flush_err})")),
+        (None, Err(flush_err)) => Err(flush_err.to_string()),
+        (None, Ok(Some(value))) => Ok(value),
+        (None, Ok(None)) => Err("deferred batch exited without result or error".to_owned()),
+    }
+}
+
+/// Metrics returned after one Stage-1 [`LoopedDistillTrainer`] step.
+#[derive(Debug, Clone)]
+pub struct LoopedDistillStepMetrics {
+    /// 1-based optimizer step index.
+    pub step: usize,
+    /// Total scalar loss (CE + KD + anchor-KL + hidden + MoL + MoD).
+    pub total_loss: f64,
+    /// MoL expected-loop compute-budget loss component.
+    pub mol_budget_loss: f64,
+    /// MoD load-balance auxiliary loss component.
+    pub mod_aux_loss: f64,
+    /// Mean expected loop count across tokens on this step.
+    pub avg_loops: f64,
+    /// Percentage of prefill slots skipped by MoD routing.
+    pub mod_tokens_skipped_pct: f64,
+    /// Pre-clip global L2 gradient norm.
+    pub grad_norm: f64,
+    /// Applied learning rate.
+    pub learning_rate: f64,
+}
+
+/// Single training example for [`LoopedDistillTrainer`].
+#[derive(Debug, Clone)]
+pub struct LoopedDistillSample {
+    /// Input token IDs (`len == target_ids.len()`).
+    pub input_ids: Vec<usize>,
+    /// Next-token target IDs.
+    pub target_ids: Vec<usize>,
+    /// Assistant-only loss mask.
+    pub assistant_mask: Vec<bool>,
+    /// Optional sparse top-K teacher IDs (`[len * k]`).
+    pub teacher_top_ids: Option<Vec<u32>>,
+    /// Optional sparse top-K teacher log-probs (`[len * k]`).
+    pub teacher_top_logprobs: Option<Vec<f32>>,
+    /// Top-K width (`0` if absent).
+    pub top_k: usize,
+}
+
+/// Stage-1 knowledge distillation trainer for [`LoopedCausalLm`].
+///
+/// Combines masked CE, optional dense/sparse teacher KD, optional Anchor-KL,
+/// optional hidden-state tap distillation, `mol_budget_loss`, and `mod_aux_loss`
+/// using zero-COW `AdamW::step_external` inside `with_batch`.
+pub struct LoopedDistillTrainer<
+    T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar + 'static,
+    B: coeus_ops::BackendOps<T>
+        + SdpAttentionDispatch<T>
+        + coeus_ops::AttentionOps<T>
+        + coeus_ops::RotateHalfOps<T>
+        + coeus_ops::RandomInitOps<T>
+        + coeus_ops::OptimizerOps<T>
+        + coeus_ops::CatOps<T>
+        + coeus_ops::EmbeddingOps<T>
+        + coeus_ops::BatchControlOps
+        + Default
+        + 'static,
+> {
+    /// Active AdamW optimizer.
+    pub optimizer: AdamW<T, B>,
+    opt_to_model: Vec<usize>,
+    /// Warmup + cosine learning-rate schedule.
+    pub scheduler: WarmupCosine,
+    /// Peak learning rate.
+    pub learning_rate: f64,
+    /// Gradient clipping L2 threshold.
+    pub max_grad_norm: f64,
+    /// Hybrid CE/KD/Anchor-KL loss configuration.
+    pub loss_cfg: HybridDistillationConfig,
+    /// Weight on intermediate hidden-state distillation (`0.0` disables).
+    pub hidden_weight: f64,
+    /// Optional cross-dimension hidden projectors.
+    pub projectors: Option<HiddenDistillProjectors<T, B>>,
+    /// Completed optimizer steps.
+    pub step_count: usize,
+}
+
+impl<
+        T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar + 'static,
+        B: coeus_ops::BackendOps<T>
+            + SdpAttentionDispatch<T>
+            + coeus_ops::AttentionOps<T>
+            + coeus_ops::RotateHalfOps<T>
+            + coeus_ops::RandomInitOps<T>
+            + coeus_ops::OptimizerOps<T>
+            + coeus_ops::CatOps<T>
+            + coeus_ops::EmbeddingOps<T>
+            + coeus_ops::BatchControlOps
+            + Default
+            + 'static,
+    > LoopedDistillTrainer<T, B>
+{
+    /// Construct a [`LoopedDistillTrainer`] matching the currently trainable parameters of `model`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `model` has no trainable parameters or optimizer init fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        model: &LoopedCausalLm<T, B>,
+        learning_rate: f64,
+        weight_decay: f64,
+        max_grad_norm: f64,
+        warmup_steps: usize,
+        total_steps: usize,
+        loss_cfg: HybridDistillationConfig,
+        hidden_weight: f64,
+    ) -> Result<Self, String> {
+        let all_params = model.trainable_named_parameters();
+        if all_params.is_empty() {
+            return Err("LoopedDistillTrainer requires at least 1 trainable parameter".to_owned());
+        }
+        let mut decay = Vec::new();
+        let mut no_decay = Vec::new();
+        for (idx, p) in all_params.into_iter().enumerate() {
+            let skip_wd = p.var.tensor.ndim() < 2
+                || p.name.contains("norm")
+                || p.name.contains("bias")
+                || p.name.contains("lora_")
+                || p.name.contains("gate")
+                || p.name.contains("router")
+                || p.name.contains("embed_tokens");
+            if skip_wd {
+                no_decay.push((idx, p));
+            } else {
+                decay.push((idx, p));
+            }
+        }
+        let lr_t = <T as FloatElement>::from_f64(learning_rate);
+        let wd_t = <T as FloatElement>::from_f64(weight_decay);
+        let mut opt_to_model = Vec::with_capacity(decay.len() + no_decay.len());
+        let mut groups = Vec::new();
+        if !decay.is_empty() {
+            let mut ps = Vec::with_capacity(decay.len());
+            for (i, p) in decay {
+                opt_to_model.push(i);
+                ps.push(p);
+            }
+            groups.push(AdamWParamGroup {
+                params: ps,
+                lr: lr_t,
+                weight_decay: wd_t,
+            });
+        }
+        if !no_decay.is_empty() {
+            let mut ps = Vec::with_capacity(no_decay.len());
+            for (i, p) in no_decay {
+                opt_to_model.push(i);
+                ps.push(p);
+            }
+            groups.push(AdamWParamGroup {
+                params: ps,
+                lr: lr_t,
+                weight_decay: T::ZERO,
+            });
+        }
+        let mut optimizer = AdamW::from_groups(
+            groups,
+            <T as FloatElement>::from_f64(0.9),
+            <T as FloatElement>::from_f64(0.95),
+            <T as FloatElement>::from_f64(1e-8),
+        )
+        .map_err(|e| e.to_string())?;
+        let backend = B::default();
+        let placeholder = Tensor::zeros_on([1], &backend).map_err(|e| e.to_string())?;
+        for p in &mut optimizer.params {
+            p.var.tensor = placeholder.clone();
+        }
+        let scheduler = WarmupCosine {
+            warmup_steps,
+            t_max: total_steps.saturating_sub(warmup_steps).max(1),
+            eta_min: learning_rate * 0.05,
+        };
+        Ok(Self {
+            optimizer,
+            opt_to_model,
+            scheduler,
+            learning_rate,
+            max_grad_norm,
+            loss_cfg,
+            hidden_weight,
+            projectors: None,
+            step_count: 0,
+        })
+    }
+
+    /// Execute one Stage-1 distillation optimizer step on `sample` with optional
+    /// dense teacher logits `[seq_len, vocab_size]` and optional teacher hidden tap.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on forward, loss, backward, clipping, or optimizer step failure.
+    pub fn train_step(
+        &mut self,
+        model: &mut LoopedCausalLm<T, B>,
+        sample: &LoopedDistillSample,
+        teacher_logits: Option<&Tensor<T, B>>,
+        teacher_hidden_taps: Option<&[Tensor<T, B>]>,
+        anchor_logits: Option<&Tensor<T, B>>,
+    ) -> Result<LoopedDistillStepMetrics, String> {
+        let seq = sample.input_ids.len();
+        if seq == 0 || sample.target_ids.len() != seq || sample.assistant_mask.len() != seq {
+            return Err("LoopedDistillSample length mismatch or empty sequence".to_owned());
+        }
+        let next_step = self.step_count.saturating_add(1);
+        let lr_f64 = self.scheduler.lr(self.learning_rate, next_step);
+        self.optimizer.set_lr(<T as FloatElement>::from_f64(lr_f64));
+        self.optimizer.zero_grad().map_err(|e| e.to_string())?;
+
+        let backend = B::default();
+        let masked_targets: Vec<usize> = sample
+            .target_ids
+            .iter()
+            .zip(sample.assistant_mask.iter())
+            .map(|(&t, &m)| if m { t } else { IGNORE_INDEX })
+            .collect();
+
+        let (total_loss_val, mol_val, mod_val, avg_loops, skipped_pct) =
+            run_in_batch(&backend, || {
+                let (logits_3d, aux) = model.forward_logits_and_aux(&sample.input_ids, 1)?;
+                let vocab = logits_3d.tensor.shape()[2];
+                let logits_2d =
+                    coeus_autograd::reshape(&logits_3d, [seq, vocab]).map_err(|e| e.to_string())?;
+                let mut total_var: Option<Var<T, B>> = None;
+
+                if self.loss_cfg.ce_weight > 0.0 {
+                    let ce =
+                        masked_cross_entropy_loss(&logits_2d, &masked_targets, IGNORE_INDEX)
+                            .map_err(|e| e.to_string())?;
+                    let w = scalar_var(self.loss_cfg.ce_weight, &backend)?;
+                    add_opt_loss(
+                        &mut total_var,
+                        coeus_autograd::mul(&ce, &w).map_err(|e| e.to_string())?,
+                    )?;
+                }
+
+                if self.loss_cfg.kd_weight > 0.0 {
+                    let kd_opt = if let Some(t_logits) = teacher_logits {
+                        Some(
+                            distillation_kl_loss_dense(
+                                &logits_2d,
+                                t_logits,
+                                self.loss_cfg.temperature,
+                                self.loss_cfg.divergence,
+                                Some(&sample.assistant_mask),
+                            )
+                            .map_err(|e| e.to_string())?,
+                        )
+                    } else if let (Some(ids), Some(lps)) =
+                        (&sample.teacher_top_ids, &sample.teacher_top_logprobs)
+                    {
+                        if sample.top_k > 0 {
+                            let lps_t: Vec<T> = lps
+                                .iter()
+                                .map(|&v| <T as FloatElement>::from_f64(f64::from(v)))
+                                .collect();
+                            Some(
+                                distillation_kl_loss_sparse_topk(
+                                    &logits_2d,
+                                    ids,
+                                    &lps_t,
+                                    sample.top_k,
+                                    self.loss_cfg.temperature,
+                                    self.loss_cfg.divergence,
+                                    Some(&sample.assistant_mask),
+                                )
+                                .map_err(|e| e.to_string())?,
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(kd) = kd_opt {
+                        let w = scalar_var(self.loss_cfg.kd_weight, &backend)?;
+                        add_opt_loss(
+                            &mut total_var,
+                            coeus_autograd::mul(&kd, &w).map_err(|e| e.to_string())?,
+                        )?;
+                    }
+                }
+
+                if self.loss_cfg.anchor_kl_weight > 0.0 {
+                    if let Some(a_logits) = anchor_logits {
+                        let anc = distillation_kl_loss_dense(
+                            &logits_2d,
+                            a_logits,
+                            1.0,
+                            coeus_autograd::DivergenceKind::ForwardKl,
+                            Some(&sample.assistant_mask),
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let w = scalar_var(self.loss_cfg.anchor_kl_weight, &backend)?;
+                        add_opt_loss(
+                            &mut total_var,
+                            coeus_autograd::mul(&anc, &w).map_err(|e| e.to_string())?,
+                        )?;
+                    }
+                }
+
+                if self.hidden_weight > 0.0 {
+                    if let Some(t_taps) = teacher_hidden_taps {
+                        let n = t_taps.len().min(aux.taps.len());
+                        if n > 0 {
+                            let s_slice = &aux.taps[aux.taps.len() - n..];
+                            let t_slice = &t_taps[t_taps.len() - n..];
+                            let projs = match self.projectors {
+                                Some(ref p) => p.clone(),
+                                None => HiddenDistillProjectors::new(
+                                    n,
+                                    model.config.base.hidden_size,
+                                    t_slice[0].shape()[t_slice[0].shape().len() - 1],
+                                    42,
+                                )?,
+                            };
+                            let h_loss = compute_hidden_distill_loss(
+                                s_slice,
+                                t_slice,
+                                &sample.assistant_mask,
+                                &projs,
+                                HiddenDistillKind::Cosine,
+                                1e-6,
+                            )?;
+                            let w = scalar_var(self.hidden_weight, &backend)?;
+                            add_opt_loss(
+                                &mut total_var,
+                                coeus_autograd::mul(&h_loss, &w).map_err(|e| e.to_string())?,
+                            )?;
+                        }
+                    }
+                }
+
+                let mol_v = aux
+                    .mol_budget_loss
+                    .tensor
+                    .to_vec()
+                    .map_err(|e| e.to_string())?
+                    .first()
+                    .map_or(0.0, |&v| <T as NumericElement>::to_f64(v));
+                let mod_v = aux
+                    .mod_aux_loss
+                    .tensor
+                    .to_vec()
+                    .map_err(|e| e.to_string())?
+                    .first()
+                    .map_or(0.0, |&v| <T as NumericElement>::to_f64(v));
+
+                add_opt_loss(&mut total_var, aux.mol_budget_loss)?;
+                add_opt_loss(&mut total_var, aux.mod_aux_loss)?;
+
+                let loss_var = total_var.ok_or("no loss terms active")?;
+                let loss_f64 = loss_var
+                    .tensor
+                    .to_vec()
+                    .map_err(|e| e.to_string())?
+                    .first()
+                    .map_or(0.0, |&v| <T as NumericElement>::to_f64(v));
+                loss_var.backward().map_err(|e| e.to_string())?;
+                Ok((
+                    loss_f64,
+                    mol_v,
+                    mod_v,
+                    aux.avg_loops,
+                    aux.mod_tokens_skipped_pct,
+                ))
+            })?;
+
+        let grad_norm_t = self
+            .optimizer
+            .clip_grad_norm(<T as FloatElement>::from_f64(self.max_grad_norm))
+            .map_err(|e| e.to_string())?;
+        let grad_norm = <T as NumericElement>::to_f64(grad_norm_t);
+
+        let mut model_slots: Vec<Option<&mut Var<T, B>>> =
+            model.trainable_vars_mut().into_iter().map(Some).collect();
+        if model_slots.len() != self.opt_to_model.len() {
+            return Err(format!(
+                "trainable parameter count mismatch: model={}, optimizer={}",
+                model_slots.len(),
+                self.opt_to_model.len()
+            ));
+        }
+        let mut live_vars = Vec::with_capacity(self.opt_to_model.len());
+        for &model_idx in &self.opt_to_model {
+            let slot = model_slots
+                .get_mut(model_idx)
+                .ok_or_else(|| format!("model parameter index {model_idx} out of bounds"))?;
+            let var = slot
+                .take()
+                .ok_or_else(|| format!("duplicate model parameter index {model_idx}"))?;
+            live_vars.push(var);
+        }
+        self.optimizer
+            .step_external(&mut live_vars)
+            .map_err(|e| e.to_string())?;
+        drop(live_vars);
+        self.step_count += 1;
+
+        Ok(LoopedDistillStepMetrics {
+            step: self.step_count,
+            total_loss: total_loss_val,
+            mol_budget_loss: mol_val,
+            mod_aux_loss: mod_val,
+            avg_loops,
+            mod_tokens_skipped_pct: skipped_pct,
+            grad_norm,
+            learning_rate: lr_f64,
+        })
+    }
+}
