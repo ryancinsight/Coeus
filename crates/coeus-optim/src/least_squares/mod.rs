@@ -25,5 +25,7 @@ pub use config::{
     ActiveBound, LeastSquaresReport, LevenbergMarquardtConfig, ParameterBounds, Termination,
 };
 pub use diagnostics::{diagnose_design, diagnose_jacobian, DesignDiagnosticError};
-pub use levenberg_marquardt::{levenberg_marquardt, LeastSquaresScalar, SolverError};
+pub use levenberg_marquardt::{
+    levenberg_marquardt, levenberg_marquardt_bounded, LeastSquaresScalar, SolverError,
+};
 pub use problem::{LeastSquaresProblem, ProblemError};
