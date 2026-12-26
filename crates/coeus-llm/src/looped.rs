@@ -430,7 +430,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             .map_err(|e| e.to_string())?,
         );
         let loop_lora = if lora_rank > 0 {
-            let mut rng = SplitMix64(seed);
+            let mut rng = SplitMix64::new(seed);
             let scale = 0.02 / (<f64 as FloatElement>::from_count(lora_rank).sqrt());
             let mut a_vals = Vec::with_capacity(lora_rank * d_model);
             for _ in 0..(lora_rank * d_model) {
@@ -749,7 +749,7 @@ where
     B: coeus_ops::BackendOps<T> + Default,
 {
     let backend = B::default();
-    let mut rng = SplitMix64(seed);
+    let mut rng = SplitMix64::new(seed);
     let mut w_vals = Vec::with_capacity(d_model);
     let scale = 0.02 / (<f64 as FloatElement>::from_count(d_model).sqrt());
     for _ in 0..d_model {
@@ -2607,7 +2607,7 @@ impl<
         let mut caches = self.allocate_kv_caches();
         let stop_set: HashSet<usize> = cfg.stop_token_ids.iter().copied().collect();
         let mut seen: HashSet<usize> = prompt_ids.iter().copied().collect();
-        let mut rng = SplitMix64(cfg.seed);
+        let mut rng = SplitMix64::new(cfg.seed);
         let mut candidates: Vec<(usize, f32)> = Vec::new();
         let mut logits_buf = vec![0.0_f32; self.config.base.vocab_size];
         let mut generated = Vec::with_capacity(cfg.max_new_tokens);

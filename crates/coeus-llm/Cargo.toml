@@ -25,6 +25,7 @@ coeus-nn       = { workspace = true, default-features = false }
 coeus-optim    = { workspace = true, default-features = false }
 coeus-metal    = { version = "0.31.0", path = "../coeus-metal", optional = true }
 eunomia        = { workspace = true }
+tyche-core     = { workspace = true }
 serde          = { workspace = true }
 serde_json     = { workspace = true }
 thiserror      = { workspace = true }

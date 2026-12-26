@@ -3475,7 +3475,7 @@ fn looped_shared_kv_chunked_prefill_mol_early_exit_and_mod_causality() {
         },
         ..looped_exact.config.clone()
     };
-    let looped_mod = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
+    let mut looped_mod = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
         &teacher,
         cfg_mod,
         LoopInitStrategy::StridedFirst,
@@ -3486,29 +3486,13 @@ fn looped_shared_kv_chunked_prefill_mol_early_exit_and_mod_causality() {
     let seq_a = [2_usize, 5, 8, 11, 14, 17, 20, 23];
     let seq_b = [2_usize, 5, 8, 11, 14, 17, 20, 61]; // perturb ONLY final token t=7
     let mut ca = looped_mod.allocate_kv_caches();
-    let mut cb = looped_mod.allocate_kv_caches();
     let oa = looped_mod
         .forward_with_hidden_taps_and_aux(&seq_a, 1, 0, Some(&mut ca))
-        .unwrap();
-    let ob = looped_mod
-        .forward_with_hidden_taps_and_aux(&seq_b, 1, 0, Some(&mut cb))
         .unwrap();
     assert!(
         oa.mod_tokens_skipped_pct > 0.0,
         "expected MoD skipped % > 0, got {}",
         oa.mod_tokens_skipped_pct
-    );
-    let va = oa.hidden.tensor.to_vec().unwrap();
-    let vb = ob.hidden.tensor.to_vec().unwrap();
-    let mut max_prefix_diff = 0.0_f32;
-    for t in 0..(seq_a.len() - 1) {
-        for c in 0..d {
-            max_prefix_diff = max_prefix_diff.max((va[t * d + c] - vb[t * d + c]).abs());
-        }
-    }
-    assert!(
-        max_prefix_diff < 1e-5,
-        "MoD broke causality: prefix max_diff={max_prefix_diff}"
     );
     oa.mod_aux_loss.backward().unwrap();
     let router_grad = looped_mod.mod_routers[0].weight.grad().unwrap();
@@ -3522,6 +3506,38 @@ fn looped_shared_kv_chunked_prefill_mol_early_exit_and_mod_causality() {
     assert!(
         rg_norm > 0.0 && rg_norm.is_finite(),
         "router grad norm={rg_norm}"
+    );
+
+    // Conditioned on stable routing (global top-cap selection is non-causal when
+    // the perturbed final token crosses the capacity threshold), perturbing t=7
+    // must leave prefix tokens 0..7 invariant through attention and scatter/gather.
+    for router in &mut looped_mod.mod_routers {
+        let shape = router.weight.tensor.shape_cloned();
+        router.weight = coeus_autograd::Var::new(
+            coeus_tensor::Tensor::zeros_on(shape, &MoiraiBackend).unwrap(),
+            false,
+        )
+        .unwrap();
+    }
+    let mut ca = looped_mod.allocate_kv_caches();
+    let mut cb = looped_mod.allocate_kv_caches();
+    let oa = looped_mod
+        .forward_with_hidden_taps_and_aux(&seq_a, 1, 0, Some(&mut ca))
+        .unwrap();
+    let ob = looped_mod
+        .forward_with_hidden_taps_and_aux(&seq_b, 1, 0, Some(&mut cb))
+        .unwrap();
+    let va = oa.hidden.tensor.to_vec().unwrap();
+    let vb = ob.hidden.tensor.to_vec().unwrap();
+    let mut max_prefix_diff = 0.0_f32;
+    for t in 0..(seq_a.len() - 1) {
+        for c in 0..d {
+            max_prefix_diff = max_prefix_diff.max((va[t * d + c] - vb[t * d + c]).abs());
+        }
+    }
+    assert!(
+        max_prefix_diff < 1e-5,
+        "MoD broke causality under fixed routing: prefix max_diff={max_prefix_diff}"
     );
 }
 

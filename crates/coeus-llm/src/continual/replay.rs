@@ -7,6 +7,10 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tyche_core::{Counter, Seed, SplitMix64, UserDomain};
+
+const REPLAY_SHUFFLE_DOMAIN_TAG: u64 = u64::from_le_bytes(*b"cureply1");
+type ReplayShuffleStream = Counter<UserDomain<REPLAY_SHUFFLE_DOMAIN_TAG>, SplitMix64>;
 
 static REPLAY_SAVE_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -148,15 +152,13 @@ impl ReplayBuffer {
         if batch_size == 0 {
             return Vec::new();
         }
-        let mut rng = cfg
-            .seed
-            .wrapping_add(nonce.wrapping_mul(0xD6E8_FEB8_6659_FD93));
+        let seed = Seed::new(cfg.seed);
+        let mut draw = 0_u64;
         let mut next_usize = |bound: usize| -> usize {
-            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = rng;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            ((z ^ (z >> 31)) as usize) % bound
+            let word = ReplayShuffleStream::word(seed, nonce, draw);
+            draw = draw.wrapping_add(1);
+            let bound_u64 = u64::try_from(bound).unwrap_or(u64::MAX);
+            usize::try_from(word % bound_u64).unwrap_or(0)
         };
 
         let mut out = Vec::with_capacity(batch_size);

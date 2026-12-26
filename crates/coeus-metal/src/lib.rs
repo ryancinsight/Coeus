@@ -42,8 +42,8 @@ pub mod fused_q4 {
         MetalEmbeddingOps, MetalFlashAttentionDecodeOps, MetalQuantizedMatmulOps, MetalRmsNormOps,
         MetalRotaryEmbeddingOps,
     };
-    pub use hephaestus_wgpu::wgpu::Buffer as RawWgpuBuffer;
-    pub use leto::Layout as LetoLayout;
+    pub use hephaestus_wgpu::wgpu::Buffer;
+    pub use leto::Layout;
 }
 
 /// Convenient alias for the Metal-backed [`HephaestusBackend`].
