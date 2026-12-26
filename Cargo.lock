@@ -584,6 +584,7 @@ dependencies = [
  "coeus-core",
  "coeus-cpu",
  "coeus-sparse",
+ "coeus-spatial",
  "coeus-tensor",
  "criterion",
  "eunomia",
