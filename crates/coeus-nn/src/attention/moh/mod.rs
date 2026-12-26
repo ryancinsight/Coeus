@@ -1,0 +1,414 @@
+//! Stability-focused **Mixture of Heads (MoH)** attention built on the shared
+//! [`SparseRouter`] and [`crate::GroupedQueryAttention`].
+//!
+//! Partitions attention heads (or GQA KV-head groups) into:
+//! - **Shared heads** (`num_shared_heads >= 1`): always active on every token to preserve
+//!   attention sinks, local syntax, induction heads, and residual rank over long contexts.
+//! - **Routed heads**: sparse top-K selection via [`SparseRouter`] with pre-router
+//!   RMSNorm, bounded logit soft-capping, ST-MoE router Z-loss, auxiliary-loss-free
+//!   dynamic bias balancing, and optional Switch load-balancing loss.
+//!
+//! When `route_by_kv_group = true` on GQA models, unselected KV groups contribute zero
+//! weight and are skipped during read-only sparse single-token decode, directly cutting
+//! KV-cache memory bandwidth over long contexts while keeping full-head KV writes intact
+//! so future tokens never encounter cache holes.
+
+mod layer;
+#[cfg(test)]
+mod tests;
+
+pub use layer::{sparse_shared_kv_single_token_decode, MixtureOfHeadsAttention, MohOutput};
+
+use crate::module::ModuleError;
+use crate::routing::{RouterConfig, RouterStabilityMetrics, SparseRouter};
+use coeus_autograd::{Parameter, Var};
+use coeus_core::{BackendError, Float, FloatElement, MoiraiBackend, NumericElement};
+use coeus_tensor::Tensor;
+
+/// Configuration for **Mixture of Heads (MoH)** dynamic head routing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MixtureOfHeadsConfig {
+    /// Always-active shared heads (or shared KV groups when `route_by_kv_group == true`).
+    ///
+    /// Keeping `>= 1` shared head stabilizes long-context attention sinks and rank.
+    pub num_shared_heads: usize,
+    /// Number of routed heads (or routed KV groups) activated per token.
+    pub top_k_routed: usize,
+    /// Route at KV-head group granularity (`true` recommended for GQA long-context KV savings).
+    pub route_by_kv_group: bool,
+    /// Fixed multiplier applied to always-active shared heads (default `1.0`).
+    pub shared_weight_scale: f64,
+    /// Initial trainable scalar multiplier on routed head outputs (`1.0` standard;
+    /// `0.0` enables ReZero warm-start from dense pretrained GQA).
+    pub routed_weight_scale: f64,
+    /// Shared sparse router stability configuration (`num_slots` is validated against
+    /// `total_slots - num_shared_heads`).
+    pub router: RouterConfig,
+}
+
+impl MixtureOfHeadsConfig {
+    /// Construct a stability-focused KV-group MoH configuration for a GQA layer.
+    #[must_use]
+    pub fn kv_grouped(
+        n_kv_heads: usize,
+        num_shared_kv_groups: usize,
+        top_k_routed_kv_groups: usize,
+    ) -> Self {
+        let num_routed = n_kv_heads.saturating_sub(num_shared_kv_groups);
+        let mut router = RouterConfig::new(num_routed.max(1), top_k_routed_kv_groups.max(1));
+        router.norm_topk_prob = true;
+        Self {
+            num_shared_heads: num_shared_kv_groups,
+            top_k_routed: top_k_routed_kv_groups,
+            route_by_kv_group: true,
+            shared_weight_scale: 1.0,
+            routed_weight_scale: <f64 as FloatElement>::from_count(top_k_routed_kv_groups.max(1)),
+            router,
+        }
+    }
+
+    /// Construct a stability-focused per-query-head MoH configuration.
+    #[must_use]
+    pub fn per_query_head(
+        n_heads: usize,
+        num_shared_heads: usize,
+        top_k_routed_heads: usize,
+    ) -> Self {
+        let num_routed = n_heads.saturating_sub(num_shared_heads);
+        let mut router = RouterConfig::new(num_routed.max(1), top_k_routed_heads.max(1));
+        router.norm_topk_prob = true;
+        Self {
+            num_shared_heads,
+            top_k_routed: top_k_routed_heads,
+            route_by_kv_group: false,
+            shared_weight_scale: 1.0,
+            routed_weight_scale: <f64 as FloatElement>::from_count(top_k_routed_heads.max(1)),
+            router,
+        }
+    }
+
+    /// Validate structural compatibility against `(n_heads, n_kv_heads)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string when head partitions or router settings are invalid.
+    pub fn validate(&self, n_heads: usize, n_kv_heads: usize) -> Result<(), String> {
+        if n_heads == 0 || n_kv_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
+            return Err(format!(
+                "invalid GQA head counts for MoH: n_heads={n_heads}, n_kv_heads={n_kv_heads}"
+            ));
+        }
+        let total_slots = if self.route_by_kv_group {
+            n_kv_heads
+        } else {
+            n_heads
+        };
+        if self.num_shared_heads >= total_slots {
+            return Err(format!(
+                "MoH requires num_shared_heads ({}) < total routable slots ({total_slots})",
+                self.num_shared_heads
+            ));
+        }
+        let routed_slots = total_slots - self.num_shared_heads;
+        if self.top_k_routed == 0 || self.top_k_routed > routed_slots {
+            return Err(format!(
+                "MoH requires 1 <= top_k_routed <= routed_slots ({routed_slots}), got {}",
+                self.top_k_routed
+            ));
+        }
+        if self.router.num_slots != routed_slots || self.router.top_k != self.top_k_routed {
+            return Err(format!(
+                "MoH router config ({}, top_k={}) does not match routed_slots={routed_slots}, top_k_routed={}",
+                self.router.num_slots, self.router.top_k, self.top_k_routed
+            ));
+        }
+        if !self.shared_weight_scale.is_finite() || self.shared_weight_scale < 0.0 {
+            return Err(format!(
+                "MoH shared_weight_scale must be finite and >= 0, got {}",
+                self.shared_weight_scale
+            ));
+        }
+        if !self.routed_weight_scale.is_finite() {
+            return Err(format!(
+                "MoH routed_weight_scale must be finite, got {}",
+                self.routed_weight_scale
+            ));
+        }
+        self.router.validate()
+    }
+
+    /// Fraction of heads/KV-groups active per token (`(shared + top_k_routed) / total_slots`).
+    #[must_use]
+    pub fn active_head_ratio(&self, n_heads: usize, n_kv_heads: usize) -> f64 {
+        let total_slots = if self.route_by_kv_group {
+            n_kv_heads
+        } else {
+            n_heads
+        };
+        if total_slots == 0 {
+            return 1.0;
+        }
+        <f64 as FloatElement>::from_count(self.num_shared_heads + self.top_k_routed)
+            / <f64 as FloatElement>::from_count(total_slots)
+    }
+}
+
+/// Output of [`MohHeadGate::compute_head_weights`].
+pub struct MohHeadDecision<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> {
+    /// Differentiable per-head weights `[batch, seq_len, n_heads, 1]`.
+    pub head_weights: Var<T, B>,
+    /// Active KV-group indices for `batch == 1 && seq_len == 1` sparse KV decode.
+    pub active_kv_groups: Vec<usize>,
+    /// Per-head scalar weights for `batch == 1 && seq_len == 1` sparse KV decode (`len == n_heads`).
+    pub single_token_head_weights: Vec<f64>,
+    /// Fraction of total heads active per token.
+    pub active_head_ratio: f64,
+    /// Differentiable router Z-loss (`[1]`).
+    pub z_loss: Var<T, B>,
+    /// Differentiable Switch load-balancing loss (`[1]`).
+    pub balance_loss: Var<T, B>,
+    /// Stability and load-balance telemetry.
+    pub metrics: RouterStabilityMetrics,
+}
+
+/// Reusable MoH head-routing module shared by [`MixtureOfHeadsAttention`] and
+/// `DecoderBlock` so head routing logic lives in exactly one place.
+#[derive(Clone)]
+pub struct MohHeadGate<
+    T: Float + FloatElement,
+    B: coeus_ops::BackendOps<T> + Default = MoiraiBackend,
+> {
+    /// MoH configuration.
+    pub config: MixtureOfHeadsConfig,
+    /// Query head count `n_heads`.
+    pub n_heads: usize,
+    /// KV head count `n_kv_heads`.
+    pub n_kv_heads: usize,
+    /// Underlying stabilized sparse router over the routed head partition.
+    pub router: SparseRouter<T, B>,
+    /// Trainable scalar multiplier on routed head outputs (`[1]`).
+    pub routed_scale: Var<T, B>,
+}
+
+impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T> + Default>
+    MohHeadGate<T, B>
+{
+    /// Construct a new [`MohHeadGate`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if configuration validation or initialization fails.
+    pub fn new(
+        d_model: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        config: MixtureOfHeadsConfig,
+        seed: u64,
+    ) -> Result<Self, String> {
+        config.validate(n_heads, n_kv_heads)?;
+        let router = SparseRouter::new(d_model, config.router.clone(), seed)?;
+        let backend = B::default();
+        let routed_scale = Var::new(
+            Tensor::full_on(
+                [1],
+                <T as FloatElement>::from_f64(config.routed_weight_scale),
+                &backend,
+            )
+            .map_err(|e| e.to_string())?,
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Self {
+            config,
+            n_heads,
+            n_kv_heads,
+            router,
+            routed_scale,
+        })
+    }
+
+    /// Compute differentiable per-head routing weights `[batch, seq_len, n_heads, 1]`
+    /// and sparse single-token active KV groups for `x: [batch, seq_len, d_model]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on invalid rank, non-finite logits, or backend failure.
+    pub fn compute_head_weights(
+        &self,
+        x: &Var<T, B>,
+    ) -> Result<MohHeadDecision<T, B>, ModuleError<B::Error>>
+    where
+        B::Error: From<BackendError>,
+    {
+        let shape = x.tensor.shape();
+        if shape.len() != 3 {
+            return Err(ModuleError::InvalidRank {
+                module: "MohHeadGate",
+                expected: "3",
+                actual: shape.len(),
+            });
+        }
+        let batch = shape[0];
+        let seq = shape[1];
+        let backend = B::default();
+
+        let dec = self.router.route(x)?;
+        let scaled_routed = coeus_autograd::mul(&dec.weights, &self.routed_scale)?;
+        let shared_slots = self.config.num_shared_heads;
+        let routed_slots = self.config.router.num_slots;
+        let total_slots = shared_slots + routed_slots;
+
+        // Place routed slots into `[shared_slots..total_slots]` via constant matmul
+        // and add fixed shared weights into `[0..shared_slots]` (universal autograd
+        // across CPU, WGPU, and Metal with zero `CpuAddressableStorageMut` requirement).
+        let slot_weights = if shared_slots > 0 {
+            let mut place = vec![T::ZERO; routed_slots * total_slots];
+            for r in 0..routed_slots {
+                place[r * total_slots + (shared_slots + r)] = T::ONE;
+            }
+            let place_v = Var::new(
+                Tensor::from_slice_on([routed_slots, total_slots], &place, &backend)?,
+                false,
+            )?;
+            let routed_placed = coeus_autograd::matmul(&scaled_routed, &place_v)?;
+            let mut shared_vec = vec![T::ZERO; total_slots];
+            let s_val = <T as FloatElement>::from_f64(self.config.shared_weight_scale);
+            for slot in shared_vec.iter_mut().take(shared_slots) {
+                *slot = s_val;
+            }
+            let shared_v = Var::new(
+                Tensor::from_slice_on([1, 1, total_slots], &shared_vec, &backend)?,
+                false,
+            )?;
+            coeus_autograd::add(&routed_placed, &shared_v)?
+        } else {
+            scaled_routed
+        };
+
+        let n_rep = self.n_heads / self.n_kv_heads;
+        let head_weights = if self.config.route_by_kv_group && n_rep > 1 {
+            let sw4 = coeus_autograd::reshape(&slot_weights, [batch, seq, self.n_kv_heads, 1])?;
+            let zeros = Var::new(Tensor::zeros_on([1, 1, 1, n_rep], &backend)?, false)?;
+            let expanded = coeus_autograd::add(&sw4, &zeros)?;
+            coeus_autograd::reshape(&expanded, [batch, seq, self.n_heads, 1])?
+        } else {
+            coeus_autograd::reshape(&slot_weights, [batch, seq, self.n_heads, 1])?
+        };
+
+        let mut active_kv_groups = Vec::new();
+        let mut single_token_head_weights = Vec::new();
+        if batch == 1 && seq == 1 {
+            let r_scale = self
+                .routed_scale
+                .tensor
+                .to_vec()?
+                .first()
+                .map_or(1.0, |&v| <T as NumericElement>::to_f64(v));
+            single_token_head_weights = vec![0.0_f64; self.n_heads];
+            if self.config.route_by_kv_group {
+                for g in 0..shared_slots {
+                    active_kv_groups.push(g);
+                    for r in 0..n_rep {
+                        single_token_head_weights[g * n_rep + r] = self.config.shared_weight_scale;
+                    }
+                }
+                for (&slot, &wt) in dec.active_slots[0].iter().zip(dec.active_weights[0].iter()) {
+                    let g = shared_slots + slot;
+                    active_kv_groups.push(g);
+                    for r in 0..n_rep {
+                        single_token_head_weights[g * n_rep + r] = wt * r_scale;
+                    }
+                }
+                active_kv_groups.sort_unstable();
+                active_kv_groups.dedup();
+            } else {
+                let mut kv_seen = vec![false; self.n_kv_heads];
+                for h in 0..shared_slots {
+                    single_token_head_weights[h] = self.config.shared_weight_scale;
+                    kv_seen[h / n_rep] = true;
+                }
+                for (&slot, &wt) in dec.active_slots[0].iter().zip(dec.active_weights[0].iter()) {
+                    let h = shared_slots + slot;
+                    single_token_head_weights[h] = wt * r_scale;
+                    kv_seen[h / n_rep] = true;
+                }
+                for (g, &used) in kv_seen.iter().enumerate() {
+                    if used {
+                        active_kv_groups.push(g);
+                    }
+                }
+            }
+        }
+
+        let active_head_ratio = self
+            .config
+            .active_head_ratio(self.n_heads, self.n_kv_heads);
+
+        Ok(MohHeadDecision {
+            head_weights,
+            active_kv_groups,
+            single_token_head_weights,
+            active_head_ratio,
+            z_loss: dec.z_loss,
+            balance_loss: dec.balance_loss,
+            metrics: dec.metrics,
+        })
+    }
+
+    /// Update the auxiliary-loss-free dynamic load-balance bias from observed slot loads.
+    pub fn update_load_balance_bias(&mut self, slot_loads: &[f64]) {
+        self.router.update_load_balance_bias(slot_loads);
+    }
+
+    /// Set `requires_grad` on all trainable gate parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if updating gradient state fails.
+    pub fn set_requires_grad(&mut self, requires_grad: bool) -> Result<(), String> {
+        self.router.set_requires_grad(requires_grad)?;
+        self.routed_scale = Var::new(self.routed_scale.tensor.clone(), requires_grad)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Collect all trainable parameters.
+    #[must_use]
+    pub fn parameters(&self) -> Vec<Var<T, B>> {
+        let mut p = self.router.parameters();
+        p.push(self.routed_scale.clone());
+        p
+    }
+
+    /// Collect named trainable parameters with `prefix`.
+    #[must_use]
+    pub fn named_parameters(&self, prefix: &str) -> Vec<Parameter<T, B>> {
+        let mut p = self.router.named_parameters(prefix);
+        p.push(Parameter::new(
+            self.routed_scale.clone(),
+            format!("{prefix}.routed_scale"),
+        ));
+        p
+    }
+
+    /// Collect mutable references to trainable [`Var`]s in canonical order.
+    pub fn push_trainable_vars_mut<'a>(&'a mut self, out: &mut Vec<&'a mut Var<T, B>>) {
+        self.router.push_trainable_vars_mut(out);
+        out.push(&mut self.routed_scale);
+    }
+
+    /// Write updated trainable parameters back into this gate.
+    pub fn load_parameters(&mut self, params: &[Var<T, B>]) {
+        let r_len = self.router.parameters().len();
+        self.router.load_parameters(&params[..r_len]);
+        if let Some(scale) = params.get(r_len) {
+            self.routed_scale = scale.clone();
+        }
+    }
+
+    /// Total scalar parameter count inside this head gate.
+    #[must_use]
+    pub fn numel(&self) -> usize {
+        self.router.numel() + self.routed_scale.tensor.numel()
+    }
+}

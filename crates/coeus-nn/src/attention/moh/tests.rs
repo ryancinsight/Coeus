@@ -1,0 +1,95 @@
+use super::*;
+use crate::attention::gqa::{GroupedQueryAttention, KvCache};
+use crate::positional::{RopeScaling, RotaryEmbedding};
+use coeus_autograd::no_grad_guard;
+use coeus_core::MoiraiBackend;
+
+#[test]
+fn moh_forward_backward_and_sparse_shared_kv_decode_match_dense() {
+    let backend = MoiraiBackend::new();
+    let gqa = GroupedQueryAttention::<f32, MoiraiBackend>::new(32, 8, 4, 8, false, true, 1e-6, 11)
+        .expect("gqa");
+    let cfg = MixtureOfHeadsConfig::kv_grouped(4, 1, 1);
+    let moh = MixtureOfHeadsAttention::from_gqa(gqa, cfg, 23).expect("moh");
+    let rope =
+        RotaryEmbedding::<f32, MoiraiBackend>::with_scaling(64, 8, 10_000.0, RopeScaling::None)
+            .expect("rope");
+
+    let x_vals: Vec<f32> = (0..1 * 5 * 32)
+        .map(|i| ((i % 17) as f32 - 8.0) * 0.08)
+        .collect();
+    let x = Var::new(
+        Tensor::from_slice_on([1, 5, 32], &x_vals, &backend).expect("x"),
+        true,
+    )
+    .expect("x var");
+    let out = moh
+        .forward_with_rope_and_cache(&x, &rope, 0, None, None, 1.0)
+        .expect("moh forward");
+    assert_eq!(out.output.tensor.shape(), &[1, 5, 32]);
+    assert!((out.active_head_ratio - 0.5).abs() < 1e-9);
+    assert!(out.output.tensor.as_slice().iter().all(|v| v.is_finite()));
+
+    let m = coeus_autograd::mean(&out.output).expect("mean");
+    let loss = coeus_autograd::add(&m, &out.z_loss).expect("add z");
+    let loss = coeus_autograd::add(&loss, &out.balance_loss).expect("add b");
+    loss.backward().expect("backward");
+    let gw = moh
+        .head_gate
+        .router
+        .gate
+        .weight
+        .grad()
+        .expect("router grad");
+    assert!(gw.as_slice().iter().all(|v| v.is_finite()));
+    assert!(gw.as_slice().iter().any(|v| v.abs() > 1e-9));
+
+    let _ng = no_grad_guard();
+    let mut cache = KvCache::new();
+    let x_pre = Var::new(
+        Tensor::from_slice_on([1, 4, 32], &x_vals[..4 * 32], &backend).expect("x_pre"),
+        false,
+    )
+    .expect("v");
+    let _ = moh
+        .forward_with_rope_and_cache(&x_pre, &rope, 0, Some(&mut cache), None, 1.0)
+        .expect("prefill");
+    let x_tok = Var::new(
+        Tensor::from_slice_on([1, 1, 32], &x_vals[4 * 32..5 * 32], &backend).expect("x_tok"),
+        false,
+    )
+    .expect("v");
+    let _ = moh
+        .forward_with_rope_and_cache(&x_tok, &rope, 4, Some(&mut cache), None, 1.0)
+        .expect("tok0");
+
+    let sparse = moh
+        .forward_with_rope_shared_kv(&x_tok, &rope, 4, None, &cache, None, 1.0)
+        .expect("sparse shared kv");
+    let dec = moh.head_gate.compute_head_weights(&x_tok).expect("dec");
+    let dense = moh
+        .attn
+        .forward_with_rope_shared_kv_batch_row_and_head_weights(
+            &x_tok,
+            &rope,
+            4,
+            None,
+            &cache,
+            None,
+            1.0,
+            Some(&dec.head_weights),
+        )
+        .expect("dense shared kv");
+
+    let s_vec = sparse.output.tensor.to_vec().expect("s");
+    let d_vec = dense.tensor.to_vec().expect("d");
+    let max_diff = s_vec
+        .iter()
+        .zip(d_vec.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff < 1e-5,
+        "sparse MoH KV-skipping decode must match dense head-weighted decode, max_diff={max_diff}"
+    );
+}

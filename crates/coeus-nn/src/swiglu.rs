@@ -49,6 +49,50 @@ impl<T: Float, B: coeus_ops::BackendOps<T> + Default> SwiGlu<T, B> {
     }
 }
 
+/// Apply the SwiGLU elementwise activation `silu(gate) * up`, automatically
+/// using the backend's fused `try_swiglu_storage` fast path during inference
+/// when both tensors are contiguous, zero-offset, and tightly backed.
+///
+/// Shared by [`SwiGlu`], `SwiGluMlp`, and sparse MoE experts to eliminate
+/// duplicate fused-activation dispatch boilerplate.
+///
+/// # Errors
+///
+/// Returns [`ModuleError`] on shape mismatch or backend execution failure.
+pub fn swiglu_activate<T: Float, B: coeus_ops::BackendOps<T> + Default>(
+    gate_lin: &Var<T, B>,
+    up: &Var<T, B>,
+) -> Result<Var<T, B>, ModuleError<B::Error>> {
+    if !coeus_autograd::is_grad_enabled() {
+        let g_ok = gate_lin.tensor.is_contiguous()
+            && gate_lin.tensor.layout().offset() == 0
+            && gate_lin.tensor.storage().len() == gate_lin.tensor.numel();
+        let u_ok = up.tensor.is_contiguous()
+            && up.tensor.layout().offset() == 0
+            && up.tensor.storage().len() == up.tensor.numel();
+        if g_ok && u_ok && gate_lin.tensor.shape() == up.tensor.shape() {
+            let backend = B::default();
+            if let Some(res) = backend.try_swiglu_storage(
+                gate_lin.tensor.storage(),
+                up.tensor.storage(),
+                gate_lin.tensor.numel(),
+            ) {
+                let out_buf = res.map_err(|source| ModuleError::Backend {
+                    module: "SwiGlu",
+                    source,
+                })?;
+                let out_layout = coeus_core::Layout::new(gate_lin.tensor.shape_cloned());
+                return Ok(Var::new(
+                    coeus_tensor::Tensor::from_raw_parts(out_buf, out_layout),
+                    false,
+                )?);
+            }
+        }
+    }
+    let gated = silu(gate_lin)?;
+    Ok(coeus_autograd::mul(&gated, up)?)
+}
+
 impl<T: Float + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T> + Default> Module<T, B>
     for SwiGlu<T, B>
 {
@@ -67,34 +111,7 @@ impl<T: Float + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T> + Default> Mo
     fn forward(&self, input: &Var<T, B>) -> Result<Var<T, B>, ModuleError<B::Error>> {
         let gate_lin = self.linear_inner.forward(input)?;
         let outer = self.linear_outer.forward(input)?;
-        if !coeus_autograd::is_grad_enabled() {
-            let g_ok = gate_lin.tensor.is_contiguous()
-                && gate_lin.tensor.layout().offset() == 0
-                && gate_lin.tensor.storage().len() == gate_lin.tensor.numel();
-            let u_ok = outer.tensor.is_contiguous()
-                && outer.tensor.layout().offset() == 0
-                && outer.tensor.storage().len() == outer.tensor.numel();
-            if g_ok && u_ok && gate_lin.tensor.shape() == outer.tensor.shape() {
-                let backend = B::default();
-                if let Some(res) = backend.try_swiglu_storage(
-                    gate_lin.tensor.storage(),
-                    outer.tensor.storage(),
-                    gate_lin.tensor.numel(),
-                ) {
-                    let out_buf = res.map_err(|source| ModuleError::Backend {
-                        module: "SwiGlu",
-                        source,
-                    })?;
-                    let out_layout = coeus_core::Layout::new(gate_lin.tensor.shape_cloned());
-                    return Ok(Var::new(
-                        coeus_tensor::Tensor::from_raw_parts(out_buf, out_layout),
-                        false,
-                    )?);
-                }
-            }
-        }
-        let gated = silu(&gate_lin)?;
-        Ok(coeus_autograd::mul(&gated, &outer)?)
+        swiglu_activate(&gate_lin, &outer)
     }
 
     fn load_parameters(&mut self, params: &[Var<T, B>]) {

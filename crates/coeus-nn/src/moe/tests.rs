@@ -1,0 +1,101 @@
+use super::*;
+use crate::linear::Linear;
+use coeus_autograd::{no_grad_guard, Var};
+use coeus_core::MoiraiBackend;
+use coeus_tensor::Tensor;
+
+#[test]
+fn sparse_moe_train_and_inference_parity_and_grads() {
+    let backend = MoiraiBackend::new();
+    let cfg = MoeConfig::with_shared_expert(4, 2, 24, 16);
+    let moe = SparseMoe::<f32, MoiraiBackend>::new(16, cfg, 99).expect("moe");
+    let stats = moe.memory_stats();
+    assert!(stats.active_param_ratio < 0.75, "stats={stats:?}");
+
+    let x_vals: Vec<f32> = (0..2 * 4 * 16)
+        .map(|i| ((i % 11) as f32 - 5.0) * 0.1)
+        .collect();
+    let x = Var::new(
+        Tensor::from_slice_on([2, 4, 16], &x_vals, &backend).expect("x"),
+        true,
+    )
+    .expect("var");
+    let train_out = moe.forward_with_aux(&x).expect("train forward");
+    assert_eq!(train_out.output.tensor.shape(), &[2, 4, 16]);
+    assert!(train_out
+        .output
+        .tensor
+        .as_slice()
+        .iter()
+        .all(|v| v.is_finite()));
+
+    let m = coeus_autograd::mean(&train_out.output).expect("mean");
+    let loss = coeus_autograd::add(&m, &train_out.z_loss).expect("add z");
+    let loss = coeus_autograd::add(&loss, &train_out.balance_loss).expect("add b");
+    loss.backward().expect("backward");
+    let gw = moe.router.gate.weight.grad().expect("router grad");
+    assert!(gw.as_slice().iter().all(|v| v.is_finite()));
+    assert!(gw.as_slice().iter().any(|v| v.abs() > 1e-9));
+
+    let _ng = no_grad_guard();
+    let x_ng = Var::new(
+        Tensor::from_slice_on([2, 4, 16], &x_vals, &backend).expect("x_ng"),
+        false,
+    )
+    .expect("var");
+    let inf_out = moe.forward_with_aux(&x_ng).expect("inf forward");
+    let max_diff = train_out
+        .output
+        .tensor
+        .as_slice()
+        .iter()
+        .zip(inf_out.output.tensor.as_slice().iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff < 1e-5,
+        "sparse MoE inference must match autograd dispatch, max_diff={max_diff}"
+    );
+}
+
+#[test]
+fn rezero_upcycle_matches_dense_swiglu_at_step_zero() {
+    let backend = MoiraiBackend::new();
+    let gate = Linear::<f32, MoiraiBackend>::with_seed(16, 32, false, 1).expect("g");
+    let up = Linear::<f32, MoiraiBackend>::with_seed(16, 32, false, 2).expect("u");
+    let down = Linear::<f32, MoiraiBackend>::with_seed(32, 16, false, 3).expect("d");
+    let dense = SwiGluExpert::from_parts(gate.clone(), up.clone(), down.clone());
+
+    let cfg = MoeConfig::with_shared_expert(4, 2, 32, 16);
+    let moe = SparseMoe::from_dense_swiglu(
+        &gate,
+        &up,
+        &down,
+        cfg,
+        MoeUpcycleStrategy::ReZeroShared,
+        7,
+    )
+    .expect("upcycle");
+
+    let x_vals: Vec<f32> = (0..1 * 5 * 16)
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.2)
+        .collect();
+    let x = Var::new(
+        Tensor::from_slice_on([1, 5, 16], &x_vals, &backend).expect("x"),
+        false,
+    )
+    .expect("v");
+    let dense_y = dense.forward(&x).expect("dense");
+    let moe_y = moe.forward_with_aux(&x).expect("moe");
+    let max_diff = dense_y
+        .tensor
+        .as_slice()
+        .iter()
+        .zip(moe_y.output.tensor.as_slice().iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff < 1e-6,
+        "ReZeroShared MoE upcycle must match dense SwiGLU at step 0, max_diff={max_diff}"
+    );
+}

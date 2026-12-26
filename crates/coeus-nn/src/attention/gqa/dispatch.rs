@@ -1,0 +1,283 @@
+use super::kv_cache::ops::compact_dim2_if_needed;
+use super::kv_cache::KvPair;
+use crate::module::ModuleError;
+use coeus_autograd::{CausalMask, NullMask, Var};
+use coeus_core::{Float, FloatElement, Scalar};
+use coeus_tensor::Tensor;
+
+/// Dispatch scaled dot-product attention (fused [`coeus_autograd::sdp_attention`]
+/// for `f32`/`f64`, explicit causal-masked matmul/softmax/matmul for `F16`).
+pub trait SdpAttentionDispatch<T: Float + FloatElement + coeus_cpu::RealScalar>:
+    coeus_ops::BackendOps<T> + Default
+{
+    /// Compute unmasked (`causal = false`) or causal (`causal = true`) scaled
+    /// dot-product attention over `[batch_heads, seq_q, d_head]` and
+    /// `[batch_heads, seq_k, d_head]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on shape mismatch or backend failure.
+    fn sdp_attention_dispatch(
+        q: &Var<T, Self>,
+        k: &Var<T, Self>,
+        v: &Var<T, Self>,
+        scale: T,
+        causal: bool,
+    ) -> Result<Var<T, Self>, ModuleError<Self::Error>>;
+}
+
+impl<B> SdpAttentionDispatch<f32> for B
+where
+    B: coeus_ops::BackendOps<f32> + coeus_ops::AttentionOps<f32> + Default,
+{
+    fn sdp_attention_dispatch(
+        q: &Var<f32, Self>,
+        k: &Var<f32, Self>,
+        v: &Var<f32, Self>,
+        scale: f32,
+        causal: bool,
+    ) -> Result<Var<f32, Self>, ModuleError<Self::Error>> {
+        let (out, _aw) = if causal {
+            coeus_autograd::sdp_attention::<f32, Self, CausalMask>(q, k, v, None, scale)
+        } else {
+            coeus_autograd::sdp_attention::<f32, Self, NullMask>(q, k, v, None, scale)
+        }
+        .map_err(|source| ModuleError::Backend {
+            module: "GroupedQueryAttention",
+            source,
+        })?;
+        Ok(out)
+    }
+}
+
+impl<B> SdpAttentionDispatch<f64> for B
+where
+    B: coeus_ops::BackendOps<f64> + coeus_ops::AttentionOps<f64> + Default,
+{
+    fn sdp_attention_dispatch(
+        q: &Var<f64, Self>,
+        k: &Var<f64, Self>,
+        v: &Var<f64, Self>,
+        scale: f64,
+        causal: bool,
+    ) -> Result<Var<f64, Self>, ModuleError<Self::Error>> {
+        let (out, _aw) = if causal {
+            coeus_autograd::sdp_attention::<f64, Self, CausalMask>(q, k, v, None, scale)
+        } else {
+            coeus_autograd::sdp_attention::<f64, Self, NullMask>(q, k, v, None, scale)
+        }
+        .map_err(|source| ModuleError::Backend {
+            module: "GroupedQueryAttention",
+            source,
+        })?;
+        Ok(out)
+    }
+}
+
+impl<B> SdpAttentionDispatch<eunomia::F16> for B
+where
+    B: coeus_ops::BackendOps<eunomia::F16> + Default,
+{
+    fn sdp_attention_dispatch(
+        q: &Var<eunomia::F16, Self>,
+        k: &Var<eunomia::F16, Self>,
+        v: &Var<eunomia::F16, Self>,
+        scale: eunomia::F16,
+        causal: bool,
+    ) -> Result<Var<eunomia::F16, Self>, ModuleError<Self::Error>> {
+        explicit_sdp_attention(q, k, v, scale, causal)
+    }
+}
+
+/// Build an upper-triangular causal additive mask `[1, seq_q, seq_k]` where
+/// query `qi` may attend to keys `0..=position_offset + qi`.
+pub(crate) fn build_causal_mask_var<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default>(
+    seq_q: usize,
+    seq_k: usize,
+    position_offset: usize,
+    backend: &B,
+) -> Result<Var<T, B>, ModuleError<B::Error>> {
+    let mut mask_vals = vec![T::ZERO; seq_q * seq_k];
+    let neg_inf = <T as FloatElement>::from_f64(f64::NEG_INFINITY);
+    for qi in 0..seq_q {
+        let max_key = position_offset.saturating_add(qi);
+        for ki in max_key.saturating_add(1)..seq_k {
+            mask_vals[qi * seq_k + ki] = neg_inf;
+        }
+    }
+    Ok(Var::new(
+        Tensor::from_slice_on([1, seq_q, seq_k], &mask_vals, backend)?,
+        false,
+    )?)
+}
+
+/// Build a causal additive mask `[1, seq_q, seq_k]` for arbitrary query positions
+/// `q_positions` attending to a possibly evicted KV cache (`sink_len`, `evicted`).
+pub(crate) fn build_positions_causal_mask_var<
+    T: Float + FloatElement,
+    B: coeus_ops::BackendOps<T> + Default,
+>(
+    q_positions: &[usize],
+    seq_k: usize,
+    sink_len: usize,
+    evicted: usize,
+    backend: &B,
+) -> Result<Var<T, B>, ModuleError<B::Error>> {
+    let seq_q = q_positions.len();
+    let mut mask_vals = vec![T::ZERO; seq_q * seq_k];
+    let neg_inf = <T as FloatElement>::from_f64(f64::NEG_INFINITY);
+    for (qi, &q_pos) in q_positions.iter().enumerate() {
+        let row = qi * seq_k;
+        for ki in 0..seq_k {
+            let key_pos = if ki < sink_len {
+                ki
+            } else {
+                ki.saturating_add(evicted)
+            };
+            if key_pos > q_pos {
+                mask_vals[row + ki] = neg_inf;
+            }
+        }
+    }
+    Ok(Var::new(
+        Tensor::from_slice_on([1, seq_q, seq_k], &mask_vals, backend)?,
+        false,
+    )?)
+}
+
+/// Explicit scaled dot-product attention (`scale(q) @ k^T -> optional causal mask -> softmax -> v`).
+///
+/// Pre-scales `q` before the matmul to prevent raw dot-product overflow in
+/// narrow floating-point formats (`F16`).
+pub(crate) fn explicit_sdp_attention<
+    T: Float + FloatElement + coeus_cpu::RealScalar,
+    B: coeus_ops::BackendOps<T> + Default,
+>(
+    q_flat: &Var<T, B>,
+    k_flat: &Var<T, B>,
+    v_flat: &Var<T, B>,
+    scale: T,
+    causal: bool,
+) -> Result<Var<T, B>, ModuleError<B::Error>> {
+    let backend = B::default();
+    let scale_t = Var::new(Tensor::full_on([1], scale, &backend)?, false)?;
+    let q_scaled = coeus_autograd::mul(q_flat, &scale_t)?;
+    let k_t = coeus_autograd::permute(k_flat, &[0, 2, 1])?;
+    let mut scores = coeus_autograd::matmul(&q_scaled, &k_t)?;
+    if causal {
+        let seq_q = q_flat.tensor.shape()[1];
+        let seq_k = k_flat.tensor.shape()[1];
+        if seq_k < seq_q {
+            return Err(ModuleError::ShapeMismatch {
+                module: "GroupedQueryAttention",
+                parameter: "causal attention seq_k >= seq_q",
+                expected: vec![seq_q],
+                actual: vec![seq_k],
+            });
+        }
+        let offset = seq_k - seq_q;
+        let mask_var = build_causal_mask_var(seq_q, seq_k, offset, &backend)?;
+        scores = coeus_autograd::add(&scores, &mask_var)?;
+    }
+    let probs = coeus_autograd::softmax(&scores, 2)?;
+    Ok(coeus_autograd::matmul(&probs, v_flat)?)
+}
+
+/// Reshape a tensor to rank 3, materializing on-device only if non-contiguous.
+pub(crate) fn reshape_contig_3<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
+    t: &Tensor<T, B>,
+    shape: [usize; 3],
+    backend: &B,
+) -> Result<Tensor<T, B>, B::Error> {
+    use coeus_core::Storage;
+    if t.is_contiguous() {
+        return Ok(t.reshape(shape));
+    }
+    let contig = if t.storage().try_as_slice().is_none()
+        && (1..=8).contains(&t.ndim())
+        && !t.shape().contains(&0)
+    {
+        coeus_ops::elementwise_identity(t, backend)?
+    } else {
+        t.to_contiguous_on(backend)?
+    };
+    Ok(contig.reshape(shape))
+}
+
+/// Check whether a tensor has compact, zero-offset storage matching `numel()`.
+#[inline]
+pub(crate) fn is_compact_zero_offset<T: Scalar, B: coeus_ops::BackendOps<T>>(t: &Tensor<T, B>) -> bool {
+    use coeus_core::Storage;
+    t.is_contiguous() && t.layout().offset() == 0 && t.storage().len() == t.numel()
+}
+
+/// Trim a rank-3 `[bh, stride, d_head]` tensor to active `[0..valid_len]` when padded.
+pub(crate) fn slice_active_kv_dim1<T: Scalar, B: coeus_ops::BackendOps<T> + Default>(
+    k: &Tensor<T, B>,
+    v: &Tensor<T, B>,
+    valid_len: usize,
+    backend: &B,
+) -> Result<KvPair<T, B>, B::Error> {
+    let stride = k.shape()[1];
+    if valid_len == stride {
+        return Ok((k.clone(), v.clone()));
+    }
+    let [bh, _, d_head] = [k.shape()[0], stride, k.shape()[2]];
+    Ok((
+        compact_dim2_if_needed(&k.slice(&[(0, bh), (0, valid_len), (0, d_head)]), backend)?,
+        compact_dim2_if_needed(&v.slice(&[(0, bh), (0, valid_len), (0, d_head)]), backend)?,
+    ))
+}
+
+/// Apply the disjoint `[0..sink_end) ∪ [win_start..seq_k)` sliding-window mask
+/// by slicing rank-3 `[bh, seq_k, d_head]` tensors along axis 1.
+pub(crate) fn slice_window_kv_dim1<T: Scalar, B: coeus_ops::BackendOps<T> + coeus_ops::CatOps<T> + Default>(
+    k: &Tensor<T, B>,
+    v: &Tensor<T, B>,
+    window_size: Option<usize>,
+    num_sink_tokens: usize,
+    backend: &B,
+) -> Result<KvPair<T, B>, B::Error>
+where
+    B::Error: From<coeus_core::BackendError>,
+{
+    let seq_k = k.shape()[1];
+    let sink_end = num_sink_tokens.min(seq_k);
+    let win_start = match window_size {
+        Some(w) => seq_k.saturating_sub(w).max(sink_end),
+        None => sink_end,
+    };
+    if sink_end >= win_start {
+        return Ok((k.clone(), v.clone()));
+    }
+    let bh = k.shape()[0];
+    let d_head = k.shape()[2];
+    if sink_end == 0 {
+        let kw = compact_dim2_if_needed(
+            &k.slice(&[(0, bh), (win_start, seq_k), (0, d_head)]),
+            backend,
+        )?;
+        let vw = compact_dim2_if_needed(
+            &v.slice(&[(0, bh), (win_start, seq_k), (0, d_head)]),
+            backend,
+        )?;
+        return Ok((kw, vw));
+    }
+    let ks = compact_dim2_if_needed(&k.slice(&[(0, bh), (0, sink_end), (0, d_head)]), backend)?;
+    let vs = compact_dim2_if_needed(&v.slice(&[(0, bh), (0, sink_end), (0, d_head)]), backend)?;
+    if win_start >= seq_k {
+        return Ok((ks, vs));
+    }
+    let kw = compact_dim2_if_needed(
+        &k.slice(&[(0, bh), (win_start, seq_k), (0, d_head)]),
+        backend,
+    )?;
+    let vw = compact_dim2_if_needed(
+        &v.slice(&[(0, bh), (win_start, seq_k), (0, d_head)]),
+        backend,
+    )?;
+    Ok((
+        coeus_ops::cat_on_device(&[&ks, &kw], 1)?,
+        coeus_ops::cat_on_device(&[&vs, &vw], 1)?,
+    ))
+}
