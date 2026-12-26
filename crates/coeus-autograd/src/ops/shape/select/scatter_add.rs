@@ -49,6 +49,10 @@ where
         &self.inputs
     }
 
+    fn validate_saved_tensors(&self) -> Result<(), B::Error> {
+        self.index.validate_snapshot(self.op_name())
+    }
+
     fn backward(
         &self,
         grad_out: &Tensor<T, B>,

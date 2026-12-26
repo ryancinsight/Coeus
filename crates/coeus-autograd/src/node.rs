@@ -72,8 +72,16 @@ pub trait BackwardNode<T: Scalar, B: ComputeBackend + Default = MoiraiBackend>:
     /// Accumulated gradient for this node's output.
     fn output_grad(&self) -> &Arc<GradBuffer<T, B>>;
 
-    /// Input variables that produced this node's output.
+    /// Cloned forward inputs. Cloning a tensor records its live generation.
+    /// The engine validates every retained input, including constants.
     fn inputs(&self) -> &[Var<T, B>];
+
+    /// Validate externally observable snapshots saved outside [`Self::inputs`],
+    /// such as output activations, indices or masks. Implementations should
+    /// call [`Tensor::validate_snapshot`] on each such saved clone.
+    fn validate_saved_tensors(&self) -> Result<(), B::Error> {
+        Ok(())
+    }
 
     /// Whether this node's [`Self::backward`] handles unallocated lazy
     /// `input_grads` via [`GradBuffer::accumulate_or_set`] (avoiding eager

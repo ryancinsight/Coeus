@@ -8,4 +8,7 @@ pub mod traits;
 
 pub use cow::CowStorage;
 pub use cpu::CpuStorage;
-pub use traits::{private, CpuAddressableStorage, CpuAddressableStorageMut, Storage, StorageMut};
+pub use traits::{
+    private, CpuAddressableStorage, CpuAddressableStorageMut, Storage, StorageGeneration,
+    StorageMut,
+};

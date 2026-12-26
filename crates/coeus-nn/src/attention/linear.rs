@@ -129,6 +129,10 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + coeus_ops::CatOps<T> + Default> Ba
         &self.inputs
     }
 
+    fn validate_saved_tensors(&self) -> Result<(), B::Error> {
+        self.one_t.validate_snapshot(self.op_name())
+    }
+
     fn backward(
         &self,
         grad_out: &Tensor<T, B>,
@@ -256,6 +260,12 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> BackwardNode<T, B>
 
     fn inputs(&self) -> &[Var<T, B>] {
         &self.inputs
+    }
+
+    fn validate_saved_tensors(&self) -> Result<(), B::Error> {
+        self.t_inv.validate_snapshot(self.op_name())?;
+        self.strict_lower.validate_snapshot(self.op_name())?;
+        self.one_t.validate_snapshot(self.op_name())
     }
 
     fn backward(

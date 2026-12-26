@@ -51,6 +51,10 @@ impl<
         &self.inputs
     }
 
+    fn validate_saved_tensors(&self) -> Result<(), B::Error> {
+        self.max_tensor.validate_snapshot(self.op_name())
+    }
+
     fn backward(
         &self,
         grad_out: &Tensor<T, B>,
@@ -155,6 +159,10 @@ impl<
     #[inline]
     fn inputs(&self) -> &[Var<T, B>] {
         &self.inputs
+    }
+
+    fn validate_saved_tensors(&self) -> Result<(), B::Error> {
+        self.min_tensor.validate_snapshot(self.op_name())
     }
 
     fn backward(

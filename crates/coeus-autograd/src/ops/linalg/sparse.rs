@@ -67,6 +67,11 @@ where
         &self.inputs
     }
 
+    fn validate_saved_tensors(&self) -> Result<(), B::Error> {
+        self.a_col_indices.validate_snapshot(self.op_name())?;
+        self.a_row_offsets.validate_snapshot(self.op_name())
+    }
+
     #[inline]
     fn backward(
         &self,

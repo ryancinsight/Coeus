@@ -38,6 +38,10 @@ impl<T: Float + coeus_core::FloatElement, B: coeus_ops::BackendOps<T> + Default>
         &self.inputs
     }
 
+    fn validate_saved_tensors(&self) -> Result<(), B::Error> {
+        self.targets.validate_snapshot(self.op_name())
+    }
+
     fn backward(
         &self,
         grad_out: &Tensor<T, B>,

@@ -1,6 +1,6 @@
 //! Parity of the in-place assignment and partial-update paths.
 
-use coeus_core::{ComputeBackend, Layout};
+use coeus_core::{ComputeBackend, Layout, Storage};
 use coeus_ops::{BinaryOp, ElementwiseOps};
 use coeus_tensor::Tensor;
 
@@ -25,10 +25,16 @@ fn test_wgpu_assign_compacts_shared_rank_five_view() {
 
     let mut actual = to_gpu(&base).slice(&ranges);
     let shared = actual.clone();
+    let saved = shared.storage_version();
+    assert!(actual.shares_storage_with(&shared));
     let shared_before = to_cpu(&shared);
     let rhs_gpu = to_gpu(&rhs);
     coeus_ops::add_assign(&mut actual, &rhs_gpu, &w).expect("valid WGPU rank-five assignment");
 
+    assert!(!actual.shares_storage_with(&shared));
+    assert!(shared.validate_snapshot("wgpu assignment").is_err());
+    assert!(shared.storage_version() > saved);
+    assert!(actual.storage_version() > saved);
     assert!(actual.is_contiguous(), "replacement output must be compact");
     assert_eq!(actual.layout().offset(), 0);
     let actual = to_cpu(&actual);
@@ -48,9 +54,15 @@ fn test_wgpu_unary_assign_detaches_shared_view() {
         .expect("invariant: test backend operation succeeds");
     let mut actual = to_gpu(&base).slice(&[(0, 2), (1, 3)]);
     let shared = actual.clone();
+    let saved = shared.storage_version();
+    assert!(actual.shares_storage_with(&shared));
 
     coeus_ops::neg_assign(&mut actual, &w).expect("WGPU neg assignment");
 
+    assert!(!actual.shares_storage_with(&shared));
+    assert!(shared.validate_snapshot("wgpu assignment").is_err());
+    assert!(shared.storage_version() > saved);
+    assert!(actual.storage_version() > saved);
     assert!(actual.is_contiguous(), "replacement output must be compact");
     assert_eq!(actual.layout().offset(), 0);
     assert_parity(
@@ -85,6 +97,7 @@ fn test_wgpu_partial_update_preserves_parent_and_shared_source() {
         .copy_to_device(&[10.0, 20.0, 30.0, 40.0], &mut rhs)
         .expect("invariant: test backend operation succeeds");
     let shared = destination.clone();
+    let saved = shared.generation().current();
 
     backend
         .elementwise_binary_update(
@@ -96,6 +109,8 @@ fn test_wgpu_partial_update_preserves_parent_and_shared_source() {
         )
         .expect("WGPU partial update");
 
+    assert!(shared.generation().current() > saved);
+    assert!(!std::ptr::eq(destination.generation(), shared.generation()));
     let mut actual = [0.0; 6];
     backend
         .copy_to_host(&destination, &mut actual)

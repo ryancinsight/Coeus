@@ -45,6 +45,10 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> BackwardNode<T, B> for Ch
         grad_out: &Tensor<T, B>,
         input_grads: &[Option<Arc<GradBuffer<T, B>>>],
     ) -> Result<(), B::Error> {
+        // Also protect direct node calls and the interval since preflight.
+        for input in &self.inputs {
+            input.tensor.validate_snapshot(self.op_name())?;
+        }
         let backend = B::default();
 
         // Build fresh leaf vars for the boundary inputs. Any captured module
@@ -93,6 +97,9 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> BackwardNode<T, B> for Ch
 ///
 /// # Contracts
 ///
+/// - Boundary inputs are COW snapshots checked before replay. Pass mutable
+///   dependencies explicitly as inputs. The engine cannot inspect arbitrary
+///   closure captures, which must stay unchanged until backward completes.
 /// - Any [`Var`] captured by `forward_fn` outside `inputs` must be a **leaf**
 ///   parameter (`creator.is_none()`). Capturing non-leaf outer intermediates
 ///   would double-traverse their outer creator nodes during backward.
@@ -137,6 +144,9 @@ where
     let forward_arc: Arc<CheckpointFn<T, B>> = Arc::new(forward_fn);
     let requires_grad = is_grad_enabled() && (track_params || inputs.iter().any(should_track_var));
 
+    // Save before invoking user code so even a write via another alias
+    // during forward cannot silently become the new baseline.
+    let boundary = requires_grad.then(|| inputs.to_vec());
     let detached_out = {
         let _guard = no_grad_guard();
         let detached_inputs = inputs
@@ -146,15 +156,18 @@ where
         (forward_arc)(&detached_inputs)?
     };
 
-    if !requires_grad {
+    let Some(boundary) = boundary else {
         return Var::new(detached_out.tensor, false);
+    };
+    for input in &boundary {
+        input.tensor.validate_snapshot("checkpoint")?;
     }
 
     let backend = B::default();
     Var::from_tracked_op(detached_out.tensor, true, &backend, |output_grad| {
         CheckpointNode {
             output_grad,
-            inputs: inputs.to_vec(),
+            inputs: boundary,
             forward_fn: Arc::clone(&forward_arc),
         }
     })

@@ -760,6 +760,7 @@ where
                     &mut out,
                     destination_layout,
                 )?;
+                destination.generation().replaced_by(out.generation());
                 *destination = out;
                 return Ok(());
             }

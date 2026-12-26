@@ -129,10 +129,18 @@ fn make_unique_copies_device_data_without_host_download() {
         .expect("write test storage");
     let shared = storage.clone();
     let downloads_before = DOWNLOADS.with(Cell::get);
+    let version = storage.generation().current();
 
     StorageMut::make_unique(&mut storage).expect("COW detachment succeeds");
 
     assert_eq!(DOWNLOADS.with(Cell::get), downloads_before);
+    assert_eq!(DEVICE_COPIES.with(Cell::get), 1);
+    assert_eq!(shared.generation().current(), version + 1);
+    assert_eq!(storage.generation().current(), version + 1);
+    assert!(!std::ptr::eq(storage.generation(), shared.generation()));
+    storage.make_unique().expect("unique grant");
+    assert_eq!(storage.generation().current(), version + 2);
+    assert_eq!(shared.generation().current(), version + 1);
     assert_eq!(DEVICE_COPIES.with(Cell::get), 1);
 
     let mut detached = [0; 4];
@@ -159,6 +167,7 @@ fn make_unique_reports_provider_allocation_failure() {
         .expect("invariant: initial test data write succeeds");
     let shared = storage.clone();
     let allocation_before = storage.allocation_id();
+    let version = storage.generation().current();
     FAIL_UNINITIALIZED_ALLOCATIONS.with(|failure| failure.set(1));
 
     let error = StorageMut::make_unique(&mut storage)
@@ -171,6 +180,7 @@ fn make_unique_reports_provider_allocation_failure() {
         } if message == "injected COW allocation failure"
     ));
     assert_eq!(storage.allocation_id(), allocation_before);
+    assert_eq!(storage.generation().current(), version);
     assert_eq!(shared.allocation_id(), allocation_before);
 
     let mut retained = [0; 4];
@@ -194,11 +204,13 @@ fn make_unique_reports_device_acquisition_failure_without_replacing_storage() {
     let mut storage = unsafe { HephaestusStorage::<UnavailableProvider, u32>::from_buffer(buffer) };
     let shared = storage.clone();
     let allocation_before = storage.allocation_id();
+    let version = storage.generation().current();
 
     let error = StorageMut::make_unique(&mut storage)
         .expect_err("unavailable provider must reject COW detachment");
     assert_device_unavailable(error, "storage uniqueness device acquisition");
     assert_eq!(storage.allocation_id(), allocation_before);
+    assert_eq!(storage.generation().current(), version);
     assert_eq!(shared.allocation_id(), allocation_before);
 
     let mut retained = [0; 4];
@@ -219,6 +231,7 @@ fn make_unique_reports_provider_copy_failure_without_replacing_storage() {
         .expect("invariant: test buffer write succeeds");
     let retained = storage.clone();
     let allocation_before = storage.allocation_id();
+    let version = storage.generation().current();
     FAIL_DEVICE_COPIES.with(|failure| failure.set(1));
 
     let error = StorageMut::make_unique(&mut storage)
@@ -231,6 +244,7 @@ fn make_unique_reports_provider_copy_failure_without_replacing_storage() {
         } if message == "injected device copy failure"
     ));
     assert_eq!(storage.allocation_id(), allocation_before);
+    assert_eq!(storage.generation().current(), version);
     assert_eq!(retained.allocation_id(), allocation_before);
 
     let mut actual = [0; 4];

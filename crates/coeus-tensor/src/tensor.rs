@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 
 use coeus_core::{
     BackendError, ComputeBackend, CpuAddressableStorage, CpuAddressableStorageMut, Layout,
-    MoiraiBackend, Scalar, Shape, StorageMut, Strides,
+    MoiraiBackend, Scalar, Shape, Storage, StorageMut, Strides,
 };
 use thiserror::Error;
 
@@ -36,8 +36,12 @@ where
 /// - `B`: execution backend (default: `MoiraiBackend`)
 ///
 /// # COW semantics
-/// Mutation triggers copy-on-write if storage is shared.
-/// Views (slice, transpose) share the underlying storage.
+/// Clones and views are zero-copy snapshots. A write through either handle
+/// detaches the writer and leaves existing reads valid, including borrowed
+/// CPU slices. Use [`Self::shares_storage_with`] to detect divergence and
+/// [`Self::storage_version`] to detect write access since a save. A mutable
+/// grant counts even if unused. Nested grants may advance more than once.
+/// Replacing a whole tensor is rebinding, outside the storage write contract.
 ///
 /// # Examples
 ///
@@ -65,6 +69,7 @@ where
 /// assert_eq!(row.as_slice(), &[1., 2., 3.]);
 /// ```
 pub struct Tensor<T: Scalar, B: ComputeBackend = MoiraiBackend> {
+    pub(crate) saved_version: usize,
     pub(crate) storage: B::DeviceBuffer<T>,
     pub(crate) layout: Layout,
     pub(crate) _backend: PhantomData<B>,
@@ -74,6 +79,7 @@ impl<T: Scalar, B: ComputeBackend> Clone for Tensor<T, B> {
     #[inline]
     fn clone(&self) -> Self {
         Self {
+            saved_version: self.storage_version(),
             storage: self.storage.clone(),
             layout: self.layout.clone(),
             _backend: PhantomData,
@@ -172,6 +178,39 @@ impl<T: Scalar, B: ComputeBackend> Tensor<T, B> {
         &self.layout
     }
 
+    /// Generation of the current allocation. Compare for equality within
+    /// one allocation only. After a fork both sides advance independently.
+    #[inline]
+    pub fn storage_version(&self) -> usize {
+        self.storage.generation().current()
+    }
+
+    /// Whether both live handles reference the same allocation, independent
+    /// of their layouts. This does not imply overlapping logical elements.
+    #[inline]
+    pub fn shares_storage_with(&self, other: &Self) -> bool {
+        std::ptr::eq(self.storage.generation(), other.storage.generation())
+    }
+
+    /// Check a snapshot captured by cloning or constructing a view. Clone
+    /// again to establish a fresh baseline for a subsequent forward pass.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::VersionMismatch`] on intervening write access.
+    #[inline]
+    pub fn validate_snapshot(&self, operation: &'static str) -> Result<(), B::Error> {
+        let current = self.storage_version();
+        if current != self.saved_version {
+            return Err(BackendError::VersionMismatch {
+                operation,
+                saved: self.saved_version,
+                current,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     /// Reference to storage.
     #[inline]
     pub fn storage(&self) -> &B::DeviceBuffer<T> {
@@ -211,6 +250,8 @@ impl<T: Scalar, B: ComputeBackend> Tensor<T, B> {
     /// a compact result without first copying the source allocation.
     #[inline]
     pub fn storage_and_layout_mut(&mut self) -> (&mut B::DeviceBuffer<T>, &mut Layout) {
+        // The backend may replace storage without calling make_unique.
+        self.storage.generation().advance();
         (&mut self.storage, &mut self.layout)
     }
 
@@ -256,7 +297,7 @@ where
 {
     /// Mutably borrow data as contiguous slice.
     ///
-    /// Triggers COW if storage is shared.
+    /// Invalidates saved snapshots and detaches this writer if shared.
     ///
     /// # Errors
     /// Returns the backend storage error if copy-on-write allocation or copying fails.
@@ -275,7 +316,8 @@ where
         Ok(&mut storage[start..start + len])
     }
 
-    /// Set element at logical index (triggers COW if shared).
+    /// Set one logical element. Saved snapshots are invalidated before writing.
+    /// Other views keep their original values.
     ///
     /// # Errors
     /// Returns the backend storage error if copy-on-write allocation or copying fails.
@@ -306,11 +348,15 @@ impl<T: Scalar, B: ComputeBackend + Default> Tensor<T, B> {
         if self.is_contiguous() {
             return Ok(());
         }
-        *self = self.to_contiguous_on(backend)?;
+        let compact = self.to_contiguous_on(backend)?;
+        self.storage
+            .generation()
+            .replaced_by(compact.storage.generation());
+        *self = compact;
         Ok(())
     }
 
-    /// Full (non-view) copy of the tensor, compact and contiguous on the given backend.
+    /// Contiguous snapshot (shares an already contiguous zero-offset allocation) on the given backend.
     #[inline]
     pub fn to_contiguous_on(&self, backend: &B) -> Result<Self, B::Error> {
         if self.is_contiguous() && self.layout.offset() == 0 {
@@ -326,7 +372,7 @@ impl<T: Scalar, B: ComputeBackend + Default> Tensor<T, B> {
         self.make_contiguous_on(&B::default())
     }
 
-    /// Full (non-view) copy of the tensor, compact and contiguous.
+    /// Contiguous snapshot (shares an already contiguous zero-offset allocation).
     #[inline]
     pub fn to_contiguous(&self) -> Result<Self, B::Error> {
         self.to_contiguous_on(&B::default())

@@ -8,6 +8,7 @@ impl<T: Scalar, B: ComputeBackend> Tensor<T, B> {
     #[inline(always)]
     fn from_storage_and_shape(storage: B::DeviceBuffer<T>, shape: Shape) -> Self {
         Self {
+            saved_version: storage.generation().current(),
             storage,
             layout: Layout::new(shape),
             _backend: PhantomData,
@@ -95,6 +96,7 @@ impl<T: Scalar, B: ComputeBackend> Tensor<T, B> {
     #[inline]
     pub fn from_raw_parts(storage: B::DeviceBuffer<T>, layout: Layout) -> Self {
         Self {
+            saved_version: storage.generation().current(),
             storage,
             layout,
             _backend: PhantomData,
@@ -120,6 +122,7 @@ impl<T: Scalar, B: ComputeBackend> Tensor<T, B> {
                 dst
             };
             return Ok(Tensor {
+                saved_version: self.storage_version(),
                 storage: dst_storage,
                 layout: self.layout.clone(),
                 _backend: PhantomData,
@@ -171,6 +174,7 @@ impl<T: Scalar, B: ComputeBackend> Tensor<T, B> {
             .copy_to_device(&host_data, &mut dst_storage)
             .map_err(TensorTransferError::Destination)?;
         Ok(Tensor {
+            saved_version: dst_storage.generation().current(),
             storage: dst_storage,
             layout: Layout::new(self.shape_cloned()),
             _backend: PhantomData,

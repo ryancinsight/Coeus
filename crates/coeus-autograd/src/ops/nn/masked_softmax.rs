@@ -43,6 +43,10 @@ impl<T: Float, B: coeus_ops::BackendOps<T> + Default> BackwardNode<T, B>
         &self.inputs
     }
 
+    fn validate_saved_tensors(&self) -> Result<(), B::Error> {
+        self.y_clone.validate_snapshot(self.op_name())
+    }
+
     #[inline]
     fn backward(
         &self,
