@@ -17,13 +17,13 @@ path = "src/bin/coeus_llm.rs"
 
 [dependencies]
 coeus-core     = { workspace = true }
-coeus-cpu      = { version = "0.29.0", path = "../coeus-cpu" }
+coeus-cpu      = { version = "0.30.0", path = "../coeus-cpu" }
 coeus-tensor   = { workspace = true }
 coeus-ops      = { workspace = true, default-features = false }
 coeus-autograd = { workspace = true, default-features = false }
 coeus-nn       = { workspace = true, default-features = false }
 coeus-optim    = { workspace = true, default-features = false }
-coeus-metal    = { version = "0.29.0", path = "../coeus-metal", optional = true }
+coeus-metal    = { version = "0.30.0", path = "../coeus-metal", optional = true }
 eunomia        = { workspace = true }
 serde          = { workspace = true }
 serde_json     = { workspace = true }

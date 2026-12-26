@@ -2119,7 +2119,7 @@ fn metal_subgroups_query_and_cli_dtype_f16_smoke() {
     assert!(!bad.status.success());
     let bad_err = String::from_utf8_lossy(&bad.stderr);
     assert!(
-        bad_err.contains("unsupported dtype 'bf16' (expected 'f32', 'f16', or 'q4')"),
+        bad_err.contains("unsupported dtype 'bf16' (expected 'f32', 'f16', 'q4', or 'q8')"),
         "unexpected stderr for bad --dtype: {bad_err}"
     );
 
@@ -2164,7 +2164,7 @@ fn metal_subgroups_query_and_cli_dtype_f16_smoke() {
     let no_merge_err = String::from_utf8_lossy(&no_merge_f16.stderr);
     assert!(
         no_merge_err.contains(
-            "--no-merge-adapter requires --dtype f32; F16/Q4 adapter inference always merges in f32 before casting/quantizing"
+            "--no-merge-adapter requires --dtype f32; F16/Q4/Q8 adapter inference always merges in f32 before casting/quantizing"
         ),
         "unexpected stderr for --no-merge-adapter --dtype f16: {no_merge_err}"
     );
@@ -7635,4 +7635,505 @@ fn metal_q4_fused_lm_parity_speculative_batched_and_zero_steady_cache_misses() {
             .generate_batched_with_metrics(&[], &gen_cfg)
             .is_err());
     }
+}
+
+#[test]
+fn metal_q4_fused_lm_f16_head_parity_sliding_window_and_nongreedy_sampling() {
+    use coeus_llm::{
+        CausalLm, CausalLmConfig, GenerationConfig, ModelFamily, Q4FusedMetalLm, SpeculativeConfig,
+    };
+    use coeus_metal::fused_q4::{dequantize_q4_group64_f32, quantize_q4_group64_f32};
+
+    if !coeus_metal::metal_supports_f16().unwrap_or(false) {
+        return;
+    }
+
+    let cfg = CausalLmConfig {
+        family: ModelFamily::Qwen3,
+        vocab_size: 128,
+        hidden_size: 64,
+        intermediate_size: 128,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 16,
+        max_position_embeddings: 256,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10_000.0,
+        rope_scaling: coeus_nn::RopeScaling::None,
+        tie_word_embeddings: true,
+        qk_norm: true,
+        attention_bias: false,
+        bos_token_id: Some(1),
+        eos_token_id: Some(2),
+        eos_token_ids: vec![2],
+        pad_token_id: None,
+        sliding_window: Some(6),
+        num_sink_tokens: 2,
+        cache_relative_rope: false,
+        kv_sparse_top_k: None,
+        gradient_checkpointing: false,
+    };
+
+    let cpu_model = CausalLm::<f32, MoiraiBackend>::new(cfg, 108).unwrap();
+
+    // 1. Numerical parity of `keep_lm_head_f16 = true` against dequantized-layers + F16-head ref.
+    let deq_var = |v: &coeus_autograd::Var<f32, MoiraiBackend>| {
+        let shape = v.tensor.shape().to_vec();
+        let q = quantize_q4_group64_f32(v.tensor.as_slice(), shape[0], shape[1]).unwrap();
+        let d =
+            dequantize_q4_group64_f32(&q.q_weights, &q.scales_biases, shape[0], shape[1]).unwrap();
+        coeus_autograd::Var::new(
+            Tensor::from_slice_on(shape, &d, &MoiraiBackend::new()).unwrap(),
+            false,
+        )
+        .unwrap()
+    };
+    let mut deq_f16_head_ref = cpu_model.clone();
+    deq_f16_head_ref.config.sliding_window = None;
+    deq_f16_head_ref.config.num_sink_tokens = 0;
+    for layer in &mut deq_f16_head_ref.layers {
+        layer.self_attn.q_proj.weight = deq_var(&layer.self_attn.q_proj.weight);
+        layer.self_attn.k_proj.weight = deq_var(&layer.self_attn.k_proj.weight);
+        layer.self_attn.v_proj.weight = deq_var(&layer.self_attn.v_proj.weight);
+        layer.self_attn.o_proj.weight = deq_var(&layer.self_attn.o_proj.weight);
+        if let coeus_llm::MaybeLoraLinear::Base(ref mut l) = layer.mlp.gate_proj {
+            l.weight = deq_var(&l.weight);
+        }
+        if let coeus_llm::MaybeLoraLinear::Base(ref mut l) = layer.mlp.up_proj {
+            l.weight = deq_var(&l.weight);
+        }
+        if let coeus_llm::MaybeLoraLinear::Base(ref mut l) = layer.mlp.down_proj {
+            l.weight = deq_var(&l.weight);
+        }
+    }
+    let mut full_cpu = cpu_model.clone();
+    full_cpu.config.sliding_window = None;
+    full_cpu.config.num_sink_tokens = 0;
+    let q4_f16_head = Q4FusedMetalLm::from_causal_lm_with_options(&full_cpu, true).unwrap();
+    let prompt: Vec<usize> = vec![5, 11, 23, 37, 41, 53, 61, 73, 89, 97, 101];
+    let prompt_u32: Vec<u32> = prompt.iter().map(|&x| x as u32).collect();
+    let cpu_inp =
+        Tensor::from_slice_on([1, prompt.len()], &prompt_u32, &MoiraiBackend::new()).unwrap();
+    let ref_logits = deq_f16_head_ref
+        .forward_logits_u32(&cpu_inp, 0, None)
+        .unwrap()
+        .tensor
+        .as_slice()
+        .to_vec();
+    let ref_last = &ref_logits[(prompt.len() - 1) * 128..prompt.len() * 128];
+    let got_last = q4_f16_head.forward_last_logits_f32(&prompt).unwrap();
+    let dot: f64 = ref_last
+        .iter()
+        .zip(&got_last)
+        .map(|(&a, &b)| f64::from(a) * f64::from(b))
+        .sum();
+    let n_ref: f64 = ref_last
+        .iter()
+        .map(|&a| f64::from(a) * f64::from(a))
+        .sum::<f64>()
+        .sqrt();
+    let n_got: f64 = got_last
+        .iter()
+        .map(|&b| f64::from(b) * f64::from(b))
+        .sum::<f64>()
+        .sqrt();
+    let cos_sim = dot / (n_ref * n_got).max(1e-12);
+    let max_abs_ref = ref_last.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+    let max_diff = ref_last
+        .iter()
+        .zip(&got_last)
+        .map(|(&a, &b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        cos_sim > 0.999 && max_diff <= 0.03 * max_abs_ref.max(1.0),
+        "keep_lm_head_f16 parity failed: cos_sim={cos_sim:.6}, max_diff={max_diff:.6}, max_abs={max_abs_ref:.4}"
+    );
+
+    // 2. SlidingWindow + SinkTokens: single-stream Q4 must match speculative Q4 token-for-token
+    //    even across window eviction (prompt len 13 > window 6 + sink 2).
+    let q4_swa = Q4FusedMetalLm::from_causal_lm(&cpu_model).unwrap();
+    let swa_prompt: Vec<usize> = vec![7, 8, 9, 10, 11, 7, 8, 9, 10, 11, 7, 8, 9];
+    let greedy_cfg = GenerationConfig {
+        max_new_tokens: 14,
+        temperature: 0.0,
+        repetition_penalty: 1.0,
+        stop_token_ids: vec![2],
+        ..GenerationConfig::default()
+    };
+    let swa_single = q4_swa
+        .generate_with_metrics(&swa_prompt, &greedy_cfg)
+        .unwrap();
+    let swa_spec = q4_swa
+        .generate_speculative_with_metrics(
+            &swa_prompt,
+            &greedy_cfg,
+            &SpeculativeConfig {
+                draft_tokens: 4,
+                ngram_size: 3,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        swa_spec.speculative.generation.tokens, swa_single.generation.tokens,
+        "Q4 speculative decode with SlidingWindow+Sink must stay token-for-token lossless"
+    );
+
+    // 3. Non-greedy sampling (temperature > 0, repetition_penalty > 1.0) determinism + B=3 lane-0 parity.
+    let sample_cfg = GenerationConfig {
+        max_new_tokens: 12,
+        temperature: 0.7,
+        top_k: 16,
+        top_p: 0.9,
+        min_p: 0.05,
+        repetition_penalty: 1.15,
+        seed: 777,
+        stop_token_ids: vec![2],
+    };
+    let p0 = vec![5, 11, 23, 37, 41, 53, 61, 73, 89];
+    let p1 = vec![6, 12, 24, 38, 42, 54, 62, 74, 90];
+    let p2 = vec![7, 13, 25, 39, 43, 55, 63, 75, 91];
+    let s_run1 = q4_swa.generate_with_metrics(&p0, &sample_cfg).unwrap();
+    let s_run2 = q4_swa.generate_with_metrics(&p0, &sample_cfg).unwrap();
+    assert_eq!(
+        s_run1.generation.tokens, s_run2.generation.tokens,
+        "non-greedy Q4 sampling must be deterministic for fixed seed"
+    );
+    let b_sample = q4_swa
+        .generate_batched_with_metrics(&[&p0, &p1, &p2], &sample_cfg)
+        .unwrap();
+    assert_eq!(
+        b_sample.sequences[0], s_run1.generation.tokens,
+        "batched non-greedy Q4 lane 0 must match single-stream sampling with identical seed"
+    );
+    // Non-greedy speculative fallback must match single-stream sampling identically.
+    let spec_ng = q4_swa
+        .generate_speculative_with_metrics(
+            &p0,
+            &sample_cfg,
+            &SpeculativeConfig {
+                draft_tokens: 4,
+                ngram_size: 3,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        spec_ng.speculative.generation.tokens, s_run1.generation.tokens,
+        "non-greedy Q4 speculative fallback must match single-stream sampling"
+    );
+}
+
+#[test]
+fn metal_q8_group64_seam_fused_lm_parity_and_batched_decode() {
+    use coeus_llm::{
+        CausalLm, CausalLmConfig, GenerationConfig, ModelFamily, Q4FusedMetalLm, QuantScheme,
+        SpeculativeConfig,
+    };
+    use coeus_metal::fused_q4::{dequantize_q8_group64_f32, quantize_q8_group64_f32};
+    use coeus_ops::ElementwiseOps as CoeusElementwiseOps;
+
+    if !coeus_metal::metal_supports_f16().unwrap_or(false) {
+        return;
+    }
+
+    // 1. Verify `try_q8_matmul_storage` and `try_q8_gate_up_swiglu_storage` on MetalBackend.
+    let metal = MetalBackend::default();
+    let (m, n, k) = (4usize, 64usize, 128usize);
+    let a_f32: Vec<f32> = (0..m * k)
+        .map(|i| (((i * 31 + 7) % 101) as f32 - 50.0) * 0.02)
+        .collect();
+    let w_f32: Vec<f32> = (0..n * k)
+        .map(|i| (((i * 19 + 3) % 89) as f32 - 44.0) * 0.025)
+        .collect();
+    let up_f32: Vec<f32> = (0..n * k)
+        .map(|i| (((i * 23 + 11) % 83) as f32 - 41.0) * 0.025)
+        .collect();
+    let q_w = quantize_q8_group64_f32(&w_f32, n, k).unwrap();
+    let q_up = quantize_q8_group64_f32(&up_f32, n, k).unwrap();
+    let w_deq = dequantize_q8_group64_f32(&q_w.q_weights, &q_w.scales_biases, n, k).unwrap();
+    let up_deq = dequantize_q8_group64_f32(&q_up.q_weights, &q_up.scales_biases, n, k).unwrap();
+
+    let a_gpu = Tensor::from_slice_on([m, k], &a_f32, &metal).unwrap();
+    let q_w_gpu = Tensor::from_slice_on([q_w.q_weights.len()], &q_w.q_weights, &metal).unwrap();
+    let sb_w_gpu =
+        Tensor::from_slice_on([q_w.scales_biases.len()], &q_w.scales_biases, &metal).unwrap();
+    let q_up_gpu = Tensor::from_slice_on([q_up.q_weights.len()], &q_up.q_weights, &metal).unwrap();
+    let sb_up_gpu =
+        Tensor::from_slice_on([q_up.scales_biases.len()], &q_up.scales_biases, &metal).unwrap();
+
+    let mm_buf = metal
+        .try_q8_matmul_storage(
+            a_gpu.storage(),
+            q_w_gpu.storage(),
+            sb_w_gpu.storage(),
+            m,
+            n,
+            k,
+        )
+        .expect("MetalBackend must implement try_q8_matmul_storage")
+        .unwrap();
+    let sw_buf = metal
+        .try_q8_gate_up_swiglu_storage(
+            a_gpu.storage(),
+            q_w_gpu.storage(),
+            sb_w_gpu.storage(),
+            q_up_gpu.storage(),
+            sb_up_gpu.storage(),
+            m,
+            n,
+            k,
+        )
+        .expect("MetalBackend must implement try_q8_gate_up_swiglu_storage")
+        .unwrap();
+    let mm_got =
+        Tensor::<f32, MetalBackend>::from_raw_parts(mm_buf, coeus_core::Layout::new([m, n].into()))
+            .to_vec()
+            .unwrap();
+    let sw_got =
+        Tensor::<f32, MetalBackend>::from_raw_parts(sw_buf, coeus_core::Layout::new([m, n].into()))
+            .to_vec()
+            .unwrap();
+    for row in 0..m {
+        for col in 0..n {
+            let mut g = 0.0_f64;
+            let mut u = 0.0_f64;
+            for kk in 0..k {
+                let av = f64::from(a_f32[row * k + kk]);
+                g += av * f64::from(w_deq[col * k + kk]);
+                u += av * f64::from(up_deq[col * k + kk]);
+            }
+            let sw = (g / (1.0 + (-g).exp())) * u;
+            assert!(
+                (f64::from(mm_got[row * n + col]) - g).abs() < 2e-3,
+                "Q8 matmul mismatch at ({row},{col})"
+            );
+            assert!(
+                (f64::from(sw_got[row * n + col]) - sw).abs() < 2e-3,
+                "Q8 swiglu mismatch at ({row},{col})"
+            );
+        }
+    }
+
+    // 2. End-to-end `Q4FusedMetalLm` in `QuantScheme::Q8Group64` vs full-precision CPU CausalLm.
+    let cfg = CausalLmConfig {
+        family: ModelFamily::Qwen3,
+        vocab_size: 128,
+        hidden_size: 64,
+        intermediate_size: 128,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 16,
+        max_position_embeddings: 256,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10_000.0,
+        rope_scaling: coeus_nn::RopeScaling::None,
+        tie_word_embeddings: true,
+        qk_norm: true,
+        attention_bias: false,
+        bos_token_id: Some(1),
+        eos_token_id: Some(2),
+        eos_token_ids: vec![2],
+        pad_token_id: None,
+        sliding_window: None,
+        num_sink_tokens: 0,
+        cache_relative_rope: false,
+        kv_sparse_top_k: None,
+        gradient_checkpointing: false,
+    };
+    let cpu_model = CausalLm::<f32, MoiraiBackend>::new(cfg, 123).unwrap();
+    let q8_model =
+        Q4FusedMetalLm::from_causal_lm_with_scheme(&cpu_model, QuantScheme::Q8Group64, false)
+            .unwrap();
+    assert_eq!(q8_model.scheme(), QuantScheme::Q8Group64);
+    let stats = q8_model.weight_stats();
+    assert!(
+        (stats.bits_per_linear_weight - 8.5).abs() < 1e-6,
+        "expected 8.50 bpw for Q8Group64, got {}",
+        stats.bits_per_linear_weight
+    );
+    assert!(
+        stats.linear_compression_ratio > 1.85 && stats.linear_compression_ratio < 1.92,
+        "expected ~1.88x compression vs F16, got {}",
+        stats.linear_compression_ratio
+    );
+
+    let prompt: Vec<usize> = vec![5, 11, 23, 37, 41, 53, 61, 73, 89, 97];
+    let prompt_u32: Vec<u32> = prompt.iter().map(|&x| x as u32).collect();
+    let cpu_inp =
+        Tensor::from_slice_on([1, prompt.len()], &prompt_u32, &MoiraiBackend::new()).unwrap();
+    let ref_logits = cpu_model
+        .forward_logits_u32(&cpu_inp, 0, None)
+        .unwrap()
+        .tensor
+        .as_slice()
+        .to_vec();
+    let ref_last = &ref_logits[(prompt.len() - 1) * 128..prompt.len() * 128];
+    let q8_last = q8_model.forward_last_logits_f32(&prompt).unwrap();
+    let dot: f64 = ref_last
+        .iter()
+        .zip(&q8_last)
+        .map(|(&a, &b)| f64::from(a) * f64::from(b))
+        .sum();
+    let n_ref: f64 = ref_last
+        .iter()
+        .map(|&a| f64::from(a) * f64::from(a))
+        .sum::<f64>()
+        .sqrt();
+    let n_got: f64 = q8_last
+        .iter()
+        .map(|&b| f64::from(b) * f64::from(b))
+        .sum::<f64>()
+        .sqrt();
+    let cos_sim = dot / (n_ref * n_got).max(1e-12);
+    assert!(
+        cos_sim > 0.9999,
+        "Q8Group64 end-to-end logits must match full-precision CPU to cos_sim > 0.9999, got {cos_sim:.6}"
+    );
+
+    // 3. Exact single-stream, speculative, and batched (B=4) parity + zero steady misses.
+    let gen_cfg = GenerationConfig {
+        max_new_tokens: 12,
+        temperature: 0.0,
+        repetition_penalty: 1.0,
+        stop_token_ids: vec![2],
+        ..GenerationConfig::default()
+    };
+    let single = q8_model.generate_with_metrics(&prompt, &gen_cfg).unwrap();
+    assert_eq!(single.telemetry.steady_bind_group_misses, 0);
+    assert_eq!(single.telemetry.decode_storage_pool_misses, 0);
+
+    let spec = q8_model
+        .generate_speculative_with_metrics(
+            &prompt,
+            &gen_cfg,
+            &SpeculativeConfig {
+                draft_tokens: 4,
+                ngram_size: 2,
+            },
+        )
+        .unwrap();
+    assert_eq!(spec.speculative.generation.tokens, single.generation.tokens);
+
+    let p0 = vec![5, 11, 23, 37, 41, 53, 61, 73, 89];
+    let p1 = vec![6, 12, 24, 38, 42, 54, 62, 74, 90];
+    let p2 = vec![7, 13, 25, 39, 43, 55, 63, 75, 91];
+    let p3 = vec![8, 14, 26, 40, 44, 56, 64, 76, 92];
+    let expected: Vec<Vec<usize>> = [&p0, &p1, &p2, &p3]
+        .iter()
+        .map(|p| {
+            q8_model
+                .generate_with_metrics(p, &gen_cfg)
+                .unwrap()
+                .generation
+                .tokens
+        })
+        .collect();
+    let batched = q8_model
+        .generate_batched_with_metrics(&[&p0, &p1, &p2, &p3], &gen_cfg)
+        .unwrap();
+    assert_eq!(batched.sequences, expected);
+    assert_eq!(batched.telemetry.steady_bind_group_misses, 0);
+    assert_eq!(batched.telemetry.decode_storage_pool_misses, 0);
+}
+
+#[test]
+fn metal_q4_workspace_clear_resize_and_drop_evict_bind_group_cache() {
+    use coeus_llm::{
+        CausalLm, CausalLmConfig, GenerationConfig, ModelFamily, Q4FusedMetalLm, QuantScheme,
+    };
+
+    if !coeus_metal::metal_supports_f16().unwrap_or(false) {
+        return;
+    }
+
+    coeus_metal::clear_metal_bind_group_cache().unwrap();
+    let cfg = CausalLmConfig {
+        family: ModelFamily::Qwen3,
+        vocab_size: 128,
+        hidden_size: 64,
+        intermediate_size: 128,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 16,
+        max_position_embeddings: 256,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10_000.0,
+        rope_scaling: coeus_nn::RopeScaling::None,
+        tie_word_embeddings: true,
+        qk_norm: true,
+        attention_bias: false,
+        bos_token_id: Some(1),
+        eos_token_id: Some(2),
+        eos_token_ids: vec![2],
+        pad_token_id: None,
+        sliding_window: None,
+        num_sink_tokens: 0,
+        cache_relative_rope: false,
+        kv_sparse_top_k: None,
+        gradient_checkpointing: false,
+    };
+    let cpu_a = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 201).unwrap();
+    let cpu_b = CausalLm::<f32, MoiraiBackend>::new(cfg, 202).unwrap();
+
+    // Keep an unrelated resident model (`keeper`) hot in BindGroupCache.
+    let keeper =
+        Q4FusedMetalLm::from_causal_lm_with_scheme(&cpu_a, QuantScheme::Q8Group64, false).unwrap();
+    let gen_cfg = GenerationConfig {
+        max_new_tokens: 4,
+        temperature: 0.0,
+        repetition_penalty: 1.0,
+        stop_token_ids: vec![2],
+        ..GenerationConfig::default()
+    };
+    let prompt = vec![5, 11, 23, 37];
+    let _ = keeper.generate_with_metrics(&prompt, &gen_cfg).unwrap();
+    let baseline_entries = coeus_metal::metal_bind_group_cache_stats().unwrap().entries;
+    assert!(baseline_entries > 0);
+
+    // Run a transient model: entries grow, clear_workspace evicts them, resize evicts old ones,
+    // and dropping the transient model returns entries exactly to `baseline_entries`!
+    {
+        let transient =
+            Q4FusedMetalLm::from_causal_lm_with_scheme(&cpu_b, QuantScheme::Q4Group64, false)
+                .unwrap();
+        let _ = transient.generate_with_metrics(&prompt, &gen_cfg).unwrap();
+        let after_b1 = coeus_metal::metal_bind_group_cache_stats().unwrap().entries;
+        assert!(
+            after_b1 > baseline_entries,
+            "transient B=1 decode must populate BindGroupCache ({after_b1} vs {baseline_entries})"
+        );
+
+        transient.clear_workspace();
+        let after_clear = coeus_metal::metal_bind_group_cache_stats().unwrap().entries;
+        assert_eq!(
+            after_clear, baseline_entries,
+            "clear_workspace must selectively evict all workspace-bound entries ({after_clear} vs {baseline_entries})"
+        );
+
+        // Resize B=1 -> B=4 must evict B=1 workspace entries rather than leaking them.
+        let _ = transient.generate_with_metrics(&prompt, &gen_cfg).unwrap();
+        let _ = transient
+            .generate_batched_with_metrics(&[&prompt, &prompt, &prompt, &prompt], &gen_cfg)
+            .unwrap();
+        let after_b4 = coeus_metal::metal_bind_group_cache_stats().unwrap().entries;
+        assert!(
+            after_b4 <= after_b1 + 8,
+            "workspace resize B=1 -> B=4 must evict prior workspace entries (b1={after_b1}, b4={after_b4})"
+        );
+    }
+
+    let after_drop = coeus_metal::metal_bind_group_cache_stats().unwrap().entries;
+    assert_eq!(
+        after_drop, baseline_entries,
+        "dropping Q4FusedMetalLm must evict all of its BindGroupCache entries without touching keeper"
+    );
+
+    // Confirm `keeper` stayed 100% hot in BindGroupCache (0 decode misses on next run!).
+    let keeper_again = keeper.generate_with_metrics(&prompt, &gen_cfg).unwrap();
+    assert_eq!(
+        keeper_again.telemetry.decode_bind_group_misses, 0,
+        "selective eviction must not disturb unrelated resident model's cached bind groups"
+    );
 }

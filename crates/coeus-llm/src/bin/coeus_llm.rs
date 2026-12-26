@@ -245,6 +245,7 @@ enum DtypeKind {
     F32,
     F16,
     Q4,
+    Q8,
 }
 
 fn parse_dtype_value(val: &str) -> Result<DtypeKind, String> {
@@ -252,9 +253,10 @@ fn parse_dtype_value(val: &str) -> Result<DtypeKind, String> {
         "f32" => Ok(DtypeKind::F32),
         "f16" => Ok(DtypeKind::F16),
         "q4" => Ok(DtypeKind::Q4),
-        "" => Err("missing value for --dtype (expected 'f32', 'f16', or 'q4')".to_owned()),
+        "q8" => Ok(DtypeKind::Q8),
+        "" => Err("missing value for --dtype (expected 'f32', 'f16', 'q4', or 'q8')".to_owned()),
         other => Err(format!(
-            "unsupported dtype '{other}' (expected 'f32', 'f16', or 'q4')"
+            "unsupported dtype '{other}' (expected 'f32', 'f16', 'q4', or 'q8')"
         )),
     }
 }
@@ -1196,9 +1198,9 @@ fn run_generate_f16_metal(
 }
 
 #[cfg(feature = "metal")]
-fn format_q4_telemetry(t: &coeus_llm::Q4DecodeTelemetry) -> String {
+fn format_quant_telemetry(label: &str, t: &coeus_llm::Q4DecodeTelemetry) -> String {
     format!(
-        "q4_linear={:.1}MB ({:.2}x vs {:.1}MB F16, {:.2} bpw), total_gpu={:.1}MB, eff_bw={:.1}GB/s, bg_cache=+{}/+{} (steady_misses=+{}), pool_misses=+{}",
+        "{label}_linear={:.1}MB ({:.2}x vs {:.1}MB F16, {:.2} bpw), total_gpu={:.1}MB, eff_bw={:.1}GB/s, bg_cache=+{}/+{} (steady_misses=+{}), pool_misses=+{}",
         (t.weights.linear_q4_bytes as f64) / 1e6,
         t.weights.linear_compression_ratio,
         (t.weights.linear_f16_bytes as f64) / 1e6,
@@ -1214,10 +1216,11 @@ fn format_q4_telemetry(t: &coeus_llm::Q4DecodeTelemetry) -> String {
 
 #[cfg(feature = "metal")]
 #[allow(clippy::too_many_arguments)]
-fn run_generate_q4_metal(
+fn run_generate_quant_metal(
     prompt_text: &str,
     model_dir: &Path,
     adapter: Option<&Path>,
+    scheme: coeus_llm::QuantScheme,
     max_new_tokens: usize,
     temperature: f64,
     repetition_penalty: f64,
@@ -1228,15 +1231,20 @@ fn run_generate_q4_metal(
     speculative_draft: Option<usize>,
     batch_size: usize,
 ) -> Result<(), String> {
+    let dtype_label = match scheme {
+        coeus_llm::QuantScheme::Q4Group64 => "q4",
+        coeus_llm::QuantScheme::Q8Group64 => "q8",
+    };
     if kv_sparse_top_k.is_some() {
-        return Err(
-            "--kv-sparse-top-k is not supported with --dtype q4 yet; use --dtype f16 or f32"
-                .to_owned(),
-        );
+        return Err(format!(
+            "--kv-sparse-top-k is not supported with --dtype {dtype_label} yet; use --dtype f16 or f32"
+        ));
     }
     let tokenizer = load_tokenizer(Some(model_dir))?;
     let resolved_template = template.unwrap_or_else(|| tokenizer.suggested_chat_template());
-    let mut model = coeus_llm::Q4FusedMetalLm::from_safetensors_dir(model_dir, adapter)?;
+    let mut model = coeus_llm::Q4FusedMetalLm::from_safetensors_dir_with_scheme(
+        model_dir, adapter, scheme, false,
+    )?;
     apply_kv_overrides(&mut model.config, sliding_window, sink_tokens, None);
     let (prompt_ids, gen_cfg) = prepare_generate_inputs(
         &tokenizer,
@@ -1249,9 +1257,9 @@ fn run_generate_q4_metal(
     if batch_size > 1 {
         let prompts: Vec<&[usize]> = vec![prompt_ids.as_slice(); batch_size];
         let out = model.generate_batched_with_metrics(&prompts, &gen_cfg)?;
-        let tele = format_q4_telemetry(&out.telemetry);
+        let tele = format_quant_telemetry(dtype_label, &out.telemetry);
         write_line(&format!(
-            "Generated (device=metal, dtype=q4, batch={batch_size}, total_decode_tokens={}, prefill_ms={:.1}, decode_ms={:.1}, step_ms={:.2}, agg_tok_per_sec={:.2}, {tele}): {:?}",
+            "Generated (device=metal, dtype={dtype_label}, batch={batch_size}, total_decode_tokens={}, prefill_ms={:.1}, decode_ms={:.1}, step_ms={:.2}, agg_tok_per_sec={:.2}, {tele}): {:?}",
             out.total_decode_tokens,
             out.prefill_ms,
             out.decode_ms,
@@ -1267,9 +1275,9 @@ fn run_generate_q4_metal(
         };
         let out = model.generate_speculative_with_metrics(&prompt_ids, &gen_cfg, &sc)?;
         let spec = &out.speculative;
-        let tele = format_q4_telemetry(&out.telemetry);
+        let tele = format_quant_telemetry(dtype_label, &out.telemetry);
         write_line(&format!(
-            "Generated (device=metal, dtype=q4, spec_draft={draft_k}, accept={}/{} [{:.1}%], tokens={}, prefill_ms={:.1}, decode_tokens={}, decode_ms={:.1}, tok_per_sec={:.2}, {tele}): {:?}",
+            "Generated (device=metal, dtype={dtype_label}, spec_draft={draft_k}, accept={}/{} [{:.1}%], tokens={}, prefill_ms={:.1}, decode_tokens={}, decode_ms={:.1}, tok_per_sec={:.2}, {tele}): {:?}",
             spec.draft_accepted,
             spec.draft_proposed,
             spec.acceptance_rate * 100.0,
@@ -1284,9 +1292,9 @@ fn run_generate_q4_metal(
     } else {
         let out = model.generate_with_metrics(&prompt_ids, &gen_cfg)?;
         let g = &out.generation;
-        let tele = format_q4_telemetry(&out.telemetry);
+        let tele = format_quant_telemetry(dtype_label, &out.telemetry);
         write_line(&format!(
-            "Generated (device=metal, dtype=q4, tokens={}, prefill_ms={:.1}, decode_tokens={}, decode_ms={:.1}, tok_per_sec={:.2}, {tele}): {:?}",
+            "Generated (device=metal, dtype={dtype_label}, tokens={}, prefill_ms={:.1}, decode_tokens={}, decode_ms={:.1}, tok_per_sec={:.2}, {tele}): {:?}",
             g.tokens.len(),
             g.prefill_ms,
             g.decode_tokens,
@@ -1304,12 +1312,13 @@ fn validate_f16_generate_dir(
 ) -> Result<&Path, String> {
     if no_merge_adapter {
         return Err(
-            "--no-merge-adapter requires --dtype f32; F16/Q4 adapter inference always merges in f32 before casting/quantizing"
+            "--no-merge-adapter requires --dtype f32; F16/Q4/Q8 adapter inference always merges in f32 before casting/quantizing"
                 .to_owned(),
         );
     }
     model_dir.ok_or_else(|| {
-        "--scratch requires --dtype f32; pass --model-dir <dir> for --dtype f16 or q4".to_owned()
+        "--scratch requires --dtype f32; pass --model-dir <dir> for --dtype f16, q4, or q8"
+            .to_owned()
     })
 }
 
@@ -1319,9 +1328,9 @@ fn run_merge_adapter(
     output_dir: &Path,
     dtype: DtypeKind,
 ) -> Result<(), String> {
-    if matches!(dtype, DtypeKind::Q4) {
+    if matches!(dtype, DtypeKind::Q4 | DtypeKind::Q8) {
         return Err(
-            "merge-adapter exports safetensors weights in --dtype f32 or f16 (pass --dtype q4 at generate/eval-answers time)"
+            "merge-adapter exports safetensors weights in --dtype f32 or f16 (pass --dtype q4 or q8 at generate/eval-answers time)"
                 .to_owned(),
         );
     }
@@ -1480,9 +1489,10 @@ fn run_eval_answers_f16_metal(
 
 #[cfg(feature = "metal")]
 #[allow(clippy::too_many_arguments)]
-fn run_eval_answers_q4_metal(
+fn run_eval_answers_quant_metal(
     model_dir: &Path,
     adapter: Option<&Path>,
+    scheme: coeus_llm::QuantScheme,
     suite_path: Option<&Path>,
     max_new_tokens: Option<usize>,
     temperature: f64,
@@ -1490,13 +1500,19 @@ fn run_eval_answers_q4_metal(
     speculative_draft: Option<usize>,
     as_json: bool,
 ) -> Result<(), String> {
+    let dtype_label = match scheme {
+        coeus_llm::QuantScheme::Q4Group64 => "q4",
+        coeus_llm::QuantScheme::Q8Group64 => "q8",
+    };
     let tokenizer = load_tokenizer(Some(model_dir))?;
     let resolved_template = template.unwrap_or_else(|| tokenizer.suggested_chat_template());
     let suite = match suite_path {
         Some(p) => AnswerEvalSuite::from_jsonl_file(p)?,
         None => AnswerEvalSuite::atlas_default(),
     };
-    let model = coeus_llm::Q4FusedMetalLm::from_safetensors_dir(model_dir, adapter)?;
+    let model = coeus_llm::Q4FusedMetalLm::from_safetensors_dir_with_scheme(
+        model_dir, adapter, scheme, false,
+    )?;
     let spec_cfg = speculative_draft.map(|k| SpeculativeConfig {
         draft_tokens: k,
         ..SpeculativeConfig::default()
@@ -1510,7 +1526,7 @@ fn run_eval_answers_q4_metal(
         temperature,
         spec_cfg.as_ref(),
     )?;
-    report_answer_eval(&report, "metal", "q4", as_json)
+    report_answer_eval(&report, "metal", dtype_label, as_json)
 }
 
 macro_rules! dispatch_device {
@@ -1708,7 +1724,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => Err(err),
         },
         "eval-answers" => match parse_eval_answers_args(&args[2..]) {
-            Ok(None) => write_line("usage: coeus-llm eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4] [--device cpu|metal] [--json]")
+            Ok(None) => write_line("usage: coeus-llm eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal] [--json]")
                 .map_err(|e| e.to_string()),
             Ok(Some(e)) => match e.dtype {
                 DtypeKind::F32 => dispatch_device!(
@@ -1773,20 +1789,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                DtypeKind::Q4 => {
+                DtypeKind::Q4 | DtypeKind::Q8 => {
                     let model_dir =
                         validate_f16_generate_dir(e.model_dir.as_deref(), e.no_merge_adapter)?;
+                    let label = if matches!(e.dtype, DtypeKind::Q8) {
+                        "Q8"
+                    } else {
+                        "Q4"
+                    };
                     match e.device {
-                        DeviceKind::Cpu => Err(
-                            "Q4 fused evaluation requires --device metal; use --dtype f32 on cpu"
-                                .to_owned(),
-                        ),
+                        DeviceKind::Cpu => Err(format!(
+                            "{label} fused evaluation requires --device metal; use --dtype f32 on cpu"
+                        )),
                         DeviceKind::Metal => {
                             #[cfg(feature = "metal")]
                             {
-                                run_eval_answers_q4_metal(
+                                let scheme = if matches!(e.dtype, DtypeKind::Q8) {
+                                    coeus_llm::QuantScheme::Q8Group64
+                                } else {
+                                    coeus_llm::QuantScheme::Q4Group64
+                                };
+                                run_eval_answers_quant_metal(
                                     model_dir,
                                     e.adapter.as_deref(),
+                                    scheme,
                                     e.suite.as_deref(),
                                     e.max_new_tokens,
                                     e.temperature,
@@ -1797,7 +1823,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             #[cfg(not(feature = "metal"))]
                             {
-                                let _ = model_dir;
+                                let _ = (model_dir, label);
                                 Err(
                                     "Metal backend not compiled in; rebuild with `--features metal`"
                                         .to_owned(),
@@ -1810,16 +1836,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => Err(err),
         },
         "generate" => match parse_generate_args(&args[2..]) {
-            Ok(None) => write_line("usage: coeus-llm generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=8>] [--template plain|chatml|llama3] [--dtype f32|f16|q4] [--device cpu|metal]")
+            Ok(None) => write_line("usage: coeus-llm generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=8>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal]")
                 .map_err(|e| e.to_string()),
             Ok(Some(g)) => {
                 // Default to 1.0 for greedy decoding so the zero-readback GPU argmax fast path runs.
                 let rep_pen = g
                     .repetition_penalty
                     .unwrap_or(if g.temperature <= 1e-6 { 1.0 } else { 1.05 });
-                if g.batch_size > 1 && (!matches!(g.dtype, DtypeKind::Q4) || !matches!(g.device, DeviceKind::Metal)) {
+                if g.batch_size > 1
+                    && (!matches!(g.dtype, DtypeKind::Q4 | DtypeKind::Q8)
+                        || !matches!(g.device, DeviceKind::Metal))
+                {
                     return Err(
-                        "--batch-size > 1 requires --dtype q4 --device metal"
+                        "--batch-size > 1 requires --dtype q4|q8 --device metal"
                             .to_owned()
                             .into(),
                     );
@@ -1893,21 +1922,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     }
-                    DtypeKind::Q4 => {
+                    DtypeKind::Q4 | DtypeKind::Q8 => {
                         let model_dir =
                             validate_f16_generate_dir(g.model_dir.as_deref(), g.no_merge_adapter)?;
+                        let label = if matches!(g.dtype, DtypeKind::Q8) {
+                            "Q8"
+                        } else {
+                            "Q4"
+                        };
                         match g.device {
-                            DeviceKind::Cpu => Err(
-                                "Q4 fused inference requires --device metal; use --dtype f32 on cpu"
-                                    .to_owned(),
-                            ),
+                            DeviceKind::Cpu => Err(format!(
+                                "{label} fused inference requires --device metal; use --dtype f32 on cpu"
+                            )),
                             DeviceKind::Metal => {
                                 #[cfg(feature = "metal")]
                                 {
-                                    run_generate_q4_metal(
+                                    let scheme = if matches!(g.dtype, DtypeKind::Q8) {
+                                        coeus_llm::QuantScheme::Q8Group64
+                                    } else {
+                                        coeus_llm::QuantScheme::Q4Group64
+                                    };
+                                    run_generate_quant_metal(
                                         &g.prompt,
                                         model_dir,
                                         g.adapter.as_deref(),
+                                        scheme,
                                         g.max_new_tokens,
                                         g.temperature,
                                         rep_pen,
@@ -1921,7 +1960,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 #[cfg(not(feature = "metal"))]
                                 {
-                                    let _ = model_dir;
+                                    let _ = (model_dir, label);
                                     Err(
                                         "Metal backend not compiled in; rebuild with `--features metal`"
                                             .to_owned(),
@@ -1941,7 +1980,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => Err(err),
         },
         "help" | "--help" | "-h" => write_line(
-            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  merge-adapter --model-dir <dir> --adapter <path> --output-dir <dir> [--dtype f32|f16]\n  eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4] [--device cpu|metal] [--json]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=8>] [--template plain|chatml|llama3] [--dtype f32|f16|q4] [--device cpu|metal]",
+            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  merge-adapter --model-dir <dir> --adapter <path> --output-dir <dir> [--dtype f32|f16]\n  eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal] [--json]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=8>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal]",
         )
         .map_err(|e| e.to_string()),
         other => Err(format!(
@@ -2454,6 +2493,27 @@ mod tests {
         assert_eq!(parsed.dtype, DtypeKind::Q4);
         assert_eq!(parsed.device, DeviceKind::Metal);
         assert_eq!(parsed.batch_size, 8);
+
+        let ok_q8: Vec<String> = [
+            "--model-dir",
+            "/tmp/m",
+            "--prompt",
+            "hi",
+            "--dtype",
+            "q8",
+            "--device",
+            "metal",
+            "--batch-size",
+            "4",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let parsed_q8 = parse_generate_args(&ok_q8)
+            .expect("valid q8 batch flags")
+            .expect("not help");
+        assert_eq!(parsed_q8.dtype, DtypeKind::Q8);
+        assert_eq!(parsed_q8.batch_size, 4);
 
         let too_big: Vec<String> = ["--scratch", "--prompt", "hi", "--batch-size", "9"]
             .into_iter()

@@ -529,6 +529,210 @@ pub fn verify_rust_snippet(code: &str, label: &str) -> Result<String, String> {
     Err(format!("rustc_fail:{label}: {first_line}"))
 }
 
+fn contains_unsafe_exec_token(code: &str) -> Option<&'static str> {
+    // Reject obvious host-interaction or unsafe constructs before executing
+    // model-generated Rust code against a behavioral test harness.
+    [
+        "unsafe",
+        "std::process",
+        "std::fs",
+        "std::net",
+        "std::env",
+        "std::ffi",
+        "extern ",
+    ]
+    .into_iter()
+    .find(|&pat| code.contains(pat))
+}
+
+/// Compile and execute a standalone Rust snippet against `test_harness`
+/// (`fn main() { ... }`) in an isolated, RAII-cleaned temporary directory with
+/// environment clearing and hard wall-clock timeouts.
+///
+/// # Errors
+///
+/// Returns an error string if the snippet contains forbidden macros/unsafe host
+/// APIs, fails to compile, times out, or fails the runtime assertions in
+/// `test_harness`.
+pub fn verify_rust_snippet_with_harness(
+    code: &str,
+    test_harness: &str,
+    label: &str,
+) -> Result<String, String> {
+    if let Some(pat) = contains_forbidden_macro(code) {
+        return Err(format!(
+            "rustc_blocked:{label}: forbidden macro/attribute '{pat}'"
+        ));
+    }
+    if let Some(pat) = contains_unsafe_exec_token(code) {
+        return Err(format!(
+            "rustc_blocked:{label}: disallowed token '{pat}' in executable harness check"
+        ));
+    }
+    let nonce = VERIFY_NONCE.fetch_add(1, Ordering::Relaxed);
+    let safe_label: String = label
+        .chars()
+        .take(32)
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "coeus_llm_rustc_exec_{}_{}_{}",
+        std::process::id(),
+        nonce,
+        safe_label
+    ));
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("temp dir error: {e}"))?;
+    let _cleanup = TempDirGuard(tmp_dir.clone());
+    let src_path = tmp_dir.join("harness.rs");
+    let bin_path = tmp_dir.join("harness_bin");
+
+    let combined = format!("{code}\n\n{test_harness}\n");
+    std::fs::write(&src_path, combined).map_err(|e| format!("harness write error: {e}"))?;
+
+    let mut cmd = Command::new("rustc");
+    cmd.env_clear();
+    for var in ["PATH", "HOME", "TMPDIR", "RUSTUP_HOME", "CARGO_HOME"] {
+        if let Some(val) = std::env::var_os(var) {
+            cmd.env(var, val);
+        }
+    }
+    let mut child = cmd
+        .arg("--edition")
+        .arg("2021")
+        .arg("--allow")
+        .arg("dead_code")
+        .arg("--allow")
+        .arg("unused_variables")
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("rustc_exec_error:{e}"))?;
+
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            const MAX_CAPTURE: usize = 64 * 1024;
+            let mut captured = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if captured.len() < MAX_CAPTURE {
+                            let take = n.min(MAX_CAPTURE - captured.len());
+                            captured.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            captured
+        })
+    });
+
+    let compile_timeout = Duration::from_secs(10);
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= compile_timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(handle) = stderr_handle {
+                        let _ = handle.join();
+                    }
+                    return Err(format!("rustc_timeout:{label}: compile exceeded 10s"));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(handle) = stderr_handle {
+                    let _ = handle.join();
+                }
+                return Err(format!("rustc_wait_error:{e}"));
+            }
+        }
+    };
+    let stderr_buf = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_buf);
+        let first_line = stderr.lines().next().unwrap_or("compile error");
+        return Err(format!("rustc_harness_compile_fail:{label}: {first_line}"));
+    }
+
+    let mut run_cmd = Command::new(&bin_path);
+    run_cmd.env_clear();
+    let mut run_child = run_cmd
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("rustc_harness_spawn_error:{e}"))?;
+    let run_stderr = run_child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            const MAX_CAPTURE: usize = 16 * 1024;
+            let mut captured = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if captured.len() < MAX_CAPTURE {
+                            let take = n.min(MAX_CAPTURE - captured.len());
+                            captured.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            captured
+        })
+    });
+    let run_timeout = Duration::from_secs(5);
+    let run_start = Instant::now();
+    let run_status = loop {
+        match run_child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if run_start.elapsed() >= run_timeout {
+                    let _ = run_child.kill();
+                    let _ = run_child.wait();
+                    if let Some(handle) = run_stderr {
+                        let _ = handle.join();
+                    }
+                    return Err(format!(
+                        "rustc_harness_timeout:{label}: runtime exceeded 5s"
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = run_child.kill();
+                let _ = run_child.wait();
+                if let Some(handle) = run_stderr {
+                    let _ = handle.join();
+                }
+                return Err(format!("rustc_harness_wait_error:{e}"));
+            }
+        }
+    };
+    let run_err_buf = run_stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+    if run_status.success() {
+        return Ok(format!("rustc_exec_ok:{label}"));
+    }
+    let err_txt = String::from_utf8_lossy(&run_err_buf);
+    let first_line = err_txt.lines().next().unwrap_or("runtime assertion failed");
+    Err(format!("rustc_harness_fail:{label}: {first_line}"))
+}
+
 fn is_refusal_only(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
     if lower.len() > 260 {

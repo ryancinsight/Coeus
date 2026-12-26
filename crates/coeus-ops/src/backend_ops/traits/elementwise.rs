@@ -519,6 +519,42 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
     ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
         None
     }
+
+    /// Optional affine 8-bit group-64 (`Q8Group64`) quantized matrix
+    /// multiplication `out[m, n] = a[m, k] @ dequant(q_weights, scales_biases)^T`.
+    ///
+    /// Returning `None` directs callers to fall back to dense execution.
+    #[allow(clippy::too_many_arguments)]
+    fn try_q8_matmul_storage(
+        &self,
+        _a: &Self::DeviceBuffer<T>,
+        _q_weights: &Self::DeviceBuffer<u32>,
+        _scales_biases: &Self::DeviceBuffer<u32>,
+        _m: usize,
+        _n: usize,
+        _k: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        None
+    }
+
+    /// Optional fused `Q8Group64` gate+up SwiGLU projection
+    /// `out[m, n] = silu(a @ gate^T) * (a @ up^T)` sharing the activation load.
+    ///
+    /// Returning `None` directs callers to fall back to unfused execution.
+    #[allow(clippy::too_many_arguments)]
+    fn try_q8_gate_up_swiglu_storage(
+        &self,
+        _a: &Self::DeviceBuffer<T>,
+        _gate_q: &Self::DeviceBuffer<u32>,
+        _gate_sb: &Self::DeviceBuffer<u32>,
+        _up_q: &Self::DeviceBuffer<u32>,
+        _up_sb: &Self::DeviceBuffer<u32>,
+        _m: usize,
+        _n: usize,
+        _k: usize,
+    ) -> Option<Result<Self::DeviceBuffer<T>, Self::Error>> {
+        None
+    }
 }
 
 /// Provider-owned scalar exponentiation.

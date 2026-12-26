@@ -23,22 +23,26 @@ pub use coeus_accelerator::{
 pub use hephaestus_metal::StoragePoolStats;
 pub use hephaestus_wgpu::BindGroupCacheStats;
 
-/// Zero-allocation Hephaestus Metal primitives for fused Q4 LLM decoding
-/// (`Q4Group64` GEMV/SwiGLU, fused `Residual+RMSNorm`, `QK-Norm+RoPE+KV-Write`,
-/// multi-query `Flash-Decode`, embedding gather, strided copy, and argmax).
+/// Zero-allocation Hephaestus Metal primitives for fused Q4/Q8 LLM decoding
+/// (`Q4Group64` / `Q8Group64` GEMV/SwiGLU, fused `Residual+RMSNorm`,
+/// `QK-Norm+RoPE+KV-Write`, multi-query `Flash-Decode`, embedding gather,
+/// strided copy, argmax, and selective bind-group cache eviction).
 pub mod fused_q4 {
     pub use hephaestus_core::{
-        dequantize_q4_group64_f32, quantize_q4_group64_f16, quantize_q4_group64_f32, ArgReduceOps,
+        dequantize_q4_group64_f32, dequantize_q8_group64_f32, quantize_q4_group64_f16,
+        quantize_q4_group64_f32, quantize_q8_group64_f16, quantize_q8_group64_f32, ArgReduceOps,
         ComputeDevice, DenseProductOps, DeviceBuffer, ElementwiseOps, EmbeddingOps,
         FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError, Q4Group64Packed,
-        QkNormRopeKvWriteConfig, QuantizedMatmulOps, RmsNormOps, RotaryEmbeddingOps, StridedView,
-        FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q, Q4_GROUP_SIZE, Q4_WEIGHTS_PER_U32,
+        Q8Group64Packed, QkNormRopeKvWriteConfig, QuantizedMatmulOps, RmsNormOps,
+        RotaryEmbeddingOps, StridedView, FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q, Q4_GROUP_SIZE,
+        Q4_WEIGHTS_PER_U32, Q8_GROUP_SIZE, Q8_WEIGHTS_PER_U32,
     };
     pub use hephaestus_metal::{
         MetalArgReduceOps, MetalBuffer, MetalDenseProductOps, MetalDevice, MetalElementwiseOps,
         MetalEmbeddingOps, MetalFlashAttentionDecodeOps, MetalQuantizedMatmulOps, MetalRmsNormOps,
         MetalRotaryEmbeddingOps,
     };
+    pub use hephaestus_wgpu::wgpu::Buffer as RawWgpuBuffer;
     pub use leto::Layout as LetoLayout;
 }
 

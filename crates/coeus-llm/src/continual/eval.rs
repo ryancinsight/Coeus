@@ -1,7 +1,9 @@
 //! Automated domain perplexity benchmark and regression-gated adapter promotion.
 
 use crate::continual::schema::{ConversationRecord, DomainTag};
-use crate::continual::verify::{extract_rust_blocks, verify_rust_snippet};
+use crate::continual::verify::{
+    extract_rust_blocks, verify_rust_snippet, verify_rust_snippet_with_harness,
+};
 use crate::distill::IGNORE_INDEX;
 use crate::generate::{
     generate_speculative_with_metrics, generate_with_metrics, GenerationConfig, SpeculativeConfig,
@@ -467,6 +469,11 @@ pub struct AnswerProbe {
     /// Require at least one fenced Rust code block that compiles cleanly with `rustc`.
     #[serde(default)]
     pub check_rust_compile: bool,
+    /// Optional Rust `fn main()` behavioral test harness appended to extracted
+    /// Rust code blocks and executed in an isolated sandbox to verify runtime
+    /// correctness (not just compilation).
+    #[serde(default)]
+    pub rust_test_harness: Option<String>,
     /// Require balanced `<think>...</think>` tags (when `<think>` is emitted)
     /// and a non-empty final answer after `</think>`.
     #[serde(default = "default_true")]
@@ -497,10 +504,33 @@ impl AnswerEvalSuite {
                     required_all: Vec::new(),
                     required_any: vec![
                         vec!["rho".to_owned(), "ρ".to_owned(), "density".to_owned()],
-                        vec!["rayl".to_owned(), "kg/(m".to_owned(), "pa·s/m".to_owned(), "pa*s/m".to_owned(), "kg m".to_owned()],
+                        vec![
+                            "rho * c".to_owned(),
+                            "rho*c".to_owned(),
+                            "\\rho c".to_owned(),
+                            "\\rho * c".to_owned(),
+                            "\\rho\\cdot c".to_owned(),
+                            "ρc".to_owned(),
+                            "ρ * c".to_owned(),
+                            "ρ·c".to_owned(),
+                            "ρ⋅c".to_owned(),
+                            "ρ × c".to_owned(),
+                            "density times".to_owned(),
+                            "density ×".to_owned(),
+                            "density *".to_owned(),
+                        ],
+                        vec!["rayl".to_owned(), "kg/(m".to_owned(), "kg·m".to_owned(), "pa·s/m".to_owned(), "pa*s/m".to_owned(), "kg m".to_owned()],
                     ],
-                    forbidden: Vec::new(),
+                    forbidden: vec![
+                        "1000 kg/m".to_owned(),
+                        "1,000 kg/m".to_owned(),
+                        "1000 kg /".to_owned(),
+                        "10^3 kg".to_owned(),
+                        "m³/(s".to_owned(),
+                        "m^3/(s".to_owned(),
+                    ],
                     check_rust_compile: false,
+                    rust_test_harness: None,
                     require_balanced_think: true,
                     max_new_tokens: 192,
                 },
@@ -510,11 +540,26 @@ impl AnswerEvalSuite {
                     prompt: "Define the ultrasound Mechanical Index (MI) formula and explain what physical bioeffect it estimates.".to_owned(),
                     required_all: Vec::new(),
                     required_any: vec![
-                        vec!["cavitation".to_owned(), "mechanical".to_owned()],
-                        vec!["sqrt".to_owned(), "√".to_owned(), "square root".to_owned(), "frequency".to_owned()],
+                        vec!["cavitation".to_owned()],
+                        vec!["sqrt".to_owned(), "√".to_owned(), "square root".to_owned()],
+                        vec![
+                            "mhz".to_owned(),
+                            "frequency".to_owned(),
+                            "sqrt(f".to_owned(),
+                            "√f".to_owned(),
+                            "√(f".to_owned(),
+                        ],
+                        vec![
+                            "p_r".to_owned(),
+                            "p_neg".to_owned(),
+                            "pnp".to_owned(),
+                            "rarefactional".to_owned(),
+                            "peak negative".to_owned(),
+                        ],
                     ],
                     forbidden: Vec::new(),
                     check_rust_compile: false,
+                    rust_test_harness: None,
                     require_balanced_think: true,
                     max_new_tokens: 192,
                 },
@@ -524,11 +569,45 @@ impl AnswerEvalSuite {
                     prompt: "Write the linear 3D scalar acoustic wave equation for pressure p(r, t) with sound speed c_0.".to_owned(),
                     required_all: Vec::new(),
                     required_any: vec![
-                        vec!["c_0".to_owned(), "c0".to_owned(), "c^2".to_owned(), "c²".to_owned()],
-                        vec!["laplacian".to_owned(), "∇".to_owned(), "nabla".to_owned(), "d^2p".to_owned(), "∂".to_owned()],
+                        vec![
+                            "1 / c_0^2".to_owned(),
+                            "1/c_0^2".to_owned(),
+                            "1 / c_0²".to_owned(),
+                            "1/c_0²".to_owned(),
+                            "1 / c0^2".to_owned(),
+                            "1/c0^2".to_owned(),
+                            "1 / c0²".to_owned(),
+                            "1/c0²".to_owned(),
+                            "1 / c^2".to_owned(),
+                            "1/c^2".to_owned(),
+                            "1 / c²".to_owned(),
+                            "1/c²".to_owned(),
+                            "\\frac{1}{c_0^2}".to_owned(),
+                            "\\frac{1}{c^2}".to_owned(),
+                            "c_0^{-2}".to_owned(),
+                            "c_0^-2".to_owned(),
+                        ],
+                        vec![
+                            "laplacian".to_owned(),
+                            "∇²".to_owned(),
+                            "∇^2".to_owned(),
+                            "\\nabla^2".to_owned(),
+                            "nabla^2".to_owned(),
+                            "nabla²".to_owned(),
+                            "Δp".to_owned(),
+                        ],
+                        vec![
+                            "∂²p".to_owned(),
+                            "∂^2p".to_owned(),
+                            "∂²".to_owned(),
+                            "\\partial^2".to_owned(),
+                            "d^2p/dt^2".to_owned(),
+                            "d²p/dt²".to_owned(),
+                        ],
                     ],
                     forbidden: Vec::new(),
                     check_rust_compile: false,
+                    rust_test_harness: None,
                     require_balanced_think: true,
                     max_new_tokens: 192,
                 },
@@ -549,6 +628,7 @@ impl AnswerEvalSuite {
                     ],
                     forbidden: Vec::new(),
                     check_rust_compile: false,
+                    rust_test_harness: None,
                     require_balanced_think: true,
                     max_new_tokens: 192,
                 },
@@ -560,6 +640,14 @@ impl AnswerEvalSuite {
                     required_any: Vec::new(),
                     forbidden: Vec::new(),
                     check_rust_compile: true,
+                    rust_test_harness: Some(
+                        "fn main() {\n\
+                         \x20   assert!((dot(&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0]) - 32.0).abs() < 1e-5);\n\
+                         \x20   assert!((dot(&[-1.5, 2.0], &[4.0, -3.0]) - (-12.0)).abs() < 1e-5);\n\
+                         \x20   assert_eq!(dot(&[], &[]), 0.0);\n\
+                         }"
+                        .to_owned(),
+                    ),
                     require_balanced_think: true,
                     max_new_tokens: 256,
                 },
@@ -569,10 +657,26 @@ impl AnswerEvalSuite {
                     prompt: "Explain why Rust forbids having a mutable reference `&mut T` and an immutable reference `&T` to the same data simultaneously.".to_owned(),
                     required_all: Vec::new(),
                     required_any: vec![
-                        vec!["alias".to_owned(), "data race".to_owned(), "borrow".to_owned(), "exclusive".to_owned()],
+                        vec![
+                            "data race".to_owned(),
+                            "aliasing".to_owned(),
+                            "alias".to_owned(),
+                            "dangling".to_owned(),
+                            "iterator invalidation".to_owned(),
+                            "undefined behavior".to_owned(),
+                        ],
+                        vec![
+                            "exclusive".to_owned(),
+                            "shared".to_owned(),
+                            "mutat".to_owned(),
+                            "modify".to_owned(),
+                            "read".to_owned(),
+                            "write".to_owned(),
+                        ],
                     ],
                     forbidden: Vec::new(),
                     check_rust_compile: false,
+                    rust_test_harness: None,
                     require_balanced_think: true,
                     max_new_tokens: 192,
                 },
@@ -660,16 +764,35 @@ pub fn score_answer_probe(probe: &AnswerProbe, response: &str) -> (bool, String,
             failures.push(format!("response contained forbidden substring '{bad}'"));
         }
     }
-    if probe.check_rust_compile {
+    if probe.check_rust_compile || probe.rust_test_harness.is_some() {
         let blocks = extract_rust_blocks(final_answer);
         if blocks.is_empty() {
             failures.push("expected at least one ```rust fenced code block".to_owned());
         } else {
+            let mut harness_passed = probe.rust_test_harness.is_none();
+            let mut last_harness_err = None;
             for (bi, block) in blocks.iter().enumerate() {
                 let label = format!("{}_{bi}", probe.id);
-                if let Err(err) = verify_rust_snippet(block, &label) {
-                    failures.push(format!("rust block #{bi} failed rustc: {err}"));
+                if probe.check_rust_compile {
+                    if let Err(err) = verify_rust_snippet(block, &label) {
+                        failures.push(format!("rust block #{bi} failed rustc: {err}"));
+                        continue;
+                    }
                 }
+                if let Some(ref harness) = probe.rust_test_harness {
+                    if !harness_passed {
+                        match verify_rust_snippet_with_harness(block, harness, &label) {
+                            Ok(_) => harness_passed = true,
+                            Err(err) => last_harness_err = Some(err),
+                        }
+                    }
+                }
+            }
+            if !harness_passed {
+                failures.push(format!(
+                    "rust behavioral harness failed: {}",
+                    last_harness_err.unwrap_or_else(|| "no passing rust block".to_owned())
+                ));
             }
         }
     }

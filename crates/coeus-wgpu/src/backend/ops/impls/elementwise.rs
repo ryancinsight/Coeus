@@ -4,11 +4,12 @@ use crate::backend::{WgpuBackend, WgpuScalar};
 use coeus_accelerator::{
     fused_flash_decode, fused_flash_decode_multi_query, fused_flash_decode_paged,
     fused_flash_decode_paged_two_tier, fused_flash_decode_two_tier, fused_invert_unit_lower_tri,
-    fused_q4_gate_up_swiglu, fused_q4_matmul, fused_quest_select_blocks,
-    fused_quest_select_blocks_into, fused_rms_norm_offset, fused_rms_norm_residual,
-    ActivationUnaryOperations, ArithmeticUnaryOperations, ElementwiseProvider, FlashDecodeProvider,
-    HephaestusBackend, LinearAttentionProvider, ParameterizedElementwiseProvider,
-    QuantizedMatmulProvider, RmsNormProvider, ScalarPowerProvider,
+    fused_q4_gate_up_swiglu, fused_q4_matmul, fused_q8_gate_up_swiglu, fused_q8_matmul,
+    fused_quest_select_blocks, fused_quest_select_blocks_into, fused_rms_norm_offset,
+    fused_rms_norm_residual, ActivationUnaryOperations, ArithmeticUnaryOperations,
+    ElementwiseProvider, FlashDecodeProvider, HephaestusBackend, LinearAttentionProvider,
+    ParameterizedElementwiseProvider, QuantizedMatmulProvider, RmsNormProvider,
+    ScalarPowerProvider,
 };
 use coeus_core::Layout;
 use hephaestus_core::DialectScalar;
@@ -243,6 +244,43 @@ unsafe impl ElementwiseProvider<f32> for WgpuBackend {
         hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
     > {
         Some(fused_q4_gate_up_swiglu::<Self, f32>(
+            a, gate_q, gate_sb, up_q, up_sb, m, n, k,
+        ))
+    }
+
+    fn try_q8_matmul(
+        a: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        q_weights: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        scales_biases: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_q8_matmul::<Self, f32>(
+            a,
+            q_weights,
+            scales_biases,
+            m,
+            n,
+            k,
+        ))
+    }
+
+    fn try_q8_gate_up_swiglu(
+        a: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>,
+        gate_q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        gate_sb: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        up_q: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        up_sb: &<Self::Device as hephaestus_core::ComputeDevice>::Buffer<u32>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Option<
+        hephaestus_core::Result<<Self::Device as hephaestus_core::ComputeDevice>::Buffer<f32>>,
+    > {
+        Some(fused_q8_gate_up_swiglu::<Self, f32>(
             a, gate_q, gate_sb, up_q, up_sb, m, n, k,
         ))
     }
