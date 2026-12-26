@@ -105,9 +105,9 @@ unsafe impl ComputeBackend for SequentialBackend {
     }
 }
 
-// SAFETY: the loop calls the closure exactly once for each index in
-// `[start, end)` and for no other index, and returns only after every call
-// has completed.
+// SAFETY: every call runs inline. Normal return visits every index in
+// `[start, end)` exactly once and for no other index; unwind stops the loop
+// with no outstanding invocation or retained callback.
 unsafe impl Backend for SequentialBackend {
     #[inline]
     fn parallel_for<F>(&self, start: usize, end: usize, f: F)

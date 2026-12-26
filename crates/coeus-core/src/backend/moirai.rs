@@ -137,7 +137,10 @@ unsafe impl ComputeBackend for MoiraiBackend {
 
 // SAFETY: `for_each_index_with` calls the closure exactly once for each
 // offset in `0..len` and joins every task before returning, so `f` runs
-// exactly once for each index in `[start, end)` and for no other index.
+// exactly once for each index in `[start, end)` and for no other index. Its
+// scoped data-parallel implementation catches callback panics, drains admitted
+// work, then propagates the failure; no callback survives unwind. The real
+// threshold-crossing panic regression lives in tests/core_ops/backend/dispatch.rs.
 unsafe impl Backend for MoiraiBackend {
     #[inline]
     fn parallel_for<F>(&self, start: usize, end: usize, f: F)
