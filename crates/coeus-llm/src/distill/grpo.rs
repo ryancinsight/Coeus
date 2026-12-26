@@ -454,11 +454,33 @@ impl<
         stop_token_ids: &[usize],
     ) -> Result<(GrpoStepMetrics, Vec<GrpoRollout>), String> {
         let prompt_ids = tokenizer.encode(&prompt.prompt);
+        self.train_step_with_prompt_ids(
+            model,
+            reference_model,
+            tokenizer,
+            prompt,
+            &prompt_ids,
+            stop_token_ids,
+        )
+    }
+
+    /// Execute one GRPO optimization step using pre-tokenized `prompt_ids`
+    /// (eliminating BOS / BPE-boundary skew against `prepare_generate_inputs`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on empty `prompt_ids`, generation, forward, backward, or step failure.
+    pub fn train_step_with_prompt_ids<Tok: Tokenizer>(
+        &mut self,
+        model: &mut LoopedCausalLm<T, B>,
+        reference_model: Option<&LoopedCausalLm<T, B>>,
+        tokenizer: &Tok,
+        prompt: &GrpoPrompt,
+        prompt_ids: &[usize],
+        stop_token_ids: &[usize],
+    ) -> Result<(GrpoStepMetrics, Vec<GrpoRollout>), String> {
         if prompt_ids.is_empty() {
-            return Err(format!(
-                "GRPO prompt '{}' tokenized to empty sequence",
-                prompt.id
-            ));
+            return Err(format!("GRPO prompt '{}' has empty prompt_ids", prompt.id));
         }
         let prompt_len = prompt_ids.len();
         let g_size = self.config.group_size;
@@ -486,7 +508,7 @@ impl<
             };
             let out = {
                 let _ng = no_grad_guard();
-                model.generate_with_metrics(&prompt_ids, &gen_cfg, 256)?
+                model.generate_with_metrics(prompt_ids, &gen_cfg, 256)?
             };
             let decoded = tokenizer.decode(&out.token_ids);
             let (passed, reward) = score_grpo_completion(
@@ -497,7 +519,7 @@ impl<
                 max_loops,
                 self.config.loop_efficiency_bonus,
             );
-            let mut full = prompt_ids.clone();
+            let mut full = prompt_ids.to_vec();
             full.extend_from_slice(&out.token_ids);
             raw_seqs.push(full);
             rewards.push(reward);

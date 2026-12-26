@@ -3330,12 +3330,6 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         } else {
             <T as FloatElement>::from_f64(eff_scale_f64)
         };
-        let eff_scale_tensor = if scale_is_default {
-            self.scale_t.clone()
-        } else {
-            Tensor::full_on([1], eff_scale, &backend)?
-        };
-
         let is_empty_cache = shared_cache.seq_len() == 0
             || (matches!(
                 shared_cache.policy(),
@@ -3351,6 +3345,11 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 .into(),
             });
         }
+        let eff_scale_tensor = if scale_is_default {
+            self.scale_t.clone()
+        } else {
+            Tensor::full_on([1], eff_scale, &backend)?
+        };
 
         // Fast fused zero-concat, zero-repeat-KV decode path for `seq_q == 1` inference.
         let fused_window: Option<(Option<usize>, usize)> = if seq_q == 1
@@ -6341,17 +6340,35 @@ mod tests {
         .unwrap();
         let rope = RotaryEmbedding::<f32, MoiraiBackend>::new(256, d_head, 10_000.0).unwrap();
 
-        // Single-tier (seq < KV_BLOCK_SIZE) and two-tier (seq > KV_BLOCK_SIZE).
+        // Single-tier, exact boundary (`tail_k: None`), two-tier (`seq > KV_BLOCK_SIZE`),
+        // rolling-tail SWA (`window_size < KV_BLOCK_SIZE`), zero-window SWA with sinks,
+        // BlockSparse with non-unit scale, and batch > 1.
         let policies = [
-            ("full_short", KvCachePolicy::Full, 12usize, 1.0_f64),
+            ("full_short", 1usize, KvCachePolicy::Full, 12usize, 1.0_f64),
+            (
+                "full_exact_block",
+                1usize,
+                KvCachePolicy::Full,
+                KV_BLOCK_SIZE,
+                1.0_f64,
+            ),
             (
                 "full_two_tier",
+                1usize,
                 KvCachePolicy::Full,
                 KV_BLOCK_SIZE + 5,
                 1.0_f64,
             ),
             (
+                "full_batch2",
+                2usize,
+                KvCachePolicy::Full,
+                KV_BLOCK_SIZE + 3,
+                1.1_f64,
+            ),
+            (
                 "swa_absolute",
+                1usize,
                 KvCachePolicy::SlidingWindow {
                     window_size: 20,
                     num_sink_tokens: 4,
@@ -6361,7 +6378,30 @@ mod tests {
                 1.25_f64,
             ),
             (
+                "swa_rolling_tail",
+                1usize,
+                KvCachePolicy::SlidingWindow {
+                    window_size: 8,
+                    num_sink_tokens: 4,
+                    rope_mode: SinkRopeMode::Absolute,
+                },
+                KV_BLOCK_SIZE + 7,
+                1.0_f64,
+            ),
+            (
+                "swa_zero_window_sinks",
+                1usize,
+                KvCachePolicy::SlidingWindow {
+                    window_size: 0,
+                    num_sink_tokens: 4,
+                    rope_mode: SinkRopeMode::Absolute,
+                },
+                10usize,
+                1.0_f64,
+            ),
+            (
                 "block_sparse_scaled",
+                1usize,
                 KvCachePolicy::BlockSparse {
                     top_k_blocks: 2,
                     num_sink_blocks: 0,
@@ -6372,12 +6412,12 @@ mod tests {
             ),
         ];
 
-        for (label, policy, prefill_len, scale_mult) in policies {
-            let p_vals: Vec<f32> = (0..prefill_len * d_model)
+        for (label, batch, policy, prefill_len, scale_mult) in policies {
+            let p_vals: Vec<f32> = (0..batch * prefill_len * d_model)
                 .map(|i| ((i as f32) * 0.13).sin() * 0.35)
                 .collect();
             let xp = Var::new(
-                Tensor::from_slice_on([1, prefill_len, d_model], &p_vals, &backend).unwrap(),
+                Tensor::from_slice_on([batch, prefill_len, d_model], &p_vals, &backend).unwrap(),
                 false,
             )
             .unwrap();
@@ -6393,40 +6433,42 @@ mod tests {
                 )
                 .unwrap();
 
-            let d_vals: Vec<f32> = (0..d_model)
+            let d_vals: Vec<f32> = (0..batch * d_model)
                 .map(|i| ((i as f32) * 0.29).cos() * 0.4)
                 .collect();
             let xd = Var::new(
-                Tensor::from_slice_on([1, 1, d_model], &d_vals, &backend).unwrap(),
+                Tensor::from_slice_on([batch, 1, d_model], &d_vals, &backend).unwrap(),
                 false,
             )
             .unwrap();
 
-            // Reference: grad-enabled path forces `snapshot_kv()` + `repeat_kv_tracked`.
-            let ref_out = gqa
-                .forward_with_rope_shared_kv(&xd, &rope, prefill_len, None, &cache, scale_mult)
-                .unwrap()
-                .tensor
-                .to_vec()
-                .unwrap();
-            // Fast path: `no_grad_guard()` routes through fused single/two-tier decode.
-            let fused_out = {
-                let _ng = coeus_autograd::no_grad_guard();
-                gqa.forward_with_rope_shared_kv(&xd, &rope, prefill_len, None, &cache, scale_mult)
+            // Check both loop>0 invariant (`prefill_len - 1`, where `offset + 1 == total_seen`)
+            // and next-token decode offset (`prefill_len`).
+            for q_pos in [prefill_len - 1, prefill_len] {
+                let ref_out = gqa
+                    .forward_with_rope_shared_kv(&xd, &rope, q_pos, None, &cache, scale_mult)
                     .unwrap()
                     .tensor
                     .to_vec()
-                    .unwrap()
-            };
-            let max_diff = ref_out
-                .iter()
-                .zip(fused_out.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0_f32, f32::max);
-            assert!(
-                max_diff < 1e-4,
-                "{label}: fused shared-KV decode max_diff={max_diff}"
-            );
+                    .unwrap();
+                let fused_out = {
+                    let _ng = coeus_autograd::no_grad_guard();
+                    gqa.forward_with_rope_shared_kv(&xd, &rope, q_pos, None, &cache, scale_mult)
+                        .unwrap()
+                        .tensor
+                        .to_vec()
+                        .unwrap()
+                };
+                let max_diff = ref_out
+                    .iter()
+                    .zip(fused_out.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_diff < 1e-4,
+                    "{label} (q_pos={q_pos}): fused shared-KV decode max_diff={max_diff}"
+                );
+            }
             assert_eq!(cache.total_seen(), prefill_len);
         }
     }

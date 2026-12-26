@@ -1993,7 +1993,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             },
             Ok(None) => write_line(
-                "usage: coeus-llm loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--init strided|average|middle] [--shared-kv | --no-shared-kv] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--replay <jsonl>] [--distill-steps 24] [--adapter-warmup-steps 0] [--kd-weight 0.5] [--hidden-weight 0.5] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain|llama3]",
+                "usage: coeus-llm loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--init strided|average|middle] [--shared-kv | --no-shared-kv] [--no-mol] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--replay <jsonl>] [--distill-steps 24] [--adapter-warmup-steps 0] [--kd-weight 0.5] [--hidden-weight 0.5] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain|llama3]",
             )
             .map_err(|e| e.to_string()),
             Err(err) => Err(err),
@@ -2005,7 +2005,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => Err(err),
         },
         "help" | "--help" | "-h" => write_line(
-            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--init strided|average|middle] [--shared-kv | --no-shared-kv] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--replay <jsonl>] [--distill-steps 24] [--adapter-warmup-steps 0] [--kd-weight 0.5] [--hidden-weight 0.5] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain|llama3]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  merge-adapter --model-dir <dir> --adapter <path> --output-dir <dir> [--dtype f32|f16]\n  eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal] [--json]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=8>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal]",
+            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--init strided|average|middle] [--shared-kv | --no-shared-kv] [--no-mol] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--replay <jsonl>] [--distill-steps 24] [--adapter-warmup-steps 0] [--kd-weight 0.5] [--hidden-weight 0.5] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain|llama3]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  merge-adapter --model-dir <dir> --adapter <path> --output-dir <dir> [--dtype f32|f16]\n  eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal] [--json]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=8>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal]",
         )
         .map_err(|e| e.to_string()),
         other => Err(format!(
@@ -2031,6 +2031,7 @@ struct LoopDistillArgs {
     coda: usize,
     init: LoopInitStrategy,
     shared_kv: bool,
+    mol_enabled: bool,
     lora_rank: usize,
     mol_target: f64,
     mol_exit_threshold: f64,
@@ -2044,7 +2045,7 @@ struct LoopDistillArgs {
     lr: f64,
     eval_answers: bool,
     prompt: String,
-    max_new_tokens: usize,
+    max_new_tokens: Option<usize>,
     template: Option<ChatTemplate>,
 }
 
@@ -2070,6 +2071,7 @@ fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDistillArgs>, S
     let mut coda = None;
     let mut init = None;
     let mut shared_kv = true;
+    let mut mol_enabled = true;
     let mut lora_rank = None;
     let mut mol_target = None;
     let mut mol_exit_threshold = None;
@@ -2130,6 +2132,13 @@ fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDistillArgs>, S
                     return Err("--no-shared-kv does not take a value".to_owned());
                 }
                 shared_kv = false;
+                i += 1;
+            }
+            "--no-mol" => {
+                if inline.is_some() {
+                    return Err("--no-mol does not take a value".to_owned());
+                }
+                mol_enabled = false;
                 i += 1;
             }
             "--eval-answers" => {
@@ -2282,6 +2291,7 @@ fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDistillArgs>, S
         coda: coda.unwrap_or(2),
         init: init.unwrap_or(LoopInitStrategy::StridedFirst),
         shared_kv,
+        mol_enabled,
         lora_rank: lora_rank.unwrap_or(8),
         mol_target: eff_mol_target,
         mol_exit_threshold: eff_mol_exit,
@@ -2298,64 +2308,54 @@ fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDistillArgs>, S
             "State the formula for specific acoustic impedance Z in terms of density and sound speed, and give its SI unit."
                 .to_owned()
         }),
-        max_new_tokens: max_new_tokens.unwrap_or(256),
+        max_new_tokens,
         template,
     }))
 }
 
-fn format_prompt_string(prompt_text: &str, template: ChatTemplate) -> String {
-    match template {
-        ChatTemplate::Plain => format!("USR: {prompt_text}\nAST: "),
-        ChatTemplate::ChatMl => {
-            format!("<|im_start|>user\n{prompt_text}<|im_end|>\n<|im_start|>assistant\n")
-        }
-        ChatTemplate::Llama3 => format!(
-            "<|start_header_id|>user<|end_header_id|>\n\n{prompt_text}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
-        ),
-    }
-}
-
 fn loop_distill_domain_corpus() -> Vec<Vec<ChatTurn>> {
+    // Non-leaked multi-domain curriculum: NONE of these 10 prompts overlap with
+    // the 6 held-out probes in `AnswerEvalSuite::atlas_default()`.
     let pairs: &[(&str, &str)] = &[
         (
-            "State the formula for specific acoustic impedance Z in terms of density and sound speed, and give its SI unit.",
-            "The specific acoustic impedance is Z = ρ * c, where ρ is medium density (kg/m³) and c is sound speed (m/s). Its SI unit is the rayl (1 Rayl = 1 kg/(m²·s) = 1 Pa·s/m).",
-        ),
-        (
-            "Define the ultrasound Mechanical Index (MI) formula and explain what physical bioeffect it estimates.",
-            "The Mechanical Index is MI = p_r / sqrt(f), where p_r is the derated peak rarefactional (negative) acoustic pressure in MPa and f is the ultrasound center frequency in MHz. It estimates the likelihood of non-thermal acoustic cavitation.",
-        ),
-        (
-            "Write the linear 3D scalar acoustic wave equation for pressure p(r, t) with sound speed c_0.",
-            "The linear 3D scalar acoustic wave equation is ∇²p - (1 / c_0²) * ∂²p/∂t² = 0, where ∇² is the Laplacian operator and c_0 is the small-signal speed of sound.",
-        ),
-        (
-            "What does CEM43 stand for in therapeutic ultrasound thermal dosimetry, and what reference temperature does it use?",
-            "CEM43 stands for Cumulative Equivalent Minutes at 43 °C. It converts time-temperature exposure histories into an equivalent duration at the 43 °C reference temperature.",
-        ),
-        (
-            "Write a standalone Rust function `pub fn dot(a: &[f32], b: &[f32]) -> f32` inside a ```rust code block that computes the dot product using iterators with no external crates.",
-            "```rust\npub fn dot(a: &[f32], b: &[f32]) -> f32 {\n    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()\n}\n```",
-        ),
-        (
-            "Explain why Rust forbids having a mutable reference `&mut T` and an immutable reference `&T` to the same data simultaneously.",
-            "Rust enforces exclusive mutability or shared immutability to prevent aliasing bugs, data races, dangling references, and iterator invalidation at compile time without undefined behavior.",
+            "Give the normal-incidence acoustic intensity reflection coefficient R between media of impedances Z1 and Z2.",
+            "At normal incidence, the intensity reflection coefficient is R = ((Z2 - Z1) / (Z2 + Z1))², and the intensity transmission coefficient is T = 1 - R.",
         ),
         (
             "How does ultrasonic attenuation in soft tissue vary with frequency f?",
             "Attenuation follows a power law α(f) = α_0 * f^y (typically y ≈ 1.0 to 1.3 in soft tissue), commonly approximated linearly as roughly 0.5 dB/(cm·MHz) for diagnostic ultrasound.",
         ),
         (
-            "Give the normal-incidence acoustic intensity reflection coefficient R between media of impedances Z1 and Z2.",
-            "At normal incidence, the intensity reflection coefficient is R = ((Z2 - Z1) / (Z2 + Z1))², and the intensity transmission coefficient is T = 1 - R.",
-        ),
-        (
             "What thickness d gives the fundamental thickness-mode resonance of a piezoelectric ultrasound transducer element at frequency f_0?",
             "A half-wavelength piezoelectric plate resonates at d = λ / 2 = c / (2 * f_0), where c is the longitudinal sound speed inside the piezoelectric material.",
         ),
         (
+            "Write the Westervelt equation governing finite-amplitude nonlinear ultrasound propagation.",
+            "∇²p - (1 / c_0²) ∂²p/∂t² + (δ / c_0⁴) ∂³p/∂t³ + (β / (ρ_0 c_0⁴)) ∂²(p²)/∂t² = 0, where δ is acoustic diffusivity and β is the nonlinearity coefficient.",
+        ),
+        (
+            "State Snell's law for acoustic wave refraction at an interface between media with sound speeds c_1 and c_2.",
+            "sin(θ_i) / c_1 = sin(θ_t) / c_2, where θ_i is the incident angle and θ_t is the transmitted angle measured from the interface normal.",
+        ),
+        (
+            "What is the ultrasound Doppler frequency shift Δf for a scatterer moving at velocity v at angle θ to the beam?",
+            "Δf = (2 * f_0 * v * cos(θ)) / c, where f_0 is the transmit frequency and c is the speed of sound in tissue.",
+        ),
+        (
+            "What physical quantity does the ultrasound Thermal Index (TI) estimate?",
+            "TI is the ratio of emitted acoustic power to the power required to raise tissue temperature by 1 °C under steady-state exposure, estimating thermal heating risk.",
+        ),
+        (
+            "Summarize Pennes' bioheat equation for modeling temperature evolution during focused ultrasound therapy.",
+            "ρ c_t ∂T/∂t = ∇·(k ∇T) - w_b c_b (T - T_a) + Q_ac, balancing conduction, blood perfusion cooling, and deposited acoustic heat Q_ac.",
+        ),
+        (
             "What is the difference between `Send` and `Sync` marker traits in Rust?",
             "`Send` permits transferring ownership of a value across threads, while `Sync` permits sharing immutable references `&T` across threads concurrently (`T: Sync` iff `&T: Send`).",
+        ),
+        (
+            "Write a standalone Rust function `pub fn sum_squares(xs: &[f32]) -> f32` using iterators with no external crates.",
+            "```rust\npub fn sum_squares(xs: &[f32]) -> f32 {\n    xs.iter().map(|&x| x * x).sum()\n}\n```",
         ),
     ];
     pairs
@@ -2373,6 +2373,57 @@ fn loop_distill_domain_corpus() -> Vec<Vec<ChatTurn>> {
                     reasoning: None,
                 },
             ]
+        })
+        .collect()
+}
+
+fn loop_distill_grpo_prompts() -> Vec<GrpoPrompt> {
+    // Non-leaked verifiable-reward RL prompts distinct from `AnswerEvalSuite::atlas_default()`.
+    let specs: &[(&str, &str, &str, &str)] = &[
+        (
+            "ultrasound_reflection",
+            "ultrasound",
+            "Give the normal-incidence acoustic intensity reflection coefficient R between impedances Z1 and Z2.",
+            "z2",
+        ),
+        (
+            "ultrasound_attenuation",
+            "ultrasound",
+            "What approximate linear attenuation coefficient in soft tissue is commonly quoted in dB/(cm*MHz)?",
+            "db",
+        ),
+        (
+            "ultrasound_piezo_thickness",
+            "ultrasound",
+            "What thickness d in terms of wavelength lambda gives fundamental piezoelectric resonance?",
+            "lambda",
+        ),
+        (
+            "physics_doppler_shift",
+            "physics",
+            "Name the effect and formula for the frequency shift of ultrasound reflected from moving blood.",
+            "doppler",
+        ),
+        (
+            "rust_send_sync",
+            "rust",
+            "Which Rust marker trait permits transferring ownership of a value across threads?",
+            "send",
+        ),
+        (
+            "rust_slice_borrow",
+            "rust",
+            "What borrowed view type `&[T]` lets a Rust function read contiguous elements without allocating?",
+            "slice",
+        ),
+    ];
+    specs
+        .iter()
+        .map(|&(id, domain, prompt, needle)| GrpoPrompt {
+            id: id.to_owned(),
+            prompt: prompt.to_owned(),
+            domain: domain.to_owned(),
+            verifier: GrpoVerifierKind::ExactSubstring(needle.to_owned()),
         })
         .collect()
 }
@@ -2629,7 +2680,7 @@ where
         log_length_scale_alpha: 0.1,
         rope_table_cap: 4096,
         mol: MolConfig {
-            enabled: true,
+            enabled: args.mol_enabled,
             target_avg_loops: args.mol_target,
             budget_loss_weight: 0.05,
             exit_threshold: args.mol_exit_threshold,
@@ -2669,13 +2720,14 @@ where
     ))
     .map_err(|e| e.to_string())?;
 
+    let default_gen_max = args.max_new_tokens.unwrap_or(256);
     let (prompt_ids, gen_cfg) = prepare_generate_inputs(
         &tokenizer,
         &args.prompt,
         if args.scratch {
-            args.max_new_tokens.min(16)
+            default_gen_max.min(16)
         } else {
-            args.max_new_tokens
+            default_gen_max
         },
         0.0,
         1.0,
@@ -2700,7 +2752,7 @@ where
             &model,
             &tokenizer,
             resolved_template,
-            Some(args.max_new_tokens),
+            args.max_new_tokens,
             args.scratch,
         )?;
     }
@@ -2734,11 +2786,13 @@ where
                     replay_path.display()
                 ));
             }
+            // Cap extracted samples to avoid holding unbounded GPU teacher taps in VRAM.
+            let sample_cap = args.distill_steps.min(buf.len()).min(64);
             let rcfg = coeus_llm::continual::ReplayConfig {
                 new_ratio: 0.0,
                 ..coeus_llm::continual::ReplayConfig::default()
             };
-            buf.sample_batch(&[], buf.len(), &rcfg)
+            buf.sample_batch(&[], sample_cap, &rcfg)
                 .into_iter()
                 .map(|r| r.turns)
                 .collect()
@@ -2749,7 +2803,7 @@ where
         let tap_layers: Vec<usize> = if let Some(ref teacher) = teacher_opt {
             let t_layers = teacher.layers.len();
             teacher_dim = teacher.config.hidden_size;
-            let mid_len = t_layers.saturating_sub(args.prelude + args.coda);
+            let mid_len = t_layers.saturating_sub(args.prelude + args.coda).max(1);
             let mut tl = Vec::with_capacity(1 + args.loops);
             tl.push(
                 args.prelude
@@ -2850,6 +2904,7 @@ where
         .map_err(|e| e.to_string())?;
 
         let warmup = args.adapter_warmup_steps.min(args.distill_steps);
+        let mut carried_projs: Option<HiddenDistillProjectors<f32, B>> = None;
         let mut global_step = 0usize;
         if warmup > 0 {
             model.freeze_core_for_adapter_stage()?;
@@ -2876,6 +2931,7 @@ where
                     .map_err(|e| e.to_string())?;
                 }
             }
+            carried_projs = wt.projectors.take();
             drop(wt);
             model.unfreeze_transformer_blocks()?;
         }
@@ -2885,6 +2941,10 @@ where
             if !args.scratch {
                 model.freeze_embeddings()?;
             }
+            let stage1b_projs = match carried_projs {
+                Some(p) => Some(p),
+                None => make_projs(eff_hid_w)?,
+            };
             let mut trainer = LoopedDistillTrainer::new_with_projectors(
                 &model,
                 args.lr,
@@ -2894,7 +2954,7 @@ where
                 remaining,
                 loss_cfg,
                 eff_hid_w,
-                make_projs(eff_hid_w)?,
+                stage1b_projs,
             )?;
             for local in 0..remaining {
                 let (sample, taps_opt) = &prepared[global_step % prepared.len()];
@@ -2926,48 +2986,52 @@ where
             top_k_cap: 32,
         };
         let mut grpo = GrpoTrainer::new(&model, grpo_cfg, 123)?;
-        let (ref_model_opt, prompts, stop_ids): (
-            Option<LoopedCausalLm<f32, B>>,
-            Vec<GrpoPrompt>,
+        type GrpoStageBundle<Bk> = (
+            Option<LoopedCausalLm<f32, Bk>>,
+            Vec<(GrpoPrompt, Vec<usize>)>,
             Vec<usize>,
-        ) = if args.scratch {
-            (
-                None,
-                vec![GrpoPrompt {
-                    id: "ultrasound_acoustic_impedance".to_owned(),
-                    prompt: format_prompt_string(&args.prompt, resolved_template),
-                    domain: "ultrasound".to_owned(),
-                    verifier: GrpoVerifierKind::BalancedThink,
-                }],
-                Vec::new(),
-            )
+        );
+        let (ref_model_opt, prompts, stop_ids): GrpoStageBundle<B> = if args.scratch {
+            let gp = GrpoPrompt {
+                id: "ultrasound_acoustic_impedance".to_owned(),
+                prompt: args.prompt.clone(),
+                domain: "ultrasound".to_owned(),
+                verifier: GrpoVerifierKind::BalancedThink,
+            };
+            let (p_ids, _gcfg) =
+                prepare_generate_inputs(&tokenizer, &gp.prompt, 12, 0.8, 1.0, resolved_template);
+            (None, vec![(gp, p_ids)], Vec::new())
         } else {
-            let suite = AnswerEvalSuite::atlas_default();
-            let ps = suite
-                .probes
-                .iter()
-                .map(|p| GrpoPrompt {
-                    id: p.id.clone(),
-                    prompt: format_prompt_string(&p.prompt, resolved_template),
-                    domain: format!("{:?}", p.domain),
-                    verifier: GrpoVerifierKind::AnswerEvalProbe(p.id.clone()),
+            let ps = loop_distill_grpo_prompts()
+                .into_iter()
+                .map(|gp| {
+                    let (p_ids, _gcfg) = prepare_generate_inputs(
+                        &tokenizer,
+                        &gp.prompt,
+                        96,
+                        0.8,
+                        1.0,
+                        resolved_template,
+                    );
+                    (gp, p_ids)
                 })
                 .collect();
             (Some(model.clone()), ps, gen_cfg.stop_token_ids.clone())
         };
         write_line(&format!(
-            "--- Stage 2: GRPO ({} prompts, ref={}) ---",
+            "--- Stage 2: GRPO ({} non-leaked prompts, ref={}) ---",
             prompts.len(),
             ref_model_opt.is_some()
         ))
         .map_err(|e| e.to_string())?;
         for step_idx in 0..args.grpo_steps {
-            let prompt = &prompts[step_idx % prompts.len()];
-            let (m, _rollouts) = grpo.train_step(
+            let (prompt, p_ids) = &prompts[step_idx % prompts.len()];
+            let (m, _rollouts) = grpo.train_step_with_prompt_ids(
                 &mut model,
                 ref_model_opt.as_ref(),
                 &tokenizer,
                 prompt,
+                p_ids,
                 &stop_ids,
             )?;
             write_line(&format!(
@@ -2996,7 +3060,7 @@ where
             &model,
             &tokenizer,
             resolved_template,
-            Some(args.max_new_tokens),
+            args.max_new_tokens,
             args.scratch,
         )?;
     }

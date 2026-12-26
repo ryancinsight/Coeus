@@ -371,7 +371,7 @@ pub struct LoopStepAdapter<
 impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T> + Default>
     LoopStepAdapter<T, B>
 {
-    /// Construct an identity-initialized [`LoopStepAdapter`].
+    /// Construct an identity-initialized [`LoopStepAdapter`] with `residual_scale = 1.0`.
     ///
     /// # Errors
     ///
@@ -383,9 +383,31 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         lora_rank: usize,
         seed: u64,
     ) -> Result<Self, String> {
+        Self::with_residual_scale(d_model, use_prelude_injection, lora_rank, 1.0, seed)
+    }
+
+    /// Construct a [`LoopStepAdapter`] with an explicit initial scalar `residual_scale`
+    /// (`0.0` enables ReZero identity warm-start on recurrent loops `r >= 1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if tensor initialization fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_residual_scale(
+        d_model: usize,
+        use_prelude_injection: bool,
+        lora_rank: usize,
+        residual_scale_init: f64,
+        seed: u64,
+    ) -> Result<Self, String> {
         let backend = B::default();
         let residual_scale = Var::new(
-            Tensor::full_on([1], T::ONE, &backend).map_err(|e| e.to_string())?,
+            Tensor::full_on(
+                [1],
+                <T as FloatElement>::from_f64(residual_scale_init),
+                &backend,
+            )
+            .map_err(|e| e.to_string())?,
             true,
         )
         .map_err(|e| e.to_string())?;
@@ -1013,7 +1035,7 @@ impl<
         .map_err(|e| e.to_string())?;
 
         let (loop_adapters, mol_halting_gates, mod_routers) =
-            Self::build_loop_modules(&config, lora_rank, seed)?;
+            Self::build_loop_modules(&config, lora_rank, false, seed)?;
 
         Ok(Self {
             config,
@@ -1136,8 +1158,11 @@ impl<
         )
         .map_err(|e| e.to_string())?;
 
+        // ReZero warm-start when converting a pretrained teacher: loop 0 runs the
+        // intact backbone (`residual_scale = 1.0`), while loops 1..R start at exact
+        // identity (`residual_scale = 0.0`) so conversion produces zero step-0 shock.
         let (loop_adapters, mol_halting_gates, mod_routers) =
-            Self::build_loop_modules(&config, lora_rank, seed)?;
+            Self::build_loop_modules(&config, lora_rank, true, seed)?;
 
         Ok(Self {
             config,
@@ -1160,6 +1185,7 @@ impl<
     fn build_loop_modules(
         config: &LoopedConfig,
         lora_rank: usize,
+        rezero_extra_loops: bool,
         seed: u64,
     ) -> Result<
         (
@@ -1172,13 +1198,19 @@ impl<
         let d_model = config.base.hidden_size;
         let mut loop_adapters = Vec::with_capacity(config.num_loops);
         for r in 0..config.num_loops {
+            let res_init = if rezero_extra_loops && r > 0 {
+                0.0
+            } else {
+                1.0
+            };
             let mut row = Vec::with_capacity(config.core_blocks);
             for b in 0..config.core_blocks {
                 let s = seed.wrapping_add(((r * config.core_blocks + b) as u64).wrapping_mul(37));
-                row.push(LoopStepAdapter::new(
+                row.push(LoopStepAdapter::with_residual_scale(
                     d_model,
                     config.use_prelude_injection,
                     lora_rank,
+                    res_init,
                     s,
                 )?);
             }
@@ -2038,6 +2070,7 @@ impl<
         let mut h_weighted: Option<Var<T, B>> = None;
         let mut expected_loops_var: Option<Var<T, B>> = None;
         let mut cum_halt_scalar = 0.0_f64;
+        let mut remain_scalar = 1.0_f64;
         let mut executed_loops = 0usize;
 
         for r in 0..num_loops {
@@ -2133,27 +2166,41 @@ impl<
                 let r_scalar = scalar_var(<f64 as FloatElement>::from_count(r + 1), &backend)?;
                 let term_e = coeus_autograd::mul(&w_r, &r_scalar).map_err(|e| e.to_string())?;
                 add_opt_loss(&mut expected_loops_var, term_e)?;
-            } else if use_mol_hard && r + 1 < num_loops {
-                let nh = self.norm.forward(&h).map_err(|e| e.to_string())?;
-                let g_r = self.mol_halting_gates[r]
-                    .forward(&nh)
-                    .map_err(|e| e.to_string())?;
-                let p_r = sigmoid(&g_r).map_err(|e| e.to_string())?;
-                let p_vals = p_r.tensor.to_vec().map_err(|e| e.to_string())?;
-                let p_mean = if p_vals.is_empty() {
-                    0.0
+            } else if use_mol_hard {
+                if r + 1 == num_loops {
+                    let w_v = scalar_var(remain_scalar, &backend)?;
+                    let term_h = coeus_autograd::mul(&h, &w_v).map_err(|e| e.to_string())?;
+                    add_opt_loss(&mut h_weighted, term_h)?;
                 } else {
-                    p_vals
-                        .iter()
-                        .map(|&v| <T as NumericElement>::to_f64(v))
-                        .sum::<f64>()
-                        / <f64 as FloatElement>::from_count(p_vals.len())
-                };
-                cum_halt_scalar += (1.0 - cum_halt_scalar) * p_mean;
-                if r + 1 >= self.config.mol.min_loops
-                    && cum_halt_scalar >= self.config.mol.exit_threshold
-                {
-                    break;
+                    let nh = self.norm.forward(&h).map_err(|e| e.to_string())?;
+                    let g_r = self.mol_halting_gates[r]
+                        .forward(&nh)
+                        .map_err(|e| e.to_string())?;
+                    let p_r = sigmoid(&g_r).map_err(|e| e.to_string())?;
+                    let p_vals = p_r.tensor.to_vec().map_err(|e| e.to_string())?;
+                    let p_mean = if p_vals.is_empty() {
+                        0.0
+                    } else {
+                        p_vals
+                            .iter()
+                            .map(|&v| <T as NumericElement>::to_f64(v))
+                            .sum::<f64>()
+                            / <f64 as FloatElement>::from_count(p_vals.len())
+                    };
+                    cum_halt_scalar += remain_scalar * p_mean;
+                    if r + 1 >= self.config.mol.min_loops
+                        && cum_halt_scalar >= self.config.mol.exit_threshold
+                    {
+                        let w_v = scalar_var(remain_scalar, &backend)?;
+                        let term_h = coeus_autograd::mul(&h, &w_v).map_err(|e| e.to_string())?;
+                        add_opt_loss(&mut h_weighted, term_h)?;
+                        break;
+                    }
+                    let w_r = remain_scalar * p_mean;
+                    remain_scalar *= 1.0 - p_mean;
+                    let w_v = scalar_var(w_r, &backend)?;
+                    let term_h = coeus_autograd::mul(&h, &w_v).map_err(|e| e.to_string())?;
+                    add_opt_loss(&mut h_weighted, term_h)?;
                 }
             }
         }
@@ -2269,6 +2316,9 @@ impl<
         position_offset: usize,
         caches: &mut [KvCache<T, B>],
     ) -> Result<(Var<T, B>, usize), String> {
+        if coeus_autograd::is_grad_enabled() {
+            return Err("forward_decode_single_token requires no_grad_guard()".to_owned());
+        }
         let expected_caches = if self.config.shared_kv_across_loops {
             self.prelude.len() + self.core.len() + self.coda.len()
         } else {
@@ -2318,10 +2368,13 @@ impl<
         };
 
         // 2. Recurrent core loops.
+        let backend = B::default();
         let core_cache_base = self.prelude.len();
         let num_loops = self.config.num_loops;
         let check_mol_exit = self.config.mol.enabled && self.config.mol.exit_threshold < 1.0;
         let mut cum_halt_scalar = 0.0_f64;
+        let mut remain_scalar = 1.0_f64;
+        let mut h_weighted: Option<Var<T, B>> = None;
         let mut executed_loops = 0usize;
 
         for r in 0..num_loops {
@@ -2371,29 +2424,46 @@ impl<
             }
             executed_loops = r + 1;
 
-            if check_mol_exit && r + 1 < num_loops {
-                let nh = self.norm.forward(&h).map_err(|e| e.to_string())?;
-                let g_r = self.mol_halting_gates[r]
-                    .forward(&nh)
-                    .map_err(|e| e.to_string())?;
-                let p_r = sigmoid(&g_r).map_err(|e| e.to_string())?;
-                let p_vals = p_r.tensor.to_vec().map_err(|e| e.to_string())?;
-                let p_mean = if p_vals.is_empty() {
-                    0.0
+            if check_mol_exit {
+                if r + 1 == num_loops {
+                    let w_v = scalar_var(remain_scalar, &backend)?;
+                    let term_h = coeus_autograd::mul(&h, &w_v).map_err(|e| e.to_string())?;
+                    add_opt_loss(&mut h_weighted, term_h)?;
                 } else {
-                    p_vals
-                        .iter()
-                        .map(|&v| <T as NumericElement>::to_f64(v))
-                        .sum::<f64>()
-                        / <f64 as FloatElement>::from_count(p_vals.len())
-                };
-                cum_halt_scalar += (1.0 - cum_halt_scalar) * p_mean;
-                if r + 1 >= self.config.mol.min_loops
-                    && cum_halt_scalar >= self.config.mol.exit_threshold
-                {
-                    break;
+                    let nh = self.norm.forward(&h).map_err(|e| e.to_string())?;
+                    let g_r = self.mol_halting_gates[r]
+                        .forward(&nh)
+                        .map_err(|e| e.to_string())?;
+                    let p_r = sigmoid(&g_r).map_err(|e| e.to_string())?;
+                    let p_vals = p_r.tensor.to_vec().map_err(|e| e.to_string())?;
+                    let p_mean = if p_vals.is_empty() {
+                        0.0
+                    } else {
+                        p_vals
+                            .iter()
+                            .map(|&v| <T as NumericElement>::to_f64(v))
+                            .sum::<f64>()
+                            / <f64 as FloatElement>::from_count(p_vals.len())
+                    };
+                    cum_halt_scalar += remain_scalar * p_mean;
+                    if r + 1 >= self.config.mol.min_loops
+                        && cum_halt_scalar >= self.config.mol.exit_threshold
+                    {
+                        let w_v = scalar_var(remain_scalar, &backend)?;
+                        let term_h = coeus_autograd::mul(&h, &w_v).map_err(|e| e.to_string())?;
+                        add_opt_loss(&mut h_weighted, term_h)?;
+                        break;
+                    }
+                    let w_r = remain_scalar * p_mean;
+                    remain_scalar *= 1.0 - p_mean;
+                    let w_v = scalar_var(w_r, &backend)?;
+                    let term_h = coeus_autograd::mul(&h, &w_v).map_err(|e| e.to_string())?;
+                    add_opt_loss(&mut h_weighted, term_h)?;
                 }
             }
+        }
+        if let Some(hw) = h_weighted {
+            h = hw;
         }
 
         // 3. Coda layers.
@@ -2732,6 +2802,8 @@ pub struct LoopedDistillTrainer<
     pub hidden_weight: f64,
     /// Optional cross-dimension hidden projectors.
     pub projectors: Option<HiddenDistillProjectors<T, B>>,
+    /// Maximum tokens per LM-head chunk (`default = 64`, further capped by `vocab_size`).
+    pub max_lm_head_chunk_tokens: usize,
     /// Completed optimizer steps.
     pub step_count: usize,
 }
@@ -2875,6 +2947,7 @@ impl<
             loss_cfg,
             hidden_weight,
             projectors,
+            max_lm_head_chunk_tokens: 64,
             step_count: 0,
         })
     }
@@ -2916,9 +2989,47 @@ impl<
                 let aux = model.forward_with_hidden_taps_and_aux(&sample.input_ids, 1, 0, None)?;
                 let vocab = model.config.base.vocab_size;
                 let d_model = aux.hidden.tensor.shape()[2];
+                // Validate teacher/anchor shapes and sparse top-K lengths before chunk slicing.
+                if self.loss_cfg.kd_weight > 0.0 {
+                    if let Some(t_logits) = teacher_logits {
+                        if t_logits.shape() != [seq, vocab] {
+                            return Err(format!(
+                                "teacher_logits shape mismatch: expected [{seq}, {vocab}], got {:?}",
+                                t_logits.shape()
+                            ));
+                        }
+                    } else if let (Some(ids), Some(lps)) =
+                        (&sample.teacher_top_ids, &sample.teacher_top_logprobs)
+                    {
+                        if sample.top_k > 0 {
+                            let expected = seq
+                                .checked_mul(sample.top_k)
+                                .ok_or_else(|| "seq * top_k overflows usize".to_owned())?;
+                            if ids.len() != expected || lps.len() != expected {
+                                return Err(format!(
+                                    "sparse teacher top-K length mismatch: expected {expected} (seq={seq}, top_k={}), got ids={} logprobs={}",
+                                    sample.top_k,
+                                    ids.len(),
+                                    lps.len()
+                                ));
+                            }
+                        }
+                    }
+                }
+                if self.loss_cfg.anchor_kl_weight > 0.0 {
+                    if let Some(a_logits) = anchor_logits {
+                        if a_logits.shape() != [seq, vocab] {
+                            return Err(format!(
+                                "anchor_logits shape mismatch: expected [{seq}, {vocab}], got {:?}",
+                                a_logits.shape()
+                            ));
+                        }
+                    }
+                }
                 // Keep `[chunk_toks, vocab] <= 8.4M` elems (`<= 32,768` WGs, `< 34 MiB`)
                 // so WebGPU/Metal 1D dispatch limits (`65,535` WGs) are never exceeded.
-                let chunk_toks = (8_388_608 / vocab.max(1)).clamp(1, 64);
+                let chunk_toks =
+                    (8_388_608 / vocab.max(1)).clamp(1, self.max_lm_head_chunk_tokens.max(1));
                 let total_active = sample.assistant_mask.iter().filter(|&&m| m).count();
                 let mut total_var: Option<Var<T, B>> = None;
 

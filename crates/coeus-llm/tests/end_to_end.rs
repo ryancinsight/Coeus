@@ -4244,3 +4244,247 @@ fn looped_freeze_embeddings_chunked_kd_and_single_token_decode_parity() {
         "expected chunked sparse KD loss decrease: {first_loss:.4} -> {last_loss:.4}"
     );
 }
+
+#[test]
+fn looped_multichunk_grad_parity_error_guards_untied_freeze_and_rezero_mol_decode() {
+    use coeus_llm::{
+        CausalLm, LoopInitStrategy, LoopedCausalLm, LoopedConfig, LoopedDistillSample,
+        LoopedDistillTrainer, ModConfig, MolConfig,
+    };
+
+    let mut base = CausalLmConfig::tiny_scratch(ByteTokenizer.vocab_size());
+    base.hidden_size = 32;
+    base.intermediate_size = 64;
+    base.num_attention_heads = 4;
+    base.num_key_value_heads = 2;
+    base.head_dim = 8;
+    base.num_hidden_layers = 4;
+    base.max_position_embeddings = 128;
+    base.tie_word_embeddings = false;
+
+    let looped_cfg = LoopedConfig {
+        base: base.clone(),
+        prelude_layers: 1,
+        core_blocks: 1,
+        num_loops: 3,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: true,
+        log_length_scale_alpha: 0.1,
+        rope_table_cap: 32,
+        mol: MolConfig {
+            enabled: true,
+            target_avg_loops: 2.0,
+            budget_loss_weight: 0.05,
+            exit_threshold: 0.99,
+            min_loops: 1,
+        },
+        mod_cfg: ModConfig::default(),
+    };
+
+    // 1. ReZero warm-start on `from_causal_lm`: loop 0 = 1.0, loops >= 1 = 0.0.
+    let teacher = CausalLm::<f32, MoiraiBackend>::new(base.clone(), 42).unwrap();
+    let mut m_chunk = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
+        &teacher,
+        looped_cfg.clone(),
+        LoopInitStrategy::StridedFirst,
+        2,
+        13,
+    )
+    .unwrap();
+    assert!(
+        (m_chunk.loop_adapters[0][0]
+            .residual_scale
+            .tensor
+            .to_vec()
+            .unwrap()[0]
+            - 1.0)
+            .abs()
+            < 1e-6
+    );
+    assert!(
+        m_chunk.loop_adapters[1][0]
+            .residual_scale
+            .tensor
+            .to_vec()
+            .unwrap()[0]
+            .abs()
+            < 1e-6
+    );
+    assert!(
+        m_chunk.loop_adapters[2][0]
+            .residual_scale
+            .tensor
+            .to_vec()
+            .unwrap()[0]
+            .abs()
+            < 1e-6
+    );
+
+    // 2. Untied `freeze_embeddings()` excludes both `embed_tokens.weight` and `lm_head.weight`.
+    m_chunk.freeze_embeddings().unwrap();
+    let names: Vec<String> = m_chunk
+        .trainable_named_parameters()
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    assert!(!names.iter().any(|n| n == "model.embed_tokens.weight"));
+    assert!(!names.iter().any(|n| n == "lm_head.weight"));
+    let mut m_ref = m_chunk.clone();
+
+    // 3. Multi-chunk (`max_lm_head_chunk_tokens = 2`, seq = 6 -> 3 chunks with an all-false
+    //    middle chunk) matches unchunked (`64`) loss AND parameter gradients!
+    let seq = [1_usize, 2, 3, 4, 5, 6];
+    let mask = vec![true, true, false, false, true, true];
+    let k = 4_usize;
+    let mut top_ids = Vec::with_capacity(seq.len() * k);
+    let mut top_lps = Vec::with_capacity(seq.len() * k);
+    for t in 0..seq.len() {
+        for j in 0..k {
+            top_ids.push(((t + j + 1) % base.vocab_size) as u32);
+            top_lps.push(-0.5_f32 - j as f32 * 0.4);
+        }
+    }
+    let sample_sparse = LoopedDistillSample {
+        input_ids: seq.to_vec(),
+        target_ids: vec![2, 3, 4, 5, 6, 7],
+        assistant_mask: mask.clone(),
+        teacher_top_ids: Some(top_ids),
+        teacher_top_logprobs: Some(top_lps),
+        top_k: k,
+    };
+    let dense_t =
+        coeus_tensor::Tensor::zeros_on([seq.len(), base.vocab_size], &MoiraiBackend).unwrap();
+    let loss_cfg = HybridDistillationConfig {
+        ce_weight: 0.5,
+        kd_weight: 0.25,
+        anchor_kl_weight: 0.25,
+        ..HybridDistillationConfig::default()
+    };
+    let mut tr_chunk =
+        LoopedDistillTrainer::new(&m_chunk, 1e-3, 0.0, 1.0, 1, 4, loss_cfg.clone(), 0.0).unwrap();
+    tr_chunk.max_lm_head_chunk_tokens = 2;
+    let mut tr_ref =
+        LoopedDistillTrainer::new(&m_ref, 1e-3, 0.0, 1.0, 1, 4, loss_cfg.clone(), 0.0).unwrap();
+    tr_ref.max_lm_head_chunk_tokens = 64;
+
+    let mc = tr_chunk
+        .train_step(
+            &mut m_chunk,
+            &sample_sparse,
+            Some(&dense_t),
+            None,
+            Some(&dense_t),
+        )
+        .unwrap();
+    let mr = tr_ref
+        .train_step(
+            &mut m_ref,
+            &sample_sparse,
+            Some(&dense_t),
+            None,
+            Some(&dense_t),
+        )
+        .unwrap();
+    assert!(
+        (mc.total_loss - mr.total_loss).abs() < 1e-4,
+        "chunked vs unchunked loss mismatch: {} vs {}",
+        mc.total_loss,
+        mr.total_loss
+    );
+    assert!(
+        (mc.grad_norm - mr.grad_norm).abs() < 1e-3,
+        "chunked vs unchunked grad_norm mismatch: {} vs {}",
+        mc.grad_norm,
+        mr.grad_norm
+    );
+
+    // Sparse top-K multi-chunk parity (no dense teacher_logits).
+    let mut mc_sp = m_chunk.clone();
+    let mut mr_sp = m_chunk.clone();
+    let mut tc_sp =
+        LoopedDistillTrainer::new(&mc_sp, 1e-3, 0.0, 1.0, 1, 4, loss_cfg.clone(), 0.0).unwrap();
+    tc_sp.max_lm_head_chunk_tokens = 2;
+    let mut tr_sp = LoopedDistillTrainer::new(&mr_sp, 1e-3, 0.0, 1.0, 1, 4, loss_cfg, 0.0).unwrap();
+    tr_sp.max_lm_head_chunk_tokens = 64;
+    let mcs = tc_sp
+        .train_step(&mut mc_sp, &sample_sparse, None, None, Some(&dense_t))
+        .unwrap();
+    let mrs = tr_sp
+        .train_step(&mut mr_sp, &sample_sparse, None, None, Some(&dense_t))
+        .unwrap();
+    assert!(
+        (mcs.total_loss - mrs.total_loss).abs() < 1e-4,
+        "sparse chunked loss mismatch: {} vs {}",
+        mcs.total_loss,
+        mrs.total_loss
+    );
+    assert!(
+        (mcs.grad_norm - mrs.grad_norm).abs() < 1e-3,
+        "sparse chunked grad_norm mismatch: {} vs {}",
+        mcs.grad_norm,
+        mrs.grad_norm
+    );
+
+    // 4. `total_active == 0` succeeds without NaN.
+    let zero_mask_sample = LoopedDistillSample {
+        assistant_mask: vec![false; seq.len()],
+        ..sample_sparse.clone()
+    };
+    let mz = tr_chunk
+        .train_step(&mut m_chunk, &zero_mask_sample, None, None, None)
+        .unwrap();
+    assert!(mz.total_loss.is_finite() && mz.grad_norm.is_finite());
+
+    // 5. Malformed teacher_logits / anchor_logits / sparse top-K lengths return Err (no panic).
+    let bad_dense =
+        coeus_tensor::Tensor::zeros_on([seq.len() - 1, base.vocab_size], &MoiraiBackend).unwrap();
+    assert!(tr_chunk
+        .train_step(&mut m_chunk, &sample_sparse, Some(&bad_dense), None, None)
+        .is_err());
+    assert!(tr_chunk
+        .train_step(&mut m_chunk, &sample_sparse, None, None, Some(&bad_dense))
+        .is_err());
+    let bad_sparse = LoopedDistillSample {
+        teacher_top_ids: Some(vec![0u32; 3]),
+        ..sample_sparse
+    };
+    assert!(tr_chunk
+        .train_step(&mut m_chunk, &bad_sparse, None, None, None)
+        .is_err());
+
+    // 6. `forward_decode_single_token` guards (grad-enabled, bad tok, wrong cache len)
+    //    plus `mol.enabled = true`, `shared_kv = false`, and `use_prelude_injection = false`.
+    let mut caches = m_chunk.allocate_kv_caches();
+    assert!(m_chunk
+        .forward_decode_single_token(1, 0, &mut caches)
+        .is_err()); // grad enabled
+    {
+        let _ng = coeus_autograd::no_grad_guard();
+        assert!(m_chunk
+            .forward_decode_single_token(base.vocab_size, 0, &mut caches)
+            .is_err());
+        assert!(m_chunk
+            .forward_decode_single_token(1, 0, &mut caches[..1])
+            .is_err());
+        let (h_mol, l_mol) = m_chunk
+            .forward_decode_single_token(1, 0, &mut caches)
+            .unwrap();
+        assert!((1..=3).contains(&l_mol));
+        assert!(h_mol.tensor.to_vec().unwrap().iter().all(|v| v.is_finite()));
+    }
+    let mut alt_cfg = looped_cfg;
+    alt_cfg.shared_kv_across_loops = false;
+    alt_cfg.use_prelude_injection = false;
+    alt_cfg.mol.exit_threshold = 1.0;
+    let m_alt = LoopedCausalLm::<f32, MoiraiBackend>::new(alt_cfg, 2, 19).unwrap();
+    let mut alt_caches = m_alt.allocate_kv_caches();
+    {
+        let _ng = coeus_autograd::no_grad_guard();
+        let (h_alt, l_alt) = m_alt
+            .forward_decode_single_token(2, 0, &mut alt_caches)
+            .unwrap();
+        assert_eq!(l_alt, 3);
+        assert!(h_alt.tensor.to_vec().unwrap().iter().all(|v| v.is_finite()));
+    }
+}
