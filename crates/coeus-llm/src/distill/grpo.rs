@@ -1,8 +1,8 @@
 //! From-scratch **GRPO (Group Relative Policy Optimization)** verifiable-reward
-//! reinforcement learning trainer over [`LoopedCausalLm`].
+//! reinforcement learning trainer over [`crate::looped::LoopedCausalLm`].
 //!
 //! Features:
-//! - Deterministic domain verifiers reusing [`AnswerEvalSuite::atlas_default`]
+//! - Deterministic domain verifiers reusing [`crate::continual::eval::AnswerEvalSuite::atlas_default`]
 //!   (including `rustc` compilation & behavioral harnesses), exact substring match,
 //!   and balanced `<think>...</think>` checking.
 //! - Correctness-gated loop-efficiency bonus: fewer MoL loops are rewarded **only**
