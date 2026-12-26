@@ -1293,6 +1293,49 @@ impl<
         (0..count).map(|_| KvCache::new()).collect()
     }
 
+    /// Freeze `embed_tokens` and `lm_head` while keeping transformer blocks
+    /// (`prelude`, `core`, `coda`, `norm`), loop adapters, MoL halting gates, and
+    /// MoD routers trainable.
+    ///
+    /// Keeps Qwen3's 155.6M-element embedding matrix frozen during distillation
+    /// and RL, avoiding `hephaestus-stateful-update` 1D dispatch-limit overflow
+    /// (`607,744 > 65,535` workgroups) and saving `> 1.2 GiB` of AdamW state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if updating `requires_grad` fails.
+    pub fn freeze_embeddings(&mut self) -> Result<(), String> {
+        self.embed_tokens.weight =
+            Var::new(self.embed_tokens.weight.tensor.clone(), false).map_err(|e| e.to_string())?;
+        if let Some(ref mut h) = self.lm_head {
+            h.weight = Var::new(h.weight.tensor.clone(), false).map_err(|e| e.to_string())?;
+            if let Some(ref mut b) = h.bias {
+                *b = Var::new(b.tensor.clone(), false).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Unfreeze transformer blocks (`prelude`, `core`, `coda`, `norm`) while
+    /// leaving `embed_tokens` and `lm_head` in their current frozen/trainable state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if updating `requires_grad` fails.
+    pub fn unfreeze_transformer_blocks(&mut self) -> Result<(), String> {
+        for blk in self
+            .prelude
+            .iter_mut()
+            .chain(self.core.iter_mut())
+            .chain(self.coda.iter_mut())
+        {
+            blk.set_base_requires_grad(true)?;
+        }
+        self.norm.weight =
+            Var::new(self.norm.weight.tensor.clone(), true).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     /// Freeze `embed_tokens`, `prelude`, `core`, `coda`, `norm`, and `lm_head`
     /// while leaving per-loop adapters, MoL halting gates, and MoD routers trainable.
     ///
@@ -1975,7 +2018,10 @@ impl<
         let core_cache_base = self.prelude.len();
         let num_loops = self.config.num_loops;
         let use_mol_soft = self.config.mol.enabled && !decode_early_exit;
-        let use_mol_hard = self.config.mol.enabled && decode_early_exit && seq_len == 1;
+        let use_mol_hard = self.config.mol.enabled
+            && decode_early_exit
+            && seq_len == 1
+            && self.config.mol.exit_threshold < 1.0;
 
         let mut remain: Option<Var<T, B>> = if use_mol_soft {
             Some(
@@ -2205,6 +2251,174 @@ impl<
         ))
     }
 
+    /// Zero-overhead single-token decode fast path under `no_grad_guard()`.
+    ///
+    /// Slices row `tok` directly out of `embed_tokens.weight.tensor` (zero index
+    /// upload, zero `embedding_device` error-flag D2H sync), skips `taps` cloning
+    /// and zero-loss tensor allocations, and avoids any mid-token GPU→CPU sync
+    /// when `mol.exit_threshold >= 1.0` or `!mol.enabled`.
+    ///
+    /// Returns `(normalized_hidden [1, 1, hidden_size], executed_loops)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on out-of-range token id, invalid cache length, or backend failure.
+    pub fn forward_decode_single_token(
+        &self,
+        tok: usize,
+        position_offset: usize,
+        caches: &mut [KvCache<T, B>],
+    ) -> Result<(Var<T, B>, usize), String> {
+        let expected_caches = if self.config.shared_kv_across_loops {
+            self.prelude.len() + self.core.len() + self.coda.len()
+        } else {
+            self.prelude.len() + self.config.num_loops * self.core.len() + self.coda.len()
+        };
+        if caches.len() != expected_caches {
+            return Err(format!(
+                "expected {expected_caches} KV caches, got {}",
+                caches.len()
+            ));
+        }
+        let w_shape = self.embed_tokens.weight.tensor.shape();
+        let vocab_limit = self.config.base.vocab_size.min(w_shape[0]);
+        if tok >= vocab_limit {
+            return Err(format!(
+                "token id {tok} out of range for vocab_size {vocab_limit}"
+            ));
+        }
+        let d_model = w_shape[1];
+        let row = self
+            .embed_tokens
+            .weight
+            .tensor
+            .slice(&[(tok, tok + 1), (0, d_model)])
+            .reshape([1, 1, d_model]);
+        let mut h = Var::new(row, false).map_err(|e| e.to_string())?;
+
+        let attn_scale = self.attn_scale_multiplier(position_offset.saturating_add(1));
+
+        // 1. Prelude layers.
+        for (i, blk) in self.prelude.iter().enumerate() {
+            h = blk
+                .forward_with_mask_and_scale(
+                    &h,
+                    &self.rope,
+                    position_offset,
+                    Some(&mut caches[i]),
+                    None,
+                    attn_scale,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let prelude_ctx = if self.config.use_prelude_injection {
+            Some(h.clone())
+        } else {
+            None
+        };
+
+        // 2. Recurrent core loops.
+        let core_cache_base = self.prelude.len();
+        let num_loops = self.config.num_loops;
+        let check_mol_exit = self.config.mol.enabled && self.config.mol.exit_threshold < 1.0;
+        let mut cum_halt_scalar = 0.0_f64;
+        let mut executed_loops = 0usize;
+
+        for r in 0..num_loops {
+            for b in 0..self.core.len() {
+                let h_prev = h.clone();
+                let h_blk = if self.config.shared_kv_across_loops {
+                    let c_idx = core_cache_base + b;
+                    if r == 0 {
+                        self.core[b]
+                            .forward_with_mask_and_scale(
+                                &h,
+                                &self.rope,
+                                position_offset,
+                                Some(&mut caches[c_idx]),
+                                None,
+                                attn_scale,
+                            )
+                            .map_err(|e| e.to_string())?
+                    } else {
+                        self.core[b]
+                            .forward_with_shared_kv(
+                                &h,
+                                &self.rope,
+                                position_offset,
+                                None,
+                                &caches[c_idx],
+                                attn_scale,
+                            )
+                            .map_err(|e| e.to_string())?
+                    }
+                } else {
+                    let c_idx = core_cache_base + r * self.core.len() + b;
+                    self.core[b]
+                        .forward_with_mask_and_scale(
+                            &h,
+                            &self.rope,
+                            position_offset,
+                            Some(&mut caches[c_idx]),
+                            None,
+                            attn_scale,
+                        )
+                        .map_err(|e| e.to_string())?
+                };
+                h = self.loop_adapters[r][b]
+                    .apply(&h_prev, &h_blk, prelude_ctx.as_ref())
+                    .map_err(|e| e.to_string())?;
+            }
+            executed_loops = r + 1;
+
+            if check_mol_exit && r + 1 < num_loops {
+                let nh = self.norm.forward(&h).map_err(|e| e.to_string())?;
+                let g_r = self.mol_halting_gates[r]
+                    .forward(&nh)
+                    .map_err(|e| e.to_string())?;
+                let p_r = sigmoid(&g_r).map_err(|e| e.to_string())?;
+                let p_vals = p_r.tensor.to_vec().map_err(|e| e.to_string())?;
+                let p_mean = if p_vals.is_empty() {
+                    0.0
+                } else {
+                    p_vals
+                        .iter()
+                        .map(|&v| <T as NumericElement>::to_f64(v))
+                        .sum::<f64>()
+                        / <f64 as FloatElement>::from_count(p_vals.len())
+                };
+                cum_halt_scalar += (1.0 - cum_halt_scalar) * p_mean;
+                if r + 1 >= self.config.mol.min_loops
+                    && cum_halt_scalar >= self.config.mol.exit_threshold
+                {
+                    break;
+                }
+            }
+        }
+
+        // 3. Coda layers.
+        let coda_cache_base = if self.config.shared_kv_across_loops {
+            self.prelude.len() + self.core.len()
+        } else {
+            self.prelude.len() + self.config.num_loops * self.core.len()
+        };
+        for (i, blk) in self.coda.iter().enumerate() {
+            h = blk
+                .forward_with_mask_and_scale(
+                    &h,
+                    &self.rope,
+                    position_offset,
+                    Some(&mut caches[coda_cache_base + i]),
+                    None,
+                    attn_scale,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+
+        let hidden = self.norm.forward(&h).map_err(|e| e.to_string())?;
+        Ok((hidden, executed_loops))
+    }
+
     /// Forward pass returning vocabulary logits `[batch_size, seq_len, vocab_size]`.
     ///
     /// # Errors
@@ -2376,13 +2590,10 @@ impl<
         let mut decode_tokens = 0usize;
         while generated.len() < cfg.max_new_tokens && pos < self.config.base.max_position_embeddings
         {
-            let tok_in = [next_tok];
             let (raw_logits, executed) = run_in_batch(&backend, || {
-                let (out, executed) =
-                    self.forward_internal(&tok_in, 1, pos, Some(&mut caches), true)?;
-                let logits = self
-                    .project_lm_head(&out.hidden)
-                    .map_err(|e| e.to_string())?;
+                let (hidden, executed) =
+                    self.forward_decode_single_token(next_tok, pos, &mut caches)?;
+                let logits = self.project_lm_head(&hidden).map_err(|e| e.to_string())?;
                 let vals = logits.tensor.to_vec().map_err(|e| e.to_string())?;
                 Ok((vals, executed))
             })?;
@@ -2702,84 +2913,120 @@ impl<
         let (total_loss_val, mol_val, mod_val, avg_loops, skipped_pct) = run_in_batch(
             &backend,
             || {
-                let (logits_3d, aux) = model.forward_logits_and_aux(&sample.input_ids, 1)?;
-                let vocab = logits_3d.tensor.shape()[2];
-                let logits_2d =
-                    coeus_autograd::reshape(&logits_3d, [seq, vocab]).map_err(|e| e.to_string())?;
+                let aux = model.forward_with_hidden_taps_and_aux(&sample.input_ids, 1, 0, None)?;
+                let vocab = model.config.base.vocab_size;
+                let d_model = aux.hidden.tensor.shape()[2];
+                // Keep `[chunk_toks, vocab] <= 8.4M` elems (`<= 32,768` WGs, `< 34 MiB`)
+                // so WebGPU/Metal 1D dispatch limits (`65,535` WGs) are never exceeded.
+                let chunk_toks = (8_388_608 / vocab.max(1)).clamp(1, 64);
+                let total_active = sample.assistant_mask.iter().filter(|&&m| m).count();
                 let mut total_var: Option<Var<T, B>> = None;
 
-                if self.loss_cfg.ce_weight > 0.0 {
-                    let ce = masked_cross_entropy_loss(&logits_2d, &masked_targets, IGNORE_INDEX)
-                        .map_err(|e| e.to_string())?;
-                    let w = scalar_var(self.loss_cfg.ce_weight, &backend)?;
-                    add_opt_loss(
-                        &mut total_var,
-                        coeus_autograd::mul(&ce, &w).map_err(|e| e.to_string())?,
-                    )?;
-                }
-
-                if self.loss_cfg.kd_weight > 0.0 {
-                    let kd_opt = if let Some(t_logits) = teacher_logits {
-                        Some(
-                            distillation_kl_loss_dense(
-                                &logits_2d,
-                                t_logits,
-                                self.loss_cfg.temperature,
-                                self.loss_cfg.divergence,
-                                Some(&sample.assistant_mask),
-                            )
-                            .map_err(|e| e.to_string())?,
-                        )
-                    } else if let (Some(ids), Some(lps)) =
-                        (&sample.teacher_top_ids, &sample.teacher_top_logprobs)
-                    {
-                        if sample.top_k > 0 {
-                            let lps_t: Vec<T> = lps
-                                .iter()
-                                .map(|&v| <T as FloatElement>::from_f64(f64::from(v)))
-                                .collect();
-                            Some(
-                                distillation_kl_loss_sparse_topk(
-                                    &logits_2d,
-                                    ids,
-                                    &lps_t,
-                                    sample.top_k,
-                                    self.loss_cfg.temperature,
-                                    self.loss_cfg.divergence,
-                                    Some(&sample.assistant_mask),
-                                )
-                                .map_err(|e| e.to_string())?,
-                            )
-                        } else {
-                            None
+                if total_active > 0 {
+                    let active_f64 = <f64 as FloatElement>::from_count(total_active);
+                    let mut c0 = 0usize;
+                    while c0 < seq {
+                        let c1 = (c0 + chunk_toks).min(seq);
+                        let chunk_mask = &sample.assistant_mask[c0..c1];
+                        let chunk_active = chunk_mask.iter().filter(|&&m| m).count();
+                        if chunk_active == 0 {
+                            c0 = c1;
+                            continue;
                         }
-                    } else {
-                        None
-                    };
-                    if let Some(kd) = kd_opt {
-                        let w = scalar_var(self.loss_cfg.kd_weight, &backend)?;
-                        add_opt_loss(
-                            &mut total_var,
-                            coeus_autograd::mul(&kd, &w).map_err(|e| e.to_string())?,
-                        )?;
-                    }
-                }
+                        let clen = c1 - c0;
+                        let frac = <f64 as FloatElement>::from_count(chunk_active) / active_f64;
+                        let h_chunk =
+                            coeus_autograd::slice(&aux.hidden, &[(0, 1), (c0, c1), (0, d_model)])
+                                .map_err(|e| e.to_string())?;
+                        let h_2d = coeus_autograd::reshape(&h_chunk, [clen, d_model])
+                            .map_err(|e| e.to_string())?;
+                        let logits_chunk =
+                            model.project_lm_head(&h_2d).map_err(|e| e.to_string())?;
 
-                if self.loss_cfg.anchor_kl_weight > 0.0 {
-                    if let Some(a_logits) = anchor_logits {
-                        let anc = distillation_kl_loss_dense(
-                            &logits_2d,
-                            a_logits,
-                            1.0,
-                            coeus_autograd::DivergenceKind::ForwardKl,
-                            Some(&sample.assistant_mask),
-                        )
-                        .map_err(|e| e.to_string())?;
-                        let w = scalar_var(self.loss_cfg.anchor_kl_weight, &backend)?;
-                        add_opt_loss(
-                            &mut total_var,
-                            coeus_autograd::mul(&anc, &w).map_err(|e| e.to_string())?,
-                        )?;
+                        if self.loss_cfg.ce_weight > 0.0 {
+                            let ce = masked_cross_entropy_loss(
+                                &logits_chunk,
+                                &masked_targets[c0..c1],
+                                IGNORE_INDEX,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            let w = scalar_var(self.loss_cfg.ce_weight * frac, &backend)?;
+                            add_opt_loss(
+                                &mut total_var,
+                                coeus_autograd::mul(&ce, &w).map_err(|e| e.to_string())?,
+                            )?;
+                        }
+
+                        if self.loss_cfg.kd_weight > 0.0 {
+                            let kd_opt = if let Some(t_logits) = teacher_logits {
+                                let t_chunk = t_logits.slice(&[(c0, c1), (0, vocab)]);
+                                Some(
+                                    distillation_kl_loss_dense(
+                                        &logits_chunk,
+                                        &t_chunk,
+                                        self.loss_cfg.temperature,
+                                        self.loss_cfg.divergence,
+                                        Some(chunk_mask),
+                                    )
+                                    .map_err(|e| e.to_string())?,
+                                )
+                            } else if let (Some(ids), Some(lps)) =
+                                (&sample.teacher_top_ids, &sample.teacher_top_logprobs)
+                            {
+                                if sample.top_k > 0 {
+                                    let k = sample.top_k;
+                                    let ids_chunk = &ids[c0 * k..c1 * k];
+                                    let lps_t: Vec<T> = lps[c0 * k..c1 * k]
+                                        .iter()
+                                        .map(|&v| <T as FloatElement>::from_f64(f64::from(v)))
+                                        .collect();
+                                    Some(
+                                        distillation_kl_loss_sparse_topk(
+                                            &logits_chunk,
+                                            ids_chunk,
+                                            &lps_t,
+                                            k,
+                                            self.loss_cfg.temperature,
+                                            self.loss_cfg.divergence,
+                                            Some(chunk_mask),
+                                        )
+                                        .map_err(|e| e.to_string())?,
+                                    )
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(kd) = kd_opt {
+                                let w = scalar_var(self.loss_cfg.kd_weight * frac, &backend)?;
+                                add_opt_loss(
+                                    &mut total_var,
+                                    coeus_autograd::mul(&kd, &w).map_err(|e| e.to_string())?,
+                                )?;
+                            }
+                        }
+
+                        if self.loss_cfg.anchor_kl_weight > 0.0 {
+                            if let Some(a_logits) = anchor_logits {
+                                let a_chunk = a_logits.slice(&[(c0, c1), (0, vocab)]);
+                                let anc = distillation_kl_loss_dense(
+                                    &logits_chunk,
+                                    &a_chunk,
+                                    1.0,
+                                    coeus_autograd::DivergenceKind::ForwardKl,
+                                    Some(chunk_mask),
+                                )
+                                .map_err(|e| e.to_string())?;
+                                let w =
+                                    scalar_var(self.loss_cfg.anchor_kl_weight * frac, &backend)?;
+                                add_opt_loss(
+                                    &mut total_var,
+                                    coeus_autograd::mul(&anc, &w).map_err(|e| e.to_string())?,
+                                )?;
+                            }
+                        }
+                        c0 = c1;
                     }
                 }
 

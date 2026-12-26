@@ -3312,6 +3312,220 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 });
             }
         }
+        let backend = B::default();
+        let total_seen = shared_cache.total_seen();
+        let cache_relative_rope = shared_cache.is_cache_relative_rope();
+        let n_rep = self.n_heads / self.n_kv_heads;
+        let eff_mult = if attn_scale_multiplier.is_finite() && attn_scale_multiplier > 0.0 {
+            attn_scale_multiplier
+        } else {
+            1.0
+        };
+        let scale_is_default = (eff_mult - 1.0).abs() <= f64::EPSILON;
+        let eff_scale_f64 =
+            (1.0 / <f64 as FloatElement>::from_count(self.d_head).sqrt()) * eff_mult;
+        let eff_scale_f32 = eff_scale_f64 as f32;
+        let eff_scale = if scale_is_default {
+            self.scale
+        } else {
+            <T as FloatElement>::from_f64(eff_scale_f64)
+        };
+        let eff_scale_tensor = if scale_is_default {
+            self.scale_t.clone()
+        } else {
+            Tensor::full_on([1], eff_scale, &backend)?
+        };
+
+        let is_empty_cache = shared_cache.seq_len() == 0
+            || (matches!(
+                shared_cache.policy(),
+                KvCachePolicy::SlidingWindow { window_size: 0, .. }
+            ) && shared_cache.sink_len() == 0);
+        if is_empty_cache {
+            return Err(ModuleError::Backend {
+                module: "GroupedQueryAttention",
+                source: coeus_core::BackendError::Storage {
+                    operation: "GroupedQueryAttention::forward_with_rope_shared_kv",
+                    reason: "shared KvCache is empty; loop 0 must populate it first".to_owned(),
+                }
+                .into(),
+            });
+        }
+
+        // Fast fused zero-concat, zero-repeat-KV decode path for `seq_q == 1` inference.
+        let fused_window: Option<(Option<usize>, usize)> = if seq_q == 1
+            && !coeus_autograd::is_grad_enabled()
+            && positions.is_none()
+            && kv_batch_idx.is_none()
+            && !cache_relative_rope
+            && position_offset.saturating_add(1) >= total_seen
+        {
+            match shared_cache.policy() {
+                KvCachePolicy::Full => Some((None, 0)),
+                KvCachePolicy::SlidingWindow {
+                    window_size,
+                    num_sink_tokens,
+                    rope_mode: SinkRopeMode::Absolute,
+                } if window_size > 0 || shared_cache.sink_len() > 0 => {
+                    Some((Some(window_size), num_sink_tokens))
+                }
+                KvCachePolicy::BlockSparse { .. }
+                    if shared_cache.all_sealed_blocks_selected()
+                        || shared_cache.num_sealed_blocks() == 0 =>
+                {
+                    Some((None, 0))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some((window_size, num_sink_tokens)) = fused_window {
+            let q = self.q_proj.forward(x)?;
+            let mut q = coeus_autograd::reshape(&q, [batch, 1, self.n_heads, self.d_head])?;
+            if let Some(ref qn) = self.q_norm {
+                q = qn.forward(&q)?;
+            }
+            let qr = rope.forward_with_offset(&q, position_offset)?;
+            let q_h = coeus_autograd::permute(&qr, &[0, 2, 1, 3])?;
+            let q_group =
+                coeus_autograd::reshape(&q_h, [batch * self.n_kv_heads, n_rep, self.d_head])?;
+            let dims = [batch, self.n_heads, self.n_kv_heads, self.d_head];
+            let fused_out: Option<Tensor<T, B>> = match (
+                &shared_cache.k,
+                &shared_cache.v,
+                &shared_cache.tail_k,
+                &shared_cache.tail_v,
+            ) {
+                (Some(hk), Some(hv), Some(tk), Some(tv)) => {
+                    let len_h = hk.shape()[2];
+                    let stride_t = tk.shape()[2];
+                    let len_t = shared_cache.tail_len;
+                    let k1f = reshape_contig_3(
+                        hk,
+                        [batch * self.n_kv_heads, len_h, self.d_head],
+                        &backend,
+                    )?;
+                    let v1f = reshape_contig_3(
+                        hv,
+                        [batch * self.n_kv_heads, len_h, self.d_head],
+                        &backend,
+                    )?;
+                    let k2f = reshape_contig_3(
+                        tk,
+                        [batch * self.n_kv_heads, stride_t, self.d_head],
+                        &backend,
+                    )?;
+                    let v2f = reshape_contig_3(
+                        tv,
+                        [batch * self.n_kv_heads, stride_t, self.d_head],
+                        &backend,
+                    )?;
+                    Some(unmasked_two_tier_attention(
+                        &q_group.tensor,
+                        &k1f,
+                        &v1f,
+                        &k2f,
+                        &v2f,
+                        len_t,
+                        &eff_scale_tensor,
+                        eff_scale_f32,
+                        dims,
+                        window_size,
+                        num_sink_tokens,
+                        &backend,
+                    )?)
+                }
+                (Some(sk_t), Some(sv_t), None, None) => {
+                    let seq_k = sk_t.shape()[2];
+                    let k_flat = reshape_contig_3(
+                        sk_t,
+                        [batch * self.n_kv_heads, seq_k, self.d_head],
+                        &backend,
+                    )?;
+                    let v_flat = reshape_contig_3(
+                        sv_t,
+                        [batch * self.n_kv_heads, seq_k, self.d_head],
+                        &backend,
+                    )?;
+                    let out = if window_size.is_some() {
+                        unmasked_single_tier_attention_windowed(
+                            &q_group.tensor,
+                            &k_flat,
+                            &v_flat,
+                            seq_k,
+                            &eff_scale_tensor,
+                            eff_scale_f32,
+                            dims,
+                            window_size,
+                            num_sink_tokens,
+                            &backend,
+                        )?
+                    } else {
+                        unmasked_single_tier_attention(
+                            &q_group.tensor,
+                            &k_flat,
+                            &v_flat,
+                            seq_k,
+                            &eff_scale_tensor,
+                            eff_scale_f32,
+                            dims,
+                            &backend,
+                        )?
+                    };
+                    Some(out)
+                }
+                (None, None, Some(tk), Some(tv)) => {
+                    let stride_t = tk.shape()[2];
+                    let kv_len = shared_cache.tail_len;
+                    let k_flat = reshape_contig_3(
+                        tk,
+                        [batch * self.n_kv_heads, stride_t, self.d_head],
+                        &backend,
+                    )?;
+                    let v_flat = reshape_contig_3(
+                        tv,
+                        [batch * self.n_kv_heads, stride_t, self.d_head],
+                        &backend,
+                    )?;
+                    let out = if window_size.is_some() {
+                        unmasked_single_tier_attention_windowed(
+                            &q_group.tensor,
+                            &k_flat,
+                            &v_flat,
+                            kv_len,
+                            &eff_scale_tensor,
+                            eff_scale_f32,
+                            dims,
+                            window_size,
+                            num_sink_tokens,
+                            &backend,
+                        )?
+                    } else {
+                        unmasked_single_tier_attention(
+                            &q_group.tensor,
+                            &k_flat,
+                            &v_flat,
+                            kv_len,
+                            &eff_scale_tensor,
+                            eff_scale_f32,
+                            dims,
+                            &backend,
+                        )?
+                    };
+                    Some(out)
+                }
+                _ => None,
+            };
+            if let Some(attn_out) = fused_out {
+                let attn_var = Var::new(attn_out, false)?;
+                let merged =
+                    coeus_autograd::reshape(&attn_var, [batch, 1, self.n_heads * self.d_head])?;
+                return self.o_proj.forward(&merged);
+            }
+        }
+
         let Some((mut k_ret, mut v_ret)) = shared_cache.snapshot_kv()? else {
             return Err(ModuleError::Backend {
                 module: "GroupedQueryAttention",
@@ -3322,7 +3536,6 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 .into(),
             });
         };
-        let backend = B::default();
         if let Some(bi) = kv_batch_idx {
             let cache_b = k_ret.shape()[0];
             if batch != 1 || bi >= cache_b {
@@ -3348,11 +3561,8 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             }
         }
         let seq_k = k_ret.shape()[2];
-        let total_seen = shared_cache.total_seen();
         let evicted = total_seen.saturating_sub(seq_k);
         let sink_len = shared_cache.sink_len();
-        let cache_relative_rope = shared_cache.is_cache_relative_rope();
-        let n_rep = self.n_heads / self.n_kv_heads;
 
         let q = self.q_proj.forward(x)?;
         let mut q = coeus_autograd::reshape(&q, [batch, seq_q, self.n_heads, self.d_head])?;
@@ -3403,20 +3613,6 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         let q_flat = coeus_autograd::reshape(&q_h, [batch * self.n_heads, seq_q, self.d_head])?;
         let k_flat = coeus_autograd::reshape(&k_rep, [batch * self.n_heads, seq_k, self.d_head])?;
         let v_flat = coeus_autograd::reshape(&v_rep, [batch * self.n_heads, seq_k, self.d_head])?;
-
-        let eff_mult = if attn_scale_multiplier.is_finite() && attn_scale_multiplier > 0.0 {
-            attn_scale_multiplier
-        } else {
-            1.0
-        };
-        let eff_scale = <T as FloatElement>::from_f64(
-            (1.0 / <f64 as FloatElement>::from_count(self.d_head).sqrt()) * eff_mult,
-        );
-        let eff_scale_tensor = if (eff_mult - 1.0).abs() <= f64::EPSILON {
-            self.scale_t.clone()
-        } else {
-            Tensor::full_on([1], eff_scale, &backend)?
-        };
 
         // Determine whether an explicit causal mask is required.
         let attn_out = if seq_q == 1
@@ -6130,5 +6326,108 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
         assert!(sp_diff < 1e-5, "BlockSparse shared-KV max_diff={sp_diff}");
+    }
+
+    #[test]
+    fn shared_kv_fused_decode_matches_materialized_across_policies() {
+        let backend = MoiraiBackend;
+        let d_model = 16;
+        let n_heads = 4;
+        let n_kv_heads = 2;
+        let d_head = 4;
+        let gqa = GroupedQueryAttention::<f32, MoiraiBackend>::new(
+            d_model, n_heads, n_kv_heads, d_head, false, true, 1e-5, 77,
+        )
+        .unwrap();
+        let rope = RotaryEmbedding::<f32, MoiraiBackend>::new(256, d_head, 10_000.0).unwrap();
+
+        // Single-tier (seq < KV_BLOCK_SIZE) and two-tier (seq > KV_BLOCK_SIZE).
+        let policies = [
+            ("full_short", KvCachePolicy::Full, 12usize, 1.0_f64),
+            (
+                "full_two_tier",
+                KvCachePolicy::Full,
+                KV_BLOCK_SIZE + 5,
+                1.0_f64,
+            ),
+            (
+                "swa_absolute",
+                KvCachePolicy::SlidingWindow {
+                    window_size: 20,
+                    num_sink_tokens: 4,
+                    rope_mode: SinkRopeMode::Absolute,
+                },
+                KV_BLOCK_SIZE + 9,
+                1.25_f64,
+            ),
+            (
+                "block_sparse_scaled",
+                KvCachePolicy::BlockSparse {
+                    top_k_blocks: 2,
+                    num_sink_blocks: 0,
+                    num_recent_blocks: 1,
+                },
+                KV_BLOCK_SIZE + 7,
+                1.5_f64,
+            ),
+        ];
+
+        for (label, policy, prefill_len, scale_mult) in policies {
+            let p_vals: Vec<f32> = (0..prefill_len * d_model)
+                .map(|i| ((i as f32) * 0.13).sin() * 0.35)
+                .collect();
+            let xp = Var::new(
+                Tensor::from_slice_on([1, prefill_len, d_model], &p_vals, &backend).unwrap(),
+                false,
+            )
+            .unwrap();
+            let mut cache = KvCache::<f32, MoiraiBackend>::with_policy(policy);
+            let _ = gqa
+                .forward_with_rope_cache_mask_and_scale_dispatched(
+                    &xp,
+                    &rope,
+                    0,
+                    Some(&mut cache),
+                    None,
+                    scale_mult,
+                )
+                .unwrap();
+
+            let d_vals: Vec<f32> = (0..d_model)
+                .map(|i| ((i as f32) * 0.29).cos() * 0.4)
+                .collect();
+            let xd = Var::new(
+                Tensor::from_slice_on([1, 1, d_model], &d_vals, &backend).unwrap(),
+                false,
+            )
+            .unwrap();
+
+            // Reference: grad-enabled path forces `snapshot_kv()` + `repeat_kv_tracked`.
+            let ref_out = gqa
+                .forward_with_rope_shared_kv(&xd, &rope, prefill_len, None, &cache, scale_mult)
+                .unwrap()
+                .tensor
+                .to_vec()
+                .unwrap();
+            // Fast path: `no_grad_guard()` routes through fused single/two-tier decode.
+            let fused_out = {
+                let _ng = coeus_autograd::no_grad_guard();
+                gqa.forward_with_rope_shared_kv(&xd, &rope, prefill_len, None, &cache, scale_mult)
+                    .unwrap()
+                    .tensor
+                    .to_vec()
+                    .unwrap()
+            };
+            let max_diff = ref_out
+                .iter()
+                .zip(fused_out.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "{label}: fused shared-KV decode max_diff={max_diff}"
+            );
+            assert_eq!(cache.total_seen(), prefill_len);
+        }
     }
 }
