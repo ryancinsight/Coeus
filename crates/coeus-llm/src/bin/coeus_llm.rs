@@ -2719,6 +2719,9 @@ where
             min_seq_len: 8,
             aux_loss_weight: 0.02,
         },
+        moh: None,
+        moe: None,
+        moe_upcycle: coeus_nn::MoeUpcycleStrategy::ReZeroShared,
     };
 
     let mut model = if let Some(ref teacher) = teacher_opt {

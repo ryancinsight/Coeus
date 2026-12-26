@@ -4,10 +4,12 @@
 
 use crate::config::CausalLmConfig;
 use coeus_autograd::{Parameter, Var};
-use coeus_core::{Float, FloatElement, MoiraiBackend, Storage};
+use coeus_core::{Float, FloatElement, MoiraiBackend};
 use coeus_nn::{
-    silu, Embedding, GroupedQueryAttention, KvCache, Linear, LoraConfig, LoraLinear, Module,
-    ModuleError, RMSNorm, RotaryEmbedding, SdpAttentionDispatch,
+    silu, sparse_shared_kv_single_token_decode, swiglu_activate, Embedding, GroupedQueryAttention,
+    KvCache, Linear, LoraConfig, LoraLinear, MixtureOfHeadsConfig, MoeConfig, MoeOutput,
+    MoeUpcycleStrategy, Module, ModuleError, MohHeadDecision, MohHeadGate, RMSNorm,
+    RotaryEmbedding, SdpAttentionDispatch, SparseMoe,
 };
 use coeus_tensor::{
     load_safetensors, load_safetensors_sharded, save_safetensors, StateDict, StateLimits, Tensor,
@@ -278,32 +280,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         }
         let gate_lin = self.gate_proj.forward(x)?;
         let up = self.up_proj.forward(x)?;
-        if !coeus_autograd::is_grad_enabled() {
-            let g_ok = gate_lin.tensor.is_contiguous()
-                && gate_lin.tensor.layout().offset() == 0
-                && gate_lin.tensor.storage().len() == gate_lin.tensor.numel();
-            let u_ok = up.tensor.is_contiguous()
-                && up.tensor.layout().offset() == 0
-                && up.tensor.storage().len() == up.tensor.numel();
-            if g_ok && u_ok && gate_lin.tensor.shape() == up.tensor.shape() {
-                let backend = B::default();
-                if let Some(res) = backend.try_swiglu_storage(
-                    gate_lin.tensor.storage(),
-                    up.tensor.storage(),
-                    gate_lin.tensor.numel(),
-                ) {
-                    let out_buf = res.map_err(|source| ModuleError::Backend {
-                        module: "SwiGluMlp",
-                        source,
-                    })?;
-                    let out_layout = coeus_core::Layout::new(gate_lin.tensor.shape_cloned());
-                    let fused = Var::new(Tensor::from_raw_parts(out_buf, out_layout), false)?;
-                    return self.down_proj.forward(&fused);
-                }
-            }
-        }
-        let gate = silu(&gate_lin)?;
-        let fused = coeus_autograd::mul(&gate, &up)?;
+        let fused = swiglu_activate(&gate_lin, &up)?;
         self.down_proj.forward(&fused)
     }
 
@@ -343,7 +320,128 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
     }
 }
 
-/// Pre-RMSNorm decoder block combining GQA self-attention and SwiGLU MLP.
+/// Consolidated routing auxiliary losses and stability metrics emitted by one
+/// [`DecoderBlock`] when MoH and/or MoE are enabled.
+pub struct BlockRoutingAux<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> {
+    /// Differentiable MoH balance loss (`None` when MoH is disabled).
+    pub moh_balance_loss: Option<Var<T, B>>,
+    /// Differentiable MoE balance loss (`None` when MoE is disabled).
+    pub moe_balance_loss: Option<Var<T, B>>,
+    /// Differentiable ST-MoE / MoH router Z-loss (`None` when neither router ran).
+    pub router_z_loss: Option<Var<T, B>>,
+    /// Active attention head fraction when MoH is enabled.
+    pub moh_active_head_ratio: Option<f64>,
+    /// Observed MoH slot loads for DeepSeek-V3 dynamic bias updates.
+    pub moh_slot_loads: Option<Vec<f64>>,
+    /// Observed MoE slot loads for DeepSeek-V3 dynamic bias updates.
+    pub moe_slot_loads: Option<Vec<f64>>,
+    /// Observed MoE load coefficient of variation.
+    pub moe_load_cv: Option<f64>,
+    /// Observed MoE routing entropy in `[0, 1]`.
+    pub moe_routing_entropy: Option<f64>,
+}
+
+impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> Default
+    for BlockRoutingAux<T, B>
+{
+    fn default() -> Self {
+        Self {
+            moh_balance_loss: None,
+            moe_balance_loss: None,
+            router_z_loss: None,
+            moh_active_head_ratio: None,
+            moh_slot_loads: None,
+            moe_slot_loads: None,
+            moe_load_cv: None,
+            moe_routing_entropy: None,
+        }
+    }
+}
+
+/// Shared token-ID embedding lookup helper consolidated across [`CausalLm`],
+/// [`crate::HybridCausalLm`], and [`crate::LoopedCausalLm`].
+///
+/// # Errors
+///
+/// Returns an error string on shape mismatch, out-of-range token IDs, or backend failure.
+pub(crate) fn embed_token_ids<T, B>(
+    embed_tokens: &Embedding<T, B>,
+    vocab_size: usize,
+    input_ids: &[usize],
+    batch_size: usize,
+) -> Result<Var<T, B>, String>
+where
+    T: Float + FloatElement + coeus_cpu::RealScalar,
+    B: coeus_ops::BackendOps<T> + coeus_ops::EmbeddingOps<T> + Default,
+{
+    if batch_size == 0 || !input_ids.len().is_multiple_of(batch_size) {
+        return Err(format!(
+            "input_ids length {} is not divisible by batch_size {batch_size}",
+            input_ids.len()
+        ));
+    }
+    let seq_len = input_ids.len() / batch_size;
+    if seq_len == 0 {
+        return Err("input_ids cannot be empty".to_owned());
+    }
+    let vocab_limit = vocab_size.min(embed_tokens.weight.tensor.shape()[0]);
+    let mut ids_u32 = Vec::with_capacity(input_ids.len());
+    for &id in input_ids {
+        if id >= vocab_limit {
+            return Err(format!(
+                "token id {id} out of range for vocab_size {vocab_limit}"
+            ));
+        }
+        ids_u32.push(u32::try_from(id).map_err(|_| format!("token id {id} overflows u32"))?);
+    }
+    let backend = B::default();
+    let idx_t = Tensor::from_slice_on([batch_size, seq_len], &ids_u32, &backend)
+        .map_err(|e| e.to_string())?;
+    coeus_autograd::embedding_device(&embed_tokens.weight, &idx_t, None).map_err(|e| e.to_string())
+}
+
+/// Shared tied/untied LM head projection consolidated across all causal LM variants.
+///
+/// # Errors
+///
+/// Returns [`ModuleError`] on shape mismatch or backend failure.
+pub(crate) fn project_lm_head_shared<T, B>(
+    embed_tokens: &Embedding<T, B>,
+    lm_head: Option<&Linear<T, B>>,
+    hidden: &Var<T, B>,
+) -> Result<Var<T, B>, ModuleError<B::Error>>
+where
+    T: Float + FloatElement + coeus_cpu::RealScalar,
+    B: coeus_ops::BackendOps<T> + Default,
+{
+    match lm_head {
+        Some(head) => head.forward(hidden),
+        None => {
+            let shape = hidden.tensor.shape();
+            let d = shape[shape.len() - 1];
+            let rows: usize = shape[..shape.len() - 1].iter().product();
+            let flat = if shape.len() == 2 {
+                hidden.clone()
+            } else {
+                coeus_autograd::reshape(hidden, [rows, d])?
+            };
+            let w_t = coeus_autograd::transpose_2d(&embed_tokens.weight)?;
+            let logits_flat = coeus_autograd::matmul(&flat, &w_t)?;
+            if shape.len() == 2 {
+                Ok(logits_flat)
+            } else {
+                let mut out_shape = shape.to_vec();
+                if let Some(last) = out_shape.last_mut() {
+                    *last = embed_tokens.weight.tensor.shape()[0];
+                }
+                Ok(coeus_autograd::reshape(&logits_flat, out_shape)?)
+            }
+        }
+    }
+}
+
+/// Pre-RMSNorm decoder block combining GQA self-attention (with optional MoH head
+/// routing) and SwiGLU MLP (with optional Sparse MoE feed-forward replacement).
 #[derive(Clone)]
 pub struct DecoderBlock<
     T: Float + FloatElement,
@@ -353,6 +451,8 @@ pub struct DecoderBlock<
     pub input_layernorm: RMSNorm<T, B>,
     /// Grouped-query self-attention sublayer.
     pub self_attn: GroupedQueryAttention<T, B>,
+    /// Optional stability-focused Mixture-of-Heads router gating `self_attn` heads.
+    pub moh_gate: Option<MohHeadGate<T, B>>,
     /// Optional LoRA wrapper overrides for attention projections (`q, k, v, o`).
     pub attn_q_lora: Option<LoraLinear<T, B>>,
     /// Optional LoRA override for `k_proj`.
@@ -363,8 +463,10 @@ pub struct DecoderBlock<
     pub attn_o_lora: Option<LoraLinear<T, B>>,
     /// Pre-MLP RMSNorm.
     pub post_attention_layernorm: RMSNorm<T, B>,
-    /// SwiGLU feed-forward sublayer.
+    /// Dense SwiGLU feed-forward sublayer (used when `moe` is `None`).
     pub mlp: SwiGluMlp<T, B>,
+    /// Optional stability-focused Sparse Mixture-of-Experts FFN (replaces `mlp` when `Some`).
+    pub moe: Option<SparseMoe<T, B>>,
 }
 
 impl<
@@ -399,6 +501,7 @@ impl<
                 config.rms_norm_eps,
                 layer_seed,
             )?,
+            moh_gate: None,
             attn_q_lora: None,
             attn_k_lora: None,
             attn_v_lora: None,
@@ -409,7 +512,112 @@ impl<
                 config.intermediate_size,
                 layer_seed.wrapping_add(17),
             )?,
+            moe: None,
         })
+    }
+
+    /// Attach a stability-focused **Mixture of Heads (MoH)** router to this block's attention.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `cfg` is incompatible with this block's head counts.
+    pub fn enable_moh(&mut self, cfg: MixtureOfHeadsConfig, seed: u64) -> Result<(), String> {
+        let d_model = self.self_attn.q_proj.weight.tensor.shape()[1];
+        let gate = MohHeadGate::new(
+            d_model,
+            self.self_attn.n_heads,
+            self.self_attn.n_kv_heads,
+            cfg,
+            seed,
+        )?;
+        self.moh_gate = Some(gate);
+        Ok(())
+    }
+
+    /// Upcycle this block's dense [`SwiGluMlp`] into a stability-focused [`SparseMoe`] layer.
+    ///
+    /// Under [`MoeUpcycleStrategy::ReZeroShared`], step-0 output matches the dense MLP
+    /// identically while enabling smooth routed-expert specialization.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if LoRA is active on the MLP or `cfg` is invalid.
+    pub fn upcycle_mlp_to_moe(
+        &mut self,
+        cfg: MoeConfig,
+        strategy: MoeUpcycleStrategy,
+        seed: u64,
+    ) -> Result<(), String> {
+        let (MaybeLoraLinear::Base(g), MaybeLoraLinear::Base(u), MaybeLoraLinear::Base(d)) =
+            (&self.mlp.gate_proj, &self.mlp.up_proj, &self.mlp.down_proj)
+        else {
+            return Err("merge LoRA adapters before upcycling MLP to SparseMoe".to_owned());
+        };
+        let moe = SparseMoe::from_dense_swiglu(g, u, d, cfg, strategy, seed)?;
+        self.moe = Some(moe);
+        Ok(())
+    }
+
+    /// Update DeepSeek-V3 auxiliary-loss-free dynamic load-balance biases on any active
+    /// MoH / MoE routers inside this block.
+    pub fn update_load_balance_biases(
+        &mut self,
+        moh_loads: Option<&[f64]>,
+        moe_loads: Option<&[f64]>,
+    ) {
+        if let (Some(ref mut gate), Some(loads)) = (&mut self.moh_gate, moh_loads) {
+            gate.update_load_balance_bias(loads);
+        }
+        if let (Some(ref mut moe), Some(loads)) = (&mut self.moe, moe_loads) {
+            moe.update_load_balance_bias(loads);
+        }
+    }
+
+    /// Total scalar parameter count inside this decoder block (accounting for MoH & MoE).
+    #[must_use]
+    pub fn total_parameters(&self) -> usize {
+        let mut n = self.input_layernorm.weight.tensor.numel()
+            + self.post_attention_layernorm.weight.tensor.numel()
+            + self.self_attn.q_proj.weight.tensor.numel()
+            + self.self_attn.k_proj.weight.tensor.numel()
+            + self.self_attn.v_proj.weight.tensor.numel()
+            + self.self_attn.o_proj.weight.tensor.numel();
+        for b in [
+            &self.self_attn.q_proj.bias,
+            &self.self_attn.k_proj.bias,
+            &self.self_attn.v_proj.bias,
+            &self.self_attn.o_proj.bias,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            n += b.tensor.numel();
+        }
+        if let Some(ref qn) = self.self_attn.q_norm {
+            n += qn.weight.tensor.numel();
+        }
+        if let Some(ref kn) = self.self_attn.k_norm {
+            n += kn.weight.tensor.numel();
+        }
+        if let Some(ref moh) = self.moh_gate {
+            n += moh.numel();
+        }
+        if let Some(ref moe) = self.moe {
+            n += moe.numel();
+        } else {
+            for proj in [
+                &self.mlp.gate_proj,
+                &self.mlp.up_proj,
+                &self.mlp.down_proj,
+            ] {
+                n += proj
+                    .parameters()
+                    .iter()
+                    .map(|v| v.tensor.numel())
+                    .sum::<usize>();
+            }
+        }
+        n
     }
 
     /// Whether this decoder block currently holds any active LoRA adapters.
@@ -478,6 +686,120 @@ impl<
         Ok(coeus_autograd::add(&h, &mlp_out)?)
     }
 
+    /// Run self-attention + residual and MLP/MoE + residual with explicit attention scale,
+    /// returning optional MoH/MoE auxiliary losses and stability metrics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on shape mismatch or backend failure.
+    #[allow(clippy::type_complexity)]
+    pub fn forward_with_mask_scale_and_aux(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        kv_cache: Option<&mut KvCache<T, B>>,
+        prebuilt_mask: Option<&Var<T, B>>,
+        attn_scale_multiplier: f64,
+    ) -> Result<(Var<T, B>, BlockRoutingAux<T, B>), ModuleError<B::Error>> {
+        let (attn_out, moh_dec) = self.forward_attn_delta_with_scale_and_aux(
+            x,
+            rope,
+            position_offset,
+            kv_cache,
+            prebuilt_mask,
+            attn_scale_multiplier,
+        )?;
+        let h = coeus_autograd::add(x, &attn_out)?;
+        let (mlp_out, moe_out) = self.forward_mlp_delta_with_aux(&h)?;
+        let out = coeus_autograd::add(&h, &mlp_out)?;
+        let aux = Self::combine_routing_aux(moh_dec, moe_out)?;
+        Ok((out, aux))
+    }
+
+    fn combine_routing_aux(
+        moh_dec: Option<MohHeadDecision<T, B>>,
+        moe_out: Option<MoeOutput<T, B>>,
+    ) -> Result<BlockRoutingAux<T, B>, ModuleError<B::Error>> {
+        let mut aux = BlockRoutingAux::default();
+        if let Some(m) = moh_dec {
+            aux.moh_balance_loss = Some(m.balance_loss);
+            aux.router_z_loss = Some(m.z_loss);
+            aux.moh_active_head_ratio = Some(m.active_head_ratio);
+            aux.moh_slot_loads = Some(m.metrics.slot_loads);
+        }
+        if let Some(e) = moe_out {
+            aux.moe_balance_loss = Some(e.balance_loss);
+            aux.router_z_loss = Some(match aux.router_z_loss.take() {
+                Some(prev) => coeus_autograd::add(&prev, &e.z_loss)?,
+                None => e.z_loss,
+            });
+            aux.moe_slot_loads = Some(e.metrics.slot_loads);
+            aux.moe_load_cv = Some(e.metrics.load_cv);
+            aux.moe_routing_entropy = Some(e.metrics.entropy);
+        }
+        Ok(aux)
+    }
+
+    /// Compute only the pre-normed self-attention delta `attn(input_layernorm(x))`
+    /// with an explicit multiplicative attention scale factor and optional MoH routing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on shape mismatch or backend failure.
+    #[allow(clippy::type_complexity)]
+    pub fn forward_attn_delta_with_scale_and_aux(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        kv_cache: Option<&mut KvCache<T, B>>,
+        prebuilt_mask: Option<&Var<T, B>>,
+        attn_scale_multiplier: f64,
+    ) -> Result<(Var<T, B>, Option<MohHeadDecision<T, B>>), ModuleError<B::Error>> {
+        let normed = self.input_layernorm.forward(x)?;
+        if self.attn_q_lora.is_some()
+            || self.attn_k_lora.is_some()
+            || self.attn_v_lora.is_some()
+            || self.attn_o_lora.is_some()
+        {
+            let out = self.forward_attn_with_lora(
+                &normed,
+                rope,
+                position_offset,
+                kv_cache,
+                prebuilt_mask,
+            )?;
+            Ok((out, None))
+        } else if let Some(ref gate) = self.moh_gate {
+            let dec = gate.compute_head_weights(&normed)?;
+            let out = self
+                .self_attn
+                .forward_with_rope_cache_mask_scale_and_head_weights(
+                    &normed,
+                    rope,
+                    position_offset,
+                    kv_cache,
+                    prebuilt_mask,
+                    attn_scale_multiplier,
+                    Some(&dec.head_weights),
+                )?;
+            Ok((out, Some(dec)))
+        } else {
+            let out = self
+                .self_attn
+                .forward_with_rope_cache_mask_and_scale_dispatched(
+                    &normed,
+                    rope,
+                    position_offset,
+                    kv_cache,
+                    prebuilt_mask,
+                    attn_scale_multiplier,
+                )?;
+            Ok((out, None))
+        }
+    }
+
     /// Compute only the pre-normed self-attention delta `attn(input_layernorm(x))`
     /// with an explicit multiplicative attention scale factor.
     ///
@@ -493,34 +815,44 @@ impl<
         prebuilt_mask: Option<&Var<T, B>>,
         attn_scale_multiplier: f64,
     ) -> Result<Var<T, B>, ModuleError<B::Error>> {
-        let normed = self.input_layernorm.forward(x)?;
-        if self.attn_q_lora.is_some()
-            || self.attn_k_lora.is_some()
-            || self.attn_v_lora.is_some()
-            || self.attn_o_lora.is_some()
-        {
-            self.forward_attn_with_lora(&normed, rope, position_offset, kv_cache, prebuilt_mask)
+        self.forward_attn_delta_with_scale_and_aux(
+            x,
+            rope,
+            position_offset,
+            kv_cache,
+            prebuilt_mask,
+            attn_scale_multiplier,
+        )
+        .map(|(out, _)| out)
+    }
+
+    /// Compute only the pre-normed SwiGLU MLP / Sparse MoE delta with optional MoE aux output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on shape mismatch or backend failure.
+    #[allow(clippy::type_complexity)]
+    pub fn forward_mlp_delta_with_aux(
+        &self,
+        h: &Var<T, B>,
+    ) -> Result<(Var<T, B>, Option<MoeOutput<T, B>>), ModuleError<B::Error>> {
+        let normed2 = self.post_attention_layernorm.forward(h)?;
+        if let Some(ref moe) = self.moe {
+            let out = moe.forward_with_aux(&normed2)?;
+            let y = out.output.clone();
+            Ok((y, Some(out)))
         } else {
-            self.self_attn
-                .forward_with_rope_cache_mask_and_scale_dispatched(
-                    &normed,
-                    rope,
-                    position_offset,
-                    kv_cache,
-                    prebuilt_mask,
-                    attn_scale_multiplier,
-                )
+            Ok((self.mlp.forward(&normed2)?, None))
         }
     }
 
-    /// Compute only the pre-normed SwiGLU MLP delta `mlp(post_attention_layernorm(h))`.
+    /// Compute only the pre-normed SwiGLU MLP / Sparse MoE delta.
     ///
     /// # Errors
     ///
     /// Returns [`ModuleError`] on shape mismatch or backend failure.
     pub fn forward_mlp_delta(&self, h: &Var<T, B>) -> Result<Var<T, B>, ModuleError<B::Error>> {
-        let normed2 = self.post_attention_layernorm.forward(h)?;
-        self.mlp.forward(&normed2)
+        self.forward_mlp_delta_with_aux(h).map(|(out, _)| out)
     }
 
     /// Compute the pre-normed read-only Shared-KV attention delta
@@ -552,6 +884,80 @@ impl<
         )
     }
 
+    /// Variant of [`Self::forward_attn_shared_kv_delta_batch_row`] returning optional
+    /// MoH routing metadata and executing sparse KV-head skipping during single-token decode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] if `shared_cache` is empty, `kv_batch_idx` is out
+    /// of bounds, shapes disagree, or backend ops fail.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn forward_attn_shared_kv_delta_batch_row_and_aux(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        positions: Option<&[usize]>,
+        shared_cache: &KvCache<T, B>,
+        kv_batch_idx: Option<usize>,
+        attn_scale_multiplier: f64,
+    ) -> Result<(Var<T, B>, Option<MohHeadDecision<T, B>>), ModuleError<B::Error>>
+    where
+        B: coeus_ops::EmbeddingOps<T>,
+    {
+        let normed = self.input_layernorm.forward(x)?;
+        if let Some(ref gate) = self.moh_gate {
+            let dec = gate.compute_head_weights(&normed)?;
+            let sh = normed.tensor.shape();
+            let out = if !coeus_autograd::is_grad_enabled()
+                && sh.len() == 3
+                && sh[0] == 1
+                && sh[1] == 1
+                && positions.is_none()
+                && kv_batch_idx.is_none()
+                && !shared_cache.is_cache_relative_rope()
+                && position_offset.saturating_add(1) >= shared_cache.total_seen()
+                && dec.active_kv_groups.len() < self.self_attn.n_kv_heads
+                && !dec.active_kv_groups.is_empty()
+            {
+                sparse_shared_kv_single_token_decode(
+                    &self.self_attn,
+                    &normed,
+                    rope,
+                    position_offset,
+                    shared_cache,
+                    attn_scale_multiplier,
+                    &dec.active_kv_groups,
+                    &dec.single_token_head_weights,
+                )?
+            } else {
+                self.self_attn
+                    .forward_with_rope_shared_kv_batch_row_and_head_weights(
+                        &normed,
+                        rope,
+                        position_offset,
+                        positions,
+                        shared_cache,
+                        kv_batch_idx,
+                        attn_scale_multiplier,
+                        Some(&dec.head_weights),
+                    )?
+            };
+            Ok((out, Some(dec)))
+        } else {
+            let out = self.self_attn.forward_with_rope_shared_kv_batch_row(
+                &normed,
+                rope,
+                position_offset,
+                positions,
+                shared_cache,
+                kv_batch_idx,
+                attn_scale_multiplier,
+            )?;
+            Ok((out, None))
+        }
+    }
+
     /// Variant of [`Self::forward_attn_shared_kv_delta`] restricting attention
     /// to batch row `kv_batch_idx` of a multi-batch `shared_cache`.
     ///
@@ -573,9 +979,8 @@ impl<
     where
         B: coeus_ops::EmbeddingOps<T>,
     {
-        let normed = self.input_layernorm.forward(x)?;
-        self.self_attn.forward_with_rope_shared_kv_batch_row(
-            &normed,
+        self.forward_attn_shared_kv_delta_batch_row_and_aux(
+            x,
             rope,
             position_offset,
             positions,
@@ -583,6 +988,41 @@ impl<
             kv_batch_idx,
             attn_scale_multiplier,
         )
+        .map(|(out, _)| out)
+    }
+
+    /// Run a full decoder block using read-only Shared-KV attention and return MoH/MoE aux.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] if `shared_cache` is empty, shapes disagree, or backend ops fail.
+    #[allow(clippy::type_complexity)]
+    pub fn forward_with_shared_kv_and_aux(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        positions: Option<&[usize]>,
+        shared_cache: &KvCache<T, B>,
+        attn_scale_multiplier: f64,
+    ) -> Result<(Var<T, B>, BlockRoutingAux<T, B>), ModuleError<B::Error>>
+    where
+        B: coeus_ops::EmbeddingOps<T>,
+    {
+        let (attn_out, moh_dec) = self.forward_attn_shared_kv_delta_batch_row_and_aux(
+            x,
+            rope,
+            position_offset,
+            positions,
+            shared_cache,
+            None,
+            attn_scale_multiplier,
+        )?;
+        let h = coeus_autograd::add(x, &attn_out)?;
+        let (mlp_out, moe_out) = self.forward_mlp_delta_with_aux(&h)?;
+        let out = coeus_autograd::add(&h, &mlp_out)?;
+        let aux = Self::combine_routing_aux(moh_dec, moe_out)?;
+        Ok((out, aux))
     }
 
     /// Run a full decoder block using read-only Shared-KV attention (zero cache mutation).
@@ -644,6 +1084,9 @@ impl<
         if let Some(ref mut kn) = self.self_attn.k_norm {
             set_var(&mut kn.weight)?;
         }
+        if let Some(ref mut moh) = self.moh_gate {
+            moh.set_requires_grad(requires_grad)?;
+        }
         set_var(&mut self.post_attention_layernorm.weight)?;
         for l in [
             &mut self.attn_q_lora,
@@ -680,6 +1123,9 @@ impl<
                     }
                 }
             }
+        }
+        if let Some(ref mut moe) = self.moe {
+            moe.set_requires_grad(requires_grad)?;
         }
         Ok(())
     }
@@ -1079,13 +1525,20 @@ impl<
                     .into_iter()
                     .map(|p| p.with_prefix(&format!("{prefix}.self_attn"))),
             );
+            if let Some(ref moh) = self.moh_gate {
+                out.extend(moh.named_parameters(&format!("{prefix}.self_attn.moh")));
+            }
             out.extend(
                 self.post_attention_layernorm
                     .named_parameters()
                     .into_iter()
                     .map(|p| p.with_prefix(&format!("{prefix}.post_attention_layernorm"))),
             );
-            out.extend(self.mlp.named_parameters(&format!("{prefix}.mlp")));
+            if let Some(ref moe) = self.moe {
+                out.extend(moe.named_parameters(&format!("{prefix}.moe")));
+            } else {
+                out.extend(self.mlp.named_parameters(&format!("{prefix}.mlp")));
+            }
             out
         }
     }
@@ -1137,10 +1590,17 @@ impl<
             if let Some(ref mut kn) = self.self_attn.k_norm {
                 out.push(&mut kn.weight);
             }
+            if let Some(ref mut moh) = self.moh_gate {
+                moh.push_trainable_vars_mut(out);
+            }
             out.push(&mut self.post_attention_layernorm.weight);
-            self.mlp.gate_proj.push_trainable_vars_mut(out);
-            self.mlp.up_proj.push_trainable_vars_mut(out);
-            self.mlp.down_proj.push_trainable_vars_mut(out);
+            if let Some(ref mut moe) = self.moe {
+                moe.push_trainable_vars_mut(out);
+            } else {
+                self.mlp.gate_proj.push_trainable_vars_mut(out);
+                self.mlp.up_proj.push_trainable_vars_mut(out);
+                self.mlp.down_proj.push_trainable_vars_mut(out);
+            }
         }
     }
 
@@ -1182,12 +1642,22 @@ impl<
             self.self_attn
                 .load_parameters_general(&params[cursor..cursor + sa]);
             cursor += sa;
+            if let Some(ref mut moh) = self.moh_gate {
+                let mn = moh.parameters().len();
+                moh.load_parameters(&params[cursor..cursor + mn]);
+                cursor += mn;
+            }
             let n2 = self.post_attention_layernorm.parameters().len();
             self.post_attention_layernorm
                 .load_parameters(&params[cursor..cursor + n2]);
             cursor += n2;
-            let m = self.mlp.parameters().len();
-            self.mlp.load_parameters(&params[cursor..cursor + m]);
+            if let Some(ref mut moe) = self.moe {
+                let mn = moe.parameters().len();
+                moe.load_parameters(&params[cursor..cursor + mn]);
+            } else {
+                let m = self.mlp.parameters().len();
+                self.mlp.load_parameters(&params[cursor..cursor + m]);
+            }
         }
     }
 }
@@ -1470,6 +1940,7 @@ impl<
             layers.push(DecoderBlock {
                 input_layernorm,
                 self_attn,
+                moh_gate: None,
                 attn_q_lora: None,
                 attn_k_lora: None,
                 attn_v_lora: None,
@@ -1481,6 +1952,7 @@ impl<
                     down_proj,
                     packed_gate_up: None,
                 },
+                moe: None,
             });
         }
 
@@ -2149,29 +2621,7 @@ impl<
     ///
     /// Returns [`ModuleError`] on shape mismatch or backend failure.
     pub fn project_lm_head(&self, hidden: &Var<T, B>) -> Result<Var<T, B>, ModuleError<B::Error>> {
-        if let Some(ref head) = self.lm_head {
-            head.forward(hidden)
-        } else {
-            let shape = hidden.tensor.shape();
-            let d = shape[shape.len() - 1];
-            let rows: usize = shape[..shape.len() - 1].iter().product();
-            let flat = if shape.len() == 2 {
-                hidden.clone()
-            } else {
-                coeus_autograd::reshape(hidden, [rows, d])?
-            };
-            let w_t = coeus_autograd::transpose_2d(&self.embed_tokens.weight)?;
-            let logits_flat = coeus_autograd::matmul(&flat, &w_t)?;
-            if shape.len() == 2 {
-                Ok(logits_flat)
-            } else {
-                let mut out_shape = shape.to_vec();
-                if let Some(last) = out_shape.last_mut() {
-                    *last = self.config.vocab_size;
-                }
-                Ok(coeus_autograd::reshape(&logits_flat, out_shape)?)
-            }
-        }
+        project_lm_head_shared(&self.embed_tokens, self.lm_head.as_ref(), hidden)
     }
 
     /// Full forward pass returning logits `[batch, seq, vocab_size]`.

@@ -8173,6 +8173,9 @@ fn metal_looped_distill_mod_and_grpo_smoke() {
             min_seq_len: 4,
             aux_loss_weight: 0.02,
         },
+        moh: None,
+        moe: None,
+        moe_upcycle: coeus_nn::MoeUpcycleStrategy::ReZeroShared,
     };
     let mut model = LoopedCausalLm::<f32, MetalBackend>::from_causal_lm(
         &teacher,
