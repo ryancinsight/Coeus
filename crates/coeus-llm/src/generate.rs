@@ -6,6 +6,10 @@ use coeus_core::{Float, FloatElement, NumericElement, Storage};
 use coeus_tensor::Tensor;
 use std::collections::HashSet;
 use std::time::Instant;
+use tyche_core::{Counter, Seed, SplitMix64 as TycheSplitMix64, UserDomain};
+
+const LLM_SAMPLE_DOMAIN_TAG: u64 = u64::from_le_bytes(*b"culmsmp1");
+type LlmSampleStream = Counter<UserDomain<LLM_SAMPLE_DOMAIN_TAG>, TycheSplitMix64>;
 
 /// Output tokens and timing metrics produced by [`generate_with_metrics`].
 #[derive(Debug, Clone)]
@@ -76,17 +80,34 @@ impl Default for GenerationConfig {
     }
 }
 
-pub(crate) struct SplitMix64(pub(crate) u64);
+/// Counter-addressed PRNG cursor backed by Tyche's domain-separated
+/// [`TycheSplitMix64`] stream.
+pub(crate) struct SplitMix64 {
+    seed: Seed,
+    index: u64,
+    draw: u64,
+}
 
 impl SplitMix64 {
+    #[inline]
+    pub(crate) const fn new(seed: u64) -> Self {
+        Self::with_index(seed, 0)
+    }
+
+    #[inline]
+    pub(crate) const fn with_index(seed: u64, index: u64) -> Self {
+        Self {
+            seed: Seed::new(seed),
+            index,
+            draw: 0,
+        }
+    }
+
+    #[inline]
     pub(crate) fn next_f64(&mut self) -> f64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        let bits = z ^ (z >> 31);
-        // Scale to [0, 1) using top 53 bits.
-        ((bits >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+        let draw = self.draw;
+        self.draw = draw.wrapping_add(1);
+        LlmSampleStream::unit::<f64>(self.seed, self.index, draw)
     }
 }
 
@@ -397,7 +418,7 @@ where
     let _guard = no_grad_guard();
     let backend = B::default();
     let mut caches = model.new_kv_caches();
-    let mut rng = SplitMix64(cfg.seed);
+    let mut rng = SplitMix64::new(cfg.seed);
     let mut seen_tokens: HashSet<usize> = prompt_ids.iter().copied().collect();
     let mut generated = Vec::with_capacity(cfg.max_new_tokens);
     let v = model.config.vocab_size;

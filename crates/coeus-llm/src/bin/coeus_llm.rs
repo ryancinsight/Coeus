@@ -386,22 +386,17 @@ fn parse_pos_usize(raw: &str, flag: &str) -> Result<usize, String> {
     Ok(v)
 }
 
-fn parse_pos_f64(raw: &str, flag: &str) -> Result<f64, String> {
+fn parse_f64_with(
+    raw: &str,
+    flag: &str,
+    constraint: &str,
+    predicate: impl FnOnce(f64) -> bool,
+) -> Result<f64, String> {
     let v: f64 = raw
         .parse()
         .map_err(|_| format!("invalid {flag} float '{raw}'"))?;
-    if !v.is_finite() || v <= 0.0 {
-        return Err(format!("{flag} must be finite and > 0, got {v}"));
-    }
-    Ok(v)
-}
-
-fn parse_nonneg_f64(raw: &str, flag: &str) -> Result<f64, String> {
-    let v: f64 = raw
-        .parse()
-        .map_err(|_| format!("invalid {flag} float '{raw}'"))?;
-    if !v.is_finite() || v < 0.0 {
-        return Err(format!("{flag} must be finite and >= 0, got {v}"));
+    if !v.is_finite() || !predicate(v) {
+        return Err(format!("{flag} must be finite and {constraint}, got {v}"));
     }
     Ok(v)
 }
@@ -728,7 +723,11 @@ fn parse_distill_args(args: &[String]) -> Result<Option<DistillArgs>, String> {
             }
             "--lr" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
-                set_once(&mut lr, parse_pos_f64(raw, flag)?, flag)?;
+                set_once(
+                    &mut lr,
+                    parse_f64_with(raw, flag, "> 0", |v| v > 0.0)?,
+                    flag,
+                )?;
             }
             "--rank" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
@@ -736,7 +735,11 @@ fn parse_distill_args(args: &[String]) -> Result<Option<DistillArgs>, String> {
             }
             "--anchor-kl" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
-                set_once(&mut anchor_kl, parse_nonneg_f64(raw, flag)?, flag)?;
+                set_once(
+                    &mut anchor_kl,
+                    parse_f64_with(raw, flag, ">= 0", |v| v >= 0.0)?,
+                    flag,
+                )?;
             }
             "--eval-per-domain" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
@@ -1654,7 +1657,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     "--temperature" => {
                         let raw = take_flag_value(&args, &mut i, flag, inline)?;
-                        set_once(&mut temperature, parse_pos_f64(raw, flag)?, flag)?;
+                        set_once(
+                            &mut temperature,
+                            parse_f64_with(raw, flag, "> 0", |v| v > 0.0)?,
+                            flag,
+                        )?;
                     }
                     "--chunk-tokens" => {
                         let raw = take_flag_value(&args, &mut i, flag, inline)?;
@@ -2186,15 +2193,27 @@ fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDistillArgs>, S
             }
             "--mol-target" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
-                set_once(&mut mol_target, parse_nonneg_f64(raw, flag)?, flag)?;
+                set_once(
+                    &mut mol_target,
+                    parse_f64_with(raw, flag, ">= 0", |v| v >= 0.0)?,
+                    flag,
+                )?;
             }
             "--mol-exit-threshold" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
-                set_once(&mut mol_exit_threshold, parse_nonneg_f64(raw, flag)?, flag)?;
+                set_once(
+                    &mut mol_exit_threshold,
+                    parse_f64_with(raw, flag, ">= 0", |v| v >= 0.0)?,
+                    flag,
+                )?;
             }
             "--mod-capacity" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
-                set_once(&mut mod_capacity, parse_nonneg_f64(raw, flag)?, flag)?;
+                set_once(
+                    &mut mod_capacity,
+                    parse_f64_with(raw, flag, ">= 0", |v| v >= 0.0)?,
+                    flag,
+                )?;
             }
             "--distill-steps" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
@@ -2212,11 +2231,19 @@ fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDistillArgs>, S
             }
             "--kd-weight" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
-                set_once(&mut kd_weight, parse_nonneg_f64(raw, flag)?, flag)?;
+                set_once(
+                    &mut kd_weight,
+                    parse_f64_with(raw, flag, ">= 0", |v| v >= 0.0)?,
+                    flag,
+                )?;
             }
             "--hidden-weight" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
-                set_once(&mut hidden_weight, parse_nonneg_f64(raw, flag)?, flag)?;
+                set_once(
+                    &mut hidden_weight,
+                    parse_f64_with(raw, flag, ">= 0", |v| v >= 0.0)?,
+                    flag,
+                )?;
             }
             "--grpo-steps" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
@@ -2231,11 +2258,11 @@ fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDistillArgs>, S
             }
             "--lr" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
-                let val = parse_nonneg_f64(raw, flag)?;
-                if val <= 0.0 {
-                    return Err(format!("{flag} must be > 0, got {val}"));
-                }
-                set_once(&mut lr, val, flag)?;
+                set_once(
+                    &mut lr,
+                    parse_f64_with(raw, flag, "> 0", |v| v > 0.0)?,
+                    flag,
+                )?;
             }
             "--prompt" => {
                 set_once(
@@ -3222,7 +3249,11 @@ fn parse_eval_answers_args(args: &[String]) -> Result<Option<EvalAnswersArgs>, S
             }
             "--temperature" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
-                set_once(&mut temperature, parse_nonneg_f64(raw, flag)?, flag)?;
+                set_once(
+                    &mut temperature,
+                    parse_f64_with(raw, flag, ">= 0", |v| v >= 0.0)?,
+                    flag,
+                )?;
             }
             "--speculative-draft" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
@@ -3374,11 +3405,19 @@ fn parse_generate_args(args: &[String]) -> Result<Option<GenerateArgs>, String> 
             }
             "--temperature" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
-                set_once(&mut temperature, parse_nonneg_f64(raw, flag)?, flag)?;
+                set_once(
+                    &mut temperature,
+                    parse_f64_with(raw, flag, ">= 0", |v| v >= 0.0)?,
+                    flag,
+                )?;
             }
             "--repetition-penalty" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
-                set_once(&mut repetition_penalty, parse_pos_f64(raw, flag)?, flag)?;
+                set_once(
+                    &mut repetition_penalty,
+                    parse_f64_with(raw, flag, "> 0", |v| v > 0.0)?,
+                    flag,
+                )?;
             }
             "--sliding-window" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;

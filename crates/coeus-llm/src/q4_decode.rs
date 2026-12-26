@@ -24,13 +24,13 @@ use crate::model::{CausalLm, MaybeLoraLinear};
 use crate::tokenizer::{ChatTemplate, Tokenizer};
 use coeus_core::{Float, FloatElement, MoiraiBackend, NumericElement};
 use coeus_metal::fused_q4::{
-    quantize_q4_group64_f32, quantize_q8_group64_f32, ArgReduceOps, ComputeDevice, DenseProductOps,
-    ElementwiseOps, EmbeddingOps, FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError,
-    LetoLayout, MetalArgReduceOps, MetalBuffer, MetalDenseProductOps, MetalDevice,
+    quantize_q4_group64_f32, quantize_q8_group64_f32, ArgReduceOps, Buffer, ComputeDevice,
+    DenseProductOps, ElementwiseOps, EmbeddingOps, FlashAttentionDecodeOps, FlashDecodeConfig,
+    HephaestusError, Layout, MetalArgReduceOps, MetalBuffer, MetalDenseProductOps, MetalDevice,
     MetalElementwiseOps, MetalEmbeddingOps, MetalFlashAttentionDecodeOps, MetalQuantizedMatmulOps,
     MetalRmsNormOps, MetalRotaryEmbeddingOps, QkNormRopeKvWriteConfig, QuantizedMatmulOps,
-    RawWgpuBuffer, RmsNormOps, RotaryEmbeddingOps, StridedView, FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q,
-    Q4_GROUP_SIZE, Q8_GROUP_SIZE,
+    RmsNormOps, RotaryEmbeddingOps, StridedView, FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q, Q4_GROUP_SIZE,
+    Q8_GROUP_SIZE,
 };
 use coeus_metal::{
     metal_bind_group_cache_stats, metal_device, metal_storage_pool_stats, metal_supports_f16,
@@ -620,7 +620,7 @@ impl Q4StepScratch {
         Ok(())
     }
 
-    fn collect_raw_buffers<'a>(&'a self, out: &mut Vec<&'a RawWgpuBuffer>) {
+    fn collect_raw_buffers<'a>(&'a self, out: &mut Vec<&'a Buffer>) {
         out.push(self.token_ids.wgpu_buffer().raw());
         out.push(self.h_buf.wgpu_buffer().raw());
         out.push(self.normed_buf.wgpu_buffer().raw());
@@ -1320,7 +1320,7 @@ impl Q4FusedMetalLm {
 
         // Precompute lightweight host layout metadata (no GPU allocations).
         let transpose_layouts = if seq_len > 1 {
-            let src = LetoLayout::try_new(
+            let src = Layout::try_new(
                 [batch, seq_len, n_q, d_head],
                 [
                     (n_q * seq_len * d_head) as isize,
@@ -1331,33 +1331,30 @@ impl Q4FusedMetalLm {
                 0,
             )
             .map_err(|e| e.to_string())?;
-            let dst = LetoLayout::c_contiguous([batch, seq_len, n_q, d_head])
-                .map_err(|e| e.to_string())?;
+            let dst =
+                Layout::c_contiguous([batch, seq_len, n_q, d_head]).map_err(|e| e.to_string())?;
             Some((src, dst))
         } else {
             None
         };
 
         let last_row_layouts = if seq_len > 1 && matches!(mode, LogitMode::LastTokenOnly { .. }) {
-            let src =
-                LetoLayout::try_new([batch, d], [(seq_len * d) as isize, 1], (seq_len - 1) * d)
-                    .map_err(|e| e.to_string())?;
-            let dst = LetoLayout::c_contiguous([batch, d]).map_err(|e| e.to_string())?;
+            let src = Layout::try_new([batch, d], [(seq_len * d) as isize, 1], (seq_len - 1) * d)
+                .map_err(|e| e.to_string())?;
+            let dst = Layout::c_contiguous([batch, d]).map_err(|e| e.to_string())?;
             Some((src, dst))
         } else {
             None
         };
 
-        let last_logits_layout =
-            LetoLayout::c_contiguous([batch, vocab]).map_err(|e| e.to_string())?;
-        let last_argmax_layout = LetoLayout::c_contiguous([batch, 1]).map_err(|e| e.to_string())?;
-        let all_logits_layout = LetoLayout::c_contiguous([m, vocab]).map_err(|e| e.to_string())?;
-        let all_argmax_layout = LetoLayout::c_contiguous([m, 1]).map_err(|e| e.to_string())?;
-        let head_in_batch_layout =
-            LetoLayout::c_contiguous([batch, d]).map_err(|e| e.to_string())?;
-        let head_in_all_layout = LetoLayout::c_contiguous([m, d]).map_err(|e| e.to_string())?;
+        let last_logits_layout = Layout::c_contiguous([batch, vocab]).map_err(|e| e.to_string())?;
+        let last_argmax_layout = Layout::c_contiguous([batch, 1]).map_err(|e| e.to_string())?;
+        let all_logits_layout = Layout::c_contiguous([m, vocab]).map_err(|e| e.to_string())?;
+        let all_argmax_layout = Layout::c_contiguous([m, 1]).map_err(|e| e.to_string())?;
+        let head_in_batch_layout = Layout::c_contiguous([batch, d]).map_err(|e| e.to_string())?;
+        let head_in_all_layout = Layout::c_contiguous([m, d]).map_err(|e| e.to_string())?;
         let head_w_t_layout =
-            LetoLayout::try_new([d, vocab], [1, d as isize], 0).map_err(|e| e.to_string())?;
+            Layout::try_new([d, vocab], [1, d as isize], 0).map_err(|e| e.to_string())?;
 
         let k_caches = &ws.k_caches;
         let v_caches = &ws.v_caches;
@@ -1784,7 +1781,7 @@ impl Q4FusedMetalLm {
         let use_gpu_greedy =
             cfg.temperature <= 1e-6 && (cfg.repetition_penalty - 1.0).abs() <= 1e-9;
         let vocab = self.config.vocab_size;
-        let mut rng = SplitMix64(cfg.seed);
+        let mut rng = SplitMix64::new(cfg.seed);
         let mut seen_tokens: HashSet<usize> = prompt_ids.iter().copied().collect();
         let mut logit_buf = if use_gpu_greedy {
             Vec::new()
@@ -2307,8 +2304,9 @@ impl Q4FusedMetalLm {
         let use_gpu_greedy =
             cfg.temperature <= 1e-6 && (cfg.repetition_penalty - 1.0).abs() <= 1e-9;
         let vocab = self.config.vocab_size;
-        let mut rngs: Vec<SplitMix64> = (0..batch)
-            .map(|b| SplitMix64(cfg.seed.wrapping_add((b as u64).wrapping_mul(0x9E37_79B9))))
+        let mut rngs: Vec<SplitMix64> = (0_u64..)
+            .take(batch)
+            .map(|b| SplitMix64::with_index(cfg.seed, b))
             .collect();
         let mut seen: Vec<HashSet<usize>> = prompts
             .iter()

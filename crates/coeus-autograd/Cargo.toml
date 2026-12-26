@@ -17,6 +17,7 @@ physical-units = ["dep:aequitas"]
 [dependencies]
 aequitas = { workspace = true, optional = true }
 eunomia = { workspace = true }
+tyche-core = { workspace = true }
 coeus-core   = { workspace = true }
 coeus-tensor = { workspace = true }
 coeus-ops    = { workspace = true, default-features = false }
