@@ -145,7 +145,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2]
         physical_units: [disabled, enabled]
     env:
       PHYSICAL_UNITS_ARGS: ${{ matrix.physical_units == 'enabled' && '--features coeus-autograd/physical-units' || '' }}
@@ -190,6 +190,11 @@ jobs:
           RUSTC_WRAPPER: ""
           ATLAS_HOOK_RUNTIME: ${{ github.workspace }}/.atlas-runtime/scripts
         run: python3 -B -m unittest scripts.tests.test_hooks -v
+      - name: Install mold linker
+        if: needs.changed_scope.outputs.test_path == 'native'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold clang
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable action
         if: needs.changed_scope.outputs.test_path == 'native'
         with:
@@ -223,16 +228,22 @@ jobs:
 
       - name: Native tests
         if: needs.changed_scope.outputs.test_path == 'native'
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: |
           read -r -a features <<< "$PHYSICAL_UNITS_ARGS"
           args=(--locked --workspace --exclude coeus-python --exclude coeus-wgpu
-                --partition count:${{ matrix.shard }}/3 "${features[@]}")
+                --partition count:${{ matrix.shard }}/2 "${features[@]}")
           cargo nextest run --no-run "${args[@]}"
           timeout 60s cargo nextest run "${args[@]}"
 
       # Reuse the test-profile build from shard 1 in each feature mode.
       - name: Documentation tests
         if: needs.changed_scope.outputs.test_path == 'native' && matrix.shard == 1
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: |
           read -r -a features <<< "$PHYSICAL_UNITS_ARGS"
           cargo test --locked --doc --workspace --exclude coeus-python --exclude coeus-wgpu "${features[@]}"
@@ -278,14 +289,24 @@ jobs:
     name: Lint and documentation
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install mold linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold clang
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable action
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.8.1
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -297,6 +318,10 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --workspace --no-deps
+
+      - name: sccache stats
+        if: always()
+        run: sccache --show-stats
 
       - name: Clippy with physical-units enabled
         run: cargo clippy --locked --workspace --all-targets --features coeus-autograd/physical-units -- -D warnings
