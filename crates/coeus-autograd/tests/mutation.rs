@@ -1,6 +1,6 @@
 //! Mutation contract shared by the CPU and device autograd engines.
 use coeus_autograd::{add, checkpoint, exp, index_select, mul, slice, sum, Var};
-use coeus_core::{BackendError, SequentialBackend};
+use coeus_core::{BackendError, MoiraiBackend, SequentialBackend};
 use coeus_tensor::Tensor;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -50,6 +50,32 @@ fn bidirectional_snapshot_and_storage_identity() -> Result {
     let empty = Data::zeros([0])?;
     assert!(!empty.shares_storage_with(&Data::zeros([0])?));
     assert!(empty.shares_storage_with(&empty.clone()));
+    Ok(())
+}
+
+#[test]
+fn raw_alias_same_backend_and_independent_transfer(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let base = Data::from_slice([2, 2], &[1., 2., 3., 4.])?;
+    let same = base.to_backend(&SequentialBackend::new())?;
+    let other = base.to_backend(&MoiraiBackend::new())?;
+    let mut alias = Data::from_raw_parts(base.storage().clone(), base.layout().clone());
+    assert!(alias.shares_storage_with(&base));
+    assert!(same.shares_storage_with(&base));
+    let saved = same.storage_version();
+    coeus_ops::neg_assign(&mut alias, &SequentialBackend::new())?;
+    mismatch(same.validate_snapshot("neg"), saved);
+    assert!(!alias.shares_storage_with(&base));
+    assert!(alias.storage_version() > saved);
+    assert_eq!(alias.as_slice(), &[-1., -2., -3., -4.]);
+    other.validate_snapshot("independent transfer")?;
+    assert_eq!(other.as_slice(), base.as_slice());
+    let mut transposed = base.t();
+    let snapshot = transposed.clone();
+    transposed.make_contiguous()?;
+    assert!(!snapshot.shares_storage_with(&transposed));
+    assert!(snapshot.validate_snapshot("materialize").is_err());
+    assert_eq!(transposed.as_slice(), &[1., 3., 2., 4.]);
     Ok(())
 }
 

@@ -20,6 +20,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: coeus-mutation-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   reference:
     runs-on: ubuntu-latest

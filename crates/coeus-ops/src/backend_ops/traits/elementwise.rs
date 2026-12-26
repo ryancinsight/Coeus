@@ -118,6 +118,7 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
         // error discards `output` before returning.
         let mut output = unsafe { self.allocate(output_layout.numel())? };
         self.elementwise_binary(op, a, a_layout, b, b_layout, &mut output, &output_layout)?;
+        a.generation().replaced_by(output.generation());
         *a = output;
         *a_layout = output_layout;
         Ok(())
@@ -126,7 +127,7 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
     /// Update one layout inside `destination` while preserving all elements
     /// outside that layout.
     ///
-    /// Calls `destination.make_unique()?` once (a no-op when uniquely owned),
+    /// Calls `destination.make_unique()?` once (no copy when uniquely owned),
     /// dispatches [`Self::try_binary_update_inplace`] when supported by the
     /// provider, and falls back to distinct-buffer [`Self::elementwise_binary`]
     /// when in-place RMW is unavailable.
@@ -162,6 +163,7 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
                 &mut out,
                 destination_layout,
             )?;
+            destination.generation().replaced_by(out.generation());
             *destination = out;
             return Ok(());
         }
@@ -253,6 +255,7 @@ pub unsafe trait ElementwiseOps<T: Scalar>: ComputeBackend {
         // error discards `output` before returning.
         let mut output = unsafe { self.allocate(output_layout.numel())? };
         self.elementwise_unary(op, input, input_layout, &mut output, &output_layout)?;
+        input.generation().replaced_by(output.generation());
         *input = output;
         *input_layout = output_layout;
         Ok(())

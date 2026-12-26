@@ -349,7 +349,9 @@ impl<T: Scalar, B: ComputeBackend + Default> Tensor<T, B> {
             return Ok(());
         }
         let compact = self.to_contiguous_on(backend)?;
-        self.storage.generation().advance();
+        self.storage
+            .generation()
+            .replaced_by(compact.storage.generation());
         *self = compact;
         Ok(())
     }

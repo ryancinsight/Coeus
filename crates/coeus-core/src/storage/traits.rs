@@ -30,6 +30,16 @@ impl StorageGeneration {
             + 1
     }
 
+    /// Invalidate the source and carry its generation into a freshly computed
+    /// replacement. This handles compact assignments without copying the old
+    /// storage first. The replacement can already have its own write history.
+    #[inline]
+    pub fn replaced_by(&self, replacement: &Self) {
+        replacement
+            .0
+            .fetch_max(self.advance(), std::sync::atomic::Ordering::AcqRel);
+    }
+
     /// After a successful COW copy, invalidate the old snapshots and start
     /// the new, independent allocation at the same generation.
     #[inline]
