@@ -3,7 +3,7 @@
 use coeus_core::Scalar;
 
 use super::{
-    levenberg_marquardt, LeastSquaresProblem, LeastSquaresReport, LeastSquaresScalar,
+    levenberg_marquardt::Workspace, LeastSquaresProblem, LeastSquaresReport, LeastSquaresScalar,
     LevenbergMarquardtConfig, ProblemError, SolverError,
 };
 
@@ -129,6 +129,11 @@ where
     }
 
     let residual_count = problem.residual_count();
+    if problems == 0 {
+        return Ok(Vec::new());
+    }
+    let mut workspace = Workspace::new(residual_count, parameters_per_problem)
+        .map_err(|source| BatchedSolverError::Problem { index: 0, source })?;
     let mut reports = Vec::with_capacity(problems);
     for index in 0..problems {
         let start = index * parameters_per_problem;
@@ -139,7 +144,8 @@ where
             residual_count,
             parameters_per_problem,
         };
-        let report = levenberg_marquardt(&view, &initial_parameters[start..end], config)
+        let report = workspace
+            .solve(&view, &initial_parameters[start..end], config)
             .map_err(|source| BatchedSolverError::Problem { index, source })?;
         reports.push(report);
     }

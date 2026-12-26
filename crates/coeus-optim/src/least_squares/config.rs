@@ -16,11 +16,11 @@ pub enum Termination {
     /// optimality, or local identifiability. The others say only that progress stopped.
     GradientTolerance,
 
-    /// `‖δ‖ ≤ step_tolerance · (‖p‖ + step_tolerance)`: the step is negligible
+    /// `‖Dδ‖ ≤ step_tolerance · (‖Dp‖ + step_tolerance)`: the step is negligible
     /// relative to the parameter scale.
     StepTolerance,
 
-    /// The relative reduction in `0.5‖r‖²` fell below `cost_tolerance`.
+    /// Both actual and predicted relative cost reductions fell below `cost_tolerance`.
     CostTolerance,
 
     /// The iteration cap was reached with no criterion met.
@@ -54,15 +54,15 @@ pub struct LevenbergMarquardtConfig<T> {
     pub gradient_tolerance: T,
     /// Stop when the relative parameter step falls to or below this.
     pub step_tolerance: T,
-    /// Stop when the relative cost reduction falls to or below this.
+    /// Stop when both actual and predicted relative cost reductions are this small.
     pub cost_tolerance: T,
-    /// Maximum iterations before reporting [`Termination::IterationLimit`].
+    /// Maximum trial steps, including rejections, before reporting [`Termination::IterationLimit`].
     pub max_iterations: usize,
-    /// Initial damping factor `λ`.
+    /// Initial damping factor `λ`, bounded to `[ε², 1/ε]`.
     pub initial_damping: T,
-    /// Factor damping is multiplied by on a rejected step.
+    /// Maximum damping multiplier on repeated rejections (starts at two).
     pub damping_increase: T,
-    /// Factor damping is divided by on an accepted step.
+    /// Maximum damping divisor on agreement with the local model.
     pub damping_decrease: T,
 }
 
@@ -79,7 +79,7 @@ impl<T: Scalar + FloatElement> Default for LevenbergMarquardtConfig<T> {
             max_iterations: 100,
             initial_damping: <T as FloatElement>::from_f64(1e-3),
             damping_increase: <T as FloatElement>::from_f64(10.0),
-            damping_decrease: <T as FloatElement>::from_f64(10.0),
+            damping_decrease: <T as FloatElement>::from_f64(3.0),
         }
     }
 }
@@ -93,7 +93,7 @@ pub struct LeastSquaresReport<T> {
     pub cost: T,
     /// `‖Jᵀr‖_∞` at [`Self::parameters`].
     pub gradient_norm: T,
-    /// Iterations executed.
+    /// Trial steps executed, including rejected steps.
     pub iterations: usize,
     /// Why the solver stopped.
     pub termination: Termination,
