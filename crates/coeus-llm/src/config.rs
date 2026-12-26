@@ -31,6 +31,14 @@ mod rope_scaling_serde {
             high_freq_factor: f64,
             original_max_position_embeddings: usize,
         },
+        DualChunkYarn {
+            factor: f64,
+            original_max_position_embeddings: usize,
+            beta_fast: f64,
+            beta_slow: f64,
+            chunk_size: usize,
+            local_window: usize,
+        },
     }
 
     pub fn serialize<S: Serializer>(val: &RopeScaling, s: S) -> Result<S::Ok, S::Error> {
@@ -59,6 +67,21 @@ mod rope_scaling_serde {
                 low_freq_factor,
                 high_freq_factor,
                 original_max_position_embeddings,
+            },
+            RopeScaling::DualChunkYarn {
+                factor,
+                original_max_position_embeddings,
+                beta_fast,
+                beta_slow,
+                chunk_size,
+                local_window,
+            } => Proxy::DualChunkYarn {
+                factor,
+                original_max_position_embeddings,
+                beta_fast,
+                beta_slow,
+                chunk_size,
+                local_window,
             },
         };
         proxy.serialize(s)
@@ -91,6 +114,21 @@ mod rope_scaling_serde {
                 low_freq_factor,
                 high_freq_factor,
                 original_max_position_embeddings,
+            },
+            Proxy::DualChunkYarn {
+                factor,
+                original_max_position_embeddings,
+                beta_fast,
+                beta_slow,
+                chunk_size,
+                local_window,
+            } => RopeScaling::DualChunkYarn {
+                factor,
+                original_max_position_embeddings,
+                beta_fast,
+                beta_slow,
+                chunk_size,
+                local_window,
             },
         })
     }

@@ -16,7 +16,9 @@ mod validation;
 
 // Re-export from coeus_autograd (the single authoritative source)
 pub use coeus_autograd::{AttentionMask, CausalMask, NullMask};
-pub use gqa::{GroupedQueryAttention, KvCache, SdpAttentionDispatch, KV_BLOCK_SIZE};
+pub use gqa::{
+    log_length_attention_scale, GroupedQueryAttention, KvCache, SdpAttentionDispatch, KV_BLOCK_SIZE,
+};
 pub use linear::{GatedDeltaNet, GatedLinearAttention, RecurrentState, LINEAR_ATTN_CHUNK_SIZE};
 pub use mha::{multi_head_attention_cross, MhaProjectionParams, MultiHeadAttention};
 pub use sdp::ScaledDotProductAttention;

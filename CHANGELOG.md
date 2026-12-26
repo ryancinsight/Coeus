@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.31.0] - 2026-12-26 - Looped Causal LM (`MoL` + `MoD` + Shared-KV), 1M-context `DualChunkYarn` RoPE (`6.00 MiB`), from-scratch GRPO RL, ReZero warm-start, and fused Shared-KV Metal decode
+
+### Breaking / SemVer Notes
+
+- Workspace version cohort bumped `0.30.0 -> 0.31.0` (`coeus-core` remains `0.16.2`, `coeus-sparse` remains `0.16.1`, `coeus-python` remains `0.12.1` — zero changes).
+
+### Added / Fixed / Performance
+
+- [minor] `coeus-nn`:
+  - Add `RopeScaling::DualChunkYarn`, `RotaryEmbedding::with_scaling_capped` (`max_len = 1_048_576, table_cap = 4096, d_head = 128` = exact `6.00 MiB` vs `~1.5 GiB` materialized), `RotaryEmbedding::slice_window`, `dca_relative_distance`, and `log_length_attention_scale`.
+  - Add `KvCache::snapshot_kv` and read-only `GroupedQueryAttention::forward_with_rope_shared_kv` / `forward_with_rope_shared_kv_batch_row` supporting `Full`, `SlidingWindow { Absolute, CacheRelative }`, and `BlockSparse` (threading `scale_f32` through Quest and paged attention).
+  - Add fused zero-concat, zero-repeat-KV single-token decode fast path in `forward_with_rope_shared_kv_batch_row` routing `seq_q == 1` no-grad decode directly through `unmasked_two_tier_attention` / `unmasked_single_tier_attention` / `unmasked_single_tier_attention_windowed`.
+
+- [minor] `coeus-llm`:
+  - Add `LoopedCausalLm` (`prelude -> (core[0..K] + LoopStepAdapter[r, b]) × R -> coda`), `LoopInitStrategy::{StridedFirst, LayerAverage, MiddleSlice}`, ReZero warm-start in `from_causal_lm` (`residual_scale = 1.0` for loop 0, `0.0` for loops `r >= 1`), **Shared-KV across loops** (eliminating duplicate KV caches and train–serve skew), **Mixture of Loops (MoL)** PonderNet-aligned adaptive halting (`use_mol_soft` training + halting-weighted `use_mol_hard` / `forward_decode_single_token` early exit), **Mixture of Depths (MoD)** KV-exact fixed-capacity prefill routing (strict batch-row isolation + universal matrix gather/scatter autograd + zero-matrix `no_grad` fast path), and chunked 1M-context prefill (`prefill_chunked`).
+  - Add `freeze_embeddings()` / `unfreeze_transformer_blocks()` (freezing Qwen3's `155.6M`-elem `embed_tokens` avoids `607,744 > 65,535` 1D AdamW dispatch overflow and saves `> 1.2 GiB` optimizer state), zero-overhead `forward_decode_single_token()`, and chunked LM-head CE/KD/Anchor-KL (`<= 8.4M` elems/chunk with explicit shape/length guards) in `LoopedDistillTrainer`.
+  - Add from-scratch **GRPO** verifiable-reward RL trainer (`GrpoTrainer`, `train_step_with_prompt_ids`, deterministic verifiers reusing `AnswerEvalSuite` + `ExactSubstring` + `BalancedThink`, correctness-gated loop-efficiency bonus, clamped Schulman KL estimator, chunked `16`-token log-prob computation avoiding `[comp_len, vocab]` OOM).
+  - Add `coeus-llm loop-distill` CLI with `--init`, `--replay` (bounded tap extraction), `--kd-weight`, `--hidden-weight`, `--adapter-warmup-steps` (carrying over `HiddenDistillProjectors`), `--no-mol`, `--mol-target`, `--mol-exit-threshold`, `--mod-capacity`, non-leaked 10-pair domain corpus & 6 non-leaked GRPO prompts using exact segmented `prepare_generate_inputs` tokenization, and Metal `BindGroupCacheStats` / `StoragePoolStats` logging.
+
+- Live Apple M4 Max Metal verification on real `Qwen/Qwen3-0.6B` (`--release --features metal`, `max_position_embeddings = 1_048_576, rope_table_cap = 4096 -> 6.00 MiB`):
+  - **Fused Shared-KV decode speedup (`2×4×6×2`, `28L`, `2.11×` params, `3.50×` KV)**: `9.8 tok/s` -> **`39.0 tok/s` (`4.0×` faster)** at `mol_exit=1.0`, **`44.4 tok/s`** with MoL early-exit (`mol_exit=0.85`, `avg_loops=4.37`, `mod_skip=50.0%`).
+  - **ReZero `4×8×3×4` (`16` unique / `32` effective layers, `1.46×` params, `1.75×` KV)**: ReZero cut step-1 gradient shock **30×** (`loss 15.22 -> 7.05`, `gnorm 589.3 -> 19.6`), Stage-1 loss `7.0486 -> 1.0774`, Stage-2 non-leaked GRPO reached **`pass=0.50` / `kl=0.3482` / `loss=-0.9861`**, `36.2 tok/s`, `BindGroupCache` 94.2–99.5% hit, `StoragePool` 96.8–99.9% hit.
+  - **ReZero `0×28×2×0` (`28` unique / `56` effective layers)**: adapter-only Stage-1 warmup `loss 1.1852 -> 0.9512` (`gnorm 2.674 -> 1.250`, `avg_loops 1.63 -> 1.57`), coherent `<think>` reasoning (`Z = ρc`, exact iterator `pub fn dot`), `23.0 tok/s` (`BindGroupCache` **98.6% hit**, `StoragePool` **99.5% hit**).
+
 ## [0.30.0] - 2026-12-26 - Q8Group64 fused Metal decode (1,734 tok/s at B=8 with 6/6 F16-identical distilled answers), selective BindGroupCache eviction, and strict behavioral eval-answers
 
 ### Breaking / SemVer Notes

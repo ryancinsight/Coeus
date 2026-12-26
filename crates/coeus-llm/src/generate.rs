@@ -23,7 +23,7 @@ pub struct GenerationOutput {
 }
 
 #[inline]
-fn copy_logits_to_f32<T: NumericElement + 'static>(src: &[T], dst: &mut [f32]) {
+pub(crate) fn copy_logits_to_f32<T: NumericElement + 'static>(src: &[T], dst: &mut [f32]) {
     let n = dst.len().min(src.len());
     if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f32>() {
         // SAFETY: guarded by exact `TypeId` equality between `T` and `f32`.

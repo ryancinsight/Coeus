@@ -74,11 +74,12 @@ pub use activation::{
     Tanhshrink, Threshold, ThresholdNode, ELU, GLU,
 };
 pub use attention::{
-    multi_head_attention_cross, quest_upper_bound_dot, score_blocks_quest_host,
-    score_blocks_quest_stacked_host, select_top_k_blocks, AttentionMask, BlockSummary, CausalMask,
-    GatedDeltaNet, GatedLinearAttention, GroupedQueryAttention, KvBlock, KvCache, KvCachePolicy,
-    MhaProjectionParams, MultiHeadAttention, NullMask, RecurrentState, ScaledDotProductAttention,
-    SdpAttentionDispatch, SinkRopeMode, KV_BLOCK_SIZE, LINEAR_ATTN_CHUNK_SIZE,
+    log_length_attention_scale, multi_head_attention_cross, quest_upper_bound_dot,
+    score_blocks_quest_host, score_blocks_quest_stacked_host, select_top_k_blocks, AttentionMask,
+    BlockSummary, CausalMask, GatedDeltaNet, GatedLinearAttention, GroupedQueryAttention, KvBlock,
+    KvCache, KvCachePolicy, MhaProjectionParams, MultiHeadAttention, NullMask, RecurrentState,
+    ScaledDotProductAttention, SdpAttentionDispatch, SinkRopeMode, KV_BLOCK_SIZE,
+    LINEAR_ATTN_CHUNK_SIZE,
 };
 pub use bilinear::{bilinear, Bilinear};
 pub use conv::{
@@ -110,7 +111,7 @@ pub use pool::{
     AvgPool2d, AvgPool3d, GlobalAvgPool1d, GlobalAvgPool2d, GlobalAvgPool3d, GlobalMaxPool2d,
     GlobalMaxPool3d, MaxPool1d, MaxPool2d, MaxPool3d,
 };
-pub use positional::{RopeScaling, RotaryEmbedding, SinusoidalEncoding};
+pub use positional::{dca_relative_distance, RopeScaling, RotaryEmbedding, SinusoidalEncoding};
 pub use regularization::{AlphaDropout, FeatureAlphaDropout, GaussianNoise, LocalResponseNorm};
 pub use rnn::{Bidirectional, GRUCell, Gru, LSTMCell, Lstm, RNNCell, Rnn, RnnNonlinearity};
 pub use sequential::{ModuleExt, Sequential, StaticSeq};

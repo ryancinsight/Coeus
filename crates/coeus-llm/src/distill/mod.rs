@@ -1,6 +1,8 @@
 //! Hybrid knowledge-distillation losses, chunked LM-head projection, offline
 //! top-K teacher logit cache, sequence packing, and training loop.
 
+/// From-scratch GRPO verifiable-reward RL trainer over `LoopedCausalLm`.
+pub mod grpo;
 /// Intermediate hidden-state distillation (alignment, projectors, cosine/normalized-MSE loss).
 pub mod hidden;
 /// Temperature and divergence annealing schedules.
@@ -19,6 +21,10 @@ use coeus_core::{FloatElement, NumericElement, Storage};
 use coeus_nn::{Module, RMSNorm};
 use coeus_tensor::Tensor;
 
+pub use grpo::{
+    compute_group_advantages, schulman_kl_scalar, score_grpo_completion, GrpoConfig, GrpoPrompt,
+    GrpoRollout, GrpoStepMetrics, GrpoTrainer, GrpoVerifierKind,
+};
 pub use hidden::{
     compute_hidden_distill_loss, HiddenDistillKind, HiddenDistillProjectors, LayerAlignment,
 };
