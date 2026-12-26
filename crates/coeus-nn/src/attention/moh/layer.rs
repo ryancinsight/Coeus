@@ -1,5 +1,6 @@
 use super::{MixtureOfHeadsConfig, MohHeadGate};
 use crate::attention::gqa::{GroupedQueryAttention, KvCache, SdpAttentionDispatch};
+use crate::attention::sparse::KvCachePolicy;
 use crate::module::{Module, ModuleError};
 use crate::positional::RotaryEmbedding;
 use crate::routing::RouterStabilityMetrics;
@@ -123,6 +124,7 @@ where
             && shape[1] == 1
             && positions.is_none()
             && kv_batch_idx.is_none()
+            && matches!(shared_cache.policy(), KvCachePolicy::Full)
             && !shared_cache.is_cache_relative_rope()
             && position_offset.saturating_add(1) >= shared_cache.total_seen()
             && dec.active_kv_groups.len() < self.attn.n_kv_heads
@@ -216,6 +218,14 @@ where
             .into(),
         });
     };
+    if k_ret.shape()[0] != 1 {
+        return Err(ModuleError::ShapeMismatch {
+            module: "MixtureOfHeadsAttention",
+            parameter: "shared_cache batch",
+            expected: vec![1],
+            actual: vec![k_ret.shape()[0]],
+        });
+    }
     let backend = B::default();
     let n_heads = attn.n_heads;
     let n_kv = attn.n_kv_heads;

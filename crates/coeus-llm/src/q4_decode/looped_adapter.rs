@@ -62,6 +62,7 @@ impl MetalLoopAdapter {
         dev: &MetalDevice,
         ad: &LoopStepAdapter<T, B>,
         d: usize,
+        use_prelude_injection: bool,
     ) -> Result<Self, String>
     where
         T: Float + FloatElement + NumericElement,
@@ -71,12 +72,16 @@ impl MetalLoopAdapter {
             .first()
             .copied()
             .unwrap_or(1.0);
-        let prelude_gate = match ad.prelude_gate {
-            Some(ref g) => tensor_to_f32_vec(&g.tensor)?
-                .first()
-                .copied()
-                .unwrap_or(0.0),
-            None => 0.0,
+        let prelude_gate = if use_prelude_injection {
+            match ad.prelude_gate {
+                Some(ref g) => tensor_to_f32_vec(&g.tensor)?
+                    .first()
+                    .copied()
+                    .unwrap_or(0.0),
+                None => 0.0,
+            }
+        } else {
+            0.0
         };
         let norm_bias_scale = match ad.norm_bias_scale {
             Some(ref s) => {
@@ -253,14 +258,5 @@ impl MetalMolGate {
             probs.push(1.0 / (1.0 + (-dot).exp()));
         }
         probs
-    }
-
-    /// Evaluate mean PonderNet halting probability over all `m` rows.
-    pub(crate) fn eval_halt_prob_mean(&self, normed_f32: &[f32], m: usize, d: usize) -> f64 {
-        if m == 0 {
-            return 0.0;
-        }
-        let probs = self.eval_halt_probs(normed_f32, m, d);
-        probs.iter().sum::<f64>() / (m as f64)
     }
 }

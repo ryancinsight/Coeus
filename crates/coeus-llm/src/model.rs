@@ -7,9 +7,9 @@ use coeus_autograd::{Parameter, Var};
 use coeus_core::{Float, FloatElement, MoiraiBackend};
 use coeus_nn::{
     silu, sparse_shared_kv_single_token_decode, swiglu_activate, Embedding, GroupedQueryAttention,
-    KvCache, Linear, LoraConfig, LoraLinear, MixtureOfHeadsConfig, Module, ModuleError, MoeConfig,
-    MoeOutput, MoeUpcycleStrategy, MohHeadDecision, MohHeadGate, RMSNorm, RotaryEmbedding,
-    SdpAttentionDispatch, SparseMoe,
+    KvCache, KvCachePolicy, Linear, LoraConfig, LoraLinear, MixtureOfHeadsConfig, Module,
+    ModuleError, MoeConfig, MoeOutput, MoeUpcycleStrategy, MohHeadDecision, MohHeadGate, RMSNorm,
+    RotaryEmbedding, SdpAttentionDispatch, SparseMoe,
 };
 use coeus_tensor::{
     load_safetensors, load_safetensors_sharded, save_safetensors, StateDict, StateLimits, Tensor,
@@ -713,7 +713,7 @@ impl<
         Ok((out, aux))
     }
 
-    fn combine_routing_aux(
+    pub(crate) fn combine_routing_aux(
         moh_dec: Option<MohHeadDecision<T, B>>,
         moe_out: Option<MoeOutput<T, B>>,
     ) -> Result<BlockRoutingAux<T, B>, ModuleError<B::Error>> {
@@ -911,6 +911,7 @@ impl<
                 && sh[1] == 1
                 && positions.is_none()
                 && kv_batch_idx.is_none()
+                && matches!(shared_cache.policy(), KvCachePolicy::Full)
                 && !shared_cache.is_cache_relative_rope()
                 && position_offset.saturating_add(1) >= shared_cache.total_seen()
                 && dec.active_kv_groups.len() < self.self_attn.n_kv_heads

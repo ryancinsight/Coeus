@@ -20,7 +20,9 @@ impl LoopedQ4FusedMetalLm {
         ws: &Q4Workspace,
         seq_len: usize,
         l: &StepLayouts,
-        pos_offset: usize,
+        cos_half: &MetalBuffer<F16>,
+        sin_half: &MetalBuffer<F16>,
+        rope_pos_offset: usize,
         kv_stride: usize,
         kv_write_offset: usize,
         kv_len_after: usize,
@@ -56,11 +58,13 @@ impl LoopedQ4FusedMetalLm {
         for (i, layer) in self.prelude.iter().enumerate() {
             self.run_general_block::<K>(
                 layer,
+                cos_half,
+                sin_half,
                 &ws.k_caches[i],
                 &ws.v_caches[i],
                 scratch,
                 l,
-                pos_offset,
+                rope_pos_offset,
                 kv_stride,
                 kv_write_offset,
                 kv_len_after,
@@ -82,9 +86,9 @@ impl LoopedQ4FusedMetalLm {
             }
         }
 
-        let mut remain_scalar = 1.0_f64;
-        let mut cum_halt_scalar = 0.0_f64;
         let mut remain_rows = vec![1.0_f64; l.m];
+        let mut cum_halt_rows = vec![0.0_f64; l.m];
+        let mut halted_rows = vec![false; l.m];
         let mut has_weighted = false;
         let mut normed_f16 = vec![F16::from_f32(0.0); l.m * l.d];
         let mut normed_f32 = vec![0.0_f32; l.m * l.d];
@@ -103,11 +107,13 @@ impl LoopedQ4FusedMetalLm {
                 }
                 self.run_general_block::<K>(
                     layer,
+                    cos_half,
+                    sin_half,
                     &ws.k_caches[c_idx],
                     &ws.v_caches[c_idx],
                     scratch,
                     l,
-                    pos_offset,
+                    rope_pos_offset,
                     kv_stride,
                     kv_write_offset,
                     kv_len_after,
@@ -142,25 +148,49 @@ impl LoopedQ4FusedMetalLm {
                     self.accumulate_mol_rows(scratch, l, w_buf, &row_weights, has_weighted)?;
                     has_weighted = true;
                 } else if use_mol_hard {
-                    let (w_r, should_break) = if r + 1 == num_loops {
-                        (remain_scalar, false)
+                    let (row_weights, all_halted) = if r + 1 == num_loops {
+                        let wr: Vec<F16> = (0..l.m)
+                            .map(|row| {
+                                if halted_rows[row] {
+                                    F16::from_f32(0.0)
+                                } else {
+                                    halted_rows[row] = true;
+                                    let w = remain_rows[row];
+                                    remain_rows[row] = 0.0;
+                                    F16::from_f32(w as f32)
+                                }
+                            })
+                            .collect();
+                        (wr, true)
                     } else {
                         self.download_final_normed(scratch, l, &mut normed_f16, &mut normed_f32)?;
-                        let p_mean = self.mol_gates[r].eval_halt_prob_mean(&normed_f32, l.m, l.d);
-                        cum_halt_scalar += remain_scalar * p_mean;
-                        if r + 1 >= self.config.mol.min_loops
-                            && cum_halt_scalar >= self.config.mol.exit_threshold
-                        {
-                            (remain_scalar, true)
-                        } else {
-                            let wr = remain_scalar * p_mean;
-                            remain_scalar *= 1.0 - p_mean;
-                            (wr, false)
+                        let probs = self.mol_gates[r].eval_halt_probs(&normed_f32, l.m, l.d);
+                        let mut wr = Vec::with_capacity(l.m);
+                        for row in 0..l.m {
+                            if halted_rows[row] {
+                                wr.push(F16::from_f32(0.0));
+                                continue;
+                            }
+                            cum_halt_rows[row] += remain_rows[row] * probs[row];
+                            if r + 1 >= self.config.mol.min_loops
+                                && cum_halt_rows[row] >= self.config.mol.exit_threshold
+                            {
+                                let w = remain_rows[row];
+                                remain_rows[row] = 0.0;
+                                halted_rows[row] = true;
+                                wr.push(F16::from_f32(w as f32));
+                            } else {
+                                let w = remain_rows[row] * probs[row];
+                                remain_rows[row] *= 1.0 - probs[row];
+                                wr.push(F16::from_f32(w as f32));
+                            }
                         }
+                        let done = halted_rows.iter().all(|&h| h);
+                        (wr, done)
                     };
-                    self.accumulate_mol_scalar(scratch, l, w_buf, w_r as f32, has_weighted)?;
+                    self.accumulate_mol_rows(scratch, l, w_buf, &row_weights, has_weighted)?;
                     has_weighted = true;
-                    if should_break {
+                    if all_halted {
                         break;
                     }
                 }
@@ -184,11 +214,13 @@ impl LoopedQ4FusedMetalLm {
         for (i, layer) in self.coda.iter().enumerate() {
             self.run_general_block::<K>(
                 layer,
+                cos_half,
+                sin_half,
                 &ws.k_caches[coda_base + i],
                 &ws.v_caches[coda_base + i],
                 scratch,
                 l,
-                pos_offset,
+                rope_pos_offset,
                 kv_stride,
                 kv_write_offset,
                 kv_len_after,
@@ -338,6 +370,8 @@ impl LoopedQ4FusedMetalLm {
     fn run_general_block<K: QuantKernel>(
         &self,
         layer: &Q4Layer,
+        cos_half: &MetalBuffer<F16>,
+        sin_half: &MetalBuffer<F16>,
         k_cache: &MetalBuffer<F16>,
         v_cache: &MetalBuffer<F16>,
         scratch: &Q4StepScratch,
@@ -357,8 +391,8 @@ impl LoopedQ4FusedMetalLm {
                         dev,
                         &self.config.base,
                         layer,
-                        &self.cos_half,
-                        &self.sin_half,
+                        cos_half,
+                        sin_half,
                         k_cache,
                         v_cache,
                         scratch,
@@ -427,8 +461,8 @@ impl LoopedQ4FusedMetalLm {
                     dev,
                     &self.config.base,
                     layer,
-                    &self.cos_half,
-                    &self.sin_half,
+                    cos_half,
+                    sin_half,
                     k_cache,
                     v_cache,
                     scratch,
@@ -458,11 +492,12 @@ impl LoopedQ4FusedMetalLm {
             QuantizedFfn::Dense(swiglu) => self
                 .device
                 .with_batch(|dev| {
+                    let mlp_buf = scratch.mlp_buf_for(swiglu.inter)?;
                     execute_quantized_swiglu_into::<K>(
                         dev,
                         swiglu,
                         &scratch.normed_buf,
-                        &scratch.mlp_buf,
+                        mlp_buf,
                         &scratch.proj_buf,
                         l.m,
                         l.d,

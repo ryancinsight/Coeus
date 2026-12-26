@@ -1,14 +1,14 @@
+pub(crate) use super::kernels_lm_head::{download_step_output, execute_lm_head_into};
 pub(crate) use super::kernels_routing::{eval_moh_weights_f16, execute_moe_ffn_sparse};
-use super::weights::{LmHeadStorage, Q4Layer, QuantizedFfn, QuantizedSwiGlu};
-use super::workspace::{hephaestus_core_err, LogitMode, Q4StepScratch, Q4Workspace};
+use super::weights::{Q4Layer, QuantizedFfn, QuantizedSwiGlu};
+use super::workspace::{hephaestus_core_err, LogitMode, Q4StepScratch};
 use super::QuantKernel;
 use crate::config::CausalLmConfig;
 use coeus_metal::fused_q4::{
-    ArgReduceOps, ComputeDevice, DenseProductOps, ElementwiseOps, FlashAttentionDecodeOps,
-    FlashDecodeConfig, HephaestusError, Layout, MetalArgReduceOps, MetalBuffer,
-    MetalDenseProductOps, MetalDevice, MetalElementwiseOps, MetalFlashAttentionDecodeOps,
-    MetalRmsNormOps, MetalRotaryEmbeddingOps, MulOp, QkNormRopeKvWriteConfig, RmsNormOps,
-    RotaryEmbeddingOps, StridedView,
+    ElementwiseOps, FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError, Layout,
+    MetalBuffer, MetalDevice, MetalElementwiseOps, MetalFlashAttentionDecodeOps, MetalRmsNormOps,
+    MetalRotaryEmbeddingOps, MulOp, QkNormRopeKvWriteConfig, RmsNormOps, RotaryEmbeddingOps,
+    StridedView,
 };
 use eunomia::F16;
 
@@ -373,159 +373,6 @@ pub(crate) fn execute_quantized_swiglu_into<K: QuantKernel>(
     )
 }
 
-/// Dispatch final LM head + optional on-device greedy argmax inside `dev.with_batch`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_lm_head_into<K: QuantKernel>(
-    dev: &MetalDevice,
-    embed_tokens: &MetalBuffer<F16>,
-    lm_head: &LmHeadStorage,
-    scratch: &Q4StepScratch,
-    last_normed_buf: &MetalBuffer<F16>,
-    last_logits_buf: &MetalBuffer<F16>,
-    last_argmax_buf: &MetalBuffer<u32>,
-    l: &StepLayouts,
-    mode: &LogitMode,
-) -> Result<(), HephaestusError> {
-    match *mode {
-        LogitMode::None => Ok(()),
-        LogitMode::LastTokenOnly { greedy } => {
-            let head_in = if let Some((ref src_l, ref dst_l)) = l.last_row {
-                MetalElementwiseOps::default().copy_strided_into::<2>(
-                    dev,
-                    StridedView::new(&scratch.normed_buf, src_l),
-                    StridedView::new(last_normed_buf, dst_l),
-                )?;
-                last_normed_buf
-            } else {
-                &scratch.normed_buf
-            };
-            match lm_head {
-                LmHeadStorage::Quantized(qm) => {
-                    K::matmul_into(
-                        dev,
-                        head_in,
-                        &qm.q,
-                        &qm.sb,
-                        last_logits_buf,
-                        l.batch,
-                        l.vocab,
-                        l.d,
-                    )?;
-                }
-                LmHeadStorage::F16Tied => {
-                    MetalDenseProductOps::default().matmul_into(
-                        dev,
-                        StridedView::new(head_in, &l.head_in_batch),
-                        StridedView::new(embed_tokens, &l.head_w_t),
-                        StridedView::new(last_logits_buf, &l.last_logits),
-                    )?;
-                }
-                LmHeadStorage::F16Separate(ref head_w) => {
-                    MetalDenseProductOps::default().matmul_into(
-                        dev,
-                        StridedView::new(head_in, &l.head_in_batch),
-                        StridedView::new(head_w, &l.head_w_t),
-                        StridedView::new(last_logits_buf, &l.last_logits),
-                    )?;
-                }
-            }
-            if greedy {
-                MetalArgReduceOps::default().argmax_axis_into(
-                    dev,
-                    StridedView::new(last_logits_buf, &l.last_logits),
-                    1,
-                    StridedView::new(last_argmax_buf, &l.last_argmax),
-                )?;
-            }
-            Ok(())
-        }
-        LogitMode::AllTokensGreedy => {
-            let lbuf = scratch
-                .logits_buf
-                .as_ref()
-                .ok_or_else(|| hephaestus_core_err("missing logits_buf for AllTokensGreedy"))?;
-            let abuf = scratch
-                .argmax_buf
-                .as_ref()
-                .ok_or_else(|| hephaestus_core_err("missing argmax_buf for AllTokensGreedy"))?;
-            match lm_head {
-                LmHeadStorage::Quantized(qm) => {
-                    K::matmul_into(
-                        dev,
-                        &scratch.normed_buf,
-                        &qm.q,
-                        &qm.sb,
-                        lbuf,
-                        l.m,
-                        l.vocab,
-                        l.d,
-                    )?;
-                }
-                LmHeadStorage::F16Tied => {
-                    MetalDenseProductOps::default().matmul_into(
-                        dev,
-                        StridedView::new(&scratch.normed_buf, &l.head_in_all),
-                        StridedView::new(embed_tokens, &l.head_w_t),
-                        StridedView::new(lbuf, &l.all_logits),
-                    )?;
-                }
-                LmHeadStorage::F16Separate(ref head_w) => {
-                    MetalDenseProductOps::default().matmul_into(
-                        dev,
-                        StridedView::new(&scratch.normed_buf, &l.head_in_all),
-                        StridedView::new(head_w, &l.head_w_t),
-                        StridedView::new(lbuf, &l.all_logits),
-                    )?;
-                }
-            }
-            MetalArgReduceOps::default().argmax_axis_into(
-                dev,
-                StridedView::new(lbuf, &l.all_logits),
-                1,
-                StridedView::new(abuf, &l.all_argmax),
-            )
-        }
-    }
-}
-
-/// Download logits or argmax output matching `mode` after `execute_lm_head_into`.
-pub(crate) fn download_step_output(
-    device: &MetalDevice,
-    ws: &Q4Workspace,
-    seq_len: usize,
-    m: usize,
-    vocab: usize,
-    mode: &LogitMode,
-) -> Result<super::workspace::StepOutput, String> {
-    use super::workspace::StepOutput;
-    match *mode {
-        LogitMode::None => Ok(StepOutput::None),
-        LogitMode::LastTokenOnly { greedy: true } => {
-            let mut out = vec![0_u32; ws.batch];
-            device
-                .download(&ws.last_argmax_buf, &mut out)
-                .map_err(|e| e.to_string())?;
-            Ok(StepOutput::Argmax(out))
-        }
-        LogitMode::LastTokenOnly { greedy: false } => {
-            let mut out = vec![F16::from_f32(0.0); ws.batch * vocab];
-            device
-                .download(&ws.last_logits_buf, &mut out)
-                .map_err(|e| e.to_string())?;
-            Ok(StepOutput::Logits(out))
-        }
-        LogitMode::AllTokensGreedy => {
-            let abuf = ws.scratch_by_seq[seq_len]
-                .as_ref()
-                .and_then(|s| s.argmax_buf.as_ref())
-                .ok_or_else(|| "missing argmax_buf after AllTokensGreedy".to_owned())?;
-            let mut out = vec![0_u32; m];
-            device.download(abuf, &mut out).map_err(|e| e.to_string())?;
-            Ok(StepOutput::Argmax(out))
-        }
-    }
-}
-
 /// Helper to execute one dense layer inside an active `dev.with_batch` closure.
 ///
 /// Assumes `scratch.normed_buf` already holds `rms_norm(h_buf, layer.in_norm)`,
@@ -553,6 +400,7 @@ pub(crate) fn execute_dense_layer_fused_into<K: QuantKernel>(
             "execute_dense_layer_fused_into called on MoE layer",
         ));
     };
+    let mlp_buf = scratch.mlp_buf_for(swiglu.inter)?;
     execute_layer_attention_into::<K>(
         dev,
         cfg,
@@ -585,7 +433,7 @@ pub(crate) fn execute_dense_layer_fused_into<K: QuantKernel>(
         dev,
         swiglu,
         &scratch.normed_buf,
-        &scratch.mlp_buf,
+        mlp_buf,
         &scratch.proj_buf,
         l.m,
         l.d,

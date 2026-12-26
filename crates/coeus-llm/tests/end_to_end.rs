@@ -4659,3 +4659,150 @@ fn looped_moh_and_moe_stability_distill_bias_update_and_decode_parity() {
     assert!(!gen.token_ids.is_empty() && gen.token_ids.len() <= 6);
     assert!(gen.avg_loops_per_token >= 1.0 && gen.avg_loops_per_token <= 3.0);
 }
+
+#[test]
+fn looped_mod_with_moh_moe_aux_and_non_shared_kv_mol_decode_regressions() {
+    use coeus_llm::{LoopedCausalLm, LoopedConfig, ModConfig, MolConfig};
+    use coeus_nn::{MixtureOfHeadsConfig, MoeConfig, MoeUpcycleStrategy, RouterConfig};
+    use coeus_tensor::Tensor;
+
+    let mut base = CausalLmConfig::tiny_scratch(64);
+    base.hidden_size = 32;
+    base.intermediate_size = 64;
+    base.num_hidden_layers = 2;
+    base.num_attention_heads = 8;
+    base.num_key_value_heads = 4;
+    base.head_dim = 4;
+    base.max_position_embeddings = 128;
+    base.bos_token_id = None;
+    base.pad_token_id = None;
+    base.eos_token_id = Some(63);
+    base.eos_token_ids = vec![63];
+    // 1. MoD + MoH + SparseMoE simultaneously active across batch=1 and batch=2:
+    //    core blocks MUST emit MoH/MoE aux losses, Z-loss, loop-averaged slot loads,
+    //    and non-zero router gradients (regression for MoD dropping BlockRoutingAux).
+    let moh_cfg = MixtureOfHeadsConfig::kv_grouped(base.num_key_value_heads, 1, 1);
+    let moe_cfg = MoeConfig {
+        num_shared_experts: 1,
+        num_routed_experts: 4,
+        top_k_experts: 2,
+        shared_intermediate_size: base.intermediate_size,
+        expert_intermediate_size: 16,
+        routed_scale_init: 0.5,
+        router: RouterConfig::new(4, 2),
+    };
+    let cfg_mod = LoopedConfig {
+        base: base.clone(),
+        prelude_layers: 0,
+        core_blocks: 1,
+        num_loops: 3,
+        coda_layers: 0,
+        shared_kv_across_loops: true,
+        use_prelude_injection: true,
+        log_length_scale_alpha: 0.0,
+        rope_table_cap: 64,
+        mol: MolConfig {
+            enabled: true,
+            target_avg_loops: 2.0,
+            budget_loss_weight: 0.05,
+            exit_threshold: 0.85,
+            min_loops: 1,
+        },
+        mod_cfg: ModConfig {
+            enabled: true,
+            capacity_ratio: 0.5,
+            aux_loss_weight: 0.01,
+            min_seq_len: 4,
+        },
+        moh: Some(moh_cfg),
+        moe: Some(moe_cfg),
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+
+    for batch in [1usize, 2] {
+        let model =
+            LoopedCausalLm::<f32, MoiraiBackend>::new(cfg_mod.clone(), 0, 701 + batch as u64)
+                .unwrap();
+        let ids: Vec<usize> = (0..batch * 6).map(|i| 3 + (i % 19)).collect();
+        let (logits, aux) = model.forward_logits_and_aux(&ids, batch).unwrap();
+        assert!(aux.mod_tokens_skipped_pct > 0.0);
+        let moh_l = aux.moh_aux_loss.tensor.as_slice()[0];
+        let moe_l = aux.moe_aux_loss.tensor.as_slice()[0];
+        let z_l = aux.router_z_loss.tensor.as_slice()[0];
+        assert!(
+            moh_l > 0.0 && moh_l.is_finite(),
+            "batch={batch} moh_l={moh_l}"
+        );
+        assert!(
+            moe_l > 0.0 && moe_l.is_finite(),
+            "batch={batch} moe_l={moe_l}"
+        );
+        assert!(z_l >= 0.0 && z_l.is_finite(), "batch={batch} z_l={z_l}");
+        let moh_loads = aux.moh_slot_loads[0]
+            .as_ref()
+            .expect("core MoH slot loads must be populated under MoD");
+        let moe_loads = aux.moe_slot_loads[0]
+            .as_ref()
+            .expect("core MoE slot loads must be populated under MoD");
+        assert!((moh_loads.iter().sum::<f64>() - 1.0).abs() < 1e-6);
+        assert!((moe_loads.iter().sum::<f64>() - 1.0).abs() < 1e-6);
+
+        let loss = coeus_autograd::mean(&logits).unwrap();
+        let loss = coeus_autograd::add(&loss, &aux.moh_aux_loss).unwrap();
+        let loss = coeus_autograd::add(&loss, &aux.moe_aux_loss).unwrap();
+        let loss = coeus_autograd::add(&loss, &aux.router_z_loss).unwrap();
+        loss.backward().unwrap();
+        let moe_grad = model.core[0]
+            .moe
+            .as_ref()
+            .unwrap()
+            .router
+            .gate
+            .weight
+            .grad()
+            .expect("core MoE router must receive gradients under MoD");
+        assert!(moe_grad.as_slice().iter().all(|v| v.is_finite()));
+        assert!(moe_grad.as_slice().iter().any(|v| v.abs() > 1e-9));
+    }
+
+    // 2. Non-shared KV + MoL early exit threshold < 1.0 MUST NOT desynchronize
+    //    per-loop KV caches during multi-step autoregressive decode!
+    let mut cfg_unshared = cfg_mod;
+    cfg_unshared.shared_kv_across_loops = false;
+    cfg_unshared.mod_cfg.enabled = false;
+    cfg_unshared.moh = None;
+    cfg_unshared.moe = None;
+    cfg_unshared.mol.exit_threshold = 0.45;
+    let mut unshared = LoopedCausalLm::<f32, MoiraiBackend>::new(cfg_unshared, 0, 777).unwrap();
+    // Bias gate 0 near threshold so step 0 would halt early if improperly allowed.
+    if let Some(ref mut b) = unshared.mol_halting_gates[0].bias {
+        b.tensor = Tensor::from_slice_on([1], &[0.5_f32], &MoiraiBackend::new()).unwrap();
+    }
+    let prompt = vec![3, 7, 11, 15];
+    let gen_cfg = GenerationConfig {
+        max_new_tokens: 6,
+        temperature: 0.0,
+        repetition_penalty: 1.0,
+        stop_token_ids: vec![2],
+        ..GenerationConfig::default()
+    };
+    let gen = unshared
+        .generate_with_metrics(&prompt, &gen_cfg, 4)
+        .unwrap();
+    assert_eq!(gen.token_ids.len(), 6);
+    // Verify step-by-step exact match with full forward pass (proving KV integrity).
+    let mut seq = prompt;
+    let vocab = base.vocab_size;
+    for &tok in &gen.token_ids {
+        let (l, _) = unshared.forward_logits_and_aux(&seq, 1).unwrap();
+        let row = &l.tensor.as_slice()[(seq.len() - 1) * vocab..seq.len() * vocab];
+        let argmax = row
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        assert_eq!(tok, argmax);
+        seq.push(tok);
+    }
+}

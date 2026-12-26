@@ -115,6 +115,11 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 "incompatible dense SwiGLU shapes: gate={g_sh:?}, up={u_sh:?}, down={d_sh:?}"
             ));
         }
+        if gate_proj.bias.is_some() || up_proj.bias.is_some() || down_proj.bias.is_some() {
+            return Err(
+                "SparseMoe::from_dense_swiglu requires bias-free SwiGLU projections".to_owned(),
+            );
+        }
         let src_inter = g_sh[0];
         let d_model = g_sh[1];
         if strategy == MoeUpcycleStrategy::ReZeroShared {
@@ -176,7 +181,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 shared_experts.push(SwiGluExpert::from_parts(g, u, d));
             } else {
                 let start = (s * config.shared_intermediate_size) % src_inter;
-                shared_experts.push(slice_expert_from_dense(
+                let mut extra_shared = slice_expert_from_dense(
                     &gate_w,
                     &up_w,
                     &down_w,
@@ -187,7 +192,16 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                     1e-3,
                     seed.wrapping_add(100 + s as u64),
                     &backend,
-                )?);
+                )?;
+                if strategy == MoeUpcycleStrategy::ReZeroShared {
+                    extra_shared.down_proj.weight = Var::new(
+                        Tensor::zeros_on([d_model, config.shared_intermediate_size], &backend)
+                            .map_err(|e| e.to_string())?,
+                        true,
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                shared_experts.push(extra_shared);
             }
         }
 

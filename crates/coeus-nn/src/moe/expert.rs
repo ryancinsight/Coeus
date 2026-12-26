@@ -132,8 +132,11 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
     #[must_use]
     pub fn numel(&self) -> usize {
         self.gate_proj.weight.tensor.numel()
+            + self.gate_proj.bias.as_ref().map_or(0, |b| b.tensor.numel())
             + self.up_proj.weight.tensor.numel()
+            + self.up_proj.bias.as_ref().map_or(0, |b| b.tensor.numel())
             + self.down_proj.weight.tensor.numel()
+            + self.down_proj.bias.as_ref().map_or(0, |b| b.tensor.numel())
     }
 }
 

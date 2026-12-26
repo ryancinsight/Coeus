@@ -93,3 +93,76 @@ fn moh_forward_backward_and_sparse_shared_kv_decode_match_dense() {
         "sparse MoH KV-skipping decode must match dense head-weighted decode, max_diff={max_diff}"
     );
 }
+
+#[test]
+fn moh_per_query_head_zero_shared_and_swa_policy_parity() {
+    use crate::attention::sparse::{KvCachePolicy, SinkRopeMode};
+
+    let backend = MoiraiBackend::new();
+    let gqa = GroupedQueryAttention::<f32, MoiraiBackend>::new(32, 8, 4, 8, false, true, 1e-6, 41)
+        .expect("gqa");
+    // Per-query-head routing with zero shared heads.
+    let cfg = MixtureOfHeadsConfig::per_query_head(8, 0, 3);
+    let moh = MixtureOfHeadsAttention::from_gqa(gqa, cfg, 53).expect("moh");
+    let rope =
+        RotaryEmbedding::<f32, MoiraiBackend>::with_scaling(64, 8, 10_000.0, RopeScaling::None)
+            .expect("rope");
+
+    let _ng = no_grad_guard();
+    // SlidingWindow with lazy eviction (window=4, sink=1, seq=10 -> retained > 5).
+    let mut swa_cache = KvCache::with_policy(KvCachePolicy::SlidingWindow {
+        window_size: 4,
+        num_sink_tokens: 1,
+        rope_mode: SinkRopeMode::Absolute,
+    });
+    let x_pre_vals: Vec<f32> = (0..9 * 32)
+        .map(|i| ((i % 19) as f32 - 9.0) * 0.07)
+        .collect();
+    let x_pre = Var::new(
+        Tensor::from_slice_on([1, 9, 32], &x_pre_vals, &backend).expect("x_pre"),
+        false,
+    )
+    .expect("v");
+    let _ = moh
+        .forward_with_rope_and_cache(&x_pre, &rope, 0, Some(&mut swa_cache), None, 1.0)
+        .expect("prefill");
+    let x_tok_vals: Vec<f32> = (0..32).map(|i| ((i % 11) as f32 - 5.0) * 0.09).collect();
+    let x_tok = Var::new(
+        Tensor::from_slice_on([1, 1, 32], &x_tok_vals, &backend).expect("x_tok"),
+        false,
+    )
+    .expect("v");
+    let _ = moh
+        .forward_with_rope_and_cache(&x_tok, &rope, 9, Some(&mut swa_cache), None, 1.0)
+        .expect("tok");
+
+    let moh_swa = moh
+        .forward_with_rope_shared_kv(&x_tok, &rope, 9, None, &swa_cache, None, 1.0)
+        .expect("moh swa shared kv");
+    let dec = moh.head_gate.compute_head_weights(&x_tok).expect("dec");
+    let ref_swa = moh
+        .attn
+        .forward_with_rope_shared_kv_batch_row_and_head_weights(
+            &x_tok,
+            &rope,
+            9,
+            None,
+            &swa_cache,
+            None,
+            1.0,
+            Some(&dec.head_weights),
+        )
+        .expect("ref swa shared kv");
+
+    let a = moh_swa.output.tensor.to_vec().expect("a");
+    let b = ref_swa.tensor.to_vec().expect("b");
+    let max_diff = a
+        .iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff < 1e-5,
+        "MoH Shared-KV must respect SlidingWindow masking instead of bypassing via Full fast path, max_diff={max_diff}"
+    );
+}

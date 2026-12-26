@@ -1773,8 +1773,8 @@ impl<
         let skipped = batch * (seq - cap);
         let total = batch * seq;
         if readonly_cache.is_none() || loop_idx == 0 {
-            let attn_delta = block
-                .forward_attn_delta_with_scale(
+            let (attn_delta, moh_dec) = block
+                .forward_attn_delta_with_scale_and_aux(
                     h_in,
                     &self.rope,
                     position_offset,
@@ -1785,22 +1785,29 @@ impl<
                 .map_err(|e| e.to_string())?;
             let h_mid = coeus_autograd::add(h_in, &attn_delta).map_err(|e| e.to_string())?;
             let (probs, aux, selected) = route_on(&h_mid)?;
-            let h_out = if grad_enabled {
+            let (h_out, moe_out) = if grad_enabled {
                 let (p_t, _sel_t) = build_mod_matrices::<T, B>(&selected, seq, cap, backend)?;
                 let p_v = Var::new(p_t, false).map_err(|e| e.to_string())?;
                 let pt_v = coeus_autograd::permute(&p_v, &[0, 2, 1]).map_err(|e| e.to_string())?;
                 let h_sub = coeus_autograd::matmul(&p_v, &h_mid).map_err(|e| e.to_string())?;
                 let g_sub = coeus_autograd::matmul(&p_v, &probs).map_err(|e| e.to_string())?;
-                let mlp_sub = block.forward_mlp_delta(&h_sub).map_err(|e| e.to_string())?;
+                let (mlp_sub, m_out) = block
+                    .forward_mlp_delta_with_aux(&h_sub)
+                    .map_err(|e| e.to_string())?;
                 let gated_sub = coeus_autograd::mul(&mlp_sub, &g_sub).map_err(|e| e.to_string())?;
                 let scattered =
                     coeus_autograd::matmul(&pt_v, &gated_sub).map_err(|e| e.to_string())?;
-                coeus_autograd::add(&h_mid, &scattered).map_err(|e| e.to_string())?
+                (
+                    coeus_autograd::add(&h_mid, &scattered).map_err(|e| e.to_string())?,
+                    m_out,
+                )
             } else {
                 let h_sub =
                     gather_rows_no_grad(&h_mid.tensor, &selected, seq, cap, d_model, backend)?;
-                let mlp_sub = block.forward_mlp_delta(&h_sub).map_err(|e| e.to_string())?;
-                scatter_add_rows_no_grad(
+                let (mlp_sub, m_out) = block
+                    .forward_mlp_delta_with_aux(&h_sub)
+                    .map_err(|e| e.to_string())?;
+                let scattered = scatter_add_rows_no_grad(
                     &h_mid.tensor,
                     &mlp_sub.tensor,
                     &probs.tensor,
@@ -1809,22 +1816,108 @@ impl<
                     cap,
                     d_model,
                     backend,
-                )?
+                )?;
+                (scattered, m_out)
             };
-            return Ok((h_out, aux, skipped, total, BlockRoutingAux::default()));
+            let r_aux =
+                DecoderBlock::combine_routing_aux(moh_dec, moe_out).map_err(|e| e.to_string())?;
+            return Ok((h_out, aux, skipped, total, r_aux));
         }
 
         // Branch 2: Loops 1..R with Shared-KV — route BOTH attention AND SwiGLU MLP
         // strictly over the top-`cap` tokens, using each token's exact original position!
         let ro_cache = readonly_cache.ok_or("missing read-only cache for MoD loop > 0")?;
         let (probs, aux, selected) = route_on(h_in)?;
-        let h_out = if !grad_enabled {
+        let merge_row_aux =
+            |rows: Vec<BlockRoutingAux<T, B>>| -> Result<BlockRoutingAux<T, B>, String> {
+                let mut out = BlockRoutingAux::default();
+                let mut moh_cnt = 0usize;
+                let mut moe_cnt = 0usize;
+                let mut moh_ratio_sum = 0.0_f64;
+                let mut moe_cv_sum = 0.0_f64;
+                let mut moe_ent_sum = 0.0_f64;
+                let mut moh_loads_acc: Option<Vec<f64>> = None;
+                let mut moe_loads_acc: Option<Vec<f64>> = None;
+                let inv_b = 1.0 / <f64 as FloatElement>::from_count(rows.len().max(1));
+                let inv_b_v = scalar_var(inv_b, backend)?;
+                for r_aux in rows {
+                    if let Some(v) = r_aux.moh_balance_loss {
+                        let scaled =
+                            coeus_autograd::mul(&v, &inv_b_v).map_err(|e| e.to_string())?;
+                        add_opt_loss(&mut out.moh_balance_loss, scaled)?;
+                    }
+                    if let Some(v) = r_aux.moe_balance_loss {
+                        let scaled =
+                            coeus_autograd::mul(&v, &inv_b_v).map_err(|e| e.to_string())?;
+                        add_opt_loss(&mut out.moe_balance_loss, scaled)?;
+                    }
+                    if let Some(v) = r_aux.router_z_loss {
+                        let scaled =
+                            coeus_autograd::mul(&v, &inv_b_v).map_err(|e| e.to_string())?;
+                        add_opt_loss(&mut out.router_z_loss, scaled)?;
+                    }
+                    if let Some(r) = r_aux.moh_active_head_ratio {
+                        moh_ratio_sum += r;
+                        moh_cnt += 1;
+                    }
+                    if let Some(cv) = r_aux.moe_load_cv {
+                        moe_cv_sum += cv;
+                        moe_cnt += 1;
+                    }
+                    if let Some(ent) = r_aux.moe_routing_entropy {
+                        moe_ent_sum += ent;
+                    }
+                    if let Some(loads) = r_aux.moh_slot_loads {
+                        match moh_loads_acc {
+                            Some(ref mut acc) if acc.len() == loads.len() => {
+                                for (dst, src) in acc.iter_mut().zip(loads.iter()) {
+                                    *dst += *src;
+                                }
+                            }
+                            _ => moh_loads_acc = Some(loads),
+                        }
+                    }
+                    if let Some(loads) = r_aux.moe_slot_loads {
+                        match moe_loads_acc {
+                            Some(ref mut acc) if acc.len() == loads.len() => {
+                                for (dst, src) in acc.iter_mut().zip(loads.iter()) {
+                                    *dst += *src;
+                                }
+                            }
+                            _ => moe_loads_acc = Some(loads),
+                        }
+                    }
+                }
+                if moh_cnt > 0 {
+                    let inv_m = 1.0 / <f64 as FloatElement>::from_count(moh_cnt);
+                    out.moh_active_head_ratio = Some(moh_ratio_sum * inv_m);
+                    out.moh_slot_loads = moh_loads_acc.map(|mut v| {
+                        for x in &mut v {
+                            *x *= inv_m;
+                        }
+                        v
+                    });
+                }
+                if moe_cnt > 0 {
+                    let inv_e = 1.0 / <f64 as FloatElement>::from_count(moe_cnt);
+                    out.moe_load_cv = Some(moe_cv_sum * inv_e);
+                    out.moe_routing_entropy = Some(moe_ent_sum * inv_e);
+                    out.moe_slot_loads = moe_loads_acc.map(|mut v| {
+                        for x in &mut v {
+                            *x *= inv_e;
+                        }
+                        v
+                    });
+                }
+                Ok(out)
+            };
+        let (h_out, r_aux) = if !grad_enabled {
             let h_sub = gather_rows_no_grad(&h_in.tensor, &selected, seq, cap, d_model, backend)?;
-            let delta_sub = if batch == 1 {
+            let (delta_sub, r_aux) = if batch == 1 {
                 let abs_pos: Vec<usize> =
                     selected[0].iter().map(|&i| position_offset + i).collect();
-                let attn_sub = block
-                    .forward_attn_shared_kv_delta_batch_row(
+                let (attn_sub, moh_dec) = block
+                    .forward_attn_shared_kv_delta_batch_row_and_aux(
                         &h_sub,
                         &self.rope,
                         position_offset,
@@ -1836,12 +1929,18 @@ impl<
                     .map_err(|e| e.to_string())?;
                 let h_mid_sub =
                     coeus_autograd::add(&h_sub, &attn_sub).map_err(|e| e.to_string())?;
-                let mlp_sub = block
-                    .forward_mlp_delta(&h_mid_sub)
+                let (mlp_sub, moe_out) = block
+                    .forward_mlp_delta_with_aux(&h_mid_sub)
                     .map_err(|e| e.to_string())?;
-                coeus_autograd::add(&attn_sub, &mlp_sub).map_err(|e| e.to_string())?
+                let r_aux = DecoderBlock::combine_routing_aux(moh_dec, moe_out)
+                    .map_err(|e| e.to_string())?;
+                (
+                    coeus_autograd::add(&attn_sub, &mlp_sub).map_err(|e| e.to_string())?,
+                    r_aux,
+                )
             } else {
                 let mut joined = vec![T::ZERO; batch * cap * d_model];
+                let mut row_auxs = Vec::with_capacity(batch);
                 for (b, row_sel) in selected.iter().enumerate() {
                     let row_h = Var::new(
                         h_sub.tensor.slice(&[(b, b + 1), (0, cap), (0, d_model)]),
@@ -1850,8 +1949,8 @@ impl<
                     .map_err(|e| e.to_string())?;
                     let abs_pos: Vec<usize> =
                         row_sel.iter().map(|&i| position_offset + i).collect();
-                    let row_attn = block
-                        .forward_attn_shared_kv_delta_batch_row(
+                    let (row_attn, moh_dec) = block
+                        .forward_attn_shared_kv_delta_batch_row_and_aux(
                             &row_h,
                             &self.rope,
                             position_offset,
@@ -1863,23 +1962,28 @@ impl<
                         .map_err(|e| e.to_string())?;
                     let row_mid =
                         coeus_autograd::add(&row_h, &row_attn).map_err(|e| e.to_string())?;
-                    let row_mlp = block
-                        .forward_mlp_delta(&row_mid)
+                    let (row_mlp, moe_out) = block
+                        .forward_mlp_delta_with_aux(&row_mid)
                         .map_err(|e| e.to_string())?;
+                    row_auxs.push(
+                        DecoderBlock::combine_routing_aux(moh_dec, moe_out)
+                            .map_err(|e| e.to_string())?,
+                    );
                     let row_d =
                         coeus_autograd::add(&row_attn, &row_mlp).map_err(|e| e.to_string())?;
                     let rv = row_d.tensor.to_vec().map_err(|e| e.to_string())?;
                     let dst = b * cap * d_model;
                     joined[dst..dst + cap * d_model].copy_from_slice(&rv);
                 }
-                Var::new(
+                let joined_v = Var::new(
                     Tensor::from_slice_on([batch, cap, d_model], &joined, backend)
                         .map_err(|e| e.to_string())?,
                     false,
                 )
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+                (joined_v, merge_row_aux(row_auxs)?)
             };
-            scatter_add_rows_no_grad(
+            let scattered = scatter_add_rows_no_grad(
                 &h_in.tensor,
                 &delta_sub.tensor,
                 &probs.tensor,
@@ -1888,7 +1992,8 @@ impl<
                 cap,
                 d_model,
                 backend,
-            )?
+            )?;
+            (scattered, r_aux)
         } else {
             let (p_t, _sel_t) = build_mod_matrices::<T, B>(&selected, seq, cap, backend)?;
             let p_v = Var::new(p_t, false).map_err(|e| e.to_string())?;
@@ -1899,8 +2004,8 @@ impl<
             if batch == 1 {
                 let abs_pos: Vec<usize> =
                     selected[0].iter().map(|&i| position_offset + i).collect();
-                let attn_sub = block
-                    .forward_attn_shared_kv_delta_batch_row(
+                let (attn_sub, moh_dec) = block
+                    .forward_attn_shared_kv_delta_batch_row_and_aux(
                         &h_sub,
                         &self.rope,
                         position_offset,
@@ -1912,8 +2017,10 @@ impl<
                     .map_err(|e| e.to_string())?;
                 let h_mid_sub =
                     coeus_autograd::add(&h_sub, &attn_sub).map_err(|e| e.to_string())?;
-                let mlp_sub = block
-                    .forward_mlp_delta(&h_mid_sub)
+                let (mlp_sub, moe_out) = block
+                    .forward_mlp_delta_with_aux(&h_mid_sub)
+                    .map_err(|e| e.to_string())?;
+                let r_aux = DecoderBlock::combine_routing_aux(moh_dec, moe_out)
                     .map_err(|e| e.to_string())?;
                 let total_delta_sub =
                     coeus_autograd::add(&attn_sub, &mlp_sub).map_err(|e| e.to_string())?;
@@ -1921,11 +2028,15 @@ impl<
                     coeus_autograd::mul(&total_delta_sub, &g_sub).map_err(|e| e.to_string())?;
                 let scattered =
                     coeus_autograd::matmul(&pt_v, &gated_sub).map_err(|e| e.to_string())?;
-                coeus_autograd::add(h_in, &scattered).map_err(|e| e.to_string())?
+                (
+                    coeus_autograd::add(h_in, &scattered).map_err(|e| e.to_string())?,
+                    r_aux,
+                )
             } else {
                 // Per-batch-row exact causal positions, KV batch row isolation, and
                 // differentiable matrix gather/scatter across CPU, WGPU, and Metal.
                 let mut acc = h_in.clone();
+                let mut row_auxs = Vec::with_capacity(batch);
                 let h_flat = coeus_autograd::reshape(h_in, [batch, seq * d_model])
                     .map_err(|e| e.to_string())?;
                 let p_flat =
@@ -1960,8 +2071,8 @@ impl<
 
                     let abs_pos: Vec<usize> =
                         row_sel.iter().map(|&i| position_offset + i).collect();
-                    let row_attn = block
-                        .forward_attn_shared_kv_delta_batch_row(
+                    let (row_attn, moh_dec) = block
+                        .forward_attn_shared_kv_delta_batch_row_and_aux(
                             &row_h,
                             &self.rope,
                             position_offset,
@@ -1973,9 +2084,13 @@ impl<
                         .map_err(|e| e.to_string())?;
                     let row_mid =
                         coeus_autograd::add(&row_h, &row_attn).map_err(|e| e.to_string())?;
-                    let row_mlp = block
-                        .forward_mlp_delta(&row_mid)
+                    let (row_mlp, moe_out) = block
+                        .forward_mlp_delta_with_aux(&row_mid)
                         .map_err(|e| e.to_string())?;
+                    row_auxs.push(
+                        DecoderBlock::combine_routing_aux(moh_dec, moe_out)
+                            .map_err(|e| e.to_string())?,
+                    );
                     let row_delta =
                         coeus_autograd::add(&row_attn, &row_mlp).map_err(|e| e.to_string())?;
                     let row_gated =
@@ -1992,10 +2107,10 @@ impl<
                         coeus_autograd::mul(&row_scat, &e_v).map_err(|e| e.to_string())?;
                     acc = coeus_autograd::add(&acc, &full_scat).map_err(|e| e.to_string())?;
                 }
-                acc
+                (acc, merge_row_aux(row_auxs)?)
             }
         };
-        Ok((h_out, aux, skipped, total, BlockRoutingAux::default()))
+        Ok((h_out, aux, skipped, total, r_aux))
     }
 
     /// Run full forward pass returning final normalized hidden states, intermediate
@@ -2067,7 +2182,9 @@ impl<
         let mut moe_ent_sum = 0.0_f64;
         let mut moe_stat_cnt = 0usize;
         let mut moh_slot_loads: Vec<Option<Vec<f64>>> = vec![None; unique_n];
+        let mut moh_slot_counts: Vec<usize> = vec![0; unique_n];
         let mut moe_slot_loads: Vec<Option<Vec<f64>>> = vec![None; unique_n];
+        let mut moe_slot_counts: Vec<usize> = vec![0; unique_n];
 
         let mut record_routing_aux =
             |blk_slot: usize, r_aux: BlockRoutingAux<T, B>| -> Result<(), String> {
@@ -2093,12 +2210,28 @@ impl<
                 }
                 if let Some(loads) = r_aux.moh_slot_loads {
                     if let Some(slot) = moh_slot_loads.get_mut(blk_slot) {
-                        *slot = Some(loads);
+                        match slot {
+                            Some(ref mut acc) if acc.len() == loads.len() => {
+                                for (dst, src) in acc.iter_mut().zip(loads.iter()) {
+                                    *dst += *src;
+                                }
+                            }
+                            _ => *slot = Some(loads),
+                        }
+                        moh_slot_counts[blk_slot] += 1;
                     }
                 }
                 if let Some(loads) = r_aux.moe_slot_loads {
                     if let Some(slot) = moe_slot_loads.get_mut(blk_slot) {
-                        *slot = Some(loads);
+                        match slot {
+                            Some(ref mut acc) if acc.len() == loads.len() => {
+                                for (dst, src) in acc.iter_mut().zip(loads.iter()) {
+                                    *dst += *src;
+                                }
+                            }
+                            _ => *slot = Some(loads),
+                        }
+                        moe_slot_counts[blk_slot] += 1;
                     }
                 }
                 Ok(())
@@ -2126,11 +2259,15 @@ impl<
         // 2. Recurrent core loops.
         let core_cache_base = self.prelude.len();
         let num_loops = self.config.num_loops;
-        let use_mol_soft = self.config.mol.enabled && !decode_early_exit;
         let use_mol_hard = self.config.mol.enabled
             && decode_early_exit
             && seq_len == 1
-            && self.config.mol.exit_threshold < 1.0;
+            && self.config.mol.exit_threshold < 1.0
+            && self.config.shared_kv_across_loops;
+        let use_mol_soft = self.config.mol.enabled
+            && !use_mol_hard
+            && (!decode_early_exit
+                || (!self.config.shared_kv_across_loops && self.config.mol.exit_threshold < 1.0));
 
         let mut remain: Option<Var<T, B>> = if use_mol_soft {
             Some(
@@ -2266,7 +2403,8 @@ impl<
                             / <f64 as FloatElement>::from_count(p_vals.len())
                     };
                     cum_halt_scalar += remain_scalar * p_mean;
-                    if r + 1 >= self.config.mol.min_loops
+                    if self.config.shared_kv_across_loops
+                        && r + 1 >= self.config.mol.min_loops
                         && cum_halt_scalar >= self.config.mol.exit_threshold
                     {
                         let w_v = scalar_var(remain_scalar, &backend)?;
@@ -2398,6 +2536,26 @@ impl<
         } else {
             1.0
         };
+        for (slot, &cnt) in moh_slot_loads.iter_mut().zip(moh_slot_counts.iter()) {
+            if cnt > 1 {
+                if let Some(ref mut v) = slot {
+                    let inv = 1.0 / <f64 as FloatElement>::from_count(cnt);
+                    for x in v.iter_mut() {
+                        *x *= inv;
+                    }
+                }
+            }
+        }
+        for (slot, &cnt) in moe_slot_loads.iter_mut().zip(moe_slot_counts.iter()) {
+            if cnt > 1 {
+                if let Some(ref mut v) = slot {
+                    let inv = 1.0 / <f64 as FloatElement>::from_count(cnt);
+                    for x in v.iter_mut() {
+                        *x *= inv;
+                    }
+                }
+            }
+        }
 
         let hidden = self.norm.forward(&h).map_err(|e| e.to_string())?;
         Ok((
@@ -2569,7 +2727,8 @@ impl<
                             / <f64 as FloatElement>::from_count(p_vals.len())
                     };
                     cum_halt_scalar += remain_scalar * p_mean;
-                    if r + 1 >= self.config.mol.min_loops
+                    if self.config.shared_kv_across_loops
+                        && r + 1 >= self.config.mol.min_loops
                         && cum_halt_scalar >= self.config.mol.exit_threshold
                     {
                         let w_v = scalar_var(remain_scalar, &backend)?;

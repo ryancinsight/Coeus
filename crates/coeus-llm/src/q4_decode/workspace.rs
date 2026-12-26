@@ -28,6 +28,7 @@ pub(crate) enum StepOutput {
 #[derive(Clone, Default)]
 pub(crate) struct ExtraScratchSpec {
     pub(crate) need_loop_buffers: bool,
+    pub(crate) need_prelude_ctx: bool,
     pub(crate) max_lora_rank: usize,
     pub(crate) need_moh_weights: bool,
     pub(crate) need_moe_acc: bool,
@@ -141,7 +142,7 @@ impl Q4StepScratch {
         } else {
             None
         };
-        let prelude_ctx_buf = if extra.need_loop_buffers {
+        let prelude_ctx_buf = if extra.need_prelude_ctx {
             Some(
                 dev.alloc_uninitialized::<F16>(m * d)
                     .map_err(|e| format!("Q4 scratch alloc prelude_ctx_buf: {e}"))?,
@@ -305,6 +306,10 @@ pub(crate) struct Q4Workspace {
     pub(crate) last_logits_buf: MetalBuffer<F16>,
     /// Compact `[batch]` argmax output buffer for `LastTokenOnly` steps.
     pub(crate) last_argmax_buf: MetalBuffer<u32>,
+    /// Tiny `[FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q, d_head / 2]` staging tables for
+    /// on-demand RoPE evaluation past `rope_table_cap` (1M-context capped RoPE).
+    pub(crate) dyn_cos_half: MetalBuffer<F16>,
+    pub(crate) dyn_sin_half: MetalBuffer<F16>,
 }
 
 impl Drop for Q4Workspace {
@@ -312,7 +317,7 @@ impl Drop for Q4Workspace {
         let mut victims = Vec::with_capacity(
             self.k_caches.len()
                 + self.v_caches.len()
-                + 3
+                + 5
                 + (FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q + 1) * 18,
         );
         for b in &self.k_caches {
@@ -324,6 +329,8 @@ impl Drop for Q4Workspace {
         victims.push(self.last_normed_buf.wgpu_buffer().raw());
         victims.push(self.last_logits_buf.wgpu_buffer().raw());
         victims.push(self.last_argmax_buf.wgpu_buffer().raw());
+        victims.push(self.dyn_cos_half.wgpu_buffer().raw());
+        victims.push(self.dyn_sin_half.wgpu_buffer().raw());
         for s in self.scratch_by_seq.iter().flatten() {
             s.collect_raw_buffers(&mut victims);
         }
@@ -383,6 +390,13 @@ pub(crate) fn ensure_workspace_generic<'a>(
         let last_argmax_buf = device
             .alloc_uninitialized::<u32>(batch)
             .map_err(|e| format!("Q4 last_argmax alloc: {e}"))?;
+        let dyn_rope_elems = FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q * (d_head / 2).max(1);
+        let dyn_cos_half = device
+            .alloc_uninitialized::<F16>(dyn_rope_elems)
+            .map_err(|e| format!("Q4 dyn_cos_half alloc: {e}"))?;
+        let dyn_sin_half = device
+            .alloc_uninitialized::<F16>(dyn_rope_elems)
+            .map_err(|e| format!("Q4 dyn_sin_half alloc: {e}"))?;
         *slot = Some(Q4Workspace {
             device,
             batch,
@@ -393,6 +407,8 @@ pub(crate) fn ensure_workspace_generic<'a>(
             last_normed_buf,
             last_logits_buf,
             last_argmax_buf,
+            dyn_cos_half,
+            dyn_sin_half,
         });
     }
     slot.as_mut()

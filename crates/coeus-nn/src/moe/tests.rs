@@ -91,3 +91,78 @@ fn rezero_upcycle_matches_dense_swiglu_at_step_zero() {
         "ReZeroShared MoE upcycle must match dense SwiGLU at step 0, max_diff={max_diff}"
     );
 }
+
+#[test]
+fn routed_only_moe_and_multi_shared_rezero_edge_cases() {
+    let backend = MoiraiBackend::new();
+    // 1. Routed-only MoE (num_shared_experts == 0): autograd vs no_grad parity & grads.
+    let cfg = MoeConfig {
+        num_shared_experts: 0,
+        num_routed_experts: 4,
+        top_k_experts: 2,
+        shared_intermediate_size: 0,
+        expert_intermediate_size: 16,
+        routed_scale_init: 1.0,
+        router: crate::routing::RouterConfig::new(4, 2),
+    };
+    let moe = SparseMoe::<f32, MoiraiBackend>::new(16, cfg, 77).expect("routed-only moe");
+    let x_vals: Vec<f32> = (0..6 * 16).map(|i| ((i % 9) as f32 - 4.0) * 0.15).collect();
+    let x = Var::new(
+        Tensor::from_slice_on([2, 3, 16], &x_vals, &backend).expect("x"),
+        true,
+    )
+    .expect("v");
+    let train_out = moe.forward_with_aux(&x).expect("train");
+    let loss = coeus_autograd::mean(&train_out.output).expect("mean");
+    loss.backward().expect("backward");
+    assert!(moe
+        .router
+        .gate
+        .weight
+        .grad()
+        .expect("grad")
+        .as_slice()
+        .iter()
+        .all(|v| v.is_finite()));
+
+    let _ng = no_grad_guard();
+    let x_ng = Var::new(
+        Tensor::from_slice_on([2, 3, 16], &x_vals, &backend).expect("x_ng"),
+        false,
+    )
+    .expect("v");
+    let inf_out = moe.forward_with_aux(&x_ng).expect("inf");
+    let diff = train_out
+        .output
+        .tensor
+        .as_slice()
+        .iter()
+        .zip(inf_out.output.tensor.as_slice().iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(diff < 1e-5, "routed-only MoE train/inf diff={diff}");
+
+    // 2. ReZeroShared with num_shared_experts == 2 still preserves exact step-0 dense parity.
+    let gate = Linear::<f32, MoiraiBackend>::with_seed(16, 32, false, 10).expect("g");
+    let up = Linear::<f32, MoiraiBackend>::with_seed(16, 32, false, 11).expect("u");
+    let down = Linear::<f32, MoiraiBackend>::with_seed(32, 16, false, 12).expect("d");
+    let dense = SwiGluExpert::from_parts(gate.clone(), up.clone(), down.clone());
+    let mut cfg2 = MoeConfig::with_shared_expert(4, 2, 32, 16);
+    cfg2.num_shared_experts = 2;
+    let moe2 =
+        SparseMoe::from_dense_swiglu(&gate, &up, &down, cfg2, MoeUpcycleStrategy::ReZeroShared, 9)
+            .expect("upcycle 2 shared");
+    let y_dense = dense.forward(&x_ng).expect("dense");
+    let y_moe2 = moe2.forward_with_aux(&x_ng).expect("moe2");
+    let diff2 = y_dense
+        .tensor
+        .as_slice()
+        .iter()
+        .zip(y_moe2.output.tensor.as_slice().iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        diff2 < 1e-6,
+        "ReZeroShared with 2 shared experts must preserve step-0 parity, diff={diff2}"
+    );
+}

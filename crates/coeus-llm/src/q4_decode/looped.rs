@@ -39,6 +39,9 @@ pub struct LoopedQ4FusedMetalLm {
     pub(super) cos_half: MetalBuffer<F16>,
     pub(super) sin_half: MetalBuffer<F16>,
     pub(super) rope_rows: usize,
+    pub(super) rope_inv_freqs: Vec<f64>,
+    pub(super) rope_mscale: f64,
+    pub(super) rope_pos_scale: f64,
     pub(super) weight_stats: Q4WeightStats,
     pub(super) max_inter: usize,
     pub(super) max_lora_rank: usize,
@@ -191,6 +194,9 @@ impl LoopedQ4FusedMetalLm {
         )
         .map_err(|e| e.to_string())?;
         let rope_rows = rope.cos_half.shape()[0];
+        let rope_inv_freqs = rope.inv_freqs().to_vec();
+        let rope_mscale = rope.mscale();
+        let rope_pos_scale = rope.dca_effective_position(1) - rope.dca_effective_position(0);
         let cos_half_f16 = to_f16_vec(rope.cos_half.as_slice());
         let sin_half_f16 = to_f16_vec(rope.sin_half.as_slice());
         let embed_f16 = to_f16_vec(&embed_f32);
@@ -224,7 +230,8 @@ impl LoopedQ4FusedMetalLm {
         for row in &model.loop_adapters {
             let mut mrow = Vec::with_capacity(row.len());
             for ad in row {
-                let mad = MetalLoopAdapter::from_host(device, ad, d)?;
+                let mad =
+                    MetalLoopAdapter::from_host(device, ad, d, model.config.use_prelude_injection)?;
                 if let Some((_, _, rank)) = mad.loop_lora {
                     max_lora_rank = max_lora_rank.max(rank);
                 }
@@ -274,6 +281,9 @@ impl LoopedQ4FusedMetalLm {
             cos_half,
             sin_half,
             rope_rows,
+            rope_inv_freqs,
+            rope_mscale,
+            rope_pos_scale,
             weight_stats,
             max_inter,
             max_lora_rank,
@@ -283,7 +293,45 @@ impl LoopedQ4FusedMetalLm {
     }
 
     pub(super) fn max_supported_pos(&self) -> usize {
-        self.config.base.max_position_embeddings.min(self.rope_rows)
+        self.config.base.max_position_embeddings
+    }
+
+    /// Resolve `(cos_half, sin_half, effective_rope_pos_offset)` for `[pos_offset..pos_offset + seq_len]`.
+    ///
+    /// Uses the precomputed capped GPU table with zero overhead when
+    /// `pos_offset + seq_len <= self.rope_rows`, and falls back to exact `f64`
+    /// on-demand trig evaluation into the tiny preallocated `Q4Workspace` staging
+    /// tables when decoding past `rope_table_cap` (supporting full 1M-context
+    /// capped RoPE without allocating gigabytes of trig tables).
+    pub(super) fn resolve_rope_tables<'a>(
+        &'a self,
+        ws: &'a Q4Workspace,
+        pos_offset: usize,
+        seq_len: usize,
+    ) -> Result<(&'a MetalBuffer<F16>, &'a MetalBuffer<F16>, usize), String> {
+        if pos_offset + seq_len <= self.rope_rows {
+            return Ok((&self.cos_half, &self.sin_half, pos_offset));
+        }
+        let half_dim = self.rope_inv_freqs.len();
+        let total = coeus_metal::fused_q4::FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q * half_dim;
+        let mut cos_vals = vec![F16::from_f32(0.0); total];
+        let mut sin_vals = vec![F16::from_f32(0.0); total];
+        for row in 0..seq_len {
+            let eff_pos = ((pos_offset + row) as f64) * self.rope_pos_scale;
+            let base = row * half_dim;
+            for (i, &freq) in self.rope_inv_freqs.iter().enumerate() {
+                let angle = eff_pos * freq;
+                cos_vals[base + i] = F16::from_f32((angle.cos() * self.rope_mscale) as f32);
+                sin_vals[base + i] = F16::from_f32((angle.sin() * self.rope_mscale) as f32);
+            }
+        }
+        self.device
+            .write_buffer(&ws.dyn_cos_half, &cos_vals)
+            .map_err(|e| e.to_string())?;
+        self.device
+            .write_buffer(&ws.dyn_sin_half, &sin_vals)
+            .map_err(|e| e.to_string())?;
+        Ok((&ws.dyn_cos_half, &ws.dyn_sin_half, 0))
     }
 
     pub(super) fn ensure_workspace<'a>(

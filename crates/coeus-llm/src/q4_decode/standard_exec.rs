@@ -288,11 +288,12 @@ impl Q4FusedMetalLm {
                     QuantizedFfn::Dense(swiglu) => {
                         self.device
                             .with_batch(|dev| {
+                                let mlp_buf = scratch.mlp_buf_for(swiglu.inter)?;
                                 execute_quantized_swiglu_into::<K>(
                                     dev,
                                     swiglu,
                                     &scratch.normed_buf,
-                                    &scratch.mlp_buf,
+                                    mlp_buf,
                                     &scratch.proj_buf,
                                     l.m,
                                     l.d,

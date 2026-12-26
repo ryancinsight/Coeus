@@ -8,6 +8,7 @@
 //! the hot Metal command buffer (`dev.with_batch`).
 
 mod kernels;
+mod kernels_lm_head;
 mod kernels_routing;
 mod looped;
 mod looped_adapter;

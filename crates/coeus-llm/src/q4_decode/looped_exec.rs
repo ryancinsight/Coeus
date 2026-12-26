@@ -43,11 +43,11 @@ impl LoopedQ4FusedMetalLm {
                 "LoopedQ4 forward_chunk seq_len ({seq_len}) must be in 1..={FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q}"
             ));
         }
-        if pos_offset + seq_len > self.rope_rows {
+        if pos_offset + seq_len > self.max_supported_pos() {
             return Err(format!(
-                "LoopedQ4 pos_offset + seq_len ({}) exceeds cached RoPE table rows ({})",
+                "LoopedQ4 pos_offset + seq_len ({}) exceeds max_position_embeddings ({})",
                 pos_offset + seq_len,
-                self.rope_rows
+                self.max_supported_pos()
             ));
         }
 
@@ -63,9 +63,13 @@ impl LoopedQ4FusedMetalLm {
             && allow_mol_early_exit
             && seq_len == 1
             && self.config.mol.exit_threshold < 1.0
-            && self.config.num_loops > 1;
-        let use_mol_soft =
-            self.config.mol.enabled && !allow_mol_early_exit && self.config.num_loops > 1;
+            && self.config.num_loops > 1
+            && self.config.shared_kv_across_loops;
+        let use_mol_soft = self.config.mol.enabled
+            && !use_mol_hard
+            && self.config.num_loops > 1
+            && (!allow_mol_early_exit
+                || (!self.config.shared_kv_across_loops && self.config.mol.exit_threshold < 1.0));
         let need_mol_host = use_mol_hard || use_mol_soft;
 
         let mut extra_mlp_inters = Vec::new();
@@ -80,6 +84,7 @@ impl LoopedQ4FusedMetalLm {
         }
         let extra = ExtraScratchSpec {
             need_loop_buffers: true,
+            need_prelude_ctx: self.config.use_prelude_injection,
             max_lora_rank: self.max_lora_rank,
             need_moh_weights: self
                 .prelude
@@ -127,12 +132,17 @@ impl LoopedQ4FusedMetalLm {
             .write_buffer(&scratch.token_ids, tokens)
             .map_err(|e| e.to_string())?;
 
+        let (cos_half, sin_half, rope_pos_offset) =
+            self.resolve_rope_tables(ws, pos_offset, seq_len)?;
+
         let executed_loops = if !self.has_dynamic_routing && !need_mol_host {
             self.run_dense_single_batch::<K>(
                 ws,
                 seq_len,
                 &l,
-                pos_offset,
+                cos_half,
+                sin_half,
+                rope_pos_offset,
                 kv_stride,
                 kv_write_offset,
                 kv_len_after,
@@ -143,7 +153,9 @@ impl LoopedQ4FusedMetalLm {
                 ws,
                 seq_len,
                 &l,
-                pos_offset,
+                cos_half,
+                sin_half,
+                rope_pos_offset,
                 kv_stride,
                 kv_write_offset,
                 kv_len_after,
@@ -163,7 +175,9 @@ impl LoopedQ4FusedMetalLm {
         ws: &Q4Workspace,
         seq_len: usize,
         l: &StepLayouts,
-        pos_offset: usize,
+        cos_half: &MetalBuffer<F16>,
+        sin_half: &MetalBuffer<F16>,
+        rope_pos_offset: usize,
         kv_stride: usize,
         kv_write_offset: usize,
         kv_len_after: usize,
@@ -196,13 +210,13 @@ impl LoopedQ4FusedMetalLm {
                         dev,
                         &self.config.base,
                         layer,
-                        &self.cos_half,
-                        &self.sin_half,
+                        cos_half,
+                        sin_half,
                         &ws.k_caches[i],
                         &ws.v_caches[i],
                         scratch,
                         l,
-                        pos_offset,
+                        rope_pos_offset,
                         kv_stride,
                         kv_write_offset,
                         kv_len_after,
@@ -234,13 +248,13 @@ impl LoopedQ4FusedMetalLm {
                             dev,
                             &self.config.base,
                             layer,
-                            &self.cos_half,
-                            &self.sin_half,
+                            cos_half,
+                            sin_half,
                             &ws.k_caches[c_idx],
                             &ws.v_caches[c_idx],
                             scratch,
                             l,
-                            pos_offset,
+                            rope_pos_offset,
                             kv_stride,
                             kv_write_offset,
                             kv_len_after,
@@ -254,13 +268,13 @@ impl LoopedQ4FusedMetalLm {
                         dev,
                         &self.config.base,
                         layer,
-                        &self.cos_half,
-                        &self.sin_half,
+                        cos_half,
+                        sin_half,
                         &ws.k_caches[coda_base + i],
                         &ws.v_caches[coda_base + i],
                         scratch,
                         l,
-                        pos_offset,
+                        rope_pos_offset,
                         kv_stride,
                         kv_write_offset,
                         kv_len_after,
@@ -366,11 +380,12 @@ impl LoopedQ4FusedMetalLm {
             l.d,
             l.eps,
         )?;
+        let mlp_buf = scratch.mlp_buf_for(swiglu.inter)?;
         execute_quantized_swiglu_into::<K>(
             dev,
             swiglu,
             &scratch.normed_buf,
-            &scratch.mlp_buf,
+            mlp_buf,
             &scratch.proj_buf,
             l.m,
             l.d,
