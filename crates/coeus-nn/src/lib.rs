@@ -45,6 +45,8 @@ pub mod lora;
 pub mod loss;
 /// Core `Module` trait for neural network layers.
 pub mod module;
+/// Stability-focused Sparse Mixture of Experts (MoE) feed-forward layers.
+pub mod moe;
 /// Normalization layers (LayerNorm, BatchNorm, GroupNorm, etc.).
 pub mod normalization;
 /// Learnable parameter wrapper.
@@ -56,6 +58,8 @@ pub mod positional;
 pub mod regularization;
 /// Recurrent layers (LSTM, GRU).
 pub mod rnn;
+/// Shared stabilized sparse top-K routing primitives (MoH + MoE).
+pub mod routing;
 /// Sequential and static-sequence module containers.
 pub mod sequential;
 /// Softmax layer and functional softmax.
@@ -75,9 +79,11 @@ pub use activation::{
 };
 pub use attention::{
     log_length_attention_scale, multi_head_attention_cross, quest_upper_bound_dot,
-    score_blocks_quest_host, score_blocks_quest_stacked_host, select_top_k_blocks, AttentionMask,
-    BlockSummary, CausalMask, GatedDeltaNet, GatedLinearAttention, GroupedQueryAttention, KvBlock,
-    KvCache, KvCachePolicy, MhaProjectionParams, MultiHeadAttention, NullMask, RecurrentState,
+    score_blocks_quest_host, score_blocks_quest_stacked_host, select_top_k_blocks,
+    sparse_shared_kv_single_token_decode, AttentionMask, BlockSummary, CausalMask, GatedDeltaNet,
+    GatedLinearAttention, GroupedQueryAttention, KvBlock, KvCache, KvCachePolicy,
+    MhaProjectionParams, MixtureOfHeadsAttention, MixtureOfHeadsConfig, MohHeadDecision,
+    MohHeadGate, MohOutput, MultiHeadAttention, NullMask, RecurrentState,
     ScaledDotProductAttention, SdpAttentionDispatch, SinkRopeMode, KV_BLOCK_SIZE,
     LINEAR_ATTN_CHUNK_SIZE,
 };
@@ -102,6 +108,7 @@ pub use loss::{
     soft_margin, triplet_margin_loss, triplet_margin_with_distance_loss, DivergenceKind,
 };
 pub use module::{Module, ModuleError, ModuleResult, ParameterLoadError};
+pub use moe::{MoeConfig, MoeMemoryStats, MoeOutput, MoeUpcycleStrategy, SparseMoe, SwiGluExpert};
 pub use normalization::{
     group_norm, layer_norm, rms_norm, BatchNorm1d, BatchNorm2d, BatchNorm3d, GroupNorm,
     InstanceNorm1d, InstanceNorm2d, InstanceNorm3d, LayerNorm, NormalizedShape, RMSNorm,
@@ -114,9 +121,13 @@ pub use pool::{
 pub use positional::{dca_relative_distance, RopeScaling, RotaryEmbedding, SinusoidalEncoding};
 pub use regularization::{AlphaDropout, FeatureAlphaDropout, GaussianNoise, LocalResponseNorm};
 pub use rnn::{Bidirectional, GRUCell, Gru, LSTMCell, Lstm, RNNCell, Rnn, RnnNonlinearity};
+pub use routing::{
+    select_top_k_slots_host, RouterConfig, RouterScoreKind, RouterStabilityMetrics,
+    RoutingDecision, SparseRouter, TopKSelectionResult,
+};
 pub use sequential::{ModuleExt, Sequential, StaticSeq};
 pub use softmax::{softmax, Softmax};
-pub use swiglu::SwiGlu;
+pub use swiglu::{swiglu_activate, SwiGlu};
 pub use transformer::{
     feed_forward, transformer_decoder_layer, transformer_encoder_layer, FeedForward, Transformer,
     TransformerDecoder, TransformerDecoderLayer, TransformerDecoderLayerParams, TransformerEncoder,

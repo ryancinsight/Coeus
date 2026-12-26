@@ -3323,6 +3323,9 @@ fn looped_from_causal_lm_init_strategies_compression_and_1m_rope() {
                 min_loops: 1,
             },
             mod_cfg: ModConfig::default(),
+            moh: None,
+            moe: None,
+            moe_upcycle: coeus_nn::MoeUpcycleStrategy::ReZeroShared,
         };
         let looped =
             LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(&teacher, cfg, init, 4, 23)
@@ -3384,6 +3387,9 @@ fn looped_shared_kv_chunked_prefill_mol_early_exit_and_mod_causality() {
             min_seq_len: 4,
             aux_loss_weight: 0.0,
         },
+        moh: None,
+        moe: None,
+        moe_upcycle: coeus_nn::MoeUpcycleStrategy::ReZeroShared,
     };
     let looped_exact = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
         &teacher,
@@ -3613,6 +3619,9 @@ fn looped_stage1_distill_and_stage2_grpo_cpu() {
             min_seq_len: 4,
             aux_loss_weight: 0.02,
         },
+        moh: None,
+        moe: None,
+        moe_upcycle: coeus_nn::MoeUpcycleStrategy::ReZeroShared,
     };
     let mut model = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
         &teacher,
@@ -3798,6 +3807,9 @@ fn grpo_deterministic_opposite_logprob_deltas_and_reference_kl() {
             min_loops: 1,
         },
         mod_cfg: ModConfig::default(),
+        moh: None,
+        moe: None,
+        moe_upcycle: coeus_nn::MoeUpcycleStrategy::ReZeroShared,
     };
     let mut model = LoopedCausalLm::<f32, MoiraiBackend>::new(cfg, 2, 101).unwrap();
     let ref_lm = model.clone();
@@ -3902,6 +3914,9 @@ fn looped_batch2_mod_non_shared_kv_mol_grads_and_chunked_mod_beyond_cap() {
             min_seq_len: 4,
             aux_loss_weight: 0.05,
         },
+        moh: None,
+        moe: None,
+        moe_upcycle: coeus_nn::MoeUpcycleStrategy::ReZeroShared,
     };
     let mut model = LoopedCausalLm::<f32, MoiraiBackend>::new(cfg_b2, 2, 13).unwrap();
     assert_eq!(
@@ -4134,6 +4149,9 @@ fn looped_freeze_embeddings_chunked_kd_and_single_token_decode_parity() {
             min_seq_len: 8,
             aux_loss_weight: 0.0,
         },
+        moh: None,
+        moe: None,
+        moe_upcycle: coeus_nn::MoeUpcycleStrategy::ReZeroShared,
     };
     let mut model = LoopedCausalLm::<f32, MoiraiBackend>::new(looped_cfg, 4, 17).unwrap();
 
@@ -4296,6 +4314,9 @@ fn looped_multichunk_grad_parity_error_guards_untied_freeze_and_rezero_mol_decod
             min_loops: 1,
         },
         mod_cfg: ModConfig::default(),
+        moh: None,
+        moe: None,
+        moe_upcycle: coeus_nn::MoeUpcycleStrategy::ReZeroShared,
     };
 
     // 1. ReZero warm-start on `from_causal_lm`: loop 0 = 1.0, loops >= 1 = 0.0.
@@ -4503,4 +4524,347 @@ fn looped_multichunk_grad_parity_error_guards_untied_freeze_and_rezero_mol_decod
         assert_eq!(l_alt, 3);
         assert!(h_alt.tensor.to_vec().unwrap().iter().all(|v| v.is_finite()));
     }
+}
+
+#[test]
+fn looped_moh_and_moe_stability_distill_bias_update_and_decode_parity() {
+    use coeus_llm::{
+        LoopInitStrategy, LoopedCausalLm, LoopedConfig, LoopedDistillSample, LoopedDistillTrainer,
+        ModConfig, MolConfig,
+    };
+    use coeus_nn::{MixtureOfHeadsConfig, MoeConfig, MoeUpcycleStrategy};
+
+    let mut base = CausalLmConfig::tiny_scratch(64);
+    base.hidden_size = 32;
+    base.intermediate_size = 64;
+    base.num_hidden_layers = 4;
+    base.num_attention_heads = 8;
+    base.num_key_value_heads = 4;
+    base.head_dim = 4;
+    base.max_position_embeddings = 128;
+    base.bos_token_id = None;
+    base.pad_token_id = None;
+    base.eos_token_id = Some(63);
+    base.eos_token_ids = vec![63];
+
+    let teacher = CausalLm::<f32, MoiraiBackend>::new(base.clone(), 101).unwrap();
+    let mut moh_cfg = MixtureOfHeadsConfig::kv_grouped(4, 1, 1);
+    moh_cfg.router.bias_update_rate = 0.01;
+    let mut moe_cfg = MoeConfig::with_shared_expert(4, 2, 64, 32);
+    moe_cfg.router.bias_update_rate = 0.01;
+
+    let looped_cfg = LoopedConfig {
+        base: base.clone(),
+        prelude_layers: 1,
+        core_blocks: 2,
+        num_loops: 3,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: true,
+        log_length_scale_alpha: 0.05,
+        rope_table_cap: 64,
+        mol: MolConfig {
+            enabled: true,
+            target_avg_loops: 2.0,
+            budget_loss_weight: 0.05,
+            exit_threshold: 0.9,
+            min_loops: 1,
+        },
+        mod_cfg: ModConfig::default(),
+        moh: Some(moh_cfg),
+        moe: Some(moe_cfg),
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+
+    let mut model = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
+        &teacher,
+        looped_cfg,
+        LoopInitStrategy::StridedFirst,
+        4,
+        202,
+    )
+    .unwrap();
+    assert!(model.core[0].moh_gate.is_some());
+    assert!(model.core[0].moe.is_some());
+
+    let seq = vec![1usize, 5, 9, 13, 17, 21, 25, 29];
+    let target = vec![5usize, 9, 13, 17, 21, 25, 29, 33];
+    let mask = vec![true; seq.len()];
+    let sample = LoopedDistillSample {
+        input_ids: seq.clone(),
+        target_ids: target,
+        assistant_mask: mask,
+        teacher_top_ids: None,
+        teacher_top_logprobs: None,
+        top_k: 0,
+    };
+
+    let (logits0, aux0) = model.forward_logits_and_aux(&seq, 1).unwrap();
+    assert_eq!(logits0.tensor.shape(), &[1, seq.len(), 64]);
+    assert!(logits0
+        .tensor
+        .to_vec()
+        .unwrap()
+        .iter()
+        .all(|v| v.is_finite()));
+    assert!((aux0.moh_active_head_ratio - 0.5).abs() < 1e-9);
+    assert!(aux0.moe_routing_entropy.is_finite() && aux0.moe_routing_entropy > 0.0);
+
+    let mut trainer = LoopedDistillTrainer::new(
+        &model,
+        5e-3,
+        0.01,
+        1.0,
+        1,
+        8,
+        HybridDistillationConfig {
+            ce_weight: 1.0,
+            kd_weight: 0.0,
+            anchor_kl_weight: 0.0,
+            ..HybridDistillationConfig::default()
+        },
+        0.0,
+    )
+    .unwrap();
+
+    let m1 = trainer
+        .train_step(&mut model, &sample, None, None, None)
+        .unwrap();
+    let mut m_last = m1.clone();
+    for _ in 0..5 {
+        m_last = trainer
+            .train_step(&mut model, &sample, None, None, None)
+            .unwrap();
+    }
+    assert!(m1.total_loss.is_finite() && m_last.total_loss.is_finite());
+    assert!(m1.moh_aux_loss >= 0.0 && m1.moe_aux_loss >= 0.0 && m1.router_z_loss >= 0.0);
+    assert!(
+        m_last.total_loss < m1.total_loss,
+        "MoH+MoE Looped distillation must decrease loss: first={:.4}, last={:.4}",
+        m1.total_loss,
+        m_last.total_loss
+    );
+
+    let gen = model
+        .generate_with_metrics(
+            &seq[..4],
+            &GenerationConfig {
+                max_new_tokens: 6,
+                temperature: 0.0,
+                ..GenerationConfig::default()
+            },
+            4,
+        )
+        .unwrap();
+    assert!(!gen.token_ids.is_empty() && gen.token_ids.len() <= 6);
+    assert!(gen.avg_loops_per_token >= 1.0 && gen.avg_loops_per_token <= 3.0);
+}
+
+#[test]
+fn looped_mod_with_moh_moe_aux_and_non_shared_kv_mol_decode_regressions() {
+    use coeus_llm::{LoopedCausalLm, LoopedConfig, ModConfig, MolConfig};
+    use coeus_nn::{MixtureOfHeadsConfig, MoeConfig, MoeUpcycleStrategy, RouterConfig};
+    use coeus_tensor::Tensor;
+
+    let mut base = CausalLmConfig::tiny_scratch(64);
+    base.hidden_size = 32;
+    base.intermediate_size = 64;
+    base.num_hidden_layers = 2;
+    base.num_attention_heads = 8;
+    base.num_key_value_heads = 4;
+    base.head_dim = 4;
+    base.max_position_embeddings = 128;
+    base.bos_token_id = None;
+    base.pad_token_id = None;
+    base.eos_token_id = Some(63);
+    base.eos_token_ids = vec![63];
+    // 1. MoD + MoH + SparseMoE simultaneously active across batch=1 and batch=2:
+    //    core blocks MUST emit MoH/MoE aux losses, Z-loss, loop-averaged slot loads,
+    //    and non-zero router gradients (regression for MoD dropping BlockRoutingAux).
+    let moh_cfg = MixtureOfHeadsConfig::kv_grouped(base.num_key_value_heads, 1, 1);
+    let moe_cfg = MoeConfig {
+        num_shared_experts: 1,
+        num_routed_experts: 4,
+        top_k_experts: 2,
+        shared_intermediate_size: base.intermediate_size,
+        expert_intermediate_size: 16,
+        routed_scale_init: 0.5,
+        router: RouterConfig::new(4, 2),
+    };
+    let cfg_mod = LoopedConfig {
+        base: base.clone(),
+        prelude_layers: 0,
+        core_blocks: 1,
+        num_loops: 3,
+        coda_layers: 0,
+        shared_kv_across_loops: true,
+        use_prelude_injection: true,
+        log_length_scale_alpha: 0.0,
+        rope_table_cap: 64,
+        mol: MolConfig {
+            enabled: true,
+            target_avg_loops: 2.0,
+            budget_loss_weight: 0.05,
+            exit_threshold: 0.85,
+            min_loops: 1,
+        },
+        mod_cfg: ModConfig {
+            enabled: true,
+            capacity_ratio: 0.5,
+            aux_loss_weight: 0.01,
+            min_seq_len: 4,
+        },
+        moh: Some(moh_cfg),
+        moe: Some(moe_cfg),
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+
+    for batch in [1usize, 2] {
+        let model =
+            LoopedCausalLm::<f32, MoiraiBackend>::new(cfg_mod.clone(), 0, 701 + batch as u64)
+                .unwrap();
+        let ids: Vec<usize> = (0..batch * 6).map(|i| 3 + (i % 19)).collect();
+        let (logits, aux) = model.forward_logits_and_aux(&ids, batch).unwrap();
+        assert!(aux.mod_tokens_skipped_pct > 0.0);
+        let moh_l = aux.moh_aux_loss.tensor.as_slice()[0];
+        let moe_l = aux.moe_aux_loss.tensor.as_slice()[0];
+        let z_l = aux.router_z_loss.tensor.as_slice()[0];
+        assert!(
+            moh_l > 0.0 && moh_l.is_finite(),
+            "batch={batch} moh_l={moh_l}"
+        );
+        assert!(
+            moe_l > 0.0 && moe_l.is_finite(),
+            "batch={batch} moe_l={moe_l}"
+        );
+        assert!(z_l >= 0.0 && z_l.is_finite(), "batch={batch} z_l={z_l}");
+        let moh_loads = aux.moh_slot_loads[0]
+            .as_ref()
+            .expect("core MoH slot loads must be populated under MoD");
+        let moe_loads = aux.moe_slot_loads[0]
+            .as_ref()
+            .expect("core MoE slot loads must be populated under MoD");
+        assert!((moh_loads.iter().sum::<f64>() - 1.0).abs() < 1e-6);
+        assert!((moe_loads.iter().sum::<f64>() - 1.0).abs() < 1e-6);
+
+        let loss = coeus_autograd::mean(&logits).unwrap();
+        let loss = coeus_autograd::add(&loss, &aux.moh_aux_loss).unwrap();
+        let loss = coeus_autograd::add(&loss, &aux.moe_aux_loss).unwrap();
+        let loss = coeus_autograd::add(&loss, &aux.router_z_loss).unwrap();
+        loss.backward().unwrap();
+        let moe_grad = model.core[0]
+            .moe
+            .as_ref()
+            .unwrap()
+            .router
+            .gate
+            .weight
+            .grad()
+            .expect("core MoE router must receive gradients under MoD");
+        assert!(moe_grad.as_slice().iter().all(|v| v.is_finite()));
+        assert!(moe_grad.as_slice().iter().any(|v| v.abs() > 1e-9));
+    }
+
+    // 2. Non-shared KV + MoL early exit threshold < 1.0 MUST NOT desynchronize
+    //    per-loop KV caches during multi-step autoregressive decode!
+    let mut cfg_unshared = cfg_mod;
+    cfg_unshared.shared_kv_across_loops = false;
+    cfg_unshared.mod_cfg.enabled = false;
+    cfg_unshared.moh = None;
+    cfg_unshared.moe = None;
+    cfg_unshared.mol.exit_threshold = 0.45;
+    let mut unshared = LoopedCausalLm::<f32, MoiraiBackend>::new(cfg_unshared, 0, 777).unwrap();
+    // Bias gate 0 near threshold so step 0 would halt early if improperly allowed.
+    if let Some(ref mut b) = unshared.mol_halting_gates[0].bias {
+        b.tensor = Tensor::from_slice_on([1], &[0.5_f32], &MoiraiBackend::new()).unwrap();
+    }
+    let prompt = vec![3, 7, 11, 15];
+    let gen_cfg = GenerationConfig {
+        max_new_tokens: 6,
+        temperature: 0.0,
+        repetition_penalty: 1.0,
+        stop_token_ids: vec![2],
+        ..GenerationConfig::default()
+    };
+    let gen = unshared
+        .generate_with_metrics(&prompt, &gen_cfg, 4)
+        .unwrap();
+    assert_eq!(gen.token_ids.len(), 6);
+    // Verify step-by-step exact match with full forward pass (proving KV integrity).
+    let mut seq = prompt;
+    let vocab = base.vocab_size;
+    for &tok in &gen.token_ids {
+        let (l, _) = unshared.forward_logits_and_aux(&seq, 1).unwrap();
+        let row = &l.tensor.as_slice()[(seq.len() - 1) * vocab..seq.len() * vocab];
+        let argmax = row
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        assert_eq!(tok, argmax);
+        seq.push(tok);
+    }
+}
+
+#[test]
+fn cli_loop_distill_moh_moe_smoke_and_validation() {
+    let bin = env!("CARGO_BIN_EXE_coeus-llm");
+
+    // Valid scratch CPU run with MoH + SparseMoE enabled.
+    let ok = std::process::Command::new(bin)
+        .args([
+            "loop-distill",
+            "--scratch",
+            "--device",
+            "cpu",
+            "--prelude",
+            "1",
+            "--core-blocks",
+            "1",
+            "--loops",
+            "2",
+            "--coda",
+            "1",
+            "--moh",
+            "--moe",
+            "--moe-experts",
+            "2",
+            "--moe-top-k",
+            "1",
+            "--distill-steps",
+            "1",
+            "--grpo-steps",
+            "0",
+            "--max-new-tokens",
+            "4",
+        ])
+        .output()
+        .expect("spawn coeus-llm loop-distill");
+    let stdout = String::from_utf8_lossy(&ok.stdout);
+    let stderr = String::from_utf8_lossy(&ok.stderr);
+    assert!(
+        ok.status.success(),
+        "loop-distill --moh --moe failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("moh=shared=1+top1"), "stdout={stdout}");
+    assert!(stdout.contains("moe=shared=1("), "stdout={stdout}");
+    assert!(stdout.contains("moh="), "stdout={stdout}");
+    assert!(stdout.contains("Post-distill:"), "stdout={stdout}");
+
+    // Quantized dtype on CPU must fail cleanly with a descriptive error.
+    let bad = std::process::Command::new(bin)
+        .args([
+            "loop-distill",
+            "--scratch",
+            "--device",
+            "cpu",
+            "--dtype",
+            "q4",
+        ])
+        .output()
+        .expect("spawn coeus-llm loop-distill bad");
+    assert!(!bad.status.success());
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(bad_err.contains("--device metal"), "stderr={bad_err}");
 }

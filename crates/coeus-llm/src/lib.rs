@@ -43,10 +43,11 @@ pub use looped::{
     LoopedDistillSample, LoopedDistillStepMetrics, LoopedDistillTrainer, LoopedGenerationOutput,
     LoopedLogitsAndAux, LoopedMemoryStats, ModConfig, MolConfig,
 };
-pub use model::{CausalLm, DecoderBlock, MaybeLoraLinear, SwiGluMlp};
+pub use model::{BlockRoutingAux, CausalLm, DecoderBlock, MaybeLoraLinear, SwiGluMlp};
 #[cfg(feature = "metal")]
 pub use q4_decode::{
-    evaluate_answer_suite_q4, Q4BatchedOutput, Q4DecodeTelemetry, Q4FusedMetalLm,
+    evaluate_answer_suite_q4, LoopedQ4BatchedOutput, LoopedQ4FusedMetalLm,
+    LoopedQ4GenerationOutput, Q4BatchedOutput, Q4DecodeTelemetry, Q4FusedMetalLm,
     Q4GenerationOutput, Q4SpeculativeOutput, Q4WeightStats, QuantScheme, Q4_MAX_BATCH_SIZE,
 };
 pub use tokenizer::{
