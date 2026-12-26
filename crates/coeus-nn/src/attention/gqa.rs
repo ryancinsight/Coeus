@@ -38,7 +38,8 @@ pub fn log_length_attention_scale(kv_len: usize, base_ctx: usize, alpha: f64) ->
     if !alpha.is_finite() || alpha <= 0.0 || base_ctx == 0 || kv_len <= base_ctx {
         return 1.0;
     }
-    let ratio = <f64 as FloatElement>::from_count(kv_len) / <f64 as FloatElement>::from_count(base_ctx);
+    let ratio =
+        <f64 as FloatElement>::from_count(kv_len) / <f64 as FloatElement>::from_count(base_ctx);
     let scale = 1.0 + alpha * ratio.ln();
     if scale.is_finite() && scale > 0.0 {
         scale
@@ -1520,9 +1521,12 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
 
     /// Read-only snapshot of retained `(K, V)` tensors `[batch, n_kv_heads, seq_k, d_head]`.
     ///
-    /// Preserves exact [`KvCachePolicy::Full`], [`KvCachePolicy::SlidingWindow`], and
-    /// [`KvCachePolicy::BlockSparse`] semantics without mutating `self`, advancing
-    /// `total_seen`, or appending duplicate tokens. Returns `Ok(None)` if the cache is empty.
+    /// Preserves exact [`KvCachePolicy::Full`] and [`KvCachePolicy::SlidingWindow`]
+    /// semantics without mutating `self`, advancing `total_seen`, or appending
+    /// duplicate tokens. For [`KvCachePolicy::BlockSparse`], concatenates all
+    /// retained sealed blocks plus the active tail without Quest top-K selection.
+    /// Returns `Ok(None)` if the cache is empty or has zero visible tokens
+    /// (`SlidingWindow` with `window_size == 0` and `sink_len == 0`).
     ///
     /// # Errors
     ///
@@ -1533,6 +1537,13 @@ impl<T: Scalar, B: coeus_ops::BackendOps<T> + Default> KvCache<T, B> {
         B::Error: From<coeus_core::BackendError>,
     {
         if self.seq_len() == 0 {
+            return Ok(None);
+        }
+        if matches!(
+            self.policy,
+            KvCachePolicy::SlidingWindow { window_size: 0, .. }
+        ) && self.sink_len() == 0
+        {
             return Ok(None);
         }
         Ok(Some(self.materialize()?))
@@ -1865,7 +1876,10 @@ fn build_causal_mask_var<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + 
 
 /// Build a causal additive mask `[1, seq_q, seq_k]` for arbitrary query positions
 /// `q_positions` attending to a possibly evicted KV cache (`sink_len`, `evicted`).
-fn build_positions_causal_mask_var<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default>(
+fn build_positions_causal_mask_var<
+    T: Float + FloatElement,
+    B: coeus_ops::BackendOps<T> + Default,
+>(
     q_positions: &[usize],
     seq_k: usize,
     sink_len: usize,
@@ -2274,6 +2288,7 @@ fn unmasked_gpu_quest_attention<
     top_k_blocks: usize,
     num_sink_blocks: usize,
     num_recent_blocks: usize,
+    scale_f32: f32,
     backend: &B,
 ) -> Option<Result<Tensor<T, B>, B::Error>>
 where
@@ -2302,7 +2317,6 @@ where
     let pool_elems = bh.checked_mul(pool_len)?.checked_mul(d_head)?;
     let sum_elems = bh.checked_mul(num_blocks)?.checked_mul(d_head)?;
     let out_elems = bh.checked_mul(blocks_per_head)?;
-    let scale_f32 = (1.0_f64 / (d_head as f64).sqrt()) as f32;
 
     if n_kv == 0
         || n_q == 0
@@ -2477,6 +2491,7 @@ fn unmasked_paged_attention<
     selected: &[usize],
     tail_kv: Option<&TailAllocation<T, B>>,
     dims: [usize; 4],
+    scale_f32: f32,
     backend: &B,
 ) -> Option<Result<Tensor<T, B>, B::Error>>
 where
@@ -2514,7 +2529,6 @@ where
     if u32::try_from(total_paged_tokens).is_err() {
         return None;
     }
-    let scale_f32 = (1.0_f64 / (d_head as f64).sqrt()) as f32;
     if !scale_f32.is_finite() {
         return None;
     }
@@ -3241,6 +3255,43 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             + coeus_ops::EmbeddingOps<T>,
         B::Error: From<coeus_core::BackendError>,
     {
+        self.forward_with_rope_shared_kv_batch_row(
+            x,
+            rope,
+            position_offset,
+            positions,
+            shared_cache,
+            None,
+            attn_scale_multiplier,
+        )
+    }
+
+    /// Variant of [`Self::forward_with_rope_shared_kv`] allowing a single-row
+    /// query (`x.shape()[0] == 1`) to attend strictly to batch row `kv_batch_idx`
+    /// of a multi-batch `shared_cache` (used by `batch > 1` MoD routing).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] if `shared_cache` is empty, `kv_batch_idx` is out
+    /// of bounds, shapes disagree, or backend ops fail.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_rope_shared_kv_batch_row(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        positions: Option<&[usize]>,
+        shared_cache: &KvCache<T, B>,
+        kv_batch_idx: Option<usize>,
+        attn_scale_multiplier: f64,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>>
+    where
+        B: SdpAttentionDispatch<T>
+            + coeus_ops::RotateHalfOps<T>
+            + coeus_ops::CatOps<T>
+            + coeus_ops::EmbeddingOps<T>,
+        B::Error: From<coeus_core::BackendError>,
+    {
         let x_shape = x.tensor.shape();
         if x_shape.len() != 3 {
             return Err(ModuleError::InvalidRank {
@@ -3261,7 +3312,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 });
             }
         }
-        let Some((mut k_ret, v_ret)) = shared_cache.snapshot_kv()? else {
+        let Some((mut k_ret, mut v_ret)) = shared_cache.snapshot_kv()? else {
             return Err(ModuleError::Backend {
                 module: "GroupedQueryAttention",
                 source: coeus_core::BackendError::Storage {
@@ -3271,13 +3322,37 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 .into(),
             });
         };
+        let backend = B::default();
+        if let Some(bi) = kv_batch_idx {
+            let cache_b = k_ret.shape()[0];
+            if batch != 1 || bi >= cache_b {
+                return Err(ModuleError::ShapeMismatch {
+                    module: "GroupedQueryAttention",
+                    parameter: "kv_batch_idx",
+                    expected: vec![cache_b],
+                    actual: vec![bi],
+                });
+            }
+            if cache_b > 1 {
+                let n_kv = k_ret.shape()[1];
+                let sk = k_ret.shape()[2];
+                let d = k_ret.shape()[3];
+                k_ret = compact_dim2_if_needed(
+                    &k_ret.slice(&[(bi, bi + 1), (0, n_kv), (0, sk), (0, d)]),
+                    &backend,
+                )?;
+                v_ret = compact_dim2_if_needed(
+                    &v_ret.slice(&[(bi, bi + 1), (0, n_kv), (0, sk), (0, d)]),
+                    &backend,
+                )?;
+            }
+        }
         let seq_k = k_ret.shape()[2];
         let total_seen = shared_cache.total_seen();
         let evicted = total_seen.saturating_sub(seq_k);
         let sink_len = shared_cache.sink_len();
         let cache_relative_rope = shared_cache.is_cache_relative_rope();
         let n_rep = self.n_heads / self.n_kv_heads;
-        let backend = B::default();
 
         let q = self.q_proj.forward(x)?;
         let mut q = coeus_autograd::reshape(&q, [batch, seq_q, self.n_heads, self.d_head])?;
@@ -3289,16 +3364,22 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             let k_var = Var::new(k_compact, false)?;
             k_ret = rope.forward_heads_first_with_offset(&k_var, 0)?.tensor;
             if let Some(pos) = positions {
-                let rel_pos: Vec<usize> = pos
-                    .iter()
-                    .map(|&p| {
-                        if p < sink_len {
-                            p
-                        } else {
-                            p.saturating_sub(evicted).min(seq_k.saturating_sub(1))
-                        }
-                    })
-                    .collect();
+                let mut rel_pos = Vec::with_capacity(pos.len());
+                for &p in pos {
+                    if p >= total_seen {
+                        return Err(ModuleError::ShapeMismatch {
+                            module: "GroupedQueryAttention",
+                            parameter: "CacheRelative position index",
+                            expected: vec![total_seen],
+                            actual: vec![p],
+                        });
+                    }
+                    rel_pos.push(if p < sink_len {
+                        p
+                    } else {
+                        p.saturating_sub(evicted).min(seq_k.saturating_sub(1))
+                    });
+                }
                 let qr = rope.forward_with_positions(&q, &rel_pos)?;
                 coeus_autograd::permute(&qr, &[0, 2, 1, 3])?
             } else {
@@ -3338,7 +3419,10 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         };
 
         // Determine whether an explicit causal mask is required.
-        let attn_out = if seq_q == 1 && positions.is_none() && position_offset + 1 >= total_seen {
+        let attn_out = if seq_q == 1
+            && positions.is_none()
+            && position_offset.saturating_add(1) >= total_seen
+        {
             B::sdp_attention_dispatch(&q_flat, &k_flat, &v_flat, eff_scale, false)?
         } else if positions.is_none() && position_offset == 0 && seq_q == seq_k && evicted == 0 {
             B::sdp_attention_dispatch(&q_flat, &k_flat, &v_flat, eff_scale, true)?
@@ -3426,7 +3510,8 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             1.0
         };
         let scale_is_default = (eff_mult - 1.0).abs() <= f64::EPSILON;
-        let eff_scale_f64 = (1.0 / <f64 as FloatElement>::from_count(self.d_head).sqrt()) * eff_mult;
+        let eff_scale_f64 =
+            (1.0 / <f64 as FloatElement>::from_count(self.d_head).sqrt()) * eff_mult;
         let eff_scale_f32 = eff_scale_f64 as f32;
         let eff_scale = if scale_is_default {
             self.scale
@@ -3669,16 +3754,16 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                             &backend,
                         )?;
                         if !grad_enabled {
-                                let out = unmasked_single_tier_attention(
-                                    &q_group.tensor,
-                                    &k_flat,
-                                    &v_flat,
-                                    seq_k,
-                                    &eff_scale_t,
-                                    eff_scale_f32,
-                                    [batch, self.n_heads, self.n_kv_heads, self.d_head],
-                                    &backend,
-                                )?;
+                            let out = unmasked_single_tier_attention(
+                                &q_group.tensor,
+                                &k_flat,
+                                &v_flat,
+                                seq_k,
+                                &eff_scale_t,
+                                eff_scale_f32,
+                                [batch, self.n_heads, self.n_kv_heads, self.d_head],
+                                &backend,
+                            )?;
                             Var::new(out, false)?
                         } else {
                             let scale_t = Var::new(eff_scale_t.clone(), false)?;
@@ -3871,6 +3956,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                                     top_k_blocks,
                                     num_sink_blocks,
                                     num_recent_blocks,
+                                    eff_scale_f32,
                                     &backend,
                                 ) {
                                     Some(res) => Some(res?),
@@ -3900,6 +3986,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                                             &selected,
                                             tail_flat.as_ref(),
                                             dims,
+                                            eff_scale_f32,
                                             &backend,
                                         ) {
                                             Some(res) => Some(res?),
@@ -4193,15 +4280,12 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 )
             } else if cache.seq_len() == 0 && cache.total_seen() == 0 {
                 // Fresh prefill on non-SlidingWindow policies: seal into tiers
-                // without redundantly calling `materialize()` over the prompt.
+                // without redundantly calling `materialize()` over the prompt,
+                // and keep `k_h`/`v_h` attached so loop-0 training receives exact
+                // gradients through `k_proj`, `v_proj`, and `k_norm`.
                 cache.append_into_tiers(&k_h.tensor, &v_h.tensor)?;
                 let sk = k_h.tensor.shape()[2];
-                (
-                    Var::new(k_h.tensor, false)?,
-                    Var::new(v_h.tensor, false)?,
-                    sk,
-                    0,
-                )
+                (k_h, v_h, sk, 0)
             } else {
                 let (mut k_cat, v_cat) = cache.append(&k_h.tensor, &v_h.tensor)?;
                 let sk = k_cat.shape()[2];
@@ -5947,13 +6031,16 @@ mod tests {
         let sub_vec = out_sub.tensor.to_vec().unwrap();
         for (row, &orig_idx) in subset_idx.iter().enumerate() {
             for col in 0..d_model {
-                let diff = (sub_vec[row * d_model + col] - out0_vec[orig_idx * d_model + col]).abs();
+                let diff =
+                    (sub_vec[row * d_model + col] - out0_vec[orig_idx * d_model + col]).abs();
                 assert!(diff < 1e-5, "subset pos {orig_idx} col {col} diff={diff}");
             }
         }
 
         // Decode step (seq == 1): loop 0 appends, loops 1..3 read-only attend.
-        let d_vals: Vec<f32> = (0..d_model).map(|i| ((i as f32) * 0.23).cos() * 0.4).collect();
+        let d_vals: Vec<f32> = (0..d_model)
+            .map(|i| ((i as f32) * 0.23).cos() * 0.4)
+            .collect();
         let xd = Var::new(
             Tensor::from_slice_on([1, 1, d_model], &d_vals, &backend).unwrap(),
             false,
@@ -5977,5 +6064,71 @@ mod tests {
                 .fold(0.0_f32, f32::max);
             assert!(max_diff < 1e-5, "decode shared-KV max_diff={max_diff}");
         }
+
+        // Verify attn_scale_multiplier != 1.0 changes scores identically on both regular and shared-KV paths.
+        let mut cache_s = KvCache::<f32, MoiraiBackend>::new();
+        let out_scaled = gqa
+            .forward_with_rope_cache_mask_and_scale_dispatched(
+                &x,
+                &rope,
+                0,
+                Some(&mut cache_s),
+                None,
+                1.5,
+            )
+            .unwrap();
+        let out_ro_scaled = gqa
+            .forward_with_rope_shared_kv(&x, &rope, 0, None, &cache_s, 1.5)
+            .unwrap();
+        let s_vec = out_scaled.tensor.to_vec().unwrap();
+        let rs_vec = out_ro_scaled.tensor.to_vec().unwrap();
+        let scaled_parity = s_vec
+            .iter()
+            .zip(rs_vec.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            scaled_parity < 1e-5,
+            "scaled shared-KV max_diff={scaled_parity}"
+        );
+        let scale_delta = out0_vec
+            .iter()
+            .zip(s_vec.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            scale_delta > 1e-4,
+            "expected attn_scale_multiplier=1.5 to change output"
+        );
+
+        // Verify BlockSparse snapshot_kv concatenates retained blocks + tail, and empty zero-window SWA returns None.
+        let empty_swa = KvCache::<f32, MoiraiBackend>::with_policy(KvCachePolicy::SlidingWindow {
+            window_size: 0,
+            num_sink_tokens: 0,
+            rope_mode: SinkRopeMode::Absolute,
+        });
+        assert!(empty_swa.snapshot_kv().unwrap().is_none());
+
+        let mut sparse_cache =
+            KvCache::<f32, MoiraiBackend>::with_policy(KvCachePolicy::BlockSparse {
+                top_k_blocks: 1,
+                num_sink_blocks: 0,
+                num_recent_blocks: 1,
+            });
+        let sp_out = gqa
+            .forward_with_rope_and_cache(&x, &rope, 0, Some(&mut sparse_cache))
+            .unwrap();
+        let sp_ro = gqa
+            .forward_with_rope_shared_kv(&x, &rope, 0, None, &sparse_cache, 1.0)
+            .unwrap();
+        let sp_diff = sp_out
+            .tensor
+            .to_vec()
+            .unwrap()
+            .iter()
+            .zip(sp_ro.tensor.to_vec().unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(sp_diff < 1e-5, "BlockSparse shared-KV max_diff={sp_diff}");
     }
 }

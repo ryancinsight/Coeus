@@ -541,13 +541,46 @@ impl<
     where
         B: coeus_ops::EmbeddingOps<T>,
     {
+        self.forward_attn_shared_kv_delta_batch_row(
+            x,
+            rope,
+            position_offset,
+            positions,
+            shared_cache,
+            None,
+            attn_scale_multiplier,
+        )
+    }
+
+    /// Variant of [`Self::forward_attn_shared_kv_delta`] restricting attention
+    /// to batch row `kv_batch_idx` of a multi-batch `shared_cache`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] if `shared_cache` is empty, `kv_batch_idx` is out
+    /// of bounds, shapes disagree, or backend ops fail.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_attn_shared_kv_delta_batch_row(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        positions: Option<&[usize]>,
+        shared_cache: &KvCache<T, B>,
+        kv_batch_idx: Option<usize>,
+        attn_scale_multiplier: f64,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>>
+    where
+        B: coeus_ops::EmbeddingOps<T>,
+    {
         let normed = self.input_layernorm.forward(x)?;
-        self.self_attn.forward_with_rope_shared_kv(
+        self.self_attn.forward_with_rope_shared_kv_batch_row(
             &normed,
             rope,
             position_offset,
             positions,
             shared_cache,
+            kv_batch_idx,
             attn_scale_multiplier,
         )
     }
@@ -612,15 +645,39 @@ impl<
             set_var(&mut kn.weight)?;
         }
         set_var(&mut self.post_attention_layernorm.weight)?;
+        for l in [
+            &mut self.attn_q_lora,
+            &mut self.attn_k_lora,
+            &mut self.attn_v_lora,
+            &mut self.attn_o_lora,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            set_var(&mut l.lora_a)?;
+            set_var(&mut l.lora_b)?;
+            if let Some(ref mut mag) = l.lora_magnitude {
+                set_var(mag)?;
+            }
+        }
         for proj in [
             &mut self.mlp.gate_proj,
             &mut self.mlp.up_proj,
             &mut self.mlp.down_proj,
         ] {
-            if let MaybeLoraLinear::Base(ref mut lin) = proj {
-                set_var(&mut lin.weight)?;
-                if let Some(ref mut b) = lin.bias {
-                    set_var(b)?;
+            match proj {
+                MaybeLoraLinear::Base(ref mut lin) => {
+                    set_var(&mut lin.weight)?;
+                    if let Some(ref mut b) = lin.bias {
+                        set_var(b)?;
+                    }
+                }
+                MaybeLoraLinear::Lora(ref mut l) => {
+                    set_var(&mut l.lora_a)?;
+                    set_var(&mut l.lora_b)?;
+                    if let Some(ref mut mag) = l.lora_magnitude {
+                        set_var(mag)?;
+                    }
                 }
             }
         }
@@ -2250,11 +2307,7 @@ impl<
             if let Some(ref kn) = blk.self_attn.k_norm {
                 n += kn.weight.tensor.numel();
             }
-            for proj in [
-                &blk.mlp.gate_proj,
-                &blk.mlp.up_proj,
-                &blk.mlp.down_proj,
-            ] {
+            for proj in [&blk.mlp.gate_proj, &blk.mlp.up_proj, &blk.mlp.down_proj] {
                 n += proj
                     .parameters()
                     .iter()

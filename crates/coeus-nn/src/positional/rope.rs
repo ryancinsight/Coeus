@@ -385,6 +385,10 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
     }
 
     /// Attention temperature multiplier (`mscale`) derived from the RoPE scaling configuration.
+    ///
+    /// **Note:** This factor is already baked into the `cos` and `sin` tables (and
+    /// on-demand trig evaluation). Callers must **not** multiply `mscale()` into the
+    /// attention softmax scale factor, or it will be cubed (`mscale³`).
     #[must_use]
     pub fn mscale(&self) -> f64 {
         self.mscale
@@ -416,12 +420,16 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
     /// # Errors
     ///
     /// Returns [`ModuleError::ShapeMismatch`] if `start > end` or `end > self.max_len`.
-    pub fn slice_window(
-        &self,
-        start: usize,
-        end: usize,
-    ) -> Result<Self, ModuleError<B::Error>> {
-        if start > end || end > self.max_len {
+    pub fn slice_window(&self, start: usize, end: usize) -> Result<Self, ModuleError<B::Error>> {
+        if start > end {
+            return Err(ModuleError::ShapeMismatch {
+                module: "RotaryEmbedding",
+                parameter: "slice_window start <= end",
+                expected: vec![end],
+                actual: vec![start],
+            });
+        }
+        if end > self.max_len {
             return Err(ModuleError::ShapeMismatch {
                 module: "RotaryEmbedding",
                 parameter: "slice_window range",
@@ -447,9 +455,30 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
             })
         } else {
             let backend = B::default();
-            let (cos, sin) = self.compute_cos_sin_range(start, seq_len, &backend)?;
-            let cos_half = cos.slice(&[(0, seq_len), (0, half_dim)]);
-            let sin_half = sin.slice(&[(0, seq_len), (0, half_dim)]);
+            let mut cos_values = vec![T::ZERO; seq_len * self.d_head];
+            let mut sin_values = vec![T::ZERO; seq_len * self.d_head];
+            let mut cos_half_values = vec![T::ZERO; seq_len * half_dim];
+            let mut sin_half_values = vec![T::ZERO; seq_len * half_dim];
+            for row in 0..seq_len {
+                let eff_pos = self.dca_effective_position(start + row);
+                let full_base = row * self.d_head;
+                let half_base = row * half_dim;
+                for (i, &freq) in self.inv_freqs.iter().enumerate() {
+                    let angle = eff_pos * freq;
+                    let c = <T as FloatElement>::from_f64(angle.cos() * self.mscale);
+                    let s = <T as FloatElement>::from_f64(angle.sin() * self.mscale);
+                    cos_values[full_base + i] = c;
+                    cos_values[full_base + i + half_dim] = c;
+                    sin_values[full_base + i] = s;
+                    sin_values[full_base + i + half_dim] = s;
+                    cos_half_values[half_base + i] = c;
+                    sin_half_values[half_base + i] = s;
+                }
+            }
+            let cos = Tensor::from_slice_on([seq_len, self.d_head], &cos_values, &backend)?;
+            let sin = Tensor::from_slice_on([seq_len, self.d_head], &sin_values, &backend)?;
+            let cos_half = Tensor::from_slice_on([seq_len, half_dim], &cos_half_values, &backend)?;
+            let sin_half = Tensor::from_slice_on([seq_len, half_dim], &sin_half_values, &backend)?;
             Ok(Self {
                 cos,
                 sin,
@@ -468,11 +497,10 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
 
     /// Effective rotary position mapped for `pos`.
     ///
-    /// Returns `pos as f64 * pos_scale` for standard scalings. For
-    /// [`RopeScaling::DualChunkYarn`], returns exact `pos` when `pos < chunk_size`
-    /// and a bounded chunk-relative position `(pos % chunk_size) + local_window.min(chunk_size)`
-    /// for `pos >= chunk_size`, preserving local step spacing while capping angle magnitude
-    /// even at `1M+` tokens.
+    /// Always strictly monotonic (`pos as f64 * pos_scale`) for all scalings
+    /// including [`RopeScaling::DualChunkYarn`] so `cos`/`sin` tables never
+    /// collide or jump backward across chunk boundaries. For 3-mode Dual Chunk
+    /// Attention relative distances, use [`dca_relative_distance`].
     #[must_use]
     pub fn dca_effective_position(&self, pos: usize) -> f64 {
         effective_position_for(self.scaling, pos, self.pos_scale)
@@ -781,6 +809,11 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
     /// downloading the precomputed tables to the host. `positions` must be rank-1
     /// with length equal to `x.shape()[1]`.
     ///
+    /// **Important:** Because indices remain device-resident, every index in
+    /// `positions` must be strictly `< self.cached_len()` (no on-demand fallback
+    /// for indices in `[cached_len, max_len)`). Use [`Self::forward_with_positions`]
+    /// if host positions may exceed `table_cap`.
+    ///
     /// # Errors
     ///
     /// Returns [`ModuleError::InvalidRank`] if `x` has rank < 3 or `positions` is
@@ -1013,23 +1046,31 @@ fn validate_yarn_params<E: std::error::Error + 'static>(
     Ok(())
 }
 
-fn effective_position_for(scaling: RopeScaling, pos: usize, pos_scale: f64) -> f64 {
-    match scaling {
-        RopeScaling::DualChunkYarn {
-            chunk_size,
-            local_window,
-            ..
-        } => {
-            if pos < chunk_size {
-                <f64 as FloatElement>::from_count(pos) * pos_scale
-            } else {
-                let intra = pos % chunk_size;
-                let band = local_window.min(chunk_size);
-                <f64 as FloatElement>::from_count(intra + band) * pos_scale
-            }
-        }
-        _ => <f64 as FloatElement>::from_count(pos) * pos_scale,
+/// Compute the 3-mode Dual Chunk Attention (DCA) relative rotary distance
+/// between query position `q_pos` and key position `k_pos` (`q_pos >= k_pos`).
+///
+/// - **Intra-chunk** (`q_pos / chunk_size == k_pos / chunk_size`): exact `q_pos - k_pos`.
+/// - **Successive-chunk local window** (`q_pos - k_pos <= local_window`): exact `q_pos - k_pos`.
+/// - **Inter-chunk** (earlier chunk beyond `local_window`): capped at `chunk_size.max(local_window)`.
+#[must_use]
+pub fn dca_relative_distance(
+    q_pos: usize,
+    k_pos: usize,
+    chunk_size: usize,
+    local_window: usize,
+) -> usize {
+    let cs = chunk_size.max(1);
+    let lw = local_window.max(1);
+    let dist = q_pos.saturating_sub(k_pos);
+    if q_pos / cs == k_pos / cs || dist <= lw {
+        dist
+    } else {
+        cs.max(lw)
     }
+}
+
+fn effective_position_for(_scaling: RopeScaling, pos: usize, pos_scale: f64) -> f64 {
+    <f64 as FloatElement>::from_count(pos) * pos_scale
 }
 
 fn extract_pe_slice<T: Float, B: coeus_ops::BackendOps<T> + Default>(
@@ -1072,11 +1113,9 @@ mod tests {
         assert_eq!(rope.cos_half.numel(), table_cap * (d_head / 2));
         assert_eq!(rope.sin_half.numel(), table_cap * (d_head / 2));
 
-        let total_bytes = (rope.cos.numel()
-            + rope.sin.numel()
-            + rope.cos_half.numel()
-            + rope.sin_half.numel())
-            * std::mem::size_of::<f32>();
+        let total_bytes =
+            (rope.cos.numel() + rope.sin.numel() + rope.cos_half.numel() + rope.sin_half.numel())
+                * std::mem::size_of::<f32>();
         assert!(
             total_bytes <= 6 * 1024 * 1024,
             "expected <= 6 MiB, got {total_bytes} bytes"
@@ -1112,10 +1151,7 @@ mod tests {
                 max_diff = max_diff.max((f64::from(actual[i]) - exp1).abs());
                 max_diff = max_diff.max((f64::from(actual[i + half]) - exp2).abs());
             }
-            assert!(
-                max_diff < 1e-5,
-                "pos {pos}: max_diff {max_diff} >= 1e-5"
-            );
+            assert!(max_diff < 1e-5, "pos {pos}: max_diff {max_diff} >= 1e-5");
         }
     }
 
@@ -1204,12 +1240,29 @@ mod tests {
         )
         .expect("build DualChunkYarn rope");
         assert!(rope.mscale() > 1.0);
-        assert!((rope.dca_effective_position(0) - 0.0).abs() < 1e-12);
-        assert!((rope.dca_effective_position(4095) - 4095.0).abs() < 1e-12);
-        let eff_1m = rope.dca_effective_position(1_000_000);
-        assert!(eff_1m.is_finite());
-        assert!(eff_1m >= local_window as f64);
-        assert!(eff_1m < (chunk_size + local_window) as f64);
+        // Effective positions are strictly monotonic with zero cross-chunk collisions.
+        let p0 = rope.dca_effective_position(0);
+        let p4095 = rope.dca_effective_position(4095);
+        let p4096 = rope.dca_effective_position(4096);
+        let p8192 = rope.dca_effective_position(8192);
+        let p1m = rope.dca_effective_position(1_000_000);
+        assert!(p0 < p4095 && p4095 < p4096 && p4096 < p8192 && p8192 < p1m);
+        assert!((p4096 - p4095 - 1.0).abs() < 1e-12);
+        assert!(p1m.is_finite());
+
+        // Exact 3-mode DCA relative distance helper checks.
+        // 1. Intra-chunk
+        assert_eq!(dca_relative_distance(100, 20, chunk_size, local_window), 80);
+        // 2. Successive-chunk local window across chunk boundary
+        assert_eq!(
+            dca_relative_distance(4200, 4000, chunk_size, local_window),
+            200
+        );
+        // 3. Inter-chunk capped distance
+        assert_eq!(
+            dca_relative_distance(1_000_000, 0, chunk_size, local_window),
+            chunk_size.max(local_window)
+        );
 
         let backend = MoiraiBackend;
         let x = Var::new(
@@ -1222,5 +1275,15 @@ mod tests {
             .expect("forward_with_positions beyond cap");
         let vals = y.tensor.to_vec().expect("y to_vec");
         assert!(vals.iter().all(|v| v.is_finite()));
+
+        // Verify slice_window rejects start > end and builds compact contiguous half tables beyond cap.
+        assert!(rope.slice_window(10, 5).is_err());
+        let win = rope
+            .slice_window(5000, 5004)
+            .expect("uncached slice_window");
+        assert_eq!(win.cached_len(), 4);
+        assert!(win.cos_half.is_contiguous());
+        assert_eq!(win.cos_half.layout().offset(), 0);
+        assert_eq!(win.cos_half.storage().len(), 4 * 8);
     }
 }

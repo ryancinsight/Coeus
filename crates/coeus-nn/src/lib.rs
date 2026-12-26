@@ -111,7 +111,7 @@ pub use pool::{
     AvgPool2d, AvgPool3d, GlobalAvgPool1d, GlobalAvgPool2d, GlobalAvgPool3d, GlobalMaxPool2d,
     GlobalMaxPool3d, MaxPool1d, MaxPool2d, MaxPool3d,
 };
-pub use positional::{RopeScaling, RotaryEmbedding, SinusoidalEncoding};
+pub use positional::{dca_relative_distance, RopeScaling, RotaryEmbedding, SinusoidalEncoding};
 pub use regularization::{AlphaDropout, FeatureAlphaDropout, GaussianNoise, LocalResponseNorm};
 pub use rnn::{Bidirectional, GRUCell, Gru, LSTMCell, Lstm, RNNCell, Rnn, RnnNonlinearity};
 pub use sequential::{ModuleExt, Sequential, StaticSeq};

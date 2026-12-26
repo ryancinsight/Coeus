@@ -78,7 +78,10 @@ impl GrpoConfig {
             return Err("GrpoConfig requires group_size >= 1".to_owned());
         }
         if !self.kl_beta.is_finite() || self.kl_beta < 0.0 {
-            return Err(format!("kl_beta must be finite and >= 0, got {}", self.kl_beta));
+            return Err(format!(
+                "kl_beta must be finite and >= 0, got {}",
+                self.kl_beta
+            ));
         }
         if !self.clip_eps.is_finite() || self.clip_eps <= 0.0 || self.clip_eps >= 1.0 {
             return Err(format!(
@@ -234,14 +237,21 @@ pub fn score_grpo_completion(
         }
         GrpoVerifierKind::BalancedThink => {
             let (_think, final_answer, balanced) = strip_think_block(completion);
-            balanced && !final_answer.trim().is_empty()
+            completion.contains("<think>")
+                && completion.contains("</think>")
+                && balanced
+                && !final_answer.trim().is_empty()
         }
     };
     if !passed {
         return (false, 0.0);
     }
-    let max_l = <f64 as FloatElement>::from_count(max_loops.max(1));
-    let eff = (1.0 - avg_loops / max_l).clamp(0.0, 1.0);
+    let eff = if avg_loops >= 1.0 {
+        let max_l = <f64 as FloatElement>::from_count(max_loops.max(1));
+        (1.0 - avg_loops / max_l).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     (true, 1.0 + loop_efficiency_bonus * eff)
 }
 
@@ -307,7 +317,7 @@ pub struct GrpoTrainer<
     pub seed: u64,
 }
 
-type VarPair<T, B> = (Var<T, B>, Var<T, B>);
+type TokenLogprobList<T, B> = (Vec<Var<T, B>>, Var<T, B>);
 
 impl<
         T: coeus_ops::AttentionScalar + FloatElement + coeus_cpu::RealScalar + 'static,
@@ -369,15 +379,18 @@ impl<
         })
     }
 
-    /// Compute differentiable per-completion-token log-probabilities `[C, 1]` and
-    /// return `(chosen_logprobs, mol_budget_loss)` for a single sequence
-    /// `token_ids` with `prompt_len` leading prompt tokens.
+    /// Compute differentiable per-completion-token log-probabilities (`Vec<[1]>`)
+    /// and `mol_budget_loss` using chunked `lm_head` projection and tracked
+    /// `coeus_autograd::slice` (zero `[comp_len, vocab]` one-hot or `[comp_len, seq]`
+    /// selection matrices!).
+    ///
+    /// Peak logits memory stays bounded to `[chunk_toks, vocab]` (`< 10 MiB` at
+    /// `vocab = 151,936`, `chunk_toks = 16`).
     fn sequence_completion_logprobs(
         model: &LoopedCausalLm<T, B>,
         token_ids: &[usize],
         prompt_len: usize,
-        backend: &B,
-    ) -> Result<VarPair<T, B>, String> {
+    ) -> Result<TokenLogprobList<T, B>, String> {
         let total = token_ids.len();
         if prompt_len == 0 || prompt_len >= total {
             return Err(format!(
@@ -385,55 +398,49 @@ impl<
             ));
         }
         let input = &token_ids[..total - 1];
-        let (logits_3d, aux) = model.forward_logits_and_aux(input, 1)?;
-        let vocab = logits_3d.tensor.shape()[2];
+        let aux = model.forward_with_hidden_taps_and_aux(input, 1, 0, None)?;
+        let d_model = aux.hidden.tensor.shape()[2];
         let comp_len = total - prompt_len;
         let start = prompt_len - 1;
+        let vocab = model.config.base.vocab_size;
 
-        // Slice completion prediction positions `[start..start+comp_len]` via
-        // differentiable matrix gather so autograd stays intact on CPU and Metal.
-        let logits_2d =
-            coeus_autograd::reshape(&logits_3d, [total - 1, vocab]).map_err(|e| e.to_string())?;
-        let mut sel_vals = vec![T::ZERO; comp_len * (total - 1)];
-        for c in 0..comp_len {
-            sel_vals[c * (total - 1) + (start + c)] = T::ONE;
-        }
-        let sel_v = Var::new(
-            Tensor::from_slice_on([comp_len, total - 1], &sel_vals, backend)
-                .map_err(|e| e.to_string())?,
-            false,
+        let comp_h = coeus_autograd::slice(
+            &aux.hidden,
+            &[(0, 1), (start, start + comp_len), (0, d_model)],
         )
         .map_err(|e| e.to_string())?;
-        let comp_logits =
-            coeus_autograd::matmul(&sel_v, &logits_2d).map_err(|e| e.to_string())?;
-        let log_probs = coeus_autograd::log_softmax(&comp_logits, 1).map_err(|e| e.to_string())?;
 
-        let mut oh_vals = vec![T::ZERO; comp_len * vocab];
-        for c in 0..comp_len {
-            let tok = token_ids[prompt_len + c];
-            if tok >= vocab {
-                return Err(format!("completion token {tok} >= vocab_size {vocab}"));
+        let chunk_toks = 16_usize;
+        let mut chosen_lps = Vec::with_capacity(comp_len);
+        let mut c0 = 0_usize;
+        while c0 < comp_len {
+            let c1 = (c0 + chunk_toks).min(comp_len);
+            let clen = c1 - c0;
+            let h_chunk = coeus_autograd::slice(&comp_h, &[(0, 1), (c0, c1), (0, d_model)])
+                .map_err(|e| e.to_string())?;
+            let h_2d =
+                coeus_autograd::reshape(&h_chunk, [clen, d_model]).map_err(|e| e.to_string())?;
+            let logits_chunk = model.project_lm_head(&h_2d).map_err(|e| e.to_string())?;
+            let log_probs =
+                coeus_autograd::log_softmax(&logits_chunk, 1).map_err(|e| e.to_string())?;
+            for k in 0..clen {
+                let tok = token_ids[prompt_len + c0 + k];
+                if tok >= vocab {
+                    return Err(format!("completion token {tok} >= vocab_size {vocab}"));
+                }
+                let lp_scalar = coeus_autograd::slice(&log_probs, &[(k, k + 1), (tok, tok + 1)])
+                    .map_err(|e| e.to_string())?;
+                let lp_1d = coeus_autograd::reshape(&lp_scalar, [1]).map_err(|e| e.to_string())?;
+                chosen_lps.push(lp_1d);
             }
-            oh_vals[c * vocab + tok] = T::ONE;
+            c0 = c1;
         }
-        let oh_v = Var::new(
-            Tensor::from_slice_on([comp_len, vocab], &oh_vals, backend)
-                .map_err(|e| e.to_string())?,
-            false,
-        )
-        .map_err(|e| e.to_string())?;
-        let masked = coeus_autograd::mul(&log_probs, &oh_v).map_err(|e| e.to_string())?;
-        let chosen = coeus_autograd::sum_axis(&masked, 1).map_err(|e| e.to_string())?;
-        Ok((chosen, aux.mol_budget_loss))
+        Ok((chosen_lps, aux.mol_budget_loss))
     }
 
     /// Execute one GRPO optimization step on `prompt`, sampling `group_size` rollouts,
     /// scoring them deterministically, computing group-normalized advantages, and
     /// updating `model` unless group reward variance is zero (`std < 1e-6`).
-    ///
-    /// Pass `reference_model: Some(&ref_lm)` for exact anchor-KL against a frozen
-    /// snapshot; when `None`, uses the current pre-update policy logprobs as the
-    /// reference snapshot (on-policy step where initial KL is `0.0`).
     ///
     /// # Errors
     ///
@@ -448,12 +455,14 @@ impl<
     ) -> Result<(GrpoStepMetrics, Vec<GrpoRollout>), String> {
         let prompt_ids = tokenizer.encode(&prompt.prompt);
         if prompt_ids.is_empty() {
-            return Err(format!("GRPO prompt '{}' tokenized to empty sequence", prompt.id));
+            return Err(format!(
+                "GRPO prompt '{}' tokenized to empty sequence",
+                prompt.id
+            ));
         }
         let prompt_len = prompt_ids.len();
         let g_size = self.config.group_size;
         let max_loops = model.config.num_loops;
-        let backend = B::default();
 
         // 1. Sample G rollouts under no_grad_guard().
         let mut raw_seqs: Vec<Vec<usize>> = Vec::with_capacity(g_size);
@@ -496,14 +505,48 @@ impl<
             avg_loops_vec.push(out.avg_loops_per_token);
         }
 
-        // 2. Group-normalized advantages with zero-variance skip.
-        let (advantages, skipped_zero_var) = compute_group_advantages(&rewards);
-        let mean_reward =
-            rewards.iter().sum::<f64>() / <f64 as FloatElement>::from_count(g_size);
-        let max_reward = rewards
-            .iter()
-            .copied()
-            .fold(f64::NEG_INFINITY, f64::max);
+        self.apply_group_step(
+            model,
+            reference_model,
+            &raw_seqs,
+            prompt_len,
+            &rewards,
+            &passed_flags,
+            &avg_loops_vec,
+        )
+    }
+
+    /// Execute a GRPO policy update directly from pre-sampled sequences and
+    /// deterministic rewards (useful for offline/batched RL and deterministic tests).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if slice lengths disagree or forward/backward/step fails.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn apply_group_step(
+        &mut self,
+        model: &mut LoopedCausalLm<T, B>,
+        reference_model: Option<&LoopedCausalLm<T, B>>,
+        raw_seqs: &[Vec<usize>],
+        prompt_len: usize,
+        rewards: &[f64],
+        passed_flags: &[bool],
+        avg_loops_vec: &[f64],
+    ) -> Result<(GrpoStepMetrics, Vec<GrpoRollout>), String> {
+        let g_size = raw_seqs.len();
+        if g_size == 0
+            || rewards.len() != g_size
+            || passed_flags.len() != g_size
+            || avg_loops_vec.len() != g_size
+        {
+            return Err("apply_group_step slice length mismatch or empty group".to_owned());
+        }
+        let backend = B::default();
+
+        // Group-normalized advantages with zero-variance skip.
+        let (advantages, skipped_zero_var) = compute_group_advantages(rewards);
+        let mean_reward = rewards.iter().sum::<f64>() / <f64 as FloatElement>::from_count(g_size);
+        let max_reward = rewards.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let pass_rate = passed_flags.iter().filter(|&&p| p).count() as f64
             / <f64 as FloatElement>::from_count(g_size);
         let mean_loops =
@@ -541,31 +584,30 @@ impl<
             ));
         }
 
-        // 3. Reference & old-policy logprobs under no_grad_guard().
-        let mut ref_lps: Vec<Option<Tensor<T, B>>> = Vec::with_capacity(g_size);
-        let mut old_lps: Vec<Option<Tensor<T, B>>> = Vec::with_capacity(g_size);
+        // Reference & old-policy logprobs under no_grad_guard().
+        let mut ref_lps: Vec<Option<Vec<Tensor<T, B>>>> = Vec::with_capacity(g_size);
+        let mut old_lps: Vec<Option<Vec<Tensor<T, B>>>> = Vec::with_capacity(g_size);
         let ref_src = reference_model.unwrap_or(model);
         {
             let _ng = no_grad_guard();
-            for seq in &raw_seqs {
+            for seq in raw_seqs {
                 if seq.len() <= prompt_len {
                     ref_lps.push(None);
                     old_lps.push(None);
                     continue;
                 }
-                let (rlp, _) =
-                    Self::sequence_completion_logprobs(ref_src, seq, prompt_len, &backend)?;
+                let (rlp, _) = Self::sequence_completion_logprobs(ref_src, seq, prompt_len)?;
                 let olp = if reference_model.is_some() {
-                    Self::sequence_completion_logprobs(model, seq, prompt_len, &backend)?.0
+                    Self::sequence_completion_logprobs(model, seq, prompt_len)?.0
                 } else {
                     rlp.clone()
                 };
-                ref_lps.push(Some(rlp.tensor));
-                old_lps.push(Some(olp.tensor));
+                ref_lps.push(Some(rlp.into_iter().map(|v| v.tensor).collect()));
+                old_lps.push(Some(olp.into_iter().map(|v| v.tensor).collect()));
             }
         }
 
-        // 4. Policy gradient + clipped PPO surrogate + clamped Schulman KL + MoL budget loss.
+        // Policy gradient + clipped PPO surrogate + clamped Schulman KL + MoL budget loss.
         self.optimizer.zero_grad().map_err(|e| e.to_string())?;
         let active_rollouts = raw_seqs.iter().filter(|s| s.len() > prompt_len).count();
         if active_rollouts == 0 {
@@ -602,49 +644,70 @@ impl<
             if raw_seqs[g].len() <= prompt_len {
                 continue;
             }
-            let Some(ref ref_t) = ref_lps[g] else {
+            let Some(ref ref_vec) = ref_lps[g] else {
                 continue;
             };
-            let Some(ref old_t) = old_lps[g] else {
+            let Some(ref old_vec) = old_lps[g] else {
                 continue;
             };
             let adv_val = advantages[g];
             let (loss_f64, kl_f64) = run_in_batch(&backend, || {
-                let (pol_lp, mol_loss) = Self::sequence_completion_logprobs(
-                    model,
-                    &raw_seqs[g],
-                    prompt_len,
+                let (pol_vec, mol_loss) =
+                    Self::sequence_completion_logprobs(model, &raw_seqs[g], prompt_len)?;
+                let comp_len = pol_vec.len();
+                let inv_c = scalar_var(
+                    1.0 / <f64 as FloatElement>::from_count(comp_len.max(1)),
                     &backend,
                 )?;
-                let old_v = Var::new(old_t.clone(), false).map_err(|e| e.to_string())?;
-                let ref_v = Var::new(ref_t.clone(), false).map_err(|e| e.to_string())?;
-
-                // ratio = exp(clamp(pol_lp - old_lp, -10, 10))
-                let log_ratio = coeus_autograd::sub(&pol_lp, &old_v).map_err(|e| e.to_string())?;
-                let log_ratio_c = coeus_autograd::clamp(&log_ratio, neg_ten, pos_ten)
-                    .map_err(|e| e.to_string())?;
-                let ratio = coeus_autograd::exp(&log_ratio_c).map_err(|e| e.to_string())?;
-                let ratio_c = coeus_autograd::clamp(&ratio, clip_lo, clip_hi)
-                    .map_err(|e| e.to_string())?;
                 let adv_v = scalar_var(adv_val, &backend)?;
-                let surr1 = coeus_autograd::mul(&ratio, &adv_v).map_err(|e| e.to_string())?;
-                let surr2 = coeus_autograd::mul(&ratio_c, &adv_v).map_err(|e| e.to_string())?;
-                let chosen_surr =
-                    coeus_autograd::minimum(&surr1, &surr2).map_err(|e| e.to_string())?;
-                let ppo_loss = coeus_autograd::mul(&chosen_surr, &neg_one_v)
-                    .map_err(|e| e.to_string())?;
-                let ppo_mean = coeus_autograd::mean(&ppo_loss).map_err(|e| e.to_string())?;
+                let mut ppo_acc: Option<Var<T, B>> = None;
+                let mut kl_acc: Option<Var<T, B>> = None;
 
-                // Clamped Schulman unbiased KL: exp(delta) - delta - 1
-                let delta = coeus_autograd::sub(&ref_v, &pol_lp).map_err(|e| e.to_string())?;
-                let delta_c = coeus_autograd::clamp(&delta, neg_ten, pos_ten)
-                    .map_err(|e| e.to_string())?;
-                let exp_d = coeus_autograd::exp(&delta_c).map_err(|e| e.to_string())?;
-                let d_plus_1 =
-                    coeus_autograd::add(&delta_c, &one_v).map_err(|e| e.to_string())?;
-                let kl_tok =
-                    coeus_autograd::sub(&exp_d, &d_plus_1).map_err(|e| e.to_string())?;
-                let kl_mean = coeus_autograd::mean(&kl_tok).map_err(|e| e.to_string())?;
+                for c in 0..comp_len {
+                    let pol_lp = &pol_vec[c];
+                    let old_v = Var::new(old_vec[c].clone(), false).map_err(|e| e.to_string())?;
+                    let ref_v = Var::new(ref_vec[c].clone(), false).map_err(|e| e.to_string())?;
+
+                    let log_ratio =
+                        coeus_autograd::sub(pol_lp, &old_v).map_err(|e| e.to_string())?;
+                    let log_ratio_c = coeus_autograd::clamp(&log_ratio, neg_ten, pos_ten)
+                        .map_err(|e| e.to_string())?;
+                    let ratio = coeus_autograd::exp(&log_ratio_c).map_err(|e| e.to_string())?;
+                    let ratio_c = coeus_autograd::clamp(&ratio, clip_lo, clip_hi)
+                        .map_err(|e| e.to_string())?;
+                    let surr1 = coeus_autograd::mul(&ratio, &adv_v).map_err(|e| e.to_string())?;
+                    let surr2 = coeus_autograd::mul(&ratio_c, &adv_v).map_err(|e| e.to_string())?;
+                    let chosen_surr =
+                        coeus_autograd::minimum(&surr1, &surr2).map_err(|e| e.to_string())?;
+                    let tok_ppo =
+                        coeus_autograd::mul(&chosen_surr, &neg_one_v).map_err(|e| e.to_string())?;
+                    ppo_acc = Some(match ppo_acc {
+                        Some(acc) => {
+                            coeus_autograd::add(&acc, &tok_ppo).map_err(|e| e.to_string())?
+                        }
+                        None => tok_ppo,
+                    });
+
+                    let delta = coeus_autograd::sub(&ref_v, pol_lp).map_err(|e| e.to_string())?;
+                    let delta_c = coeus_autograd::clamp(&delta, neg_ten, pos_ten)
+                        .map_err(|e| e.to_string())?;
+                    let exp_d = coeus_autograd::exp(&delta_c).map_err(|e| e.to_string())?;
+                    let d_plus_1 =
+                        coeus_autograd::add(&delta_c, &one_v).map_err(|e| e.to_string())?;
+                    let tok_kl =
+                        coeus_autograd::sub(&exp_d, &d_plus_1).map_err(|e| e.to_string())?;
+                    kl_acc = Some(match kl_acc {
+                        Some(acc) => {
+                            coeus_autograd::add(&acc, &tok_kl).map_err(|e| e.to_string())?
+                        }
+                        None => tok_kl,
+                    });
+                }
+
+                let ppo_sum = ppo_acc.ok_or("empty completion in GRPO")?;
+                let kl_sum = kl_acc.ok_or("empty completion KL in GRPO")?;
+                let ppo_mean = coeus_autograd::mul(&ppo_sum, &inv_c).map_err(|e| e.to_string())?;
+                let kl_mean = coeus_autograd::mul(&kl_sum, &inv_c).map_err(|e| e.to_string())?;
                 let kl_scaled =
                     coeus_autograd::mul(&kl_mean, &kl_beta_v).map_err(|e| e.to_string())?;
 
@@ -719,5 +782,25 @@ impl<
             },
             rollouts,
         ))
+    }
+
+    /// Compute mean completion log-probability for `token_ids` under `no_grad_guard()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `prompt_len` is invalid or forward fails.
+    pub fn mean_completion_logprob(
+        model: &LoopedCausalLm<T, B>,
+        token_ids: &[usize],
+        prompt_len: usize,
+    ) -> Result<f64, String> {
+        let _ng = no_grad_guard();
+        let (lps, _) = Self::sequence_completion_logprobs(model, token_ids, prompt_len)?;
+        let mut sum = 0.0_f64;
+        for v in &lps {
+            let d = v.tensor.to_vec().map_err(|e| e.to_string())?;
+            sum += d.first().map_or(0.0, |&x| <T as NumericElement>::to_f64(x));
+        }
+        Ok(sum / <f64 as FloatElement>::from_count(lps.len().max(1)))
     }
 }

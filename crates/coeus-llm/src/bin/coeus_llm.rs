@@ -12,9 +12,9 @@ use coeus_llm::continual::{
 };
 use coeus_llm::distill::{
     extract_teacher_topk_logits, extract_teacher_topk_logits_chunked_with_lskd,
-    DistillationTrainer, DivergenceSchedule, GrpoConfig, GrpoPrompt, GrpoTrainer,
-    GrpoVerifierKind, HybridDistillationConfig, TeacherExampleRecord, TeacherShardReader,
-    TeacherShardWriter, TrainerConfig, TrainingSample,
+    DistillationTrainer, DivergenceSchedule, GrpoConfig, GrpoPrompt, GrpoTrainer, GrpoVerifierKind,
+    HybridDistillationConfig, TeacherExampleRecord, TeacherShardReader, TeacherShardWriter,
+    TrainerConfig, TrainingSample,
 };
 use coeus_llm::pipeline::{
     load_tokenizer, run_continual_distillation_cycle, split_train_and_benchmark,
@@ -1993,7 +1993,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             },
             Ok(None) => write_line(
-                "usage: coeus-llm loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--shared-kv] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--distill-steps 24] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain]",
+                "usage: coeus-llm loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--shared-kv | --no-shared-kv] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--distill-steps 24] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain|llama3]",
             )
             .map_err(|e| e.to_string()),
             Err(err) => Err(err),
@@ -2005,7 +2005,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => Err(err),
         },
         "help" | "--help" | "-h" => write_line(
-            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--shared-kv] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--distill-steps 24] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  merge-adapter --model-dir <dir> --adapter <path> --output-dir <dir> [--dtype f32|f16]\n  eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal] [--json]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=8>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal]",
+            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--shared-kv | --no-shared-kv] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--distill-steps 24] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain|llama3]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  merge-adapter --model-dir <dir> --adapter <path> --output-dir <dir> [--dtype f32|f16]\n  eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal] [--json]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=8>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal]",
         )
         .map_err(|e| e.to_string()),
         other => Err(format!(
@@ -2051,7 +2051,7 @@ fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDistillArgs>, S
     let mut core_blocks = None;
     let mut loops = None;
     let mut coda = None;
-    let mut shared_kv = false;
+    let mut shared_kv = true;
     let mut lora_rank = None;
     let mut mol_target = None;
     let mut mol_exit_threshold = None;
@@ -2088,6 +2088,13 @@ fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDistillArgs>, S
                     return Err("--shared-kv does not take a value".to_owned());
                 }
                 shared_kv = true;
+                i += 1;
+            }
+            "--no-shared-kv" => {
+                if inline.is_some() {
+                    return Err("--no-shared-kv does not take a value".to_owned());
+                }
+                shared_kv = false;
                 i += 1;
             }
             "--eval-answers" => {
@@ -2165,7 +2172,11 @@ fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDistillArgs>, S
             }
             "--lr" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
-                set_once(&mut lr, parse_nonneg_f64(raw, flag)?, flag)?;
+                let val = parse_nonneg_f64(raw, flag)?;
+                if val <= 0.0 {
+                    return Err(format!("{flag} must be > 0, got {val}"));
+                }
+                set_once(&mut lr, val, flag)?;
             }
             "--prompt" => {
                 set_once(
@@ -2192,6 +2203,24 @@ fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDistillArgs>, S
         return Err("--model-dir and --scratch are mutually exclusive".to_owned());
     }
     let eff_loops = loops.unwrap_or(6);
+    let eff_mol_target = mol_target.unwrap_or((3.5_f64).min(eff_loops as f64));
+    if !eff_mol_target.is_finite() || eff_mol_target < 1.0 || eff_mol_target > eff_loops as f64 {
+        return Err(format!(
+            "--mol-target ({eff_mol_target}) must be in [1.0, {eff_loops}]"
+        ));
+    }
+    let eff_mol_exit = mol_exit_threshold.unwrap_or(0.85);
+    if !eff_mol_exit.is_finite() || eff_mol_exit <= 0.0 || eff_mol_exit > 1.0 {
+        return Err(format!(
+            "--mol-exit-threshold ({eff_mol_exit}) must be in (0.0, 1.0]"
+        ));
+    }
+    let eff_mod_cap = mod_capacity.unwrap_or(0.5);
+    if !eff_mod_cap.is_finite() || eff_mod_cap <= 0.0 || eff_mod_cap > 1.0 {
+        return Err(format!(
+            "--mod-capacity ({eff_mod_cap}) must be in (0.0, 1.0]"
+        ));
+    }
     Ok(Some(LoopDistillArgs {
         scratch: scratch || model_dir.is_none(),
         model_dir,
@@ -2202,9 +2231,9 @@ fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDistillArgs>, S
         coda: coda.unwrap_or(2),
         shared_kv,
         lora_rank: lora_rank.unwrap_or(8),
-        mol_target: mol_target.unwrap_or((3.5_f64).min(eff_loops as f64)),
-        mol_exit_threshold: mol_exit_threshold.unwrap_or(0.85),
-        mod_capacity: mod_capacity.unwrap_or(0.5),
+        mol_target: eff_mol_target,
+        mol_exit_threshold: eff_mol_exit,
+        mod_capacity: eff_mod_cap,
         distill_steps: distill_steps.unwrap_or(24),
         grpo_steps: grpo_steps.unwrap_or(4),
         group_size: group_size.unwrap_or(2),
@@ -2263,14 +2292,14 @@ where
         rope_table_cap: 4096,
         mol: MolConfig {
             enabled: true,
-            target_avg_loops: args.mol_target.clamp(1.0, args.loops as f64),
+            target_avg_loops: args.mol_target,
             budget_loss_weight: 0.05,
-            exit_threshold: args.mol_exit_threshold.clamp(0.01, 1.0),
+            exit_threshold: args.mol_exit_threshold,
             min_loops: 1,
         },
         mod_cfg: ModConfig {
             enabled: args.mod_capacity < 1.0,
-            capacity_ratio: args.mod_capacity.clamp(0.05, 1.0),
+            capacity_ratio: args.mod_capacity,
             min_seq_len: 8,
             aux_loss_weight: 0.02,
         },
@@ -2305,8 +2334,11 @@ where
     let (prompt_ids, gen_cfg) = prepare_generate_inputs(
         &tokenizer,
         &args.prompt,
-        args.max_new_tokens
-            .min(if args.scratch { 16 } else { args.max_new_tokens }),
+        args.max_new_tokens.min(if args.scratch {
+            16
+        } else {
+            args.max_new_tokens
+        }),
         0.0,
         1.0,
         args.template,
@@ -2332,7 +2364,11 @@ where
             let g = model.generate_with_metrics(
                 &p_ids,
                 &GenerationConfig {
-                    max_new_tokens: probe.max_new_tokens.min(if args.scratch { 16 } else { probe.max_new_tokens }),
+                    max_new_tokens: probe.max_new_tokens.min(if args.scratch {
+                        16
+                    } else {
+                        probe.max_new_tokens
+                    }),
                     temperature: 0.0,
                     ..gen_cfg.clone()
                 },
@@ -2353,9 +2389,7 @@ where
     // Stage 1: Distillation loop.
     if args.distill_steps > 0 {
         let demo_turns = scratch_demo_turns();
-        let enc = args
-            .template
-            .encode_conversation(&demo_turns, &tokenizer);
+        let enc = args.template.encode_conversation(&demo_turns, &tokenizer);
         let sample = LoopedDistillSample {
             input_ids: enc.input_ids,
             target_ids: enc.target_ids,
@@ -2444,7 +2478,11 @@ where
             let g = model.generate_with_metrics(
                 &p_ids,
                 &GenerationConfig {
-                    max_new_tokens: probe.max_new_tokens.min(if args.scratch { 16 } else { probe.max_new_tokens }),
+                    max_new_tokens: probe.max_new_tokens.min(if args.scratch {
+                        16
+                    } else {
+                        probe.max_new_tokens
+                    }),
                     temperature: 0.0,
                     ..gen_cfg.clone()
                 },

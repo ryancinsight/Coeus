@@ -3285,9 +3285,7 @@ fn replay_buffer_small_batch_never_starves_lower_weight_domains_and_generation_c
 
 #[test]
 fn looped_from_causal_lm_init_strategies_compression_and_1m_rope() {
-    use coeus_llm::{
-        LoopInitStrategy, LoopedCausalLm, LoopedConfig, ModConfig, MolConfig,
-    };
+    use coeus_llm::{LoopInitStrategy, LoopedCausalLm, LoopedConfig, ModConfig, MolConfig};
 
     let mut base = CausalLmConfig::tiny_scratch(ByteTokenizer.vocab_size());
     base.num_hidden_layers = 8;
@@ -3355,9 +3353,7 @@ fn looped_from_causal_lm_init_strategies_compression_and_1m_rope() {
 
 #[test]
 fn looped_shared_kv_chunked_prefill_mol_early_exit_and_mod_causality() {
-    use coeus_llm::{
-        LoopInitStrategy, LoopedCausalLm, LoopedConfig, ModConfig, MolConfig,
-    };
+    use coeus_llm::{LoopInitStrategy, LoopedCausalLm, LoopedConfig, ModConfig, MolConfig};
 
     let mut base = CausalLmConfig::tiny_scratch(ByteTokenizer.vocab_size());
     base.num_hidden_layers = 4;
@@ -3403,9 +3399,7 @@ fn looped_shared_kv_chunked_prefill_mol_early_exit_and_mod_causality() {
     let out_full = looped_exact
         .forward_with_hidden_taps_and_aux(&seq, 1, 0, Some(&mut c_full))
         .unwrap();
-    let last_chunk_h = looped_exact
-        .prefill_chunked(&seq, 3, &mut c_chunk)
-        .unwrap();
+    let last_chunk_h = looped_exact.prefill_chunked(&seq, 3, &mut c_chunk).unwrap();
     assert_eq!(c_full[0].total_seen(), seq.len());
     assert_eq!(c_full[1].total_seen(), seq.len());
     assert_eq!(c_chunk[1].total_seen(), seq.len());
@@ -3445,8 +3439,7 @@ fn looped_shared_kv_chunked_prefill_mol_early_exit_and_mod_causality() {
     .unwrap();
     // Force gate 0 bias high so sigmoid(gate_0) > 0.5 triggers loop-0 early exit.
     let high_bias = coeus_tensor::Tensor::full_on([1], 6.0_f32, &MoiraiBackend).unwrap();
-    looped_mol.mol_halting_gates[0].bias =
-        Some(coeus_autograd::Var::new(high_bias, true).unwrap());
+    looped_mol.mol_halting_gates[0].bias = Some(coeus_autograd::Var::new(high_bias, true).unwrap());
     let gen_out = looped_mol
         .generate_with_metrics(
             &[1, 2, 3, 4],
@@ -3526,7 +3519,10 @@ fn looped_shared_kv_chunked_prefill_mol_early_exit_and_mod_causality() {
         .map(|v| v * v)
         .sum::<f32>()
         .sqrt();
-    assert!(rg_norm > 0.0 && rg_norm.is_finite(), "router grad norm={rg_norm}");
+    assert!(
+        rg_norm > 0.0 && rg_norm.is_finite(),
+        "router grad norm={rg_norm}"
+    );
 }
 
 #[test]
@@ -3654,8 +3650,7 @@ fn looped_stage1_distill_and_stage2_grpo_cpu() {
     let mut tok_base = model.config.clone();
     tok_base.base.vocab_size = ByteTokenizer.vocab_size();
     tok_base.base.max_position_embeddings = 128;
-    let mut grpo_model =
-        LoopedCausalLm::<f32, MoiraiBackend>::new(tok_base, 2, 77).unwrap();
+    let mut grpo_model = LoopedCausalLm::<f32, MoiraiBackend>::new(tok_base, 2, 77).unwrap();
     let mut grpo = GrpoTrainer::new(
         &grpo_model,
         GrpoConfig {
@@ -3721,4 +3716,363 @@ fn cli_loop_distill_scratch_smoke() {
     assert!(stdout.contains("LoopedCausalLm (cpu)"));
     assert!(stdout.contains("Stage 1: Distillation"));
     assert!(stdout.contains("Stage 2: GRPO"));
+}
+
+#[test]
+fn grpo_deterministic_opposite_logprob_deltas_and_reference_kl() {
+    use coeus_llm::continual::eval::AnswerEvalSuite;
+    use coeus_llm::distill::{score_grpo_completion, GrpoConfig, GrpoTrainer, GrpoVerifierKind};
+    use coeus_llm::{LoopedCausalLm, LoopedConfig, ModConfig, MolConfig};
+
+    // BalancedThink requires actual <think>...</think> tags; efficiency bonus gated on avg_loops >= 1.0.
+    let suite = AnswerEvalSuite::atlas_default();
+    assert!(
+        !score_grpo_completion(
+            &GrpoVerifierKind::BalancedThink,
+            &suite,
+            "plain answer",
+            1.5,
+            4,
+            0.2
+        )
+        .0
+    );
+    assert!(
+        score_grpo_completion(
+            &GrpoVerifierKind::BalancedThink,
+            &suite,
+            "<think>ok</think>final",
+            2.0,
+            4,
+            0.2
+        )
+        .0
+    );
+    let (ok_zero, r_zero) = score_grpo_completion(
+        &GrpoVerifierKind::ExactSubstring("ok".to_owned()),
+        &suite,
+        "ok",
+        0.0,
+        4,
+        0.5,
+    );
+    assert!(
+        ok_zero && (r_zero - 1.0).abs() < 1e-12,
+        "efficiency bonus must not fire when avg_loops < 1.0"
+    );
+
+    let mut base = CausalLmConfig::tiny_scratch(ByteTokenizer.vocab_size());
+    base.num_hidden_layers = 4;
+    base.max_position_embeddings = 64;
+    let cfg = LoopedConfig {
+        base,
+        prelude_layers: 1,
+        core_blocks: 1,
+        num_loops: 3,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: true,
+        log_length_scale_alpha: 0.0,
+        rope_table_cap: 64,
+        mol: MolConfig {
+            enabled: true,
+            target_avg_loops: 2.0,
+            budget_loss_weight: 0.01,
+            exit_threshold: 0.85,
+            min_loops: 1,
+        },
+        mod_cfg: ModConfig::default(),
+    };
+    let mut model = LoopedCausalLm::<f32, MoiraiBackend>::new(cfg, 2, 101).unwrap();
+    let ref_lm = model.clone();
+
+    let seq_bad = vec![1_usize, 2, 3, 4, 5, 6];
+    let seq_good = vec![1_usize, 2, 3, 10, 11, 12];
+    let prompt_len = 3;
+
+    let bad_before = GrpoTrainer::mean_completion_logprob(&model, &seq_bad, prompt_len).unwrap();
+    let good_before = GrpoTrainer::mean_completion_logprob(&model, &seq_good, prompt_len).unwrap();
+
+    let mut trainer = GrpoTrainer::new(
+        &model,
+        GrpoConfig {
+            group_size: 2,
+            kl_beta: 0.04,
+            clip_eps: 0.2,
+            lr: 5e-3,
+            mol_budget_weight: 0.0,
+            ..GrpoConfig::default()
+        },
+        7,
+    )
+    .unwrap();
+
+    let (m1, _) = trainer
+        .apply_group_step(
+            &mut model,
+            Some(&ref_lm),
+            &[seq_bad.clone(), seq_good.clone()],
+            prompt_len,
+            &[0.0, 1.0],
+            &[false, true],
+            &[2.0, 2.0],
+        )
+        .unwrap();
+    assert!(m1.grad_norm > 0.0 && m1.grad_norm.is_finite());
+
+    let bad_after = GrpoTrainer::mean_completion_logprob(&model, &seq_bad, prompt_len).unwrap();
+    let good_after = GrpoTrainer::mean_completion_logprob(&model, &seq_good, prompt_len).unwrap();
+    assert!(
+        good_after > good_before,
+        "A>0 must increase completion logprob: {good_before} -> {good_after}"
+    );
+    assert!(
+        bad_after < bad_before,
+        "A<0 must decrease completion logprob: {bad_before} -> {bad_after}"
+    );
+
+    // Step 2 against frozen ref_lm must report strictly positive finite mean_kl.
+    let (m2, _) = trainer
+        .apply_group_step(
+            &mut model,
+            Some(&ref_lm),
+            &[seq_bad, seq_good],
+            prompt_len,
+            &[0.0, 1.0],
+            &[false, true],
+            &[2.0, 2.0],
+        )
+        .unwrap();
+    assert!(
+        m2.mean_kl > 0.0 && m2.mean_kl.is_finite(),
+        "expected positive finite mean_kl against frozen ref_lm, got {}",
+        m2.mean_kl
+    );
+}
+
+#[test]
+fn looped_batch2_mod_non_shared_kv_mol_grads_and_chunked_mod_beyond_cap() {
+    use coeus_llm::distill::hidden::HiddenDistillProjectors;
+    use coeus_llm::{
+        LoopedCausalLm, LoopedConfig, LoopedDistillSample, LoopedDistillTrainer, ModConfig,
+        MolConfig,
+    };
+
+    let mut base = CausalLmConfig::tiny_scratch(ByteTokenizer.vocab_size());
+    base.num_hidden_layers = 4;
+    base.max_position_embeddings = 128;
+
+    // 1. batch=2 MoD causality + backward (verifies Blocker #1 fix).
+    let cfg_b2 = LoopedConfig {
+        base: base.clone(),
+        prelude_layers: 1,
+        core_blocks: 1,
+        num_loops: 3,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: true,
+        log_length_scale_alpha: 0.05,
+        rope_table_cap: 16,
+        mol: MolConfig {
+            enabled: true,
+            target_avg_loops: 2.0,
+            budget_loss_weight: 0.1,
+            exit_threshold: 0.5,
+            min_loops: 2,
+        },
+        mod_cfg: ModConfig {
+            enabled: true,
+            capacity_ratio: 0.5,
+            min_seq_len: 4,
+            aux_loss_weight: 0.05,
+        },
+    };
+    let mut model = LoopedCausalLm::<f32, MoiraiBackend>::new(cfg_b2, 2, 13).unwrap();
+    assert_eq!(
+        model.mol_halting_gates.len(),
+        model.config.num_loops - 1,
+        "dead final halting gate must not be allocated"
+    );
+    let ids_a = [
+        1_usize, 2, 3, 4, 5, 6, // row 0
+        7, 8, 9, 10, 11, 12, // row 1
+    ];
+    let ids_b = [
+        1_usize, 2, 3, 4, 5, 99, // perturb ONLY row 0 final token
+        7, 8, 9, 10, 11, 12, // row 1 untouched
+    ];
+    // 1a. Strict batch-row isolation with active random MoD routers:
+    // perturbing row 0 token 5 must NEVER leak into ANY token of row 1.
+    let oa = model
+        .forward_with_hidden_taps_and_aux(&ids_a, 2, 0, None)
+        .unwrap();
+    let ob = model
+        .forward_with_hidden_taps_and_aux(&ids_b, 2, 0, None)
+        .unwrap();
+    assert!(oa.mod_tokens_skipped_pct > 0.0);
+    let va = oa.hidden.tensor.to_vec().unwrap();
+    let vb = ob.hidden.tensor.to_vec().unwrap();
+    let d = base.hidden_size;
+    for t in 6..12 {
+        for c in 0..d {
+            assert!(
+                (va[t * d + c] - vb[t * d + c]).abs() < 1e-5,
+                "row 1 leaked from row 0 at t={t}"
+            );
+        }
+    }
+    // 1b. Exact causal attention invariance across MoD loops under fixed selection
+    // (zero router weights yield deterministic top-cap=[0,1,2] independent of t=5;
+    // perturbing t=5 must produce exact <1e-5 diff at all prefix tokens t<5).
+    {
+        let saved_w = model.mod_routers[0].weight.clone();
+        model.mod_routers[0].weight = coeus_autograd::Var::new(
+            coeus_tensor::Tensor::zeros_on([1, d], &MoiraiBackend).unwrap(),
+            true,
+        )
+        .unwrap();
+        let oac = model
+            .forward_with_hidden_taps_and_aux(&ids_a, 2, 0, None)
+            .unwrap();
+        let obc = model
+            .forward_with_hidden_taps_and_aux(&ids_b, 2, 0, None)
+            .unwrap();
+        let vac = oac.hidden.tensor.to_vec().unwrap();
+        let vbc = obc.hidden.tensor.to_vec().unwrap();
+        for t in 0..5 {
+            for c in 0..d {
+                let diff = (vac[t * d + c] - vbc[t * d + c]).abs();
+                assert!(
+                    diff < 1e-5,
+                    "row 0 prefix t={t} c={c} diff={diff} (causal attention leak)"
+                );
+            }
+        }
+        model.mod_routers[0].weight = saved_w;
+    }
+    // mol_budget_loss must produce non-zero gradients on mol_halting_gates and core.
+    oa.mol_budget_loss.backward().unwrap();
+    let g_gate = model.mol_halting_gates[0].weight.grad().unwrap();
+    let gg_norm: f32 = g_gate
+        .to_vec()
+        .unwrap()
+        .iter()
+        .map(|v| v * v)
+        .sum::<f32>()
+        .sqrt();
+    assert!(
+        gg_norm > 0.0 && gg_norm.is_finite(),
+        "mol gate grad norm={gg_norm}"
+    );
+    let g_core = model.core[0].self_attn.q_proj.weight.grad().unwrap();
+    let gc_norm: f32 = g_core
+        .to_vec()
+        .unwrap()
+        .iter()
+        .map(|v| v * v)
+        .sum::<f32>()
+        .sqrt();
+    assert!(
+        gc_norm > 0.0 && gc_norm.is_finite(),
+        "core grad norm={gc_norm}"
+    );
+
+    // Hard decode honors min_loops = 2 even with high gate-0 bias.
+    let high_b = coeus_tensor::Tensor::full_on([1], 8.0_f32, &MoiraiBackend).unwrap();
+    model.mol_halting_gates[0].bias = Some(coeus_autograd::Var::new(high_b, true).unwrap());
+    let dec = model
+        .generate_with_metrics(
+            &[1, 2, 3, 4],
+            &GenerationConfig {
+                max_new_tokens: 4,
+                temperature: 0.0,
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.0,
+                repetition_penalty: 1.0,
+                seed: 1,
+                stop_token_ids: Vec::new(),
+            },
+            4,
+        )
+        .unwrap();
+    assert!(dec.avg_loops_per_token >= 2.0);
+    assert_eq!(dec.loop_exit_histogram[0], 0);
+
+    // 2. prefill_chunked error guards + MoD across chunk boundaries past rope_table_cap (16).
+    let mut caches = model.allocate_kv_caches();
+    assert!(model.prefill_chunked(&[], 4, &mut caches).is_err());
+    assert!(model.prefill_chunked(&[1, 2], 0, &mut caches).is_err());
+    let long_ids: Vec<usize> = (1..=22).collect();
+    let h_long = model.prefill_chunked(&long_ids, 6, &mut caches).unwrap();
+    assert!(h_long
+        .tensor
+        .to_vec()
+        .unwrap()
+        .iter()
+        .all(|v| v.is_finite()));
+
+    // 3. shared_kv_across_loops = false allocates distinct caches per (loop, block).
+    let mut cfg_noshare = model.config.clone();
+    cfg_noshare.shared_kv_across_loops = false;
+    let m_noshare = LoopedCausalLm::<f32, MoiraiBackend>::new(cfg_noshare, 2, 31).unwrap();
+    let ns_caches = m_noshare.allocate_kv_caches();
+    // prelude (1) + num_loops (3) * core_blocks (1) + coda (1) = 5 caches.
+    assert_eq!(ns_caches.len(), 5);
+    let stats_ns = m_noshare.memory_stats(None);
+    assert_eq!(stats_ns.unique_kv_caches, 5);
+
+    // 4. LoopedDistillTrainer with freeze/unfreeze + teacher_logits + anchor_logits + teacher_hidden_taps.
+    model.freeze_core_for_adapter_stage().unwrap();
+    let frozen_count = model.trainable_named_parameters().len();
+    model.unfreeze_core().unwrap();
+    let full_count = model.trainable_named_parameters().len();
+    assert!(full_count > frozen_count);
+
+    let seq = [1_usize, 2, 3, 4, 5, 6];
+    let sample = LoopedDistillSample {
+        input_ids: seq.to_vec(),
+        target_ids: vec![2, 3, 4, 5, 6, 7],
+        assistant_mask: vec![false, true, true, true, true, true],
+        teacher_top_ids: None,
+        teacher_top_logprobs: None,
+        top_k: 0,
+    };
+    let t_logits =
+        coeus_tensor::Tensor::zeros_on([seq.len(), base.vocab_size], &MoiraiBackend).unwrap();
+    let t_tap = coeus_tensor::Tensor::ones_on([1, seq.len(), d], &MoiraiBackend).unwrap();
+    let projs = HiddenDistillProjectors::new(1, d, d, 5).unwrap();
+    let mut trainer = LoopedDistillTrainer::new_with_projectors(
+        &model,
+        1e-3,
+        0.0,
+        1.0,
+        1,
+        4,
+        HybridDistillationConfig {
+            ce_weight: 0.5,
+            kd_weight: 0.25,
+            anchor_kl_weight: 0.25,
+            ..HybridDistillationConfig::default()
+        },
+        0.1,
+        Some(projs),
+    )
+    .unwrap();
+    let step_m = trainer
+        .train_step(
+            &mut model,
+            &sample,
+            Some(&t_logits),
+            Some(&[t_tap]),
+            Some(&t_logits),
+        )
+        .unwrap();
+    assert!(step_m.total_loss.is_finite() && step_m.grad_norm.is_finite());
+
+    // Cross-dimension hidden distillation without upfront projectors returns explicit error.
+    let bad_tap = coeus_tensor::Tensor::ones_on([1, seq.len(), d + 4], &MoiraiBackend).unwrap();
+    assert!(trainer
+        .train_step(&mut model, &sample, None, Some(&[bad_tap]), None)
+        .is_err());
 }
