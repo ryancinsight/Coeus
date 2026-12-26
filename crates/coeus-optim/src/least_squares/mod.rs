@@ -8,20 +8,22 @@
 //! model at trial points.
 //!
 //! This module owns that shape. Define a [`LeastSquaresProblem`] and solve it
-//! with [`levenberg_marquardt`].
+//! with [`levenberg_marquardt`], or with [`levenberg_marquardt_bounded`] when
+//! the parameters carry box bounds ([`ParameterBounds`]).
 
 mod batch;
 mod config;
 mod diagnostics;
 mod levenberg_marquardt;
-mod model;
 mod problem;
 
 #[cfg(test)]
 mod tests;
 
 pub use batch::{batched_levenberg_marquardt, BatchedLeastSquaresProblem, BatchedSolverError};
-pub use config::{LeastSquaresReport, LevenbergMarquardtConfig, Termination};
+pub use config::{
+    ActiveBound, LeastSquaresReport, LevenbergMarquardtConfig, ParameterBounds, Termination,
+};
 pub use diagnostics::{diagnose_design, diagnose_jacobian, DesignDiagnosticError};
 pub use levenberg_marquardt::{levenberg_marquardt, LeastSquaresScalar, SolverError};
 pub use problem::{LeastSquaresProblem, ProblemError};
