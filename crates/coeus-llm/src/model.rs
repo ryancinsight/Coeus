@@ -527,7 +527,9 @@ impl<
             return Err("merge LoRA adapters before enabling MoH".to_owned());
         }
         let d_model = self.self_attn.q_proj.weight.tensor.shape()[1];
-        let gate = MohHeadGate::new(
+        let gate = MohHeadGate::from_gqa_weights(
+            &self.self_attn.q_proj,
+            &self.self_attn.o_proj,
             d_model,
             self.self_attn.n_heads,
             self.self_attn.n_kv_heads,

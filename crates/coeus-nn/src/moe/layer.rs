@@ -1,3 +1,4 @@
+use super::cluster::{cluster_dense_swiglu_neurons, gather_expert_from_indices};
 use super::expert::{slice_expert_from_dense, SwiGluExpert};
 use super::{MoeConfig, MoeMemoryStats, MoeOutput, MoeUpcycleStrategy};
 use crate::linear::Linear;
@@ -159,69 +160,98 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             .map(<T as NumericElement>::to_f64)
             .collect();
 
-        let router = SparseRouter::new(d_model, config.router.clone(), seed)?;
-        let mut shared_experts = Vec::with_capacity(config.num_shared_experts);
-        for s in 0..config.num_shared_experts {
-            if strategy == MoeUpcycleStrategy::ReZeroShared && s == 0 {
-                let g = Linear {
-                    weight: Var::new(gate_proj.weight.tensor.clone(), true)
-                        .map_err(|e| e.to_string())?,
-                    bias: None,
-                };
-                let u = Linear {
-                    weight: Var::new(up_proj.weight.tensor.clone(), true)
-                        .map_err(|e| e.to_string())?,
-                    bias: None,
-                };
-                let d = Linear {
-                    weight: Var::new(down_proj.weight.tensor.clone(), true)
-                        .map_err(|e| e.to_string())?,
-                    bias: None,
-                };
-                shared_experts.push(SwiGluExpert::from_parts(g, u, d));
-            } else {
-                let start = (s * config.shared_intermediate_size) % src_inter;
-                let mut extra_shared = slice_expert_from_dense(
-                    &gate_w,
-                    &up_w,
-                    &down_w,
-                    d_model,
-                    src_inter,
-                    config.shared_intermediate_size,
-                    start,
-                    1e-3,
-                    seed.wrapping_add(100 + s as u64),
-                    &backend,
-                )?;
-                if strategy == MoeUpcycleStrategy::ReZeroShared {
-                    extra_shared.down_proj.weight = Var::new(
-                        Tensor::zeros_on([d_model, config.shared_intermediate_size], &backend)
-                            .map_err(|e| e.to_string())?,
-                        true,
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                shared_experts.push(extra_shared);
-            }
-        }
-
-        let mut routed_experts = Vec::with_capacity(config.num_routed_experts);
-        let stride = (src_inter / config.num_routed_experts.max(1)).max(1);
-        for e in 0..config.num_routed_experts {
-            let start = (e * stride) % src_inter;
-            routed_experts.push(slice_expert_from_dense(
+        let mut router = SparseRouter::new(d_model, config.router.clone(), seed)?;
+        let (shared_experts, routed_experts) = if strategy == MoeUpcycleStrategy::ClusteredSplit {
+            let (shared_lists, routed_lists, centroids) = cluster_dense_swiglu_neurons(
                 &gate_w,
                 &up_w,
                 &down_w,
                 d_model,
                 src_inter,
+                config.num_shared_experts,
+                config.shared_intermediate_size,
+                config.num_routed_experts,
                 config.expert_intermediate_size,
-                start,
-                2e-3,
-                seed.wrapping_add(1000 + (e as u64).wrapping_mul(31)),
-                &backend,
-            )?);
-        }
+            );
+            let mut sh = Vec::with_capacity(shared_lists.len());
+            for idxs in &shared_lists {
+                sh.push(gather_expert_from_indices(
+                    &gate_w, &up_w, &down_w, d_model, src_inter, idxs, &backend,
+                )?);
+            }
+            let mut rt = Vec::with_capacity(routed_lists.len());
+            for idxs in &routed_lists {
+                rt.push(gather_expert_from_indices(
+                    &gate_w, &up_w, &down_w, d_model, src_inter, idxs, &backend,
+                )?);
+            }
+            router.init_from_directions(&centroids, 0.5)?;
+            (sh, rt)
+        } else {
+            let mut shared_experts = Vec::with_capacity(config.num_shared_experts);
+            for s in 0..config.num_shared_experts {
+                if strategy == MoeUpcycleStrategy::ReZeroShared && s == 0 {
+                    let g = Linear {
+                        weight: Var::new(gate_proj.weight.tensor.clone(), true)
+                            .map_err(|e| e.to_string())?,
+                        bias: None,
+                    };
+                    let u = Linear {
+                        weight: Var::new(up_proj.weight.tensor.clone(), true)
+                            .map_err(|e| e.to_string())?,
+                        bias: None,
+                    };
+                    let d = Linear {
+                        weight: Var::new(down_proj.weight.tensor.clone(), true)
+                            .map_err(|e| e.to_string())?,
+                        bias: None,
+                    };
+                    shared_experts.push(SwiGluExpert::from_parts(g, u, d));
+                } else {
+                    let start = (s * config.shared_intermediate_size) % src_inter;
+                    let mut extra_shared = slice_expert_from_dense(
+                        &gate_w,
+                        &up_w,
+                        &down_w,
+                        d_model,
+                        src_inter,
+                        config.shared_intermediate_size,
+                        start,
+                        1e-3,
+                        seed.wrapping_add(100 + s as u64),
+                        &backend,
+                    )?;
+                    if strategy == MoeUpcycleStrategy::ReZeroShared {
+                        extra_shared.down_proj.weight = Var::new(
+                            Tensor::zeros_on([d_model, config.shared_intermediate_size], &backend)
+                                .map_err(|e| e.to_string())?,
+                            true,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    shared_experts.push(extra_shared);
+                }
+            }
+
+            let mut routed_experts = Vec::with_capacity(config.num_routed_experts);
+            let stride = (src_inter / config.num_routed_experts.max(1)).max(1);
+            for e in 0..config.num_routed_experts {
+                let start = (e * stride) % src_inter;
+                routed_experts.push(slice_expert_from_dense(
+                    &gate_w,
+                    &up_w,
+                    &down_w,
+                    d_model,
+                    src_inter,
+                    config.expert_intermediate_size,
+                    start,
+                    2e-3,
+                    seed.wrapping_add(1000 + (e as u64).wrapping_mul(31)),
+                    &backend,
+                )?);
+            }
+            (shared_experts, routed_experts)
+        };
 
         let routed_scale = Var::new(
             Tensor::full_on(

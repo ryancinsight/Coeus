@@ -1,7 +1,7 @@
 use super::{
     select_top_k_slots_host, RouterConfig, RouterScoreKind, RouterStabilityMetrics, RoutingDecision,
 };
-use crate::activation::{sigmoid, tanh};
+use crate::activation::{sigmoid, silu, tanh};
 use crate::linear::Linear;
 use crate::module::{prefixed_parameters, Module, ModuleError};
 use crate::normalization::RMSNorm;
@@ -15,7 +15,60 @@ type RouterInitStream = Counter<UserDomain<ROUTER_INIT_DOMAIN_TAG>, TycheSplitMi
 
 type AuxLossPair<T, B> = (Var<T, B>, f64);
 
+fn make_linear<T, B>(
+    in_dim: usize,
+    out_dim: usize,
+    use_bias: bool,
+    seed: u64,
+    stream_off: u64,
+    backend: &B,
+) -> Result<Linear<T, B>, String>
+where
+    T: Float + FloatElement + coeus_cpu::RealScalar,
+    B: coeus_ops::BackendOps<T> + Default,
+{
+    let tyche_seed = Seed::new(seed);
+    let scale = 0.02 / <f64 as FloatElement>::from_count(in_dim).sqrt();
+    let total = out_dim * in_dim;
+    let mut w_vals = Vec::with_capacity(total);
+    for draw in 0..total {
+        let u = RouterInitStream::unit::<f64>(tyche_seed, stream_off, draw as u64) * 2.0 - 1.0;
+        w_vals.push(<T as FloatElement>::from_f64(u * scale));
+    }
+    let weight = Var::new(
+        Tensor::from_slice_on([out_dim, in_dim], &w_vals, backend).map_err(|e| e.to_string())?,
+        true,
+    )
+    .map_err(|e| e.to_string())?;
+    let bias = if use_bias {
+        Some(
+            Var::new(
+                Tensor::zeros_on([out_dim], backend).map_err(|e| e.to_string())?,
+                true,
+            )
+            .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    Ok(Linear { weight, bias })
+}
+
+fn silu_f64(x: f64) -> f64 {
+    if x >= 0.0 {
+        x / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        x * (e / (1.0 + e))
+    }
+}
+
 /// Monomorphized, stability-hardened sparse top-K router shared by MoH and MoE.
+///
+/// Supports optional 2-layer SiLU bottleneck MLP (`mlp_hidden`), learnable biases
+/// (`use_bias`), activation-norm difficulty feature (`use_norm_feature`),
+/// soft-to-sparse annealing (`soft_to_sparse_alpha`), and pretrained-geometry
+/// initialization (`init_from_directions`).
 #[derive(Clone)]
 pub struct SparseRouter<
     T: Float + FloatElement,
@@ -25,8 +78,12 @@ pub struct SparseRouter<
     pub config: RouterConfig,
     /// Optional pre-router RMSNorm guarding against long-context activation drift.
     pub pre_norm: Option<RMSNorm<T, B>>,
-    /// Linear gating projection `d_model -> num_slots` (bias-free).
+    /// Optional bottleneck first layer (`d_model -> mlp_hidden`) when `config.mlp_hidden.is_some()`.
+    pub mlp_up: Option<Linear<T, B>>,
+    /// Gating projection (`d_model -> num_slots` when linear, or `mlp_hidden -> num_slots` when MLP).
     pub gate: Linear<T, B>,
+    /// Optional scalar weight multiplying `ln(rms(x) + norm_eps)` added to every slot logit.
+    pub norm_feature_weight: Option<Var<T, B>>,
     /// Non-differentiable DeepSeek-V3 load-balancing bias (`len == num_slots`).
     pub load_balance_bias: Vec<f64>,
 }
@@ -35,8 +92,6 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
     SparseRouter<T, B>
 {
     /// Construct a deterministic small-init [`SparseRouter`] (`d_model -> config.num_slots`).
-    ///
-    /// Small zero-mean initialization keeps initial routing near-uniform and high-entropy.
     ///
     /// # Errors
     ///
@@ -52,28 +107,175 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         } else {
             None
         };
-        let tyche_seed = Seed::new(seed);
-        let scale = 0.02 / <f64 as FloatElement>::from_count(d_model).sqrt();
-        let total = config.num_slots * d_model;
-        let mut w_vals = Vec::with_capacity(total);
-        for draw in 0..total {
-            let u = RouterInitStream::unit::<f64>(tyche_seed, 0, draw as u64) * 2.0 - 1.0;
-            w_vals.push(<T as FloatElement>::from_f64(u * scale));
-        }
-        let weight = Var::new(
-            Tensor::from_slice_on([config.num_slots, d_model], &w_vals, &backend)
+        let (mlp_up, gate) = match config.mlp_hidden {
+            Some(r) => (
+                Some(make_linear(d_model, r, config.use_bias, seed, 1, &backend)?),
+                make_linear(r, config.num_slots, config.use_bias, seed, 2, &backend)?,
+            ),
+            None => (
+                None,
+                make_linear(
+                    d_model,
+                    config.num_slots,
+                    config.use_bias,
+                    seed,
+                    0,
+                    &backend,
+                )?,
+            ),
+        };
+        let norm_feature_weight = if config.use_norm_feature {
+            Some(
+                Var::new(
+                    Tensor::zeros_on([1], &backend).map_err(|e| e.to_string())?,
+                    true,
+                )
                 .map_err(|e| e.to_string())?,
-            true,
-        )
-        .map_err(|e| e.to_string())?;
-        let gate = Linear { weight, bias: None };
+            )
+        } else {
+            None
+        };
         let load_balance_bias = vec![0.0_f64; config.num_slots];
         Ok(Self {
             config,
             pre_norm,
+            mlp_up,
             gate,
+            norm_feature_weight,
             load_balance_bias,
         })
+    }
+
+    /// Initialize router gating weights from pretrained slot direction vectors
+    /// (`directions.len() == config.num_slots`, each of length `d_model`).
+    ///
+    /// For linear routers, sets `gate.weight[s] = scale * unit(directions[s])`.
+    /// For 2-layer SiLU MLP routers, projects each unit direction through `mlp_up`
+    /// and sets `gate.weight[s] = scale * unit(silu(W1 d_s + b1))`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on dimension mismatch or tensor allocation failure.
+    pub fn init_from_directions(
+        &mut self,
+        directions: &[Vec<f64>],
+        scale: f64,
+    ) -> Result<(), String> {
+        let slots = self.config.num_slots;
+        if directions.len() != slots {
+            return Err(format!(
+                "init_from_directions expected {slots} directions, got {}",
+                directions.len()
+            ));
+        }
+        let d_model = self
+            .mlp_up
+            .as_ref()
+            .map_or_else(|| self.gate.weight.tensor.shape()[1], |u| u.weight.tensor.shape()[1]);
+        if !scale.is_finite() {
+            return Err("init_from_directions scale must be finite".to_owned());
+        }
+        let backend = B::default();
+        if let Some(ref mut up) = self.mlp_up {
+            let r = up.weight.tensor.shape()[0];
+            let mut w1 = vec![T::ZERO; r * d_model];
+            // Seed bottleneck rows with orthonormalized combinations of slot directions
+            // so `silu(W1 d_s)` separates slots cleanly at step 0.
+            let mut w1_f64 = vec![0.0_f64; r * d_model];
+            for row in 0..r {
+                let d_vec = &directions[row % slots];
+                if d_vec.len() != d_model {
+                    return Err(format!(
+                        "direction[{row}] len {} != d_model {d_model}",
+                        d_vec.len()
+                    ));
+                }
+                let norm = d_vec.iter().map(|v| v * v).sum::<f64>().sqrt();
+                if norm > 1e-12 {
+                    let sign = if (row / slots) % 2 == 0 { 1.0 } else { -1.0 };
+                    for c in 0..d_model {
+                        w1_f64[row * d_model + c] = sign * (d_vec[c] / norm);
+                    }
+                } else {
+                    w1_f64[row * d_model + (row % d_model)] = 1.0;
+                }
+            }
+            for (dst, &src) in w1.iter_mut().zip(w1_f64.iter()) {
+                *dst = <T as FloatElement>::from_f64(src);
+            }
+            up.weight = Var::new(
+                Tensor::from_slice_on([r, d_model], &w1, &backend).map_err(|e| e.to_string())?,
+                up.weight.grad.is_some(),
+            )
+            .map_err(|e| e.to_string())?;
+            let b1_f64: Vec<f64> = up
+                .bias
+                .as_ref()
+                .map(|b| b.tensor.to_vec().unwrap_or_default())
+                .map_or_else(
+                    || vec![0.0_f64; r],
+                    |v| v.into_iter().map(<T as NumericElement>::to_f64).collect(),
+                );
+            let mut w2 = vec![T::ZERO; slots * r];
+            for (s, d_vec) in directions.iter().enumerate() {
+                if d_vec.len() != d_model {
+                    return Err(format!(
+                        "direction[{s}] len {} != d_model {d_model}",
+                        d_vec.len()
+                    ));
+                }
+                let d_norm = d_vec.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-12);
+                let mut h = vec![0.0_f64; r];
+                for row in 0..r {
+                    let mut acc = b1_f64.get(row).copied().unwrap_or(0.0);
+                    for c in 0..d_model {
+                        acc += w1_f64[row * d_model + c] * (d_vec[c] / d_norm);
+                    }
+                    h[row] = silu_f64(acc);
+                }
+                let h_norm = h.iter().map(|v| v * v).sum::<f64>().sqrt();
+                if h_norm > 1e-12 {
+                    for row in 0..r {
+                        w2[s * r + row] = <T as FloatElement>::from_f64(scale * h[row] / h_norm);
+                    }
+                }
+            }
+            self.gate.weight = Var::new(
+                Tensor::from_slice_on([slots, r], &w2, &backend).map_err(|e| e.to_string())?,
+                self.gate.weight.grad.is_some(),
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            let mut w = vec![T::ZERO; slots * d_model];
+            for (s, d_vec) in directions.iter().enumerate() {
+                if d_vec.len() != d_model {
+                    return Err(format!(
+                        "direction[{s}] len {} != d_model {d_model}",
+                        d_vec.len()
+                    ));
+                }
+                let norm = d_vec.iter().map(|v| v * v).sum::<f64>().sqrt();
+                if norm > 1e-12 {
+                    for c in 0..d_model {
+                        w[s * d_model + c] =
+                            <T as FloatElement>::from_f64(scale * d_vec[c] / norm);
+                    }
+                }
+            }
+            self.gate.weight = Var::new(
+                Tensor::from_slice_on([slots, d_model], &w, &backend).map_err(|e| e.to_string())?,
+                self.gate.weight.grad.is_some(),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Update the soft-to-sparse annealing mix clamped to `[0.0, 1.0]`.
+    pub fn set_soft_to_sparse_alpha(&mut self, alpha: f64) {
+        if alpha.is_finite() {
+            self.config.soft_to_sparse_alpha = alpha.clamp(0.0, 1.0);
+        }
     }
 
     /// Compute stabilized sparse routing weights, top-K active slots, z-loss, and
@@ -109,7 +311,35 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             x
         };
 
-        let raw_logits = self.gate.forward(gate_in)?;
+        let mid_opt;
+        let proj_in = if let Some(ref up) = self.mlp_up {
+            let h = up.forward(gate_in)?;
+            mid_opt = silu(&h)?;
+            &mid_opt
+        } else {
+            gate_in
+        };
+
+        let mut raw_logits = self.gate.forward(proj_in)?;
+        if let Some(ref nfw) = self.norm_feature_weight {
+            let sq = coeus_autograd::mul(x, x)?;
+            let mean_sq = coeus_autograd::mean_axis(&sq, 2)?;
+            let eps_v = Var::new(
+                Tensor::full_on(
+                    [1],
+                    <T as FloatElement>::from_f64(self.config.norm_eps),
+                    &backend,
+                )?,
+                false,
+            )?;
+            let var_eps = coeus_autograd::add(&mean_sq, &eps_v)?;
+            let rms = coeus_autograd::sqrt(&var_eps)?;
+            let rms_safe = coeus_autograd::add(&rms, &eps_v)?;
+            let ln_rms = coeus_autograd::log(&rms_safe)?;
+            let feat = coeus_autograd::mul(&ln_rms, nfw)?;
+            raw_logits = coeus_autograd::add(&raw_logits, &feat)?;
+        }
+
         let logits = if let Some(cap) = self.config.logit_softcap {
             let inv_cap = Var::new(
                 Tensor::full_on([1], <T as FloatElement>::from_f64(1.0 / cap), &backend)?,
@@ -159,6 +389,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             RouterScoreKind::Softmax => coeus_autograd::softmax(&logits, 2)?,
             RouterScoreKind::Sigmoid => sigmoid(&logits)?,
         };
+        let raw_probs = probs.clone();
         let probs_host_raw = probs.tensor.to_vec()?;
         let probs_f64: Vec<f64> = probs_host_raw
             .iter()
@@ -185,7 +416,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             false,
         )?;
         let masked = coeus_autograd::mul(&probs, &mask_v)?;
-        let weights = if self.config.norm_topk_prob {
+        let sparse_weights = if self.config.norm_topk_prob {
             let masked_2d = coeus_autograd::reshape(&masked, [num_tokens, num_slots])?;
             let sum_2d = coeus_autograd::sum_axis(&masked_2d, 1)?;
             let eps_v = Var::new(
@@ -197,6 +428,25 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             coeus_autograd::div(&masked, &denom_3d)?
         } else {
             masked
+        };
+
+        let alpha = self.config.soft_to_sparse_alpha;
+        let weights = if alpha >= 1.0 - 1e-12 {
+            sparse_weights
+        } else if alpha <= 1e-12 {
+            raw_probs.clone()
+        } else {
+            let a_v = Var::new(
+                Tensor::full_on([1], <T as FloatElement>::from_f64(alpha), &backend)?,
+                false,
+            )?;
+            let oa_v = Var::new(
+                Tensor::full_on([1], <T as FloatElement>::from_f64(1.0 - alpha), &backend)?,
+                false,
+            )?;
+            let s_part = coeus_autograd::mul(&sparse_weights, &a_v)?;
+            let d_part = coeus_autograd::mul(&raw_probs, &oa_v)?;
+            coeus_autograd::add(&s_part, &d_part)?
         };
 
         let grad_enabled = coeus_autograd::is_grad_enabled();
@@ -214,6 +464,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
 
         Ok(RoutingDecision {
             weights,
+            raw_probs,
             active_slots,
             active_weights,
             z_loss,
@@ -304,13 +555,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         Ok((bl, bv))
     }
 
-    /// DeepSeek-V3 auxiliary-loss-free dynamic load-balance bias update with
-    /// bounded proportional damping near equilibrium.
-    ///
-    /// Nudges under-utilized slots upward and over-utilized slots downward by up
-    /// to `config.bias_update_rate`, tapering smoothly to zero as `load -> target`
-    /// to prevent small-batch limit-cycle oscillation, clamped to
-    /// `[-config.bias_clamp, +config.bias_clamp]`.
+    /// DeepSeek-V3 auxiliary-loss-free dynamic load-balance bias update.
     pub fn update_load_balance_bias(&mut self, slot_loads: &[f64]) {
         if self.config.bias_update_rate <= 0.0 || slot_loads.len() != self.config.num_slots {
             return;
@@ -339,8 +584,21 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             norm.weight =
                 Var::new(norm.weight.tensor.clone(), requires_grad).map_err(|e| e.to_string())?;
         }
+        if let Some(ref mut up) = self.mlp_up {
+            up.weight =
+                Var::new(up.weight.tensor.clone(), requires_grad).map_err(|e| e.to_string())?;
+            if let Some(ref mut b) = up.bias {
+                *b = Var::new(b.tensor.clone(), requires_grad).map_err(|e| e.to_string())?;
+            }
+        }
         self.gate.weight =
             Var::new(self.gate.weight.tensor.clone(), requires_grad).map_err(|e| e.to_string())?;
+        if let Some(ref mut b) = self.gate.bias {
+            *b = Var::new(b.tensor.clone(), requires_grad).map_err(|e| e.to_string())?;
+        }
+        if let Some(ref mut nfw) = self.norm_feature_weight {
+            *nfw = Var::new(nfw.tensor.clone(), requires_grad).map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 
@@ -351,7 +609,13 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         if let Some(ref norm) = self.pre_norm {
             out.extend(norm.parameters());
         }
+        if let Some(ref up) = self.mlp_up {
+            out.extend(up.parameters());
+        }
         out.extend(self.gate.parameters());
+        if let Some(ref nfw) = self.norm_feature_weight {
+            out.push(nfw.clone());
+        }
         out
     }
 
@@ -362,7 +626,16 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         if let Some(ref norm) = self.pre_norm {
             out.extend(prefixed_parameters(&format!("{prefix}.pre_norm"), norm));
         }
+        if let Some(ref up) = self.mlp_up {
+            out.extend(prefixed_parameters(&format!("{prefix}.mlp_up"), up));
+        }
         out.extend(prefixed_parameters(&format!("{prefix}.gate"), &self.gate));
+        if let Some(ref nfw) = self.norm_feature_weight {
+            out.push(Parameter::new(
+                nfw.clone(),
+                format!("{prefix}.norm_feature_weight"),
+            ));
+        }
         out
     }
 
@@ -371,9 +644,18 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         if let Some(ref mut norm) = self.pre_norm {
             out.push(&mut norm.weight);
         }
+        if let Some(ref mut up) = self.mlp_up {
+            out.push(&mut up.weight);
+            if let Some(ref mut b) = up.bias {
+                out.push(b);
+            }
+        }
         out.push(&mut self.gate.weight);
         if let Some(ref mut b) = self.gate.bias {
             out.push(b);
+        }
+        if let Some(ref mut nfw) = self.norm_feature_weight {
+            out.push(nfw);
         }
     }
 
@@ -385,16 +667,36 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             norm.load_parameters(&params[cursor..cursor + n]);
             cursor += n;
         }
-        self.gate.load_parameters(&params[cursor..]);
+        if let Some(ref mut up) = self.mlp_up {
+            let n = up.parameters().len();
+            up.load_parameters(&params[cursor..cursor + n]);
+            cursor += n;
+        }
+        let g_len = self.gate.parameters().len();
+        self.gate.load_parameters(&params[cursor..cursor + g_len]);
+        cursor += g_len;
+        if let Some(ref mut nfw) = self.norm_feature_weight {
+            if let Some(v) = params.get(cursor) {
+                *nfw = v.clone();
+            }
+        }
     }
 
     /// Total scalar parameter count inside this router.
     #[must_use]
     pub fn numel(&self) -> usize {
+        let up_n = self.mlp_up.as_ref().map_or(0, |u| {
+            u.weight.tensor.numel() + u.bias.as_ref().map_or(0, |b| b.tensor.numel())
+        });
         self.pre_norm
             .as_ref()
             .map_or(0, |n| n.weight.tensor.numel())
+            + up_n
             + self.gate.weight.tensor.numel()
             + self.gate.bias.as_ref().map_or(0, |b| b.tensor.numel())
+            + self
+                .norm_feature_weight
+                .as_ref()
+                .map_or(0, |w| w.tensor.numel())
     }
 }
