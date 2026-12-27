@@ -68,6 +68,9 @@ pub struct MolConfig {
     pub exit_threshold: f64,
     /// Minimum number of loops executed before decode early exit is permitted (`>= 1`).
     pub min_loops: usize,
+    /// Use zero-D2H indirect GPU SparseMoL halting & row compaction on Metal decode.
+    #[serde(default)]
+    pub sparse_decode: bool,
 }
 
 impl Default for MolConfig {
@@ -78,8 +81,17 @@ impl Default for MolConfig {
             budget_loss_weight: 0.05,
             exit_threshold: 0.85,
             min_loops: 1,
+            sparse_decode: false,
         }
     }
+}
+
+fn default_mod_decode_threshold() -> f64 {
+    0.5
+}
+
+fn default_mod_causal_predictor_weight() -> f64 {
+    0.1
 }
 
 /// Configuration for **Mixture of Depths (MoD)** KV-exact fixed-capacity prefill routing.
@@ -93,6 +105,15 @@ pub struct ModConfig {
     pub min_seq_len: usize,
     /// Weight on router MSE load-balance auxiliary loss `mean((sigmoid(s) - is_selected)^2)`.
     pub aux_loss_weight: f64,
+    /// Causal sigmoid threshold used during single-token decode (`(0.0, 1.0]`).
+    #[serde(default = "default_mod_decode_threshold")]
+    pub decode_threshold: f64,
+    /// Weight on causal MoD predictor BCE loss against top-`C` prefill selection (`>= 0.0`).
+    #[serde(default = "default_mod_causal_predictor_weight")]
+    pub causal_predictor_weight: f64,
+    /// Use zero-D2H indirect GPU SparseMoD token routing on Metal decode.
+    #[serde(default)]
+    pub sparse_decode: bool,
 }
 
 impl Default for ModConfig {
@@ -102,6 +123,9 @@ impl Default for ModConfig {
             capacity_ratio: 0.5,
             min_seq_len: 8,
             aux_loss_weight: 0.02,
+            decode_threshold: default_mod_decode_threshold(),
+            causal_predictor_weight: default_mod_causal_predictor_weight(),
+            sparse_decode: false,
         }
     }
 }
@@ -217,6 +241,23 @@ impl LoopedConfig {
             return Err(format!(
                 "mod_cfg.aux_loss_weight must be finite and >= 0, got {}",
                 self.mod_cfg.aux_loss_weight
+            ));
+        }
+        if !self.mod_cfg.decode_threshold.is_finite()
+            || self.mod_cfg.decode_threshold <= 0.0
+            || self.mod_cfg.decode_threshold > 1.0
+        {
+            return Err(format!(
+                "mod_cfg.decode_threshold must be in (0.0, 1.0], got {}",
+                self.mod_cfg.decode_threshold
+            ));
+        }
+        if !self.mod_cfg.causal_predictor_weight.is_finite()
+            || self.mod_cfg.causal_predictor_weight < 0.0
+        {
+            return Err(format!(
+                "mod_cfg.causal_predictor_weight must be finite and >= 0, got {}",
+                self.mod_cfg.causal_predictor_weight
             ));
         }
         if let Some(ref moh) = self.moh {
@@ -1439,6 +1480,78 @@ impl<
         self.set_backbone_requires_grad(false, false)
     }
 
+    /// Set `soft_to_sparse_alpha` across all active MoH and MoE routers.
+    pub fn set_soft_to_sparse_alpha(&mut self, alpha: f64) {
+        for blk in self
+            .prelude
+            .iter_mut()
+            .chain(self.core.iter_mut())
+            .chain(self.coda.iter_mut())
+        {
+            if let Some(ref mut moh) = blk.moh_gate {
+                moh.router.set_soft_to_sparse_alpha(alpha);
+            }
+            if let Some(ref mut moe) = blk.moe {
+                moe.router.set_soft_to_sparse_alpha(alpha);
+            }
+        }
+    }
+
+    /// Freeze backbone, adapters, and expert weights so ONLY routers (MoH/MoE/MoD/MoL)
+    /// and routed scale multipliers remain trainable during oracle warmup.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if updating `requires_grad` fails.
+    pub fn freeze_for_router_warmup(&mut self) -> Result<(), String> {
+        self.set_backbone_requires_grad(false, false)?;
+        for blk in self
+            .prelude
+            .iter_mut()
+            .chain(self.core.iter_mut())
+            .chain(self.coda.iter_mut())
+        {
+            if let Some(ref mut moe) = blk.moe {
+                for exp in &mut moe.routed_experts {
+                    exp.set_requires_grad(false)?;
+                }
+                moe.router.set_requires_grad(true)?;
+                moe.routed_scale = Var::new(moe.routed_scale.tensor.clone(), true)
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(ref mut moh) = blk.moh_gate {
+                moh.set_requires_grad(true)?;
+            }
+        }
+        for row in &mut self.loop_adapters {
+            for ad in row {
+                ad.residual_scale = Var::new(ad.residual_scale.tensor.clone(), false)
+                    .map_err(|e| e.to_string())?;
+                if let Some(ref mut pg) = ad.prelude_gate {
+                    *pg = Var::new(pg.tensor.clone(), false).map_err(|e| e.to_string())?;
+                }
+                if let Some(ref mut nb) = ad.norm_bias_scale {
+                    *nb = Var::new(nb.tensor.clone(), false).map_err(|e| e.to_string())?;
+                }
+                if let Some((ref mut a, ref mut b)) = ad.loop_lora {
+                    *a = Var::new(a.tensor.clone(), false).map_err(|e| e.to_string())?;
+                    *b = Var::new(b.tensor.clone(), false).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        for g in self
+            .mol_halting_gates
+            .iter_mut()
+            .chain(self.mod_routers.iter_mut())
+        {
+            g.weight = Var::new(g.weight.tensor.clone(), true).map_err(|e| e.to_string())?;
+            if let Some(ref mut b) = g.bias {
+                *b = Var::new(b.tensor.clone(), true).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Unfreeze `embed_tokens`, `prelude`, `core`, `coda`, `norm`, and `lm_head`
     /// for low-LR full recovery fine-tuning.
     ///
@@ -1687,6 +1800,52 @@ impl<
         let seq = sh[1];
         let d_model = sh[2];
         let mod_cfg = &self.config.mod_cfg;
+        // Single-token causal SparseMoD parity with Metal `mod_route_and_compact`:
+        // only active on read-only shared-KV decode (`loop_idx >= 1`, `seq == 1`).
+        if mod_cfg.enabled && mod_cfg.sparse_decode && seq == 1 && readonly_cache.is_some() {
+            let ro_cache = readonly_cache.ok_or("invariant: readonly_cache checked")?;
+            let router = &self.mod_routers[block_idx];
+            let logits = router.forward(h_in).map_err(|e| e.to_string())?;
+            let probs = sigmoid(&logits).map_err(|e| e.to_string())?;
+            let scores_raw = probs.tensor.to_vec().map_err(|e| e.to_string())?;
+            let thr = mod_cfg.decode_threshold;
+            let mut active = Vec::with_capacity(batch);
+            for (b, &p) in scores_raw.iter().enumerate() {
+                if <T as NumericElement>::to_f64(p) >= thr {
+                    active.push(b);
+                }
+            }
+            if active.is_empty() {
+                return Ok((
+                    h_in.clone(),
+                    None,
+                    batch,
+                    batch,
+                    BlockRoutingAux::default(),
+                ));
+            }
+            let (full_out, r_aux) = block
+                .forward_with_shared_kv_and_aux(
+                    h_in,
+                    &self.rope,
+                    position_offset,
+                    None,
+                    ro_cache,
+                    attn_scale,
+                )
+                .map_err(|e| e.to_string())?;
+            let delta = coeus_autograd::sub(&full_out, h_in).map_err(|e| e.to_string())?;
+            let mut gate_vals = vec![T::ZERO; batch];
+            for &b in &active {
+                gate_vals[b] = scores_raw[b];
+            }
+            let gate_t =
+                Tensor::from_slice_on([batch, 1, 1], &gate_vals, backend).map_err(|e| e.to_string())?;
+            let gate_v = Var::new(gate_t, false).map_err(|e| e.to_string())?;
+            let scaled_delta = coeus_autograd::mul(&delta, &gate_v).map_err(|e| e.to_string())?;
+            let h_out = coeus_autograd::add(h_in, &scaled_delta).map_err(|e| e.to_string())?;
+            return Ok((h_out, None, batch - active.len(), batch, r_aux));
+        }
         let mod_active = mod_cfg.enabled
             && seq >= mod_cfg.min_seq_len
             && mod_cfg.capacity_ratio < 1.0
@@ -1780,7 +1939,31 @@ impl<
                     } else {
                         mse
                     };
-                    Some(aux_v)
+                    let total_aux = if mod_cfg.causal_predictor_weight > 0.0 {
+                        // Causal MoD predictor BCE: trains `sigmoid(s)` to predict top-C
+                        // membership strictly from the token's own hidden state so decode
+                        // threshold filtering matches prefill capacity selection.
+                        let eps_v = scalar_var(1e-6, backend)?;
+                        let one_v = scalar_var(1.0, backend)?;
+                        let p_safe = coeus_autograd::add(&probs, &eps_v).map_err(|e| e.to_string())?;
+                        let one_m_p = coeus_autograd::sub(&one_v, &probs).map_err(|e| e.to_string())?;
+                        let one_m_p_safe =
+                            coeus_autograd::add(&one_m_p, &eps_v).map_err(|e| e.to_string())?;
+                        let ln_p = coeus_autograd::log(&p_safe).map_err(|e| e.to_string())?;
+                        let ln_1mp =
+                            coeus_autograd::log(&one_m_p_safe).map_err(|e| e.to_string())?;
+                        let one_m_y = coeus_autograd::sub(&one_v, &sel_v).map_err(|e| e.to_string())?;
+                        let pos = coeus_autograd::mul(&sel_v, &ln_p).map_err(|e| e.to_string())?;
+                        let neg = coeus_autograd::mul(&one_m_y, &ln_1mp).map_err(|e| e.to_string())?;
+                        let sum_t = coeus_autograd::add(&pos, &neg).map_err(|e| e.to_string())?;
+                        let neg_one = scalar_var(-mod_cfg.causal_predictor_weight, backend)?;
+                        let mean_t = coeus_autograd::mean(&sum_t).map_err(|e| e.to_string())?;
+                        let bce = coeus_autograd::mul(&mean_t, &neg_one).map_err(|e| e.to_string())?;
+                        coeus_autograd::add(&aux_v, &bce).map_err(|e| e.to_string())?
+                    } else {
+                        aux_v
+                    };
+                    Some(total_aux)
                 } else {
                     None
                 };

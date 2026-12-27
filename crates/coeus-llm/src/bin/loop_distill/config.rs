@@ -44,6 +44,12 @@ pub(crate) fn build_moh_config(
         cfg.routed_window_size = Some(win);
         cfg.routed_sink_tokens = 4;
     }
+    if let Some(h) = args.router_mlp_hidden {
+        cfg.router.mlp_hidden = Some(h);
+        cfg.router.use_bias = true;
+    } else if args.moe_upcycle == MoeUpcycleStrategy::ClusteredSplit {
+        cfg.router.use_bias = true;
+    }
     cfg.validate(base_cfg.num_attention_heads, base_cfg.num_key_value_heads)?;
     Ok(Some(cfg))
 }
@@ -90,6 +96,12 @@ pub(crate) fn build_moe_config(
     cfg.num_shared_experts = num_shared;
     if args.moe_upcycle == MoeUpcycleStrategy::ReZeroShared {
         cfg.routed_scale_init = 0.0;
+    }
+    if let Some(h) = args.router_mlp_hidden {
+        cfg.router.mlp_hidden = Some(h);
+        cfg.router.use_bias = true;
+    } else if args.moe_upcycle == MoeUpcycleStrategy::ClusteredSplit {
+        cfg.router.use_bias = true;
     }
     cfg.validate()?;
     Ok(Some(cfg))

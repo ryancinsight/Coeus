@@ -5,6 +5,8 @@
 pub mod grpo;
 /// Intermediate hidden-state distillation (alignment, projectors, cosine/normalized-MSE loss).
 pub mod hidden;
+/// 4-axis teacher-oracle router distillation, retention evaluation, and warmup.
+pub mod router_oracle;
 /// Temperature and divergence annealing schedules.
 pub mod schedule;
 /// Offline top-K teacher logit caching and JSONL shard reader/writer.
@@ -27,6 +29,10 @@ pub use grpo::{
 };
 pub use hidden::{
     compute_hidden_distill_loss, HiddenDistillKind, HiddenDistillProjectors, LayerAlignment,
+};
+pub use router_oracle::{
+    compute_router_oracle_loss, energy_oracle_distribution, evaluate_retention_vs_teacher,
+    run_router_oracle_warmup, RetentionEvalMetrics, RouterOracleConfig, RouterOracleStepMetrics,
 };
 pub use schedule::{DivergenceSchedule, TemperatureSchedule};
 pub use teacher_cache::{

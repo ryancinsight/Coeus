@@ -4,6 +4,7 @@ use super::config::{build_moe_config, build_moh_config};
 use super::eval::run_looped_quant_eval_and_bench;
 use super::eval::{loop_distill_domain_corpus, run_looped_eval_answers};
 use super::grpo::run_loop_distill_grpo_stage;
+use super::router_warmup::maybe_run_retention_and_router_warmup;
 use super::teacher::extract_teacher_taps_and_topk;
 use crate::{prepare_generate_inputs, scratch_demo_turns, write_line, DtypeKind};
 use coeus_autograd::DivergenceKind;
@@ -105,12 +106,16 @@ where
             budget_loss_weight: 0.05,
             exit_threshold: args.mol_exit_threshold,
             min_loops: 1,
+            sparse_decode: args.sparse_mol,
         },
         mod_cfg: ModConfig {
-            enabled: args.mod_capacity < 1.0,
+            enabled: args.mod_capacity < 1.0 || args.sparse_mod,
             capacity_ratio: args.mod_capacity,
             min_seq_len: 8,
             aux_loss_weight: 0.02,
+            decode_threshold: args.mod_decode_threshold,
+            causal_predictor_weight: 0.1,
+            sparse_decode: args.sparse_mod,
         },
         moh: moh_cfg,
         moe: moe_cfg,
@@ -227,7 +232,9 @@ where
     let mut teacher_tap_count = 0usize;
     let mut teacher_dim = model.config.base.hidden_size;
 
-    if args.distill_steps > 0 {
+    let need_prepared =
+        args.distill_steps > 0 || args.router_warmup_steps > 0 || args.retention_eval;
+    if need_prepared {
         let turn_sets: Vec<Vec<ChatTurn>> = if args.scratch {
             vec![scratch_demo_turns()]
         } else if let Some(ref replay_path) = args.replay {
@@ -335,10 +342,15 @@ where
         }
     }
 
+    // Evaluate frozen-backbone retention & run optional router-only warmup while teacher is live.
+    maybe_run_retention_and_router_warmup(args, teacher_opt.as_ref(), &mut model, &prepared)?;
+
     // Reclaim teacher GPU memory (~2.4 GiB for Qwen3-0.6B f32) before AdamW allocates states.
     drop(teacher_opt);
 
-    if args.distill_steps > 0 {
+    let need_prepared =
+        args.distill_steps > 0 || args.router_warmup_steps > 0 || args.retention_eval;
+    if need_prepared {
         let loss_cfg = HybridDistillationConfig {
             ce_weight: eff_ce_w,
             kd_weight: eff_kd_w,

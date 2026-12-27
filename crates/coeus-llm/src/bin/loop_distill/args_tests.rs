@@ -206,3 +206,67 @@ fn parse_loop_distill_accepts_cycle16_anchor_kl_freeze_and_routed_window() {
         .expect_err("negative anchor-kl must fail")
         .contains(">= 0"));
 }
+
+#[test]
+fn parse_loop_distill_accepts_cycle17_router_oracle_and_sparse_depth_flags() {
+    let args = to_vec(&[
+        "--model-dir",
+        "/tmp/qwen",
+        "--moh",
+        "--moe-upcycle",
+        "clustered",
+        "--moe-shared",
+        "0",
+        "--router-mlp-hidden",
+        "64",
+        "--router-oracle-weight",
+        "0.3",
+        "--router-warmup-steps",
+        "12",
+        "--soft-to-sparse",
+        "--mod-decode-threshold",
+        "0.6",
+        "--sparse-mol",
+        "--sparse-mod",
+        "--retention-eval",
+    ]);
+    let parsed = parse_loop_distill_args(&args)
+        .expect("valid cycle17 flags")
+        .expect("not help");
+    assert_eq!(parsed.moe_upcycle, MoeUpcycleStrategy::ClusteredSplit);
+    assert_eq!(parsed.moe_shared, Some(0));
+    assert_eq!(parsed.router_mlp_hidden, Some(64));
+    assert_eq!(parsed.router_oracle_weight, 0.3);
+    assert_eq!(parsed.router_warmup_steps, 12);
+    assert!(parsed.soft_to_sparse);
+    assert_eq!(parsed.mod_decode_threshold, 0.6);
+    assert!(parsed.sparse_mol);
+    assert!(parsed.sparse_mod);
+    assert!(parsed.retention_eval);
+
+    let mut base = CausalLmConfig::tiny_scratch(259);
+    base.num_attention_heads = 16;
+    base.num_key_value_heads = 8;
+    base.intermediate_size = 512;
+    let moh = build_moh_config(&parsed, &base)
+        .expect("moh")
+        .expect("enabled");
+    assert_eq!(moh.router.mlp_hidden, Some(64));
+    assert!(moh.router.use_bias);
+    let moe = build_moe_config(&parsed, &base)
+        .expect("moe")
+        .expect("enabled");
+    assert_eq!(moe.router.mlp_hidden, Some(64));
+    assert!(moe.router.use_bias);
+    assert_eq!(moe.num_shared_experts, 0);
+
+    assert!(parse_loop_distill_args(&to_vec(&["--mod-decode-threshold", "0.0"]))
+        .expect_err("zero threshold must fail")
+        .contains("(0, 1]"));
+    assert!(parse_loop_distill_args(&to_vec(&["--router-mlp-hidden", "0"]))
+        .expect_err("zero mlp hidden must fail")
+        .contains(">= 1"));
+    assert!(parse_loop_distill_args(&to_vec(&["--moe-upcycle", "bogus"]))
+        .expect_err("invalid upcycle must fail")
+        .contains("clustered"));
+}

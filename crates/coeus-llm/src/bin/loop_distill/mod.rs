@@ -10,6 +10,7 @@ mod args_tests;
 mod config;
 mod eval;
 mod grpo;
+mod router_warmup;
 mod run;
 mod teacher;
 
