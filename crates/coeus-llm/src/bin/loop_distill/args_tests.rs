@@ -276,3 +276,15 @@ fn parse_loop_distill_accepts_cycle17_router_oracle_and_sparse_depth_flags() {
             .contains("clustered")
     );
 }
+
+#[test]
+fn parse_loop_distill_accepts_ce_weight_and_rejects_negative() {
+    let args = to_vec(&["--scratch", "--ce-weight", "1.25"]);
+    let parsed = parse_loop_distill_args(&args)
+        .expect("valid ce-weight")
+        .expect("not help");
+    assert_eq!(parsed.ce_weight, Some(1.25));
+    assert!(parse_loop_distill_args(&to_vec(&["--ce-weight", "-0.5"]))
+        .expect_err("negative ce-weight must fail")
+        .contains(">= 0"));
+}

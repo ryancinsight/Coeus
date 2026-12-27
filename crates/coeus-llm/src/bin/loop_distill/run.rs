@@ -220,7 +220,9 @@ where
         .hidden_weight
         .unwrap_or(if args.scratch { 0.0 } else { 0.5 });
     let eff_anchor_w = args.anchor_kl.unwrap_or(0.0);
-    let eff_ce_w = if args.scratch { 1.0 } else { 0.5 };
+    let eff_ce_w = args
+        .ce_weight
+        .unwrap_or(if args.scratch { 1.0 } else { 0.5 });
     let need_teacher_targets = eff_kd_w > 0.0 || eff_hid_w > 0.0 || eff_anchor_w > 0.0;
 
     type PreparedSample<Bk> = (
@@ -245,12 +247,18 @@ where
                 ));
             }
             // Cap extracted samples to avoid holding unbounded GPU teacher taps in VRAM.
+            // Without hidden taps, allow up to 128 samples for fuller corpus coverage.
+            let max_cap = if eff_hid_w > 0.0 && need_teacher_targets {
+                64
+            } else {
+                128
+            };
             let sample_cap = args
                 .distill_steps
                 .max(args.router_warmup_steps)
                 .max(if args.retention_eval { 4 } else { 0 })
                 .min(buf.len())
-                .min(64);
+                .min(max_cap);
             let rcfg = coeus_llm::continual::ReplayConfig {
                 new_ratio: 0.0,
                 ..coeus_llm::continual::ReplayConfig::default()

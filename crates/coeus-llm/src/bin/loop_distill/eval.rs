@@ -151,7 +151,7 @@ where
         let cap = if scratch {
             16
         } else {
-            max_new_tokens_cap.map_or(probe.max_new_tokens, |m| probe.max_new_tokens.min(m))
+            max_new_tokens_cap.unwrap_or(probe.max_new_tokens)
         };
         let (p_ids, g_cfg) =
             prepare_generate_inputs(tokenizer, &probe.prompt, cap, 0.0, 1.0, template);
@@ -282,7 +282,7 @@ where
             let cap = if scratch {
                 16
             } else {
-                max_new_tokens_cap.map_or(probe.max_new_tokens, |m| probe.max_new_tokens.min(m))
+                max_new_tokens_cap.unwrap_or(probe.max_new_tokens)
             };
             let (p_ids, g_cfg) =
                 prepare_generate_inputs(tokenizer, &probe.prompt, cap, 0.0, 1.0, template);
