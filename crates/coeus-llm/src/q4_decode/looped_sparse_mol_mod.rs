@@ -441,13 +441,14 @@ mod tests {
             moe: None,
             moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
         };
-        let cpu = LoopedCausalLm::<f32, MoiraiBackend>::new(cfg, 0, 831).unwrap();
+        let cpu = LoopedCausalLm::<f32, MoiraiBackend>::new(cfg, 0, 831)
+            .expect("build looped test model");
         let qm = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
             &cpu,
             QuantScheme::Q8Group64,
             false,
         )
-        .unwrap();
+        .expect("convert looped test model to Q8 Metal");
         assert!(
             qm.can_run_sparse_mol_mod(1, true),
             "hephaestus-wgpu 0.48.1 scales active heads by hw; non-unit MoH + MLP router must use zero-D2H path"

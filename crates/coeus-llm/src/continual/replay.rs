@@ -404,7 +404,10 @@ mod tests {
         assert_eq!(b1.len(), 32);
         let ids1: Vec<&str> = b1.iter().map(|r| r.conversation_id.as_str()).collect();
         let ids2: Vec<&str> = b2.iter().map(|r| r.conversation_id.as_str()).collect();
-        assert_eq!(ids1, ids2, "sample_batch must be deterministic for same seed/nonce");
+        assert_eq!(
+            ids1, ids2,
+            "sample_batch must be deterministic for same seed/nonce"
+        );
 
         // Exact stratified counts preserved.
         for &dom in &domains {
