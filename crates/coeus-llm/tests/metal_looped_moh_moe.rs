@@ -1165,6 +1165,7 @@ fn bench_metal_sparse_moh_long_context_kv_speedup() {
         ops.flash_decode_head_masked_into(d, &q, &k, &v, &hw, &out, hm_tiered_cfg)
     })
     .unwrap();
+    dev.synchronize().unwrap();
 
     let t_dense = Instant::now();
     for _ in 0..iters {
@@ -1176,6 +1177,7 @@ fn bench_metal_sparse_moh_long_context_kv_speedup() {
         })
         .unwrap();
     }
+    dev.synchronize().unwrap();
     let dense_ms = t_dense.elapsed().as_secs_f64() * 1e3 / (iters as f64);
 
     let t_sparse = Instant::now();
@@ -1188,6 +1190,7 @@ fn bench_metal_sparse_moh_long_context_kv_speedup() {
         })
         .unwrap();
     }
+    dev.synchronize().unwrap();
     let sparse_ms = t_sparse.elapsed().as_secs_f64() * 1e3 / (iters as f64);
 
     let t_tiered = Instant::now();
@@ -1200,6 +1203,7 @@ fn bench_metal_sparse_moh_long_context_kv_speedup() {
         })
         .unwrap();
     }
+    dev.synchronize().unwrap();
     let tiered_ms = t_tiered.elapsed().as_secs_f64() * 1e3 / (iters as f64);
 
     eprintln!(
@@ -1265,6 +1269,7 @@ fn bench_metal_sparse_moh_long_context_kv_speedup() {
         ops.flash_decode_head_masked_into(d, &q8, &k8, &v8, &hw8, &out8, hm8_tiered_cfg)
     })
     .unwrap();
+    dev.synchronize().unwrap();
 
     let t_dense8 = Instant::now();
     for _ in 0..iters8 {
@@ -1276,6 +1281,7 @@ fn bench_metal_sparse_moh_long_context_kv_speedup() {
         })
         .unwrap();
     }
+    dev.synchronize().unwrap();
     let dense8_ms = t_dense8.elapsed().as_secs_f64() * 1e3 / (iters8 as f64);
 
     let t_sparse8 = Instant::now();
@@ -1288,6 +1294,7 @@ fn bench_metal_sparse_moh_long_context_kv_speedup() {
         })
         .unwrap();
     }
+    dev.synchronize().unwrap();
     let sparse8_ms = t_sparse8.elapsed().as_secs_f64() * 1e3 / (iters8 as f64);
 
     let t_tiered8 = Instant::now();
@@ -1300,6 +1307,7 @@ fn bench_metal_sparse_moh_long_context_kv_speedup() {
         })
         .unwrap();
     }
+    dev.synchronize().unwrap();
     let tiered8_ms = t_tiered8.elapsed().as_secs_f64() * 1e3 / (iters8 as f64);
 
     eprintln!(
