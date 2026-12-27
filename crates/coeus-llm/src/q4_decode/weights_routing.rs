@@ -1,7 +1,7 @@
 use super::weights::{HostRouterRaw, HostSwiGluQuantized, PackedWeights, QuantizedSwiGlu};
 use coeus_metal::fused_q4::{
     Buffer, ComputeDevice, MetalBuffer, MetalDevice, MohHeadExpandConfig, SparseRouterConfig,
-    SparseRouterScoreKind,
+    SparseRouterMlpConfig, SparseRouterScoreKind,
 };
 use coeus_nn::{MixtureOfHeadsConfig, RouterConfig, RouterScoreKind};
 use eunomia::F16;
@@ -10,21 +10,58 @@ use eunomia::F16;
 pub(crate) struct GpuRouterWeights {
     pub(crate) config: RouterConfig,
     pub(crate) has_pre_norm: bool,
+    pub(crate) mlp_hidden: Option<usize>,
+    pub(crate) has_bias: bool,
+    pub(crate) norm_feature_weight: f32,
     /// `[hidden]` when `has_pre_norm == true`, or a 1-element dummy buffer otherwise.
     pub(crate) pre_norm_buf: MetalBuffer<F16>,
-    /// `[num_slots, hidden]` (`f32`) when `num_slots > 0`, or a 1-element dummy buffer.
+    /// `[mlp_hidden, hidden]` (`f32`) when `mlp_hidden.is_some()`, or a 1-element dummy buffer.
+    pub(crate) mlp_w1: MetalBuffer<f32>,
+    /// `[mlp_hidden]` (`f32`) when `mlp_hidden.is_some() && has_bias`, or a 1-element dummy buffer.
+    pub(crate) mlp_b1: MetalBuffer<f32>,
+    /// `[num_slots, hidden]` (linear) or `[num_slots, mlp_hidden]` (MLP) (`f32`).
     pub(crate) gate_w: MetalBuffer<f32>,
+    /// `[num_slots]` (`f32`) when `mlp_hidden.is_some() && has_bias`, or a 1-element dummy buffer.
+    pub(crate) gate_b: MetalBuffer<f32>,
     /// `[num_slots]` (`f32`) when `num_slots > 0`, or a 1-element dummy buffer.
     pub(crate) load_balance_bias: MetalBuffer<f32>,
 }
 
 impl GpuRouterWeights {
     pub(crate) fn upload(dev: &MetalDevice, raw: &HostRouterRaw) -> Result<Self, String> {
+        let has_nonzero_gate_b = raw
+            .gate_b
+            .as_ref()
+            .is_some_and(|b| b.iter().any(|&v| v != 0.0));
+        if raw.config.mlp_hidden.is_none()
+            && (has_nonzero_gate_b || raw.norm_feature_weight != 0.0)
+        {
+            return Err(
+                "Metal linear SparseRouter does not support non-zero bias or norm_feature_weight; configure router.mlp_hidden or disable bias/norm_feature"
+                    .to_owned(),
+            );
+        }
         let (has_pre_norm, pre_norm_f16) = match raw.pre_norm {
             Some(ref nw) if !nw.is_empty() => {
                 (true, nw.iter().map(|&v| F16::from_f32(v)).collect())
             }
             _ => (false, vec![F16::from_f32(1.0)]),
+        };
+        let mlp_hidden = raw.config.mlp_hidden;
+        let has_bias = mlp_hidden.is_some() && (raw.mlp_b1.is_some() || raw.gate_b.is_some());
+        let mlp_w1_vec = match raw.mlp_w1 {
+            Some(ref w) if !w.is_empty() => w.clone(),
+            _ => vec![0.0_f32],
+        };
+        let mlp_b1_vec = match (mlp_hidden, has_bias, raw.mlp_b1.as_ref()) {
+            (Some(_), true, Some(b)) if !b.is_empty() => b.clone(),
+            (Some(r), true, None) => vec![0.0_f32; r],
+            _ => vec![0.0_f32],
+        };
+        let gate_b_vec = match (mlp_hidden, has_bias, raw.gate_b.as_ref()) {
+            (Some(_), true, Some(b)) if !b.is_empty() => b.clone(),
+            (Some(_), true, None) => vec![0.0_f32; raw.config.num_slots.max(1)],
+            _ => vec![0.0_f32],
         };
         let gate_vec = if raw.gate_w.is_empty() {
             vec![0.0_f32]
@@ -39,8 +76,14 @@ impl GpuRouterWeights {
         Ok(Self {
             config: raw.config.clone(),
             has_pre_norm,
+            mlp_hidden,
+            has_bias,
+            norm_feature_weight: raw.norm_feature_weight,
             pre_norm_buf: dev.upload(&pre_norm_f16).map_err(|e| e.to_string())?,
+            mlp_w1: dev.upload(&mlp_w1_vec).map_err(|e| e.to_string())?,
+            mlp_b1: dev.upload(&mlp_b1_vec).map_err(|e| e.to_string())?,
             gate_w: dev.upload(&gate_vec).map_err(|e| e.to_string())?,
+            gate_b: dev.upload(&gate_b_vec).map_err(|e| e.to_string())?,
             load_balance_bias: dev.upload(&bias_vec).map_err(|e| e.to_string())?,
         })
     }
@@ -69,15 +112,35 @@ impl GpuRouterWeights {
         }
     }
 
+    pub(crate) fn router_mlp_cfg(
+        &self,
+        rows: usize,
+        hidden: usize,
+        routed_scale: f32,
+    ) -> Option<SparseRouterMlpConfig> {
+        self.mlp_hidden.map(|mlp_hidden| SparseRouterMlpConfig {
+            base: self.router_cfg(rows, hidden, routed_scale),
+            mlp_hidden,
+            has_bias: self.has_bias,
+            norm_feature_weight: self.norm_feature_weight,
+        })
+    }
+
     pub(crate) fn device_bytes(&self) -> u64 {
         self.pre_norm_buf.wgpu_buffer().raw().size()
+            + self.mlp_w1.wgpu_buffer().raw().size()
+            + self.mlp_b1.wgpu_buffer().raw().size()
             + self.gate_w.wgpu_buffer().raw().size()
+            + self.gate_b.wgpu_buffer().raw().size()
             + self.load_balance_bias.wgpu_buffer().raw().size()
     }
 
     pub(crate) fn collect_raw<'a>(&'a self, out: &mut Vec<&'a Buffer>) {
         out.push(self.pre_norm_buf.wgpu_buffer().raw());
+        out.push(self.mlp_w1.wgpu_buffer().raw());
+        out.push(self.mlp_b1.wgpu_buffer().raw());
         out.push(self.gate_w.wgpu_buffer().raw());
+        out.push(self.gate_b.wgpu_buffer().raw());
         out.push(self.load_balance_bias.wgpu_buffer().raw());
     }
 }

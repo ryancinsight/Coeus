@@ -70,7 +70,8 @@ impl LoopedQ4FusedMetalLm {
             && self.config.num_loops > 1
             && (!allow_mol_early_exit
                 || (!self.config.shared_kv_across_loops && self.config.mol.exit_threshold < 1.0));
-        let need_mol_host = use_mol_hard || use_mol_soft;
+        let use_sparse_mol_mod = self.can_run_sparse_mol_mod(seq_len, allow_mol_early_exit);
+        let need_mol_host = !use_sparse_mol_mod && (use_mol_hard || use_mol_soft);
 
         let mut extra_mlp_inters = Vec::new();
         let mut moe_shapes = Vec::new();
@@ -107,6 +108,7 @@ impl LoopedQ4FusedMetalLm {
                 .any(|ly| matches!(&ly.ffn, QuantizedFfn::Moe(m) if m.shared_experts.len() > 1)),
             moe_shapes,
             need_mol_weighted: self.config.mol.enabled && self.config.num_loops > 1,
+            need_sparse_mol_mod: use_sparse_mol_mod,
             extra_mlp_inters,
         };
 
@@ -114,6 +116,9 @@ impl LoopedQ4FusedMetalLm {
             Some(ref mut s) => {
                 if need_full_logits {
                     s.ensure_full_logits(self.device, m, l.vocab)?;
+                }
+                if use_sparse_mol_mod {
+                    s.ensure_sparse_depth(self.device, batch, l.d)?;
                 }
                 s
             }
@@ -143,7 +148,20 @@ impl LoopedQ4FusedMetalLm {
         let (cos_half, sin_half, rope_pos_offset) =
             self.resolve_rope_tables(ws, pos_offset, seq_len)?;
 
-        let executed_loops = if !need_mol_host {
+        let executed_loops = if use_sparse_mol_mod {
+            self.run_sparse_mol_mod_single_batch::<K>(
+                ws,
+                seq_len,
+                &l,
+                cos_half,
+                sin_half,
+                rope_pos_offset,
+                kv_stride,
+                kv_write_offset,
+                kv_len_after,
+                &mode,
+            )?
+        } else if !need_mol_host {
             self.run_dense_single_batch::<K>(
                 ws,
                 seq_len,

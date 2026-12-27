@@ -239,6 +239,29 @@ impl MetalLoopAdapter {
     }
 }
 
+pub(crate) struct GpuScalarGateWeights {
+    pub(crate) weight: MetalBuffer<f32>,
+    pub(crate) bias: f32,
+}
+
+impl GpuScalarGateWeights {
+    pub(crate) fn upload(
+        dev: &MetalDevice,
+        weight: &[f32],
+        bias: f32,
+    ) -> Result<Self, String> {
+        let w = if weight.is_empty() { &[0.0_f32][..] } else { weight };
+        Ok(Self {
+            weight: dev.upload(w).map_err(|e| e.to_string())?,
+            bias,
+        })
+    }
+
+    pub(crate) fn collect_raw<'a>(&'a self, out: &mut Vec<&'a Buffer>) {
+        out.push(self.weight.wgpu_buffer().raw());
+    }
+}
+
 pub(crate) struct MetalMolGate {
     pub(crate) weight: Vec<f32>,
     pub(crate) bias: f32,

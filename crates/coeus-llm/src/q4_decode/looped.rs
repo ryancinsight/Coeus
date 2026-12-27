@@ -1,4 +1,4 @@
-use super::looped_adapter::{MetalLoopAdapter, MetalMolGate};
+use super::looped_adapter::{GpuScalarGateWeights, MetalLoopAdapter, MetalMolGate};
 use super::weights::{
     extract_decoder_block_raw, quantize_all_parallel, tensor_to_f32_vec, to_f16_vec,
     upload_quantized_layers, validate_q4_config, LmHeadStorage, Q4Layer,
@@ -34,6 +34,8 @@ pub struct LoopedQ4FusedMetalLm {
     pub(super) coda: Vec<Q4Layer>,
     pub(super) loop_adapters: Vec<Vec<MetalLoopAdapter>>,
     pub(super) mol_gates: Vec<MetalMolGate>,
+    pub(super) mol_gates_gpu: Vec<GpuScalarGateWeights>,
+    pub(super) mod_routers_gpu: Vec<GpuScalarGateWeights>,
     pub(super) final_norm: MetalBuffer<F16>,
     pub(super) lm_head: LmHeadStorage,
     pub(super) cos_half: MetalBuffer<F16>,
@@ -72,6 +74,9 @@ impl Drop for LoopedQ4FusedMetalLm {
             for ad in row {
                 ad.collect_raw(&mut victims);
             }
+        }
+        for g in self.mol_gates_gpu.iter().chain(self.mod_routers_gpu.iter()) {
+            g.collect_raw(&mut victims);
         }
         self.device.evict_bind_group_cache_buffers(&victims);
     }
@@ -240,6 +245,7 @@ impl LoopedQ4FusedMetalLm {
         }
 
         let mut mol_gates = Vec::with_capacity(model.mol_halting_gates.len());
+        let mut mol_gates_gpu = Vec::with_capacity(model.mol_halting_gates.len());
         for gate in &model.mol_halting_gates {
             let weight = tensor_to_f32_vec(&gate.weight.tensor)?;
             let bias = match gate.bias {
@@ -249,7 +255,21 @@ impl LoopedQ4FusedMetalLm {
                     .unwrap_or(0.0),
                 None => 0.0,
             };
+            mol_gates_gpu.push(GpuScalarGateWeights::upload(device, &weight, bias)?);
             mol_gates.push(MetalMolGate { weight, bias });
+        }
+
+        let mut mod_routers_gpu = Vec::with_capacity(model.mod_routers.len());
+        for router in &model.mod_routers {
+            let weight = tensor_to_f32_vec(&router.weight.tensor)?;
+            let bias = match router.bias {
+                Some(ref b) => tensor_to_f32_vec(&b.tensor)?
+                    .first()
+                    .copied()
+                    .unwrap_or(0.0),
+                None => 0.0,
+            };
+            mod_routers_gpu.push(GpuScalarGateWeights::upload(device, &weight, bias)?);
         }
 
         let max_inter = prelude
@@ -270,6 +290,8 @@ impl LoopedQ4FusedMetalLm {
             coda,
             loop_adapters,
             mol_gates,
+            mol_gates_gpu,
+            mod_routers_gpu,
             final_norm,
             lm_head,
             cos_half,

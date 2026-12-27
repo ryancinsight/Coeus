@@ -8166,12 +8166,14 @@ fn metal_looped_distill_mod_and_grpo_smoke() {
             budget_loss_weight: 0.05,
             exit_threshold: 0.85,
             min_loops: 1,
+            ..MolConfig::default()
         },
         mod_cfg: ModConfig {
             enabled: true,
             capacity_ratio: 0.5,
             min_seq_len: 4,
             aux_loss_weight: 0.02,
+            ..ModConfig::default()
         },
         moh: None,
         moe: None,

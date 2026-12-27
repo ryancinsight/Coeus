@@ -47,8 +47,6 @@ pub(crate) fn build_moh_config(
     if let Some(h) = args.router_mlp_hidden {
         cfg.router.mlp_hidden = Some(h);
         cfg.router.use_bias = true;
-    } else if args.moe_upcycle == MoeUpcycleStrategy::ClusteredSplit {
-        cfg.router.use_bias = true;
     }
     cfg.validate(base_cfg.num_attention_heads, base_cfg.num_key_value_heads)?;
     Ok(Some(cfg))
@@ -99,8 +97,6 @@ pub(crate) fn build_moe_config(
     }
     if let Some(h) = args.router_mlp_hidden {
         cfg.router.mlp_hidden = Some(h);
-        cfg.router.use_bias = true;
-    } else if args.moe_upcycle == MoeUpcycleStrategy::ClusteredSplit {
         cfg.router.use_bias = true;
     }
     cfg.validate()?;
