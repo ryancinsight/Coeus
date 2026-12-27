@@ -1,0 +1,17 @@
+[package]
+name = "coeus-spatial"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Morphology, physical distance maps and level-set operators on Cartesian grids"
+
+[dependencies]
+aequitas.workspace = true
+gaia-cartesian = "0.5.0"
+moirai.workspace = true
+
+[lints]
+workspace = true

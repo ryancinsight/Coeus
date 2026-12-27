@@ -180,3 +180,24 @@ fn topk_allocation_count_is_independent_of_slice_count() {
         0,
     );
 }
+
+#[test]
+fn reusable_morphology_has_no_per_call_allocation() {
+    use coeus_ops::spatial::morphology::{Operation::*, Plan, Samples::*};
+    for rows in [4, 129] {
+        let plan = Plan::new([rows, 37], [3, 3], &[true; 9], [1, 1]).expect("footprint");
+        let src = vec![1.; rows * 37];
+        let mut out = vec![0.; src.len()];
+        let mut tmp = vec![0.; src.len()];
+        for op in [Erode, Dilate, Open, Close] {
+            for samples in [Binary, Grayscale] {
+                let n = allocations_during(|| {
+                    plan.apply_into(&src, op, samples, &mut out, &mut tmp)
+                        .expect("morphology")
+                });
+                assert_eq!(n, 0);
+                assert_eq!(out[38], 1.);
+            }
+        }
+    }
+}

@@ -47,6 +47,8 @@ pub mod rotate_half;
 pub mod shape;
 /// Sparse tensor operations (SpMM, SpMV, format conversions).
 pub mod sparse;
+/// Morphology, physical distance transforms and level-set primitives for contiguous tensor storage.
+pub mod spatial;
 /// Element-wise unary operations (activations, math functions).
 pub mod unary;
 

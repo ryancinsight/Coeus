@@ -12,6 +12,7 @@ keywords = ["tensor", "kernels", "matmul", "convolution", "reductions"]
 description = "Numerical tensor operators for Coeus."
 
 [dependencies]
+coeus-spatial = { version = "0.1.0", path = "../coeus-spatial" }
 coeus-core   = { workspace = true }
 coeus-tensor = { workspace = true }
 coeus-sparse = { workspace = true }
