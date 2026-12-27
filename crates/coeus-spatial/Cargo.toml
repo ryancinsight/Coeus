@@ -9,8 +9,11 @@ repository.workspace = true
 description = "Morphology, physical distance maps and level-set operators on Cartesian grids"
 
 [dependencies]
-aequitas.workspace = true
-gaia-cartesian = "0.5.0"
+# The units of `gaia-cartesian`, which are part of the public API here. The rest of
+# the workspace stays on Aequitas 0.12 with its providers and shares no units with
+# this crate.
+aequitas = { version = "0.14.1", default-features = false }
+gaia-cartesian = "0.6.1"
 moirai.workspace = true
 
 [lints]

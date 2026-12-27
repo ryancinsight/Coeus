@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- `[patch]` `coeus-spatial` uses `gaia-cartesian` 0.6.1 and its Aequitas 0.14. The crate has not been published, so it stays at 0.1.0.
+
 ## [0.35.0] - 2026-12-27 - Staged 4D Sparsity 6/6 Validation, Loop-0 SparseMoD Parity, Router Warmup LR & Zero-D2H Aliasing Fixes
 
 ### Added
