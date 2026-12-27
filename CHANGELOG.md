@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.34.1] - 2026-12-27 - Hephaestus 0.50.1/0.48.1 4D Shader Fixes, Batched General MoL Decode & 6/6 Looped Qwen3-0.6B Validation
+
+### Dependencies
+
+- Upgraded workspace dependencies to `hephaestus-core 0.50.1`, `hephaestus-host 0.47.1`, and `hephaestus-{wgpu,metal,cuda,rocm} 0.48.1` (PR #660, merge `d738c617`).
+- Workspace version cohort bumped `0.34.0 -> 0.34.1` (`coeus-core` remains `0.16.2`, `coeus-python` remains `0.12.1`, `coeus-spatial` remains `0.1.0`).
+
+### Performance
+
+- Unlocked zero-D2H multi-head `SparseMoH` (`non_unit_active` guard removed in `can_run_sparse_mol_mod`), leveraging `hephaestus-wgpu 0.48.1`'s active-head `hw` scaling, 8-subgroup `vec4` `flash_decode_row_indexed`, and `@workgroup_size(32, 8)` `router_mlp` shaders.
+  - Real `Qwen/Qwen3-0.6B` (`2+4x3+2`, `win=128+sink4`, M4 Max): `G1B` (`ClusteredSplit`, linear) `B=1: 3.4 -> 282.5 tok/s` (`83.1x`), `B=8: 26.8 -> 820.3 agg tok/s` (`30.6x`); `G1C` (`--router-mlp-hidden 64`) `B=1: 5.0 -> 267.4 tok/s` (`53.5x`), `B=8: 39.3 -> 810.1 agg tok/s` (`20.6x`).
+- Batched `LoopedQ4FusedMetalLm::run_general_pipeline` to submit at most one Metal command batch per executed loop plus one final batch (down from ~62 submits/token on `0+28x2+0`). Combined with `--lora-rank 0`, post-distill `Q8` decode improved `2.36x` at `B=1` (`49.2 -> 116.1 tok/s` mean) and `1.76x` at `B=8` (`388.2 -> 684.7 agg tok/s`, `steady_misses=+0`, `pool_misses=+0`).
+
+### Fixed & Changed
+
+- Normalized `mod_aux_loss` by layer count in `crates/coeus-llm/src/looped.rs`.
+- Fixed `loop-distill` answer evaluation `--max-new-tokens` override handling in `eval.rs`.
+- Added `--ce-weight` CLI flag (with validation tests covering negative, zero, `NaN`, and `inf` values) to `loop-distill`.
+- Added deterministic Fisher-Yates domain-interleaving shuffle to `ReplayBuffer::sample_batch_with_nonce` so single-sample training loops do not train on contiguous single-domain blocks.
+- Tightened `metal_looped_4d_sparse` Case 4 parity assertions (non-unit `top_k = 2` MoH + MLP router + `norm_topk_prob = false`).
+
+### Verification
+
+- Verified `6/6 (100%)` on `AnswerEvalSuite::atlas_default()` with looped `Q8` fused Metal `Qwen/Qwen3-0.6B` (`0+28x2+0`, `strided`, `shared-kv`, `sparse-mol`, `--lora-rank 0`, non-leaked 48-record corpus max word Jaccard `0.280`, Qwen3 native `<think>\n\n</think>\n\n` prefix, `mean_tok/s=116.1`).
+
 ## [0.34.0] - 2026-12-27 - 4D Sparsity (`SparseMoH + SparseMoE + SparseMoL + SparseMoD`), MoEfication `ClusteredSplit`, Upgraded Routers, Zero-D2H Indirect GPU Decode & Causal MoD Predictor
 
 ### Breaking / SemVer Notes

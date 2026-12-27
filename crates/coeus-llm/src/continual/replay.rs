@@ -273,6 +273,14 @@ impl ReplayBuffer {
             out.push(leftover_pool[i].clone());
             i += 1;
         }
+        // Deterministically interleave domains so single-sample SGD/AdamW loops
+        // do not train on long contiguous single-domain blocks.
+        if out.len() > 1 {
+            for idx in 0..(out.len() - 1) {
+                let swap_idx = idx + next_usize(out.len() - idx);
+                out.swap(idx, swap_idx);
+            }
+        }
         out
     }
 
@@ -341,5 +349,80 @@ impl ReplayBuffer {
             buffer.push(rec);
         }
         Ok(buffer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokenizer::{ChatRole, ChatTurn};
+
+    fn dummy_record(id: &str, domain: DomainTag) -> ConversationRecord {
+        ConversationRecord {
+            conversation_id: id.to_owned(),
+            source_model: "unit_test".to_owned(),
+            timestamp: None,
+            domain_tags: vec![domain],
+            turns: vec![
+                ChatTurn {
+                    role: ChatRole::User,
+                    content: format!("q {id}"),
+                    reasoning: None,
+                },
+                ChatTurn {
+                    role: ChatRole::Assistant,
+                    content: format!("a {id}"),
+                    reasoning: None,
+                },
+            ],
+            quality_score: 1.0,
+            verification: VerificationStatus::Unverified,
+        }
+    }
+
+    #[test]
+    fn sample_batch_interleaves_domains_deterministically_preserving_quotas() {
+        let mut buf = ReplayBuffer::new();
+        let domains = [
+            DomainTag::Ultrasound,
+            DomainTag::Physics,
+            DomainTag::Biology,
+            DomainTag::Rust,
+        ];
+        for (d_idx, &dom) in domains.iter().enumerate() {
+            for i in 0..8 {
+                buf.push(dummy_record(&format!("d{d_idx}_{i}"), dom));
+            }
+        }
+        let cfg = ReplayConfig {
+            new_ratio: 0.0,
+            seed: 42,
+            ..ReplayConfig::default()
+        };
+        let b1 = buf.sample_batch(&[], 32, &cfg);
+        let b2 = buf.sample_batch(&[], 32, &cfg);
+        assert_eq!(b1.len(), 32);
+        let ids1: Vec<&str> = b1.iter().map(|r| r.conversation_id.as_str()).collect();
+        let ids2: Vec<&str> = b2.iter().map(|r| r.conversation_id.as_str()).collect();
+        assert_eq!(
+            ids1, ids2,
+            "sample_batch must be deterministic for same seed/nonce"
+        );
+
+        // Exact stratified counts preserved.
+        for &dom in &domains {
+            let count = b1.iter().filter(|r| r.domain_tags[0] == dom).count();
+            assert_eq!(count, 8, "expected 8 records for {dom:?}");
+        }
+
+        // Domains must be interleaved (not emitted as 4 contiguous 8-record blocks).
+        let transitions = b1
+            .windows(2)
+            .filter(|w| w[0].domain_tags[0] != w[1].domain_tags[0])
+            .count();
+        assert!(
+            transitions >= 12,
+            "expected interleaved domain ordering, got only {transitions} transitions"
+        );
     }
 }

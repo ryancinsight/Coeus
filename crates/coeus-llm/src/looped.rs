@@ -2422,6 +2422,7 @@ impl<
         let mut h = self.embed_input_ids(input_ids, batch_size)?;
         let mut taps: Vec<Var<T, B>> = Vec::new();
         let mut mod_aux_acc: Option<Var<T, B>> = None;
+        let mut mod_aux_count = 0usize;
         let mut mod_skipped = 0usize;
         let mut mod_total = 0usize;
         let unique_n = self.prelude.len() + self.core.len() + self.coda.len();
@@ -2593,6 +2594,7 @@ impl<
                 };
                 if let Some(aux) = aux_opt {
                     add_opt_loss(&mut mod_aux_acc, aux)?;
+                    mod_aux_count += 1;
                 }
                 record_routing_aux(self.prelude.len() + b, r_aux)?;
                 mod_skipped += sk;
@@ -2718,6 +2720,13 @@ impl<
         };
 
         let mod_aux_loss = match mod_aux_acc {
+            Some(v) if mod_aux_count > 1 => {
+                let inv = scalar_var(
+                    1.0 / <f64 as FloatElement>::from_count(mod_aux_count),
+                    &backend,
+                )?;
+                coeus_autograd::mul(&v, &inv).map_err(|e| e.to_string())?
+            }
             Some(v) => v,
             None => Var::new(
                 Tensor::zeros_on([1], &backend).map_err(|e| e.to_string())?,

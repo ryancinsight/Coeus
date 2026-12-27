@@ -315,12 +315,18 @@ fn metal_4d_sparse_mol_mod_zero_d2h_and_zero_steady_misses() {
         "exit_threshold=1.0 with sparse_decode=true must match unweighted full-depth"
     );
 
-    // Case 4: Non-unit MoH weights (`top_k = 2, routed_scale = 0.7`) fall back cleanly and match CPU.
-    let mut base_moh = base_cfg_4d(128, 128, 4, 4, 64, 4);
+    // Case 4: Non-unit MoH weights (`top_k = 2, routed_scale = 0.75, shared_scale = 1.25`)
+    // + MLP router (`r = 32`) execute on the zero-D2H path (unlocked by hephaestus-wgpu 0.48.1)
+    // and match the head-masked pipeline.
+    let base_moh = base_cfg_4d(128, 128, 4, 4, 64, 4);
     let mut moh2 = MixtureOfHeadsConfig::kv_grouped(4, 1, 2);
-    moh2.routed_weight_scale = 0.7;
+    moh2.routed_weight_scale = 0.75;
+    moh2.shared_weight_scale = 1.25;
+    moh2.router.mlp_hidden = Some(32);
+    moh2.router.use_bias = true;
+    moh2.router.norm_topk_prob = false;
     let cfg_moh2 = LoopedConfig {
-        base: base_moh.clone(),
+        base: base_moh,
         prelude_layers: 1,
         core_blocks: 1,
         num_loops: 2,
@@ -342,7 +348,6 @@ fn metal_4d_sparse_mol_mod_zero_d2h_and_zero_steady_misses() {
         moe: None,
         moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
     };
-    base_moh.tie_word_embeddings = true;
     let cpu_moh2 = LoopedCausalLm::<f32, MoiraiBackend>::new(cfg_moh2, 0, 831).unwrap();
     let qm_moh2 = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
         &cpu_moh2,
@@ -352,24 +357,29 @@ fn metal_4d_sparse_mol_mod_zero_d2h_and_zero_steady_misses() {
     .unwrap();
     let mut cpu_moh2_host = cpu_moh2.clone();
     cpu_moh2_host.config.mol.sparse_decode = false;
+    cpu_moh2_host.config.mod_cfg.sparse_decode = false;
     let qm_moh2_host = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
         &cpu_moh2_host,
         QuantScheme::Q8Group64,
         false,
     )
     .unwrap();
+    let got_moh2 = qm_moh2.generate_with_metrics(&prompt, &gen_cfg).unwrap();
+    let host_moh2 = qm_moh2_host
+        .generate_with_metrics(&prompt, &gen_cfg)
+        .unwrap();
+    assert_eq!(got_moh2.generation.tokens.len(), 10);
     assert_eq!(
-        qm_moh2
-            .generate_with_metrics(&prompt, &gen_cfg)
-            .unwrap()
-            .generation
-            .tokens,
-        qm_moh2_host
-            .generate_with_metrics(&prompt, &gen_cfg)
-            .unwrap()
-            .generation
-            .tokens,
-        "Non-unit MoH weights must fall back to head-masked pipeline cleanly"
+        got_moh2.telemetry.steady_bind_group_misses, 0,
+        "Case 4 zero-D2H path must hit zero steady bind-group misses"
+    );
+    assert_eq!(
+        got_moh2.telemetry.decode_storage_pool_misses, 0,
+        "Case 4 zero-D2H path must hit zero decode storage-pool misses"
+    );
+    assert_eq!(
+        got_moh2.generation.tokens, host_moh2.generation.tokens,
+        "Non-unit MoH weights + MLP router zero-D2H 4D path must match head-masked pipeline"
     );
 
     // Case 5: Negative check — linear router with non-zero bias must fail fast at Metal upload.
