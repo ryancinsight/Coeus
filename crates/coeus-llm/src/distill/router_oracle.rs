@@ -1,6 +1,6 @@
-//! 4-axis teacher-oracle router distillation, frozen-backbone retention evaluation
-//! (`KL(teacher || student)` and student NLL), and router-only warmup with linear
-//! soft-to-sparse annealing.
+//! Teacher-KL + 4-axis aux/stability router warmup, frozen-backbone retention
+//! evaluation (`KL(teacher || student)` and student NLL), linear soft-to-sparse
+//! annealing, and standalone per-token oracle KL helper [`compute_router_oracle_loss`].
 
 use crate::looped::LoopedCausalLm;
 use crate::model::CausalLm;
@@ -62,9 +62,11 @@ pub struct RetentionEvalMetrics {
 pub struct RouterOracleStepMetrics {
     /// Total warmup objective (`kd + oracle`).
     pub total_loss: f64,
-    /// Teacher-logit forward KL (or CE fallback) component.
+    /// Teacher-logit forward KL (or CE fallback when `teacher_top_ids` is absent).
     pub kd_loss: f64,
-    /// 4-axis oracle aux/stability loss component.
+    /// `true` when `kd_loss` fell back to masked cross-entropy.
+    pub used_ce_fallback: bool,
+    /// Combined 4-axis aux/stability loss component.
     pub oracle_loss: f64,
     /// Active `soft_to_sparse_alpha` used on this step.
     pub soft_alpha: f64,
@@ -138,7 +140,8 @@ where
     let ln_t = coeus_autograd::log(&safe_t).map_err(|e| e.to_string())?;
     let diff = coeus_autograd::sub(&ln_t, &ln_p).map_err(|e| e.to_string())?;
     let term = coeus_autograd::mul(&tgt_v, &diff).map_err(|e| e.to_string())?;
-    coeus_autograd::mean(&term).map_err(|e| e.to_string())
+    let per_tok = coeus_autograd::sum_axis(&term, shape.len() - 1).map_err(|e| e.to_string())?;
+    coeus_autograd::mean(&per_tok).map_err(|e| e.to_string())
 }
 
 /// Build a detached uniform/energy-weighted oracle target `[num_slots]` from per-slot
@@ -187,6 +190,12 @@ where
     let _ng = no_grad_guard();
     let backend = B::default();
     let vocab = teacher.config.vocab_size;
+    if student.config.base.vocab_size != vocab {
+        return Err(format!(
+            "evaluate_retention_vs_teacher vocab mismatch: teacher={vocab} student={}",
+            student.config.base.vocab_size
+        ));
+    }
     let t_dim = teacher.config.hidden_size;
     let s_dim = student.config.base.hidden_size;
     let chunk_toks = (8_388_608 / vocab.max(1)).clamp(1, 32);
@@ -322,9 +331,7 @@ where
     model.freeze_for_router_warmup()?;
     let params = model.trainable_named_parameters();
     if params.is_empty() {
-        if !keep_backbone_frozen {
-            model.unfreeze_transformer_blocks()?;
-        }
+        model.restore_after_router_warmup(keep_backbone_frozen)?;
         return Ok(Vec::new());
     }
     let backend = B::default();
@@ -378,6 +385,9 @@ where
         let total_active = sample.assistant_mask.iter().filter(|&&m| m).count();
 
         let mut inner_err: Option<String> = None;
+        let used_ce_fallback = sample.teacher_top_ids.is_none()
+            || sample.teacher_top_logprobs.is_none()
+            || sample.top_k == 0;
         let batch_res = backend.with_batch(|_| {
             let step_res: Result<_, String> = (|| {
                 let aux = model.forward_with_hidden_taps_and_aux(&sample.input_ids, 1, 0, None)?;
@@ -526,6 +536,7 @@ where
         history.push(RouterOracleStepMetrics {
             total_loss: total_val,
             kd_loss: kd_val,
+            used_ce_fallback,
             oracle_loss: oracle_val,
             soft_alpha: alpha,
             grad_norm: gnorm,
@@ -533,228 +544,10 @@ where
     }
 
     model.set_soft_to_sparse_alpha(1.0);
-    if !keep_backbone_frozen {
-        model.unfreeze_transformer_blocks()?;
-    }
+    model.restore_after_router_warmup(keep_backbone_frozen)?;
     Ok(history)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::CausalLmConfig;
-    use crate::looped::{LoopInitStrategy, LoopedConfig};
-    use coeus_core::MoiraiBackend;
-    use coeus_nn::{MixtureOfHeadsConfig, MoeConfig, MoeUpcycleStrategy};
-
-    #[test]
-    fn energy_oracle_distribution_normalizes_and_sharpens() {
-        let uniform = energy_oracle_distribution(&[1.0, 1.0, 1.0, 1.0], 1.0);
-        assert_eq!(uniform.len(), 4);
-        let sum: f32 = uniform.iter().sum();
-        assert!((sum - 1.0).abs() < 1e-5);
-        assert!((uniform[0] - 0.25).abs() < 1e-5);
-
-        let sharp = energy_oracle_distribution(&[0.0, 2.0, 0.0], 0.5);
-        assert!(sharp[1] > 0.9);
-        assert!((sharp.iter().sum::<f32>() - 1.0).abs() < 1e-5);
-    }
-
-    #[test]
-    fn compute_router_oracle_loss_zero_at_match_and_backprops() {
-        let backend = MoiraiBackend::default();
-        let probs = Var::new(
-            Tensor::from_slice_on([1, 4], &[0.1_f32, 0.4, 0.2, 0.3], &backend)
-                .expect("probs tensor"),
-            true,
-        )
-        .expect("probs var");
-        let loss_same =
-            compute_router_oracle_loss(&probs, &[0.1, 0.4, 0.2, 0.3]).expect("same kl");
-        let v_same = loss_same.tensor.to_vec().expect("to_vec")[0];
-        assert!(v_same.abs() < 1e-5, "expected ~0 KL, got {v_same}");
-
-        let loss_diff =
-            compute_router_oracle_loss(&probs, &[0.7, 0.1, 0.1, 0.1]).expect("diff kl");
-        let v_diff = loss_diff.tensor.to_vec().expect("to_vec")[0];
-        assert!(v_diff > 0.1, "expected positive KL, got {v_diff}");
-        loss_diff.backward().expect("backward");
-        let g = probs.grad().expect("grad").to_vec().expect("g vec");
-        assert!(g[0] < 0.0, "expected negative grad on under-weighted slot 0, got {g:?}");
-    }
-
-    #[test]
-    fn retention_eval_and_router_warmup_keep_backbone_frozen() {
-        let mut base = CausalLmConfig::tiny_scratch(259);
-        base.num_hidden_layers = 4;
-        base.num_attention_heads = 4;
-        base.num_key_value_heads = 2;
-        base.head_dim = 16;
-        base.hidden_size = 64;
-        base.intermediate_size = 128;
-        let teacher = CausalLm::<f32, MoiraiBackend>::new(base.clone(), 11).expect("teacher");
-        let mut moe = MoeConfig::with_shared_expert(2, 1, 64, 64);
-        moe.router.mlp_hidden = Some(16);
-        moe.router.use_bias = true;
-        let looped_cfg = LoopedConfig {
-            base,
-            prelude_layers: 1,
-            core_blocks: 1,
-            num_loops: 2,
-            coda_layers: 1,
-            shared_kv_across_loops: true,
-            use_prelude_injection: true,
-            log_length_scale_alpha: 0.1,
-            rope_table_cap: 256,
-            mol: crate::looped::MolConfig {
-                target_avg_loops: 1.5,
-                ..crate::looped::MolConfig::default()
-            },
-            mod_cfg: crate::looped::ModConfig::default(),
-            moh: Some(MixtureOfHeadsConfig::kv_grouped(2, 1, 1)),
-            moe: Some(moe),
-            moe_upcycle: MoeUpcycleStrategy::ClusteredSplit,
-        };
-        let mut student = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
-            &teacher,
-            looped_cfg,
-            LoopInitStrategy::StridedFirst,
-            0,
-            7,
-        )
-        .expect("student");
-        let seq = vec![1usize, 5, 12, 3, 9, 2, 7];
-        let pre = evaluate_retention_vs_teacher(&teacher, &student, &[seq.clone()])
-            .expect("pre retention");
-        assert!(pre.tokens == seq.len() - 1);
-        assert!(pre.mean_kl.is_finite() && pre.mean_nll.is_finite());
-
-        // Snapshot backbone weight before warmup.
-        let bb_before = student.prelude[0]
-            .self_attn
-            .q_proj
-            .weight
-            .tensor
-            .to_vec()
-            .expect("q before");
-
-        let sample = LoopedDistillSample {
-            input_ids: seq[..seq.len() - 1].to_vec(),
-            target_ids: seq[1..].to_vec(),
-            assistant_mask: vec![true; seq.len() - 1],
-            teacher_top_ids: None,
-            teacher_top_logprobs: None,
-            top_k: 0,
-            anchor_top_ids: None,
-            anchor_top_logprobs: None,
-            anchor_top_k: 0,
-        };
-        let cfg = RouterOracleConfig {
-            warmup_steps: 3,
-            soft_to_sparse: true,
-            oracle_weight: 0.1,
-            warmup_lr: 5e-3,
-            ..RouterOracleConfig::default()
-        };
-        let hist = run_router_oracle_warmup(&mut student, &[sample], &cfg, true).expect("warmup");
-        assert_eq!(hist.len(), 3);
-        assert!((hist[0].soft_alpha - 0.0).abs() < 1e-6);
-        assert!((hist[2].soft_alpha - 1.0).abs() < 1e-6);
-        assert!(hist.iter().all(|m| m.total_loss.is_finite()));
-
-        let bb_after = student.prelude[0]
-            .self_attn
-            .q_proj
-            .weight
-            .tensor
-            .to_vec()
-            .expect("q after");
-        assert_eq!(bb_before, bb_after, "backbone must remain strictly frozen during warmup");
-    }
-
-    #[test]
-    fn causal_mod_predictor_bce_and_sparse_decode_skip() {
-        let mut base = CausalLmConfig::tiny_scratch(259);
-        base.num_hidden_layers = 4;
-        base.num_attention_heads = 4;
-        base.num_key_value_heads = 2;
-        base.head_dim = 16;
-        base.hidden_size = 64;
-        base.intermediate_size = 128;
-        let teacher = CausalLm::<f32, MoiraiBackend>::new(base.clone(), 13).expect("teacher");
-        let looped_cfg = LoopedConfig {
-            base,
-            prelude_layers: 1,
-            core_blocks: 1,
-            num_loops: 2,
-            coda_layers: 1,
-            shared_kv_across_loops: true,
-            use_prelude_injection: true,
-            log_length_scale_alpha: 0.1,
-            rope_table_cap: 256,
-            mol: crate::looped::MolConfig {
-                target_avg_loops: 1.5,
-                ..crate::looped::MolConfig::default()
-            },
-            mod_cfg: crate::looped::ModConfig {
-                enabled: true,
-                capacity_ratio: 0.5,
-                min_seq_len: 4,
-                aux_loss_weight: 0.02,
-                decode_threshold: 0.99,
-                causal_predictor_weight: 0.25,
-                sparse_decode: true,
-            },
-            moh: None,
-            moe: None,
-            moe_upcycle: MoeUpcycleStrategy::SplitWidth,
-        };
-        let mut student = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
-            &teacher,
-            looped_cfg,
-            LoopInitStrategy::StridedFirst,
-            0,
-            7,
-        )
-        .expect("student");
-        // Verify causal MoD predictor BCE loss is finite and produces gradients on mod_routers.
-        let aux = student
-            .forward_with_hidden_taps_and_aux(&[1, 2, 3, 4, 5, 6, 7, 8], 1, 0, None)
-            .expect("prefill mod");
-        let bce_val = aux.mod_aux_loss.tensor.to_vec().expect("mod aux")[0];
-        assert!(bce_val.is_finite() && bce_val > 0.0, "expected finite positive mod aux, got {bce_val}");
-        aux.mod_aux_loss.backward().expect("mod aux backward");
-        let g = student.mod_routers[0]
-            .weight
-            .grad()
-            .expect("mod router grad")
-            .to_vec()
-            .expect("grad vec");
-        assert!(g.iter().any(|&v| v.abs() > 0.0), "expected non-zero grad on mod_router");
-
-        // Force router bias strongly negative so decode_threshold=0.99 skips loop >= 1.
-        let backend = MoiraiBackend::default();
-        student.mod_routers[0].bias = Some(
-            Var::new(Tensor::full_on([1], -10.0_f32, &backend).expect("neg bias"), false)
-                .expect("bias var"),
-        );
-        let g_cfg = crate::generate::GenerationConfig {
-            max_new_tokens: 2,
-            temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            repetition_penalty: 1.0,
-            min_p: 0.0,
-            stop_token_ids: Vec::new(),
-            seed: 1,
-        };
-        let gen = student
-            .generate_with_metrics(&[1, 2, 3, 4], &g_cfg, 64)
-            .expect("generate with sparse mod");
-        assert!(
-            gen.mod_tokens_skipped_pct > 0.0,
-            "expected sparse_decode to skip tokens, got {}",
-            gen.mod_tokens_skipped_pct
-        );
-    }
-}
+#[path = "router_oracle_tests.rs"]
+mod tests;

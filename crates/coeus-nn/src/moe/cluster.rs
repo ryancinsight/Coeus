@@ -31,6 +31,13 @@ pub fn cluster_dense_swiglu_neurons(
     num_routed: usize,
     expert_inter: usize,
 ) -> ClusteredNeurons {
+    if src_inter == 0 || num_routed == 0 || expert_inter == 0 {
+        return (
+            vec![Vec::new(); num_shared],
+            vec![Vec::new(); num_routed],
+            vec![vec![0.0_f64; d_model]; num_routed],
+        );
+    }
     // 1. Score every neuron by `||gate[i]||_2 * ||down[:, i]||_2`.
     let mut ranked: Vec<(usize, f64)> = (0..src_inter)
         .map(|i| {
@@ -88,25 +95,21 @@ pub fn cluster_dense_swiglu_neurons(
     };
     let keys: Vec<Vec<f64>> = pool.iter().map(|&n| unit_key(n)).collect();
 
-    // 5. Deterministic farthest-point seeding for spherical k-means.
+    // 5. Deterministic farthest-point seeding for spherical k-means (O(K*N*D)).
     let mut centroids: Vec<Vec<f64>> = Vec::with_capacity(num_routed);
     centroids.push(keys[0].clone());
-    let mut min_sim = vec![1.0_f64; keys.len()];
+    let mut max_sim = vec![f64::NEG_INFINITY; keys.len()];
     for _ in 1..num_routed {
         let last = centroids.last().expect("non-empty centroids");
         let mut best_idx = 0usize;
         let mut lowest_max_sim = f64::INFINITY;
         for (i, k) in keys.iter().enumerate() {
             let sim: f64 = k.iter().zip(last.iter()).map(|(a, b)| a * b).sum();
-            let cur = sim.min(min_sim[i]);
-            min_sim[i] = cur;
-            // Pick vector least aligned (smallest cosine similarity) with existing centroids.
-            let max_sim_to_any = centroids
-                .iter()
-                .map(|c| k.iter().zip(c.iter()).map(|(a, b)| a * b).sum::<f64>())
-                .fold(f64::NEG_INFINITY, f64::max);
-            if max_sim_to_any < lowest_max_sim {
-                lowest_max_sim = max_sim_to_any;
+            let cur = sim.max(max_sim[i]);
+            max_sim[i] = cur;
+            // Pick vector least aligned (smallest max cosine similarity) with existing centroids.
+            if cur < lowest_max_sim {
+                lowest_max_sim = cur;
                 best_idx = i;
             }
         }

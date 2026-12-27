@@ -223,7 +223,7 @@ fn metal_4d_sparse_mol_mod_zero_d2h_and_zero_steady_misses() {
         }
     }
 
-    // Case 2: All active MoD (bias = +10.0) parity vs host-synced `run_general_pipeline` (`sparse_decode = false`).
+    // Case 2: SparseMoL-only parity vs host-synced `run_general_pipeline` (`sparse_decode = false`).
     let active_sparse = build_4d_model(true, false, true, 0.0, 0.85, 811);
     let active_host = build_4d_model(false, false, true, 0.0, 0.85, 811);
     let qm_sparse = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
@@ -244,13 +244,113 @@ fn metal_4d_sparse_mol_mod_zero_d2h_and_zero_steady_misses() {
         out_sparse.generation.tokens, out_host.generation.tokens,
         "Zero-D2H SparseMoL Q8 tokens must match host-synced MoL exactly"
     );
-    let _ = qm_sparse.generate_batched_with_metrics(&prompts_b8, &gen_cfg).unwrap();
-    let b8_sparse = qm_sparse.generate_batched_with_metrics(&prompts_b8, &gen_cfg).unwrap();
-    assert_eq!(b8_sparse.telemetry.steady_bind_group_misses, 0);
-    assert_eq!(b8_sparse.telemetry.decode_storage_pool_misses, 0);
-    for (i, seq) in b8_sparse.sequences.iter().enumerate() {
-        assert_eq!(seq, &out_sparse.generation.tokens, "SparseMoL Q8 B=8 seq[{i}] diverged from B=1");
+    // Staggered distinct prompts across B=4 must match individual B=1 runs with 0 steady misses.
+    let p_stag = [
+        vec![3usize, 7, 11, 13, 17, 19, 23, 29],
+        vec![5, 9, 13, 17, 21, 25, 29, 33],
+        vec![4, 8, 12, 16, 20, 24, 28, 32],
+        vec![6, 10, 14, 18, 22, 26, 30, 34],
+    ];
+    let p_refs: Vec<&[usize]> = p_stag.iter().map(Vec::as_slice).collect();
+    let expected_b1: Vec<Vec<usize>> = p_stag
+        .iter()
+        .map(|p| qm_sparse.generate_with_metrics(p, &gen_cfg).unwrap().generation.tokens)
+        .collect();
+    let _ = qm_sparse.generate_batched_with_metrics(&p_refs, &gen_cfg).unwrap();
+    let b4_stag = qm_sparse.generate_batched_with_metrics(&p_refs, &gen_cfg).unwrap();
+    assert_eq!(b4_stag.telemetry.steady_bind_group_misses, 0);
+    assert_eq!(b4_stag.telemetry.decode_storage_pool_misses, 0);
+    for (i, (got, exp)) in b4_stag.sequences.iter().zip(expected_b1.iter()).enumerate() {
+        assert_eq!(got, exp, "staggered B=4 seq[{i}] diverged from B=1");
     }
+
+    // Case 3: `mol.exit_threshold == 1.0 && sparse_decode == true` must match unweighted full-depth.
+    let full_sparse = build_4d_model(true, false, true, 0.0, 1.0, 821);
+    let full_dense = build_4d_model(false, false, true, 0.0, 1.0, 821);
+    let qm_fs = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
+        &full_sparse,
+        QuantScheme::Q8Group64,
+        false,
+    )
+    .unwrap();
+    let qm_fd = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
+        &full_dense,
+        QuantScheme::Q8Group64,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        qm_fs.generate_with_metrics(&prompt, &gen_cfg).unwrap().generation.tokens,
+        qm_fd.generate_with_metrics(&prompt, &gen_cfg).unwrap().generation.tokens,
+        "exit_threshold=1.0 with sparse_decode=true must match unweighted full-depth"
+    );
+
+    // Case 4: Non-unit MoH weights (`top_k = 2, routed_scale = 0.7`) fall back cleanly and match CPU.
+    let mut base_moh = base_cfg_4d(128, 128, 4, 4, 64, 4);
+    let mut moh2 = MixtureOfHeadsConfig::kv_grouped(4, 1, 2);
+    moh2.routed_weight_scale = 0.7;
+    let cfg_moh2 = LoopedConfig {
+        base: base_moh.clone(),
+        prelude_layers: 1,
+        core_blocks: 1,
+        num_loops: 2,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: false,
+        log_length_scale_alpha: 0.05,
+        rope_table_cap: 256,
+        mol: MolConfig {
+            enabled: true,
+            target_avg_loops: 1.5,
+            budget_loss_weight: 0.05,
+            exit_threshold: 0.85,
+            min_loops: 1,
+            sparse_decode: true,
+        },
+        mod_cfg: ModConfig::default(),
+        moh: Some(moh2),
+        moe: None,
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+    base_moh.tie_word_embeddings = true;
+    let cpu_moh2 = LoopedCausalLm::<f32, MoiraiBackend>::new(cfg_moh2, 0, 831).unwrap();
+    let qm_moh2 = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
+        &cpu_moh2,
+        QuantScheme::Q8Group64,
+        false,
+    )
+    .unwrap();
+    let mut cpu_moh2_host = cpu_moh2.clone();
+    cpu_moh2_host.config.mol.sparse_decode = false;
+    let qm_moh2_host = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
+        &cpu_moh2_host,
+        QuantScheme::Q8Group64,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        qm_moh2.generate_with_metrics(&prompt, &gen_cfg).unwrap().generation.tokens,
+        qm_moh2_host.generate_with_metrics(&prompt, &gen_cfg).unwrap().generation.tokens,
+        "Non-unit MoH weights must fall back to head-masked pipeline cleanly"
+    );
+
+    // Case 5: Negative check — linear router with non-zero bias must fail fast at Metal upload.
+    let mut bad_bias = build_4d_model(false, false, false, 0.0, 1.0, 841);
+    let backend = MoiraiBackend::default();
+    bad_bias.prelude[0].moh_gate.as_mut().unwrap().router.gate.bias = Some(
+        Var::new(Tensor::full_on([3], 0.5_f32, &backend).unwrap(), false).unwrap(),
+    );
+    let err = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
+        &bad_bias,
+        QuantScheme::Q8Group64,
+        false,
+    )
+    .err()
+    .expect("linear router with non-zero bias must be rejected");
+    assert!(
+        err.contains("does not support non-zero bias"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]

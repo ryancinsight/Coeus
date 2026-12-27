@@ -137,7 +137,20 @@ fn mlp_bias_norm_feature_soft_to_sparse_and_direction_init() {
     loss.backward().expect("backward");
     assert!(router.mlp_up.as_ref().expect("mlp_up").weight.grad().is_some());
     assert!(router.norm_feature_weight.as_ref().expect("nfw").grad().is_some());
+    assert_eq!(router.norm_feature_weight.as_ref().expect("nfw").tensor.shape(), &[num_slots]);
     assert!(router.parameters().len() == router.named_parameters("r").len());
     router.set_soft_to_sparse_alpha(1.0);
     assert_eq!(router.config.soft_to_sparse_alpha, 1.0);
+
+    // Verify `mlp_hidden < num_slots` gives non-zero gate weights for ALL slots (s >= mlp_hidden).
+    let mut cfg_small = RouterConfig::new(num_slots, 1);
+    cfg_small.mlp_hidden = Some(2);
+    cfg_small.use_bias = true;
+    let mut r_small = SparseRouter::<f32, MoiraiBackend>::new(d_model, cfg_small, 21).expect("small");
+    r_small.init_from_directions(&dirs, 0.5).expect("init small");
+    let w2 = r_small.gate.weight.tensor.to_vec().expect("w2");
+    for s in 0..num_slots {
+        let row_norm: f32 = (0..2).map(|c| w2[s * 2 + c] * w2[s * 2 + c]).sum::<f32>().sqrt();
+        assert!(row_norm > 1e-3, "slot {s} collapsed to zero weight when mlp_hidden < num_slots");
+    }
 }

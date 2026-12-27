@@ -33,13 +33,51 @@ impl GpuRouterWeights {
             .gate_b
             .as_ref()
             .is_some_and(|b| b.iter().any(|&v| v != 0.0));
-        if raw.config.mlp_hidden.is_none()
-            && (has_nonzero_gate_b || raw.norm_feature_weight != 0.0)
-        {
+        let norm_feature_scalar = match raw.norm_feature_weight {
+            None => 0.0_f32,
+            Some(ref vec) if vec.is_empty() => 0.0_f32,
+            Some(ref vec) => {
+                if vec.iter().any(|v| !v.is_finite()) {
+                    return Err(
+                        "Metal SparseRouter norm_feature_weight contains non-finite values"
+                            .to_owned(),
+                    );
+                }
+                let first = vec[0];
+                if vec.iter().any(|&v| (v - first).abs() > 1e-6) {
+                    return Err(
+                        "Metal SparseRouterMlpOps supports only uniform/scalar norm_feature_weight"
+                            .to_owned(),
+                    );
+                }
+                first
+            }
+        };
+        if raw.config.mlp_hidden.is_none() && (has_nonzero_gate_b || norm_feature_scalar != 0.0) {
             return Err(
                 "Metal linear SparseRouter does not support non-zero bias or norm_feature_weight; configure router.mlp_hidden or disable bias/norm_feature"
                     .to_owned(),
             );
+        }
+        let mlp_hidden = raw.config.mlp_hidden;
+        if let Some(r) = mlp_hidden {
+            if r == 0 || r > 256 {
+                return Err(format!(
+                    "Metal SparseRouterMlpOps requires mlp_hidden in 1..=256, got {r}"
+                ));
+            }
+            let max_sb = dev.wgpu_device().limits().max_storage_buffers_per_shader_stage;
+            if max_sb < 9 {
+                return Err(format!(
+                    "Metal SparseRouterMlpOps requires >= 9 storage buffers per shader stage, adapter reports {max_sb}"
+                ));
+            }
+            if norm_feature_scalar != 0.0 && (!raw.config.norm_eps.is_finite() || raw.config.norm_eps <= 0.0) {
+                return Err(
+                    "Metal SparseRouterMlpOps requires norm_eps > 0 when norm_feature_weight != 0"
+                        .to_owned(),
+                );
+            }
         }
         let (has_pre_norm, pre_norm_f16) = match raw.pre_norm {
             Some(ref nw) if !nw.is_empty() => {
@@ -47,19 +85,35 @@ impl GpuRouterWeights {
             }
             _ => (false, vec![F16::from_f32(1.0)]),
         };
-        let mlp_hidden = raw.config.mlp_hidden;
         let has_bias = mlp_hidden.is_some() && (raw.mlp_b1.is_some() || raw.gate_b.is_some());
         let mlp_w1_vec = match raw.mlp_w1 {
             Some(ref w) if !w.is_empty() => w.clone(),
             _ => vec![0.0_f32],
         };
         let mlp_b1_vec = match (mlp_hidden, has_bias, raw.mlp_b1.as_ref()) {
-            (Some(_), true, Some(b)) if !b.is_empty() => b.clone(),
+            (Some(r), true, Some(b)) => {
+                if b.len() != r {
+                    return Err(format!(
+                        "Metal SparseRouterMlpOps mlp_b1 length mismatch: expected {r}, got {}",
+                        b.len()
+                    ));
+                }
+                b.clone()
+            }
             (Some(r), true, None) => vec![0.0_f32; r],
             _ => vec![0.0_f32],
         };
         let gate_b_vec = match (mlp_hidden, has_bias, raw.gate_b.as_ref()) {
-            (Some(_), true, Some(b)) if !b.is_empty() => b.clone(),
+            (Some(_), true, Some(b)) => {
+                if b.len() != raw.config.num_slots {
+                    return Err(format!(
+                        "Metal SparseRouterMlpOps gate_b length mismatch: expected {}, got {}",
+                        raw.config.num_slots,
+                        b.len()
+                    ));
+                }
+                b.clone()
+            }
             (Some(_), true, None) => vec![0.0_f32; raw.config.num_slots.max(1)],
             _ => vec![0.0_f32],
         };
@@ -78,7 +132,7 @@ impl GpuRouterWeights {
             has_pre_norm,
             mlp_hidden,
             has_bias,
-            norm_feature_weight: raw.norm_feature_weight,
+            norm_feature_weight: norm_feature_scalar,
             pre_norm_buf: dev.upload(&pre_norm_f16).map_err(|e| e.to_string())?,
             mlp_w1: dev.upload(&mlp_w1_vec).map_err(|e| e.to_string())?,
             mlp_b1: dev.upload(&mlp_b1_vec).map_err(|e| e.to_string())?,

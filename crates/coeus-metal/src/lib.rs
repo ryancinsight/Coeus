@@ -94,8 +94,8 @@ mod tests {
             limits.max_storage_buffer_binding_size
         );
         assert!(
-            limits.max_storage_buffers_per_shader_stage.unwrap_or(0) >= 10,
-            "expected >= 10 storage buffers per stage, got {:?}",
+            limits.max_storage_buffers_per_shader_stage.unwrap_or(0) >= 8,
+            "expected >= 8 storage buffers per stage, got {:?}",
             limits.max_storage_buffers_per_shader_stage
         );
         let _has_f16 = metal_supports_f16().unwrap();

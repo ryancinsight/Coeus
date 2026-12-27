@@ -1552,6 +1552,50 @@ impl<
         Ok(())
     }
 
+    /// Restore `requires_grad` flags after router-only warmup: always unfreezes
+    /// `loop_adapters`, restores `moe.routed_experts` when `keep_backbone_frozen`
+    /// is `true` (matching `freeze_backbone_preserving_routing`), and unfreezes
+    /// transformer blocks when `keep_backbone_frozen` is `false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if updating `requires_grad` fails.
+    pub fn restore_after_router_warmup(&mut self, keep_backbone_frozen: bool) -> Result<(), String> {
+        if keep_backbone_frozen {
+            for blk in self
+                .prelude
+                .iter_mut()
+                .chain(self.core.iter_mut())
+                .chain(self.coda.iter_mut())
+            {
+                if let Some(ref mut moe) = blk.moe {
+                    for exp in &mut moe.routed_experts {
+                        exp.set_requires_grad(true)?;
+                    }
+                }
+            }
+        } else {
+            self.unfreeze_transformer_blocks()?;
+        }
+        for row in &mut self.loop_adapters {
+            for ad in row {
+                ad.residual_scale = Var::new(ad.residual_scale.tensor.clone(), true)
+                    .map_err(|e| e.to_string())?;
+                if let Some(ref mut pg) = ad.prelude_gate {
+                    *pg = Var::new(pg.tensor.clone(), true).map_err(|e| e.to_string())?;
+                }
+                if let Some(ref mut nb) = ad.norm_bias_scale {
+                    *nb = Var::new(nb.tensor.clone(), true).map_err(|e| e.to_string())?;
+                }
+                if let Some((ref mut a, ref mut b)) = ad.loop_lora {
+                    *a = Var::new(a.tensor.clone(), true).map_err(|e| e.to_string())?;
+                    *b = Var::new(b.tensor.clone(), true).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Unfreeze `embed_tokens`, `prelude`, `core`, `coda`, `norm`, and `lm_head`
     /// for low-LR full recovery fine-tuning.
     ///
@@ -1835,13 +1879,16 @@ impl<
                 )
                 .map_err(|e| e.to_string())?;
             let delta = coeus_autograd::sub(&full_out, h_in).map_err(|e| e.to_string())?;
-            let mut gate_vals = vec![T::ZERO; batch];
+            let mut mask_vals = vec![T::ZERO; batch];
             for &b in &active {
-                gate_vals[b] = scores_raw[b];
+                mask_vals[b] = T::ONE;
             }
-            let gate_t =
-                Tensor::from_slice_on([batch, 1, 1], &gate_vals, backend).map_err(|e| e.to_string())?;
-            let gate_v = Var::new(gate_t, false).map_err(|e| e.to_string())?;
+            let mask_t =
+                Tensor::from_slice_on([batch, 1, 1], &mask_vals, backend).map_err(|e| e.to_string())?;
+            let mask_v = Var::new(mask_t, false).map_err(|e| e.to_string())?;
+            // Preserve gradient flow through `probs` when autograd is enabled
+            // (partial-batch compute compaction runs on GPU via `MetalSparseDepthLoopOps`).
+            let gate_v = coeus_autograd::mul(&probs, &mask_v).map_err(|e| e.to_string())?;
             let scaled_delta = coeus_autograd::mul(&delta, &gate_v).map_err(|e| e.to_string())?;
             let h_out = coeus_autograd::add(h_in, &scaled_delta).map_err(|e| e.to_string())?;
             return Ok((h_out, None, batch - active.len(), batch, r_aux));

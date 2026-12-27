@@ -217,7 +217,7 @@ impl LoopedQ4FusedMetalLm {
             + sin_half_f16.len())
             * 2) as u64;
 
-        let (mut all_layers, lm_head, weight_stats) = upload_quantized_layers(
+        let (mut all_layers, lm_head, mut weight_stats) = upload_quantized_layers(
             device,
             quantized_layers,
             lm_head_quant,
@@ -271,6 +271,13 @@ impl LoopedQ4FusedMetalLm {
             };
             mod_routers_gpu.push(GpuScalarGateWeights::upload(device, &weight, bias)?);
         }
+        let gate_gpu_bytes: u64 = mol_gates_gpu
+            .iter()
+            .chain(mod_routers_gpu.iter())
+            .map(|g| g.weight.wgpu_buffer().raw().size())
+            .sum();
+        weight_stats.non_linear_f16_bytes += gate_gpu_bytes;
+        weight_stats.total_device_bytes += gate_gpu_bytes;
 
         let max_inter = prelude
             .iter()

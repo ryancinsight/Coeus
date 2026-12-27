@@ -15,6 +15,7 @@ mod looped_adapter;
 mod looped_exec;
 mod looped_gen;
 mod looped_general;
+mod looped_sparse_block;
 mod looped_sparse_mol_mod;
 mod standard;
 mod standard_batch;

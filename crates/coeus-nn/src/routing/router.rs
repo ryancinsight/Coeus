@@ -82,7 +82,8 @@ pub struct SparseRouter<
     pub mlp_up: Option<Linear<T, B>>,
     /// Gating projection (`d_model -> num_slots` when linear, or `mlp_hidden -> num_slots` when MLP).
     pub gate: Linear<T, B>,
-    /// Optional scalar weight multiplying `ln(rms(x) + norm_eps)` added to every slot logit.
+    /// Optional per-slot weights (`[num_slots]`) multiplying `ln(rms(x) + norm_eps)`
+    /// added to each slot logit so activation norm can shift relative Softmax preferences.
     pub norm_feature_weight: Option<Var<T, B>>,
     /// Non-differentiable DeepSeek-V3 load-balancing bias (`len == num_slots`).
     pub load_balance_bias: Vec<f64>,
@@ -127,7 +128,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         let norm_feature_weight = if config.use_norm_feature {
             Some(
                 Var::new(
-                    Tensor::zeros_on([1], &backend).map_err(|e| e.to_string())?,
+                    Tensor::zeros_on([config.num_slots], &backend).map_err(|e| e.to_string())?,
                     true,
                 )
                 .map_err(|e| e.to_string())?,
@@ -179,22 +180,59 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         if let Some(ref mut up) = self.mlp_up {
             let r = up.weight.tensor.shape()[0];
             let mut w1 = vec![T::ZERO; r * d_model];
-            // Seed bottleneck rows with orthonormalized combinations of slot directions
-            // so `silu(W1 d_s)` separates slots cleanly at step 0.
-            let mut w1_f64 = vec![0.0_f64; r * d_model];
-            for row in 0..r {
-                let d_vec = &directions[row % slots];
+            // Validate every slot direction length up front.
+            let mut unit_dirs: Vec<Vec<f64>> = Vec::with_capacity(slots);
+            for (s, d_vec) in directions.iter().enumerate() {
                 if d_vec.len() != d_model {
                     return Err(format!(
-                        "direction[{row}] len {} != d_model {d_model}",
+                        "direction[{s}] len {} != d_model {d_model}",
                         d_vec.len()
                     ));
                 }
                 let norm = d_vec.iter().map(|v| v * v).sum::<f64>().sqrt();
                 if norm > 1e-12 {
+                    unit_dirs.push(d_vec.iter().map(|&x| x / norm).collect());
+                } else {
+                    let mut fallback = vec![0.0_f64; d_model];
+                    fallback[s % d_model] = 1.0;
+                    unit_dirs.push(fallback);
+                }
+            }
+            // Build `r` orthonormalized rows spanning ALL directions (even when `r < slots`,
+            // blend all directions with deterministic sign-alternating Fourier weights so
+            // no slot `s >= r` collapses to zero).
+            let mut w1_f64 = vec![0.0_f64; r * d_model];
+            for row in 0..r {
+                let mut acc = vec![0.0_f64; d_model];
+                if r >= slots {
+                    let src = &unit_dirs[row % slots];
                     let sign = if (row / slots) % 2 == 0 { 1.0 } else { -1.0 };
                     for c in 0..d_model {
-                        w1_f64[row * d_model + c] = sign * (d_vec[c] / norm);
+                        acc[c] = sign * src[c];
+                    }
+                } else {
+                    for (s, src) in unit_dirs.iter().enumerate() {
+                        let phase = ((row + 1) * (s + 1)) as f64 * std::f64::consts::PI
+                            / ((slots + 1) as f64);
+                        let coeff = phase.cos();
+                        for c in 0..d_model {
+                            acc[c] += coeff * src[c];
+                        }
+                    }
+                }
+                // Modified Gram-Schmidt against earlier rows for conditioning.
+                for prev in 0..row {
+                    let dot: f64 = (0..d_model)
+                        .map(|c| acc[c] * w1_f64[prev * d_model + c])
+                        .sum();
+                    for c in 0..d_model {
+                        acc[c] -= dot * w1_f64[prev * d_model + c];
+                    }
+                }
+                let n = acc.iter().map(|v| v * v).sum::<f64>().sqrt();
+                if n > 1e-12 {
+                    for c in 0..d_model {
+                        w1_f64[row * d_model + c] = acc[c] / n;
                     }
                 } else {
                     w1_f64[row * d_model + (row % d_model)] = 1.0;
@@ -208,28 +246,23 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 up.weight.grad.is_some(),
             )
             .map_err(|e| e.to_string())?;
-            let b1_f64: Vec<f64> = up
-                .bias
-                .as_ref()
-                .map(|b| b.tensor.to_vec().unwrap_or_default())
-                .map_or_else(
-                    || vec![0.0_f64; r],
-                    |v| v.into_iter().map(<T as NumericElement>::to_f64).collect(),
-                );
+            let b1_f64: Vec<f64> = match up.bias {
+                Some(ref b) => b
+                    .tensor
+                    .to_vec()
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(<T as NumericElement>::to_f64)
+                    .collect(),
+                None => vec![0.0_f64; r],
+            };
             let mut w2 = vec![T::ZERO; slots * r];
-            for (s, d_vec) in directions.iter().enumerate() {
-                if d_vec.len() != d_model {
-                    return Err(format!(
-                        "direction[{s}] len {} != d_model {d_model}",
-                        d_vec.len()
-                    ));
-                }
-                let d_norm = d_vec.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-12);
+            for (s, d_vec) in unit_dirs.iter().enumerate() {
                 let mut h = vec![0.0_f64; r];
                 for row in 0..r {
                     let mut acc = b1_f64.get(row).copied().unwrap_or(0.0);
                     for c in 0..d_model {
-                        acc += w1_f64[row * d_model + c] * (d_vec[c] / d_norm);
+                        acc += w1_f64[row * d_model + c] * d_vec[c];
                     }
                     h[row] = silu_f64(acc);
                 }
@@ -336,7 +369,8 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             let rms = coeus_autograd::sqrt(&var_eps)?;
             let rms_safe = coeus_autograd::add(&rms, &eps_v)?;
             let ln_rms = coeus_autograd::log(&rms_safe)?;
-            let feat = coeus_autograd::mul(&ln_rms, nfw)?;
+            let nfw_3d = coeus_autograd::reshape(nfw, [1, 1, num_slots])?;
+            let feat = coeus_autograd::mul(&ln_rms, &nfw_3d)?;
             raw_logits = coeus_autograd::add(&raw_logits, &feat)?;
         }
 

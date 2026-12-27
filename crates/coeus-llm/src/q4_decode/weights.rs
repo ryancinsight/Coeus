@@ -61,7 +61,7 @@ pub(crate) struct HostRouterRaw {
     pub(crate) mlp_b1: Option<Vec<f32>>,
     pub(crate) gate_w: Vec<f32>,
     pub(crate) gate_b: Option<Vec<f32>>,
-    pub(crate) norm_feature_weight: f32,
+    pub(crate) norm_feature_weight: Option<Vec<f32>>,
     pub(crate) load_balance_bias: Vec<f64>,
 }
 
@@ -371,11 +371,8 @@ where
             None => None,
         };
         let norm_feature_weight = match router.norm_feature_weight {
-            Some(ref nfw) => tensor_to_f32_vec(&nfw.tensor)?
-                .first()
-                .copied()
-                .unwrap_or(0.0),
-            None => 0.0,
+            Some(ref nfw) => Some(tensor_to_f32_vec(&nfw.tensor)?),
+            None => None,
         };
         Ok(HostRouterRaw {
             config: router.config.clone(),

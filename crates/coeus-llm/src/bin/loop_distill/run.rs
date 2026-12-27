@@ -4,7 +4,6 @@ use super::config::{build_moe_config, build_moh_config};
 use super::eval::run_looped_quant_eval_and_bench;
 use super::eval::{loop_distill_domain_corpus, run_looped_eval_answers};
 use super::grpo::run_loop_distill_grpo_stage;
-use super::router_warmup::maybe_run_retention_and_router_warmup;
 use super::teacher::extract_teacher_taps_and_topk;
 use crate::{prepare_generate_inputs, scratch_demo_turns, write_line, DtypeKind};
 use coeus_autograd::DivergenceKind;
@@ -246,7 +245,12 @@ where
                 ));
             }
             // Cap extracted samples to avoid holding unbounded GPU teacher taps in VRAM.
-            let sample_cap = args.distill_steps.min(buf.len()).min(64);
+            let sample_cap = args
+                .distill_steps
+                .max(args.router_warmup_steps)
+                .max(if args.retention_eval { 4 } else { 0 })
+                .min(buf.len())
+                .min(64);
             let rcfg = coeus_llm::continual::ReplayConfig {
                 new_ratio: 0.0,
                 ..coeus_llm::continual::ReplayConfig::default()
@@ -342,15 +346,35 @@ where
         }
     }
 
-    // Evaluate frozen-backbone retention & run optional router-only warmup while teacher is live.
-    maybe_run_retention_and_router_warmup(args, teacher_opt.as_ref(), &mut model, &prepared)?;
+    // Evaluate pre-warmup retention while teacher is live; if `!retention_eval`,
+    // reclaim teacher GPU memory (~2.4 GiB for Qwen3-0.6B f32) BEFORE warmup.
+    let pre_kl = super::router_warmup::maybe_eval_retention(
+        args,
+        teacher_opt.as_ref(),
+        &model,
+        &prepared,
+        "Pre-warmup",
+        None,
+    )?;
+    if !args.retention_eval {
+        drop(teacher_opt);
+        super::router_warmup::maybe_run_router_warmup(args, &mut model, &prepared)?;
+    } else {
+        super::router_warmup::maybe_run_router_warmup(args, &mut model, &prepared)?;
+        if args.router_warmup_steps > 0 {
+            let _ = super::router_warmup::maybe_eval_retention(
+                args,
+                teacher_opt.as_ref(),
+                &model,
+                &prepared,
+                "Post-warmup",
+                pre_kl,
+            )?;
+        }
+        drop(teacher_opt);
+    }
 
-    // Reclaim teacher GPU memory (~2.4 GiB for Qwen3-0.6B f32) before AdamW allocates states.
-    drop(teacher_opt);
-
-    let need_prepared =
-        args.distill_steps > 0 || args.router_warmup_steps > 0 || args.retention_eval;
-    if need_prepared {
+    if args.distill_steps > 0 {
         let loss_cfg = HybridDistillationConfig {
             ce_weight: eff_ce_w,
             kd_weight: eff_kd_w,

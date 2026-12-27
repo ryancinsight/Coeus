@@ -312,14 +312,27 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         }
 
         let mut buckets: Vec<Vec<(usize, f64)>> = vec![Vec::new(); num_experts];
-        for (t, (slots, wts)) in dec
-            .active_slots
-            .iter()
-            .zip(dec.active_weights.iter())
-            .enumerate()
-        {
-            for (&e, &w) in slots.iter().zip(wts.iter()) {
-                buckets[e].push((t, w));
+        let soft_blend = self.router.config.soft_to_sparse_alpha < 1.0 - 1e-12;
+        if soft_blend {
+            let w_host = dec.weights.tensor.to_vec()?;
+            for t in 0..num_tokens {
+                for e in 0..num_experts {
+                    let wt = <T as NumericElement>::to_f64(w_host[t * num_experts + e]);
+                    if wt.abs() > 1e-12 {
+                        buckets[e].push((t, wt));
+                    }
+                }
+            }
+        } else {
+            for (t, (slots, wts)) in dec
+                .active_slots
+                .iter()
+                .zip(dec.active_weights.iter())
+                .enumerate()
+            {
+                for (&e, &w) in slots.iter().zip(wts.iter()) {
+                    buckets[e].push((t, w));
+                }
             }
         }
 

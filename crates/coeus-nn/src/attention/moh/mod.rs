@@ -293,9 +293,16 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         let mut gate = Self::new(d_model, n_heads, n_kv_heads, config.clone(), seed)?;
         let q_sh = q_proj.weight.tensor.shape();
         let o_sh = o_proj.weight.tensor.shape();
-        if q_sh.len() != 2 || o_sh.len() != 2 || q_sh[1] != d_model || o_sh[0] != d_model {
+        if q_sh.len() != 2
+            || o_sh.len() != 2
+            || q_sh[1] != d_model
+            || o_sh[0] != d_model
+            || q_sh[0] == 0
+            || q_sh[0] != o_sh[1]
+            || !q_sh[0].is_multiple_of(n_heads.max(1))
+        {
             return Err(format!(
-                "MohHeadGate::from_gqa_weights shape mismatch: q={q_sh:?} o={o_sh:?} d_model={d_model}"
+                "MohHeadGate::from_gqa_weights shape mismatch: q={q_sh:?} o={o_sh:?} d_model={d_model} n_heads={n_heads}"
             ));
         }
         let q_dim = q_sh[0];
@@ -394,10 +401,16 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 .map(|&le| <T as FloatElement>::from_f64((le - mean_le) * 0.25))
                 .collect();
             let backend = B::default();
+            let req_grad = gate
+                .router
+                .gate
+                .bias
+                .as_ref()
+                .is_some_and(|b| b.grad.is_some());
             gate.router.gate.bias = Some(
                 Var::new(
                     Tensor::from_slice_on([slots], &b_vals, &backend).map_err(|e| e.to_string())?,
-                    true,
+                    req_grad,
                 )
                 .map_err(|e| e.to_string())?,
             );
@@ -483,6 +496,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 .first()
                 .map_or(1.0, |&v| <T as NumericElement>::to_f64(v));
             single_token_head_weights = vec![0.0_f64; self.n_heads];
+            let soft_blend = self.router.config.soft_to_sparse_alpha < 1.0 - 1e-12;
             if self.config.route_by_kv_group {
                 for g in 0..shared_slots {
                     active_kv_groups.push(g);
@@ -490,11 +504,25 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                         single_token_head_weights[g * n_rep + r] = self.config.shared_weight_scale;
                     }
                 }
-                for (&slot, &wt) in dec.active_slots[0].iter().zip(dec.active_weights[0].iter()) {
-                    let g = shared_slots + slot;
-                    active_kv_groups.push(g);
-                    for r in 0..n_rep {
-                        single_token_head_weights[g * n_rep + r] = wt * r_scale;
+                if soft_blend {
+                    let w_host = dec.weights.tensor.to_vec()?;
+                    for slot in 0..self.config.router.num_slots {
+                        let wt = <T as NumericElement>::to_f64(w_host[slot]);
+                        if wt.abs() > 1e-12 {
+                            let g = shared_slots + slot;
+                            active_kv_groups.push(g);
+                            for r in 0..n_rep {
+                                single_token_head_weights[g * n_rep + r] = wt * r_scale;
+                            }
+                        }
+                    }
+                } else {
+                    for (&slot, &wt) in dec.active_slots[0].iter().zip(dec.active_weights[0].iter()) {
+                        let g = shared_slots + slot;
+                        active_kv_groups.push(g);
+                        for r in 0..n_rep {
+                            single_token_head_weights[g * n_rep + r] = wt * r_scale;
+                        }
                     }
                 }
                 active_kv_groups.sort_unstable();
@@ -505,10 +533,22 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                     single_token_head_weights[h] = self.config.shared_weight_scale;
                     kv_seen[h / n_rep] = true;
                 }
-                for (&slot, &wt) in dec.active_slots[0].iter().zip(dec.active_weights[0].iter()) {
-                    let h = shared_slots + slot;
-                    single_token_head_weights[h] = wt * r_scale;
-                    kv_seen[h / n_rep] = true;
+                if soft_blend {
+                    let w_host = dec.weights.tensor.to_vec()?;
+                    for slot in 0..self.config.router.num_slots {
+                        let wt = <T as NumericElement>::to_f64(w_host[slot]);
+                        if wt.abs() > 1e-12 {
+                            let h = shared_slots + slot;
+                            single_token_head_weights[h] = wt * r_scale;
+                            kv_seen[h / n_rep] = true;
+                        }
+                    }
+                } else {
+                    for (&slot, &wt) in dec.active_slots[0].iter().zip(dec.active_weights[0].iter()) {
+                        let h = shared_slots + slot;
+                        single_token_head_weights[h] = wt * r_scale;
+                        kv_seen[h / n_rep] = true;
+                    }
                 }
                 for (g, &used) in kv_seen.iter().enumerate() {
                     if used {
