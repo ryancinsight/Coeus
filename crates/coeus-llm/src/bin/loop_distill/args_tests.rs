@@ -260,13 +260,19 @@ fn parse_loop_distill_accepts_cycle17_router_oracle_and_sparse_depth_flags() {
     assert!(moe.router.use_bias);
     assert_eq!(moe.num_shared_experts, 0);
 
-    assert!(parse_loop_distill_args(&to_vec(&["--mod-decode-threshold", "0.0"]))
-        .expect_err("zero threshold must fail")
-        .contains("(0, 1]"));
-    assert!(parse_loop_distill_args(&to_vec(&["--router-mlp-hidden", "0"]))
-        .expect_err("zero mlp hidden must fail")
-        .contains(">= 1"));
-    assert!(parse_loop_distill_args(&to_vec(&["--moe-upcycle", "bogus"]))
-        .expect_err("invalid upcycle must fail")
-        .contains("clustered"));
+    assert!(
+        parse_loop_distill_args(&to_vec(&["--mod-decode-threshold", "0.0"]))
+            .expect_err("zero threshold must fail")
+            .contains("(0, 1]")
+    );
+    assert!(
+        parse_loop_distill_args(&to_vec(&["--router-mlp-hidden", "0"]))
+            .expect_err("zero mlp hidden must fail")
+            .contains(">= 1")
+    );
+    assert!(
+        parse_loop_distill_args(&to_vec(&["--moe-upcycle", "bogus"]))
+            .expect_err("invalid upcycle must fail")
+            .contains("clustered")
+    );
 }

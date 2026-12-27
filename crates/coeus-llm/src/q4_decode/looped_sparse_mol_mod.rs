@@ -15,7 +15,11 @@ use coeus_metal::fused_q4::{
 use eunomia::F16;
 
 impl LoopedQ4FusedMetalLm {
-    pub(super) fn can_run_sparse_mol_mod(&self, seq_len: usize, allow_mol_early_exit: bool) -> bool {
+    pub(super) fn can_run_sparse_mol_mod(
+        &self,
+        seq_len: usize,
+        allow_mol_early_exit: bool,
+    ) -> bool {
         if seq_len != 1
             || !allow_mol_early_exit
             || !self.config.shared_kv_across_loops
@@ -36,7 +40,7 @@ impl LoopedQ4FusedMetalLm {
         // Match CPU / `looped_exec.rs` semantics: `exit_threshold == 1.0` runs unweighted full-depth.
         let use_mol = self.config.mol.enabled && self.config.mol.exit_threshold < 1.0;
         let use_mod = self.config.mod_cfg.enabled && self.config.mod_cfg.sparse_decode;
-        if !(use_mol && self.config.mol.sparse_decode) && !use_mod {
+        if !(use_mod || (use_mol && self.config.mol.sparse_decode)) {
             return false;
         }
         // Guard against `hephaestus-wgpu-0.48.0`'s `flash_decode_row_indexed_shader`, which

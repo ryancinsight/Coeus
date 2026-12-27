@@ -5,11 +5,16 @@ use coeus_llm::distill::{
 };
 use coeus_llm::{CausalLm, LoopedCausalLm, LoopedDistillSample};
 
+pub(crate) type PreparedSample<B> = (
+    LoopedDistillSample,
+    Option<Vec<coeus_tensor::Tensor<f32, B>>>,
+);
+
 pub(crate) fn maybe_eval_retention<B>(
     args: &LoopDistillArgs,
     teacher_opt: Option<&CausalLm<f32, B>>,
     model: &LoopedCausalLm<f32, B>,
-    prepared: &[(LoopedDistillSample, Option<Vec<coeus_tensor::Tensor<f32, B>>>)],
+    prepared: &[PreparedSample<B>],
     label: &str,
     prev_kl: Option<f64>,
 ) -> Result<Option<f64>, String>
@@ -65,7 +70,7 @@ where
 pub(crate) fn maybe_run_router_warmup<B>(
     args: &LoopDistillArgs,
     model: &mut LoopedCausalLm<f32, B>,
-    prepared: &[(LoopedDistillSample, Option<Vec<coeus_tensor::Tensor<f32, B>>>)],
+    prepared: &[PreparedSample<B>],
 ) -> Result<(), String>
 where
     B: coeus_ops::BackendOps<f32>

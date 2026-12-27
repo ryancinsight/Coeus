@@ -19,7 +19,7 @@ fn energy_oracle_distribution_normalizes_and_sharpens() {
 
 #[test]
 fn compute_router_oracle_loss_exact_per_token_kl_and_backprop() {
-    let backend = MoiraiBackend::default();
+    let backend = MoiraiBackend;
     let p = [0.1_f32, 0.4, 0.2, 0.3];
     let t = [0.7_f32, 0.1, 0.1, 0.1];
     let probs = Var::new(
@@ -44,7 +44,10 @@ fn compute_router_oracle_loss_exact_per_token_kl_and_backprop() {
     );
     loss_diff.backward().expect("backward");
     let g = probs.grad().expect("grad").to_vec().expect("g vec");
-    assert!(g[0] < 0.0, "expected negative grad on under-weighted slot 0, got {g:?}");
+    assert!(
+        g[0] < 0.0,
+        "expected negative grad on under-weighted slot 0, got {g:?}"
+    );
 }
 
 #[test]
@@ -88,8 +91,8 @@ fn retention_eval_and_router_warmup_restore_adapters_and_experts() {
     )
     .expect("student");
     let seq = vec![1usize, 5, 12, 3, 9, 2, 7];
-    let pre =
-        evaluate_retention_vs_teacher(&teacher, &student, &[seq.clone()]).expect("pre retention");
+    let pre = evaluate_retention_vs_teacher(&teacher, &student, std::slice::from_ref(&seq))
+        .expect("pre retention");
     assert_eq!(pre.tokens, seq.len() - 1);
     assert!(pre.mean_kl.is_finite() && pre.mean_nll.is_finite());
 
@@ -209,10 +212,13 @@ fn causal_mod_predictor_bce_and_sparse_decode_skip() {
         .expect("grad vec");
     assert!(g.iter().any(|&v| v.abs() > 0.0));
 
-    let backend = MoiraiBackend::default();
+    let backend = MoiraiBackend;
     student.mod_routers[0].bias = Some(
-        Var::new(Tensor::full_on([1], -10.0_f32, &backend).expect("neg bias"), false)
-            .expect("bias var"),
+        Var::new(
+            Tensor::full_on([1], -10.0_f32, &backend).expect("neg bias"),
+            false,
+        )
+        .expect("bias var"),
     );
     let g_cfg = crate::generate::GenerationConfig {
         max_new_tokens: 2,

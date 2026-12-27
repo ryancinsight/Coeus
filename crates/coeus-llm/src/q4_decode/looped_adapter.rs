@@ -248,12 +248,12 @@ pub(crate) struct GpuScalarGateWeights {
 }
 
 impl GpuScalarGateWeights {
-    pub(crate) fn upload(
-        dev: &MetalDevice,
-        weight: &[f32],
-        bias: f32,
-    ) -> Result<Self, String> {
-        let w = if weight.is_empty() { &[0.0_f32][..] } else { weight };
+    pub(crate) fn upload(dev: &MetalDevice, weight: &[f32], bias: f32) -> Result<Self, String> {
+        let w = if weight.is_empty() {
+            &[0.0_f32][..]
+        } else {
+            weight
+        };
         Ok(Self {
             weight: dev.upload(w).map_err(|e| e.to_string())?,
             bias,

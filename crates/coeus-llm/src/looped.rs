@@ -1516,8 +1516,8 @@ impl<
                     exp.set_requires_grad(false)?;
                 }
                 moe.router.set_requires_grad(true)?;
-                moe.routed_scale = Var::new(moe.routed_scale.tensor.clone(), true)
-                    .map_err(|e| e.to_string())?;
+                moe.routed_scale =
+                    Var::new(moe.routed_scale.tensor.clone(), true).map_err(|e| e.to_string())?;
             }
             if let Some(ref mut moh) = blk.moh_gate {
                 moh.set_requires_grad(true)?;
@@ -1525,8 +1525,8 @@ impl<
         }
         for row in &mut self.loop_adapters {
             for ad in row {
-                ad.residual_scale = Var::new(ad.residual_scale.tensor.clone(), false)
-                    .map_err(|e| e.to_string())?;
+                ad.residual_scale =
+                    Var::new(ad.residual_scale.tensor.clone(), false).map_err(|e| e.to_string())?;
                 if let Some(ref mut pg) = ad.prelude_gate {
                     *pg = Var::new(pg.tensor.clone(), false).map_err(|e| e.to_string())?;
                 }
@@ -1560,7 +1560,10 @@ impl<
     /// # Errors
     ///
     /// Returns an error string if updating `requires_grad` fails.
-    pub fn restore_after_router_warmup(&mut self, keep_backbone_frozen: bool) -> Result<(), String> {
+    pub fn restore_after_router_warmup(
+        &mut self,
+        keep_backbone_frozen: bool,
+    ) -> Result<(), String> {
         if keep_backbone_frozen {
             for blk in self
                 .prelude
@@ -1579,8 +1582,8 @@ impl<
         }
         for row in &mut self.loop_adapters {
             for ad in row {
-                ad.residual_scale = Var::new(ad.residual_scale.tensor.clone(), true)
-                    .map_err(|e| e.to_string())?;
+                ad.residual_scale =
+                    Var::new(ad.residual_scale.tensor.clone(), true).map_err(|e| e.to_string())?;
                 if let Some(ref mut pg) = ad.prelude_gate {
                     *pg = Var::new(pg.tensor.clone(), true).map_err(|e| e.to_string())?;
                 }
@@ -1860,13 +1863,7 @@ impl<
                 }
             }
             if active.is_empty() {
-                return Ok((
-                    h_in.clone(),
-                    None,
-                    batch,
-                    batch,
-                    BlockRoutingAux::default(),
-                ));
+                return Ok((h_in.clone(), None, batch, batch, BlockRoutingAux::default()));
             }
             let (full_out, r_aux) = block
                 .forward_with_shared_kv_and_aux(
@@ -1883,8 +1880,8 @@ impl<
             for &b in &active {
                 mask_vals[b] = T::ONE;
             }
-            let mask_t =
-                Tensor::from_slice_on([batch, 1, 1], &mask_vals, backend).map_err(|e| e.to_string())?;
+            let mask_t = Tensor::from_slice_on([batch, 1, 1], &mask_vals, backend)
+                .map_err(|e| e.to_string())?;
             let mask_v = Var::new(mask_t, false).map_err(|e| e.to_string())?;
             // Preserve gradient flow through `probs` when autograd is enabled
             // (partial-batch compute compaction runs on GPU via `MetalSparseDepthLoopOps`).
@@ -1992,20 +1989,25 @@ impl<
                         // threshold filtering matches prefill capacity selection.
                         let eps_v = scalar_var(1e-6, backend)?;
                         let one_v = scalar_var(1.0, backend)?;
-                        let p_safe = coeus_autograd::add(&probs, &eps_v).map_err(|e| e.to_string())?;
-                        let one_m_p = coeus_autograd::sub(&one_v, &probs).map_err(|e| e.to_string())?;
+                        let p_safe =
+                            coeus_autograd::add(&probs, &eps_v).map_err(|e| e.to_string())?;
+                        let one_m_p =
+                            coeus_autograd::sub(&one_v, &probs).map_err(|e| e.to_string())?;
                         let one_m_p_safe =
                             coeus_autograd::add(&one_m_p, &eps_v).map_err(|e| e.to_string())?;
                         let ln_p = coeus_autograd::log(&p_safe).map_err(|e| e.to_string())?;
                         let ln_1mp =
                             coeus_autograd::log(&one_m_p_safe).map_err(|e| e.to_string())?;
-                        let one_m_y = coeus_autograd::sub(&one_v, &sel_v).map_err(|e| e.to_string())?;
+                        let one_m_y =
+                            coeus_autograd::sub(&one_v, &sel_v).map_err(|e| e.to_string())?;
                         let pos = coeus_autograd::mul(&sel_v, &ln_p).map_err(|e| e.to_string())?;
-                        let neg = coeus_autograd::mul(&one_m_y, &ln_1mp).map_err(|e| e.to_string())?;
+                        let neg =
+                            coeus_autograd::mul(&one_m_y, &ln_1mp).map_err(|e| e.to_string())?;
                         let sum_t = coeus_autograd::add(&pos, &neg).map_err(|e| e.to_string())?;
                         let neg_one = scalar_var(-mod_cfg.causal_predictor_weight, backend)?;
                         let mean_t = coeus_autograd::mean(&sum_t).map_err(|e| e.to_string())?;
-                        let bce = coeus_autograd::mul(&mean_t, &neg_one).map_err(|e| e.to_string())?;
+                        let bce =
+                            coeus_autograd::mul(&mean_t, &neg_one).map_err(|e| e.to_string())?;
                         coeus_autograd::add(&aux_v, &bce).map_err(|e| e.to_string())?
                     } else {
                         aux_v

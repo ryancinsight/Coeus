@@ -20,6 +20,7 @@ pub type ClusteredNeurons = (Vec<Vec<usize>>, Vec<Vec<usize>>, Vec<Vec<f64>>);
 ///
 /// Panics if `num_routed_experts == 0` or `expert_inter == 0` (validated by caller).
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn cluster_dense_swiglu_neurons(
     gate_w: &[f64],
     up_w: &[f64],

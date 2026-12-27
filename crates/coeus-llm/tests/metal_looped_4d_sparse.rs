@@ -27,7 +27,14 @@ fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
     dot / (na.sqrt() * nb.sqrt()).max(1e-12)
 }
 
-fn base_cfg_4d(hidden: usize, inter: usize, n_q: usize, n_kv: usize, head_dim: usize, layers: usize) -> CausalLmConfig {
+fn base_cfg_4d(
+    hidden: usize,
+    inter: usize,
+    n_q: usize,
+    n_kv: usize,
+    head_dim: usize,
+    layers: usize,
+) -> CausalLmConfig {
     CausalLmConfig {
         family: ModelFamily::Qwen3,
         vocab_size: 128,
@@ -119,11 +126,9 @@ fn build_4d_model(
         seed + 1,
     )
     .unwrap();
-    let backend = MoiraiBackend::default();
+    let backend = MoiraiBackend;
     for mr in &mut model.mod_routers {
-        mr.bias = Some(
-            Var::new(Tensor::full_on([1], mod_bias, &backend).unwrap(), false).unwrap(),
-        );
+        mr.bias = Some(Var::new(Tensor::full_on([1], mod_bias, &backend).unwrap(), false).unwrap());
     }
     // Give deterministic routing margins so Q4 quantization cannot flip an argmax tie.
     for blk in model
@@ -158,8 +163,8 @@ fn metal_mlp_router_bias_norm_feature_parity() {
         ("Q8", QuantScheme::Q8Group64, 0.999),
         ("Q4", QuantScheme::Q4Group64, 0.90),
     ] {
-        let qm = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(&cpu, scheme, false)
-            .unwrap();
+        let qm =
+            LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(&cpu, scheme, false).unwrap();
         let got = qm.forward_last_logits_f32(&prompt).unwrap();
         let cos = cosine_sim(ref_last, &got);
         assert!(
@@ -187,13 +192,13 @@ fn metal_4d_sparse_mol_mod_zero_d2h_and_zero_steady_misses() {
 
     // Case 1: MoD forces active_count == 0 (bias = -10.0), MoL + MoH + MoE all enabled, Q4 & Q8.
     let skip_all_model = build_4d_model(true, true, true, -10.0, 0.85, 801);
-    for (tag, scheme) in [("Q8", QuantScheme::Q8Group64), ("Q4", QuantScheme::Q4Group64)] {
-        let qm = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
-            &skip_all_model,
-            scheme,
-            false,
-        )
-        .unwrap();
+    for (tag, scheme) in [
+        ("Q8", QuantScheme::Q8Group64),
+        ("Q4", QuantScheme::Q4Group64),
+    ] {
+        let qm =
+            LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(&skip_all_model, scheme, false)
+                .unwrap();
         let _ = qm.generate_with_metrics(&prompt, &gen_cfg).unwrap();
         let b1 = qm.generate_with_metrics(&prompt, &gen_cfg).unwrap();
         assert_eq!(b1.generation.tokens.len(), 10);
@@ -206,8 +211,12 @@ fn metal_4d_sparse_mol_mod_zero_d2h_and_zero_steady_misses() {
             "4D skip-all {tag} B=1 must have 0 storage-pool misses"
         );
 
-        let _ = qm.generate_batched_with_metrics(&prompts_b8, &gen_cfg).unwrap();
-        let b8 = qm.generate_batched_with_metrics(&prompts_b8, &gen_cfg).unwrap();
+        let _ = qm
+            .generate_batched_with_metrics(&prompts_b8, &gen_cfg)
+            .unwrap();
+        let b8 = qm
+            .generate_batched_with_metrics(&prompts_b8, &gen_cfg)
+            .unwrap();
         assert_eq!(b8.sequences.len(), 8);
         assert_eq!(
             b8.telemetry.steady_bind_group_misses, 0,
@@ -219,7 +228,10 @@ fn metal_4d_sparse_mol_mod_zero_d2h_and_zero_steady_misses() {
         );
         // All identical prompts in B=8 must match B=1 greedily!
         for (i, seq) in b8.sequences.iter().enumerate() {
-            assert_eq!(seq, &b1.generation.tokens, "4D skip-all {tag} B=8 seq[{i}] diverged from B=1");
+            assert_eq!(
+                seq, &b1.generation.tokens,
+                "4D skip-all {tag} B=8 seq[{i}] diverged from B=1"
+            );
         }
     }
 
@@ -254,10 +266,20 @@ fn metal_4d_sparse_mol_mod_zero_d2h_and_zero_steady_misses() {
     let p_refs: Vec<&[usize]> = p_stag.iter().map(Vec::as_slice).collect();
     let expected_b1: Vec<Vec<usize>> = p_stag
         .iter()
-        .map(|p| qm_sparse.generate_with_metrics(p, &gen_cfg).unwrap().generation.tokens)
+        .map(|p| {
+            qm_sparse
+                .generate_with_metrics(p, &gen_cfg)
+                .unwrap()
+                .generation
+                .tokens
+        })
         .collect();
-    let _ = qm_sparse.generate_batched_with_metrics(&p_refs, &gen_cfg).unwrap();
-    let b4_stag = qm_sparse.generate_batched_with_metrics(&p_refs, &gen_cfg).unwrap();
+    let _ = qm_sparse
+        .generate_batched_with_metrics(&p_refs, &gen_cfg)
+        .unwrap();
+    let b4_stag = qm_sparse
+        .generate_batched_with_metrics(&p_refs, &gen_cfg)
+        .unwrap();
     assert_eq!(b4_stag.telemetry.steady_bind_group_misses, 0);
     assert_eq!(b4_stag.telemetry.decode_storage_pool_misses, 0);
     for (i, (got, exp)) in b4_stag.sequences.iter().zip(expected_b1.iter()).enumerate() {
@@ -280,8 +302,16 @@ fn metal_4d_sparse_mol_mod_zero_d2h_and_zero_steady_misses() {
     )
     .unwrap();
     assert_eq!(
-        qm_fs.generate_with_metrics(&prompt, &gen_cfg).unwrap().generation.tokens,
-        qm_fd.generate_with_metrics(&prompt, &gen_cfg).unwrap().generation.tokens,
+        qm_fs
+            .generate_with_metrics(&prompt, &gen_cfg)
+            .unwrap()
+            .generation
+            .tokens,
+        qm_fd
+            .generate_with_metrics(&prompt, &gen_cfg)
+            .unwrap()
+            .generation
+            .tokens,
         "exit_threshold=1.0 with sparse_decode=true must match unweighted full-depth"
     );
 
@@ -329,17 +359,29 @@ fn metal_4d_sparse_mol_mod_zero_d2h_and_zero_steady_misses() {
     )
     .unwrap();
     assert_eq!(
-        qm_moh2.generate_with_metrics(&prompt, &gen_cfg).unwrap().generation.tokens,
-        qm_moh2_host.generate_with_metrics(&prompt, &gen_cfg).unwrap().generation.tokens,
+        qm_moh2
+            .generate_with_metrics(&prompt, &gen_cfg)
+            .unwrap()
+            .generation
+            .tokens,
+        qm_moh2_host
+            .generate_with_metrics(&prompt, &gen_cfg)
+            .unwrap()
+            .generation
+            .tokens,
         "Non-unit MoH weights must fall back to head-masked pipeline cleanly"
     );
 
     // Case 5: Negative check — linear router with non-zero bias must fail fast at Metal upload.
     let mut bad_bias = build_4d_model(false, false, false, 0.0, 1.0, 841);
-    let backend = MoiraiBackend::default();
-    bad_bias.prelude[0].moh_gate.as_mut().unwrap().router.gate.bias = Some(
-        Var::new(Tensor::full_on([3], 0.5_f32, &backend).unwrap(), false).unwrap(),
-    );
+    let backend = MoiraiBackend;
+    bad_bias.prelude[0]
+        .moh_gate
+        .as_mut()
+        .unwrap()
+        .router
+        .gate
+        .bias = Some(Var::new(Tensor::full_on([3], 0.5_f32, &backend).unwrap(), false).unwrap());
     let err = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
         &bad_bias,
         QuantScheme::Q8Group64,
@@ -376,7 +418,10 @@ fn bench_metal_4d_sparse_mol_mod_throughput() {
         ("4d_sparse_mod_all_active", true, true, 10.0),
     ] {
         let model = build_4d_model(sparse_mol, sparse_mod, true, mod_bias, 0.85, 901);
-        for (qtag, scheme) in [("Q4", QuantScheme::Q4Group64), ("Q8", QuantScheme::Q8Group64)] {
+        for (qtag, scheme) in [
+            ("Q4", QuantScheme::Q4Group64),
+            ("Q8", QuantScheme::Q8Group64),
+        ] {
             let qm = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(&model, scheme, false)
                 .unwrap();
             let _ = qm.generate_with_metrics(&prompt, &gen_cfg).unwrap();

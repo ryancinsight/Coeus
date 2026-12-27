@@ -506,8 +506,10 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 }
                 if soft_blend {
                     let w_host = dec.weights.tensor.to_vec()?;
-                    for slot in 0..self.config.router.num_slots {
-                        let wt = <T as NumericElement>::to_f64(w_host[slot]);
+                    for (slot, &w_val) in
+                        w_host.iter().enumerate().take(self.config.router.num_slots)
+                    {
+                        let wt = <T as NumericElement>::to_f64(w_val);
                         if wt.abs() > 1e-12 {
                             let g = shared_slots + slot;
                             active_kv_groups.push(g);
@@ -517,7 +519,8 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                         }
                     }
                 } else {
-                    for (&slot, &wt) in dec.active_slots[0].iter().zip(dec.active_weights[0].iter()) {
+                    for (&slot, &wt) in dec.active_slots[0].iter().zip(dec.active_weights[0].iter())
+                    {
                         let g = shared_slots + slot;
                         active_kv_groups.push(g);
                         for r in 0..n_rep {
@@ -535,8 +538,10 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 }
                 if soft_blend {
                     let w_host = dec.weights.tensor.to_vec()?;
-                    for slot in 0..self.config.router.num_slots {
-                        let wt = <T as NumericElement>::to_f64(w_host[slot]);
+                    for (slot, &w_val) in
+                        w_host.iter().enumerate().take(self.config.router.num_slots)
+                    {
+                        let wt = <T as NumericElement>::to_f64(w_val);
                         if wt.abs() > 1e-12 {
                             let h = shared_slots + slot;
                             single_token_head_weights[h] = wt * r_scale;
@@ -544,7 +549,8 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                         }
                     }
                 } else {
-                    for (&slot, &wt) in dec.active_slots[0].iter().zip(dec.active_weights[0].iter()) {
+                    for (&slot, &wt) in dec.active_slots[0].iter().zip(dec.active_weights[0].iter())
+                    {
                         let h = shared_slots + slot;
                         single_token_head_weights[h] = wt * r_scale;
                         kv_seen[h / n_rep] = true;

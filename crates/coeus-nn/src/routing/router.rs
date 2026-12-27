@@ -169,10 +169,10 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 directions.len()
             ));
         }
-        let d_model = self
-            .mlp_up
-            .as_ref()
-            .map_or_else(|| self.gate.weight.tensor.shape()[1], |u| u.weight.tensor.shape()[1]);
+        let d_model = self.mlp_up.as_ref().map_or_else(
+            || self.gate.weight.tensor.shape()[1],
+            |u| u.weight.tensor.shape()[1],
+        );
         if !scale.is_finite() {
             return Err("init_from_directions scale must be finite".to_owned());
         }
@@ -206,7 +206,11 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 let mut acc = vec![0.0_f64; d_model];
                 if r >= slots {
                     let src = &unit_dirs[row % slots];
-                    let sign = if (row / slots) % 2 == 0 { 1.0 } else { -1.0 };
+                    let sign = if (row / slots).is_multiple_of(2) {
+                        1.0
+                    } else {
+                        -1.0
+                    };
                     for c in 0..d_model {
                         acc[c] = sign * src[c];
                     }
@@ -290,8 +294,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 let norm = d_vec.iter().map(|v| v * v).sum::<f64>().sqrt();
                 if norm > 1e-12 {
                     for c in 0..d_model {
-                        w[s * d_model + c] =
-                            <T as FloatElement>::from_f64(scale * d_vec[c] / norm);
+                        w[s * d_model + c] = <T as FloatElement>::from_f64(scale * d_vec[c] / norm);
                     }
                 }
             }

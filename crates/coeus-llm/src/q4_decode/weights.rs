@@ -166,6 +166,7 @@ pub(crate) struct HostSwiGluRaw {
     pub(crate) down: Vec<f32>,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum HostFfnRaw {
     Dense(HostSwiGluRaw),
     Moe {

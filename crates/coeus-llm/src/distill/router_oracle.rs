@@ -6,8 +6,7 @@ use crate::looped::LoopedCausalLm;
 use crate::model::CausalLm;
 use crate::LoopedDistillSample;
 use coeus_autograd::{
-    distillation_kl_loss_sparse_topk, masked_cross_entropy_loss, no_grad_guard, DivergenceKind,
-    Var,
+    distillation_kl_loss_sparse_topk, masked_cross_entropy_loss, no_grad_guard, DivergenceKind, Var,
 };
 use coeus_core::{FloatElement, NumericElement};
 use coeus_optim::{AdamW, AdamWParamGroup, Optimizer};
@@ -447,8 +446,7 @@ where
                             .map_err(|e| e.to_string())?
                         };
                         let w = scalar_var(cfg.kd_weight * frac, &backend)?;
-                        let scaled =
-                            coeus_autograd::mul(&raw, &w).map_err(|e| e.to_string())?;
+                        let scaled = coeus_autograd::mul(&raw, &w).map_err(|e| e.to_string())?;
                         add_opt_loss(&mut kd_var, scaled)?;
                         c0 = c1;
                     }
@@ -468,8 +466,7 @@ where
                     }
                     if let Some(s) = aux_sum {
                         let ow = scalar_var(cfg.oracle_weight, &backend)?;
-                        let scaled =
-                            coeus_autograd::mul(&s, &ow).map_err(|e| e.to_string())?;
+                        let scaled = coeus_autograd::mul(&s, &ow).map_err(|e| e.to_string())?;
                         oracle_var = Some(scaled);
                     }
                 }

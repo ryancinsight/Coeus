@@ -141,7 +141,15 @@ pub(crate) fn encode_moe_ffn_sparse_into<K: QuantKernel>(
             let (moe_indices, moe_weights, moe_mlp) =
                 scratch.moe_buffers_for(top_k, packed.inter)?;
 
-            encode_moe_router_into(dev, moe, &scratch.normed_buf, moe_indices, moe_weights, l.m, l.d)?;
+            encode_moe_router_into(
+                dev,
+                moe,
+                &scratch.normed_buf,
+                moe_indices,
+                moe_weights,
+                l.m,
+                l.d,
+            )?;
             K::moe_gate_up_swiglu_indexed_into(
                 dev,
                 &scratch.normed_buf,

@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.34.0] - 2026-12-27 - 4D Sparsity (`SparseMoH + SparseMoE + SparseMoL + SparseMoD`), MoEfication `ClusteredSplit`, Upgraded Routers, Zero-D2H Indirect GPU Decode & Causal MoD Predictor
+
+### Breaking / SemVer Notes
+
+- Workspace dependencies bumped to `hephaestus-core 0.50.0` and `hephaestus-{wgpu,metal,cuda,rocm} 0.48.0`.
+- Workspace version cohort bumped `0.33.0 -> 0.34.0` (`coeus-sparse` follows workspace cohort; `coeus-core` remains `0.16.2`, `coeus-python` remains `0.12.1`, `coeus-spatial` remains `0.1.0`).
+- New `#[serde(default)]` fields on `MolConfig` (`sparse_decode`), `ModConfig` (`decode_threshold`, `causal_predictor_weight`, `sparse_decode`), and `RouterConfig` (`mlp_hidden`, `use_bias`, `use_norm_feature`, `soft_to_sparse_alpha`).
+
+### Added / Changed / Fixed / Performance
+
+- [minor] `coeus-metal`:
+  - Raise Metal `max_storage_buffers_per_shader_stage` request tier to `10` (`11` total, graceful fallback to `8`) and re-export Cycle 17 `SparseRouterMlpOps`, `SparseDepthLoopOps`, and `RowIndexedDecodeOps` seams in `fused_q4`.
+
+- [minor] `coeus-nn`:
+  - Upgrade `SparseRouter` with optional 2-layer SiLU bottleneck MLP (`mlp_hidden`), learnable biases (`use_bias`), per-slot activation-norm difficulty feature (`use_norm_feature`, `[num_slots]`), soft-to-sparse annealing (`soft_to_sparse_alpha`), and Modified Gram-Schmidt `init_from_directions` (preserving non-zero slot codes even when `mlp_hidden < num_slots`).
+  - Add MoEfication `MoeUpcycleStrategy::ClusteredSplit` (`cluster_dense_swiglu_neurons`: `||gate||*||down||` importance ranking + `O(K·N·D)` deterministic farthest-point spherical k-means on `unit(gate + up)` + centroid router init).
+  - Add `MohHeadGate::from_gqa_weights` (16-step power iteration on `Q_g^T Q_g`, sign-aligned, centered log output-energy bias) and full-slot dispatch across `SparseMoe` / single-token `MohHeadGate` when `soft_to_sparse_alpha < 1.0`.
+
+- [minor] `coeus-llm`:
+  - Add causal MoD predictor BCE loss, CPU single-token `SparseMoD` parity, `set_soft_to_sparse_alpha`, `freeze_for_router_warmup`, and `restore_after_router_warmup` on `LoopedCausalLm`.
+  - Add `distill::router_oracle` (`RouterOracleConfig`, `evaluate_retention_vs_teacher` with chunked LM-head & vocab validation, `run_router_oracle_warmup` with `AdamW::step_external` & dynamic load-balance bias updates, per-token `compute_router_oracle_loss`, `energy_oracle_distribution`).
+  - Add zero-D2H indirect GPU 4D sparse decode pipeline (`q4_decode/{looped_sparse_mol_mod.rs, looped_sparse_block.rs}`), `QuantKernel::IS_Q8`, `GpuRouterWeights` MLP/bias/uniform-norm-feature support with strict upload validation, `GpuScalarGateWeights` byte accounting & eviction, `SparseDepthScratch`, and guards for `>= 9` storage buffers, `mol.exit_threshold < 1.0`, and non-unit core MoH weights (`hephaestus-wgpu-0.48.0` `flash_decode_row_indexed_shader` follow-up).
+  - Extend `loop-distill` CLI with `--moe-upcycle clustered`, `--router-mlp-hidden`, `--router-oracle-weight`, `--router-warmup-steps`, `--soft-to-sparse`, `--mod-decode-threshold`, `--sparse-mol`, `--sparse-mod`, and `--retention-eval`.
+
+- Live Apple M4 Max Metal verification (`--release --features metal`, `0` steady `BindGroupCache` / `StoragePool` misses):
+  - **Gate A Retention (`Qwen/Qwen3-0.6B`, frozen backbone)**: naive `SplitWidth` (`A0`): `KL=11.96845, NLL=14.62353` -> `ClusteredSplit` + pretrained-geometry init + MLP router `64` (`A1` pre-warmup): `KL=11.17580, NLL=14.23229` -> post 16-step `--soft-to-sparse` warmup: **`KL=10.14130 (-1.83 nats, -15.3%), NLL=13.43954 (-1.18 nats)`**.
+  - **Gate A Throughput (`Qwen/Qwen3-0.6B`, `2+4×3+2`, `16` eff L, `8` KV = `3.50×` KV compression)**:
+    - `Q4` Cycle 16 baseline (`ReZeroShared`, linear router): `B=1: 332.2 tok/s` | **`B=8: 1,885.7 agg tok/s`** (`4.24 ms/step`, **`+25.2%`** vs `0.33.0` `1,506.1`).
+    - `Q4` zero-D2H 4D (`ClusteredSplit`, linear, `--moh-top-k 1`, `--sparse-mol --sparse-mod`): `B=1: 177.4 tok/s` | `B=8: 697.2 agg tok/s` (`11.47 ms/step`, `226.7 MB` linear / `539.4 MB` GPU).
+    - `Q8` zero-D2H 4D (`ClusteredSplit`, linear, `--moh-top-k 1`, `--sparse-mol --sparse-mod`): `B=1: 263.6 tok/s` (`112.9 GB/s`) | `B=8: 836.7 agg tok/s` (`9.56 ms/step`, `428.2 MB` linear / `740.9 MB` GPU).
+    - Profiled upstream follow-ups queued for `hephaestus 0.50.1`: `sparse_router_mlp_topk_shader` (`5.0 tok/s` at `r=64, d=1024`, ~66× slower than linear) and active-head `hw` scaling in `flash_decode_row_indexed_shader`.
+  - **Gate B Continual Distillation (`Qwen/Qwen3-0.6B`, `0+28×2+0` ReZero + `--sparse-mol`, 120-record non-leaked 5-domain `<think>` corpus, 64 steps)**: `loss 14.6124 -> 8.3552`, `mol 0.0072 -> 0.0023`, causal MoD predictor BCE `mod 3.9905 -> 1.7279`, `avg_loops 1.58 -> 1.41`, `mod_skip=49.5%`; post-distill `Q8` `B=1: 150.4 tok/s` / `B=8: 815.9 agg tok/s` (`0/6`, zero `<think>\n<think>` collapse; all 6 hit 192/256 token cap inside coherent `<think>` reasoning).
+
 ## [0.33.0] - 2026-12-26 - Zero-D2H GPU SparseMoH (`3.55×` DRAM Flash-Decode), Head-Tiered KV Windows, Indexed SparseMoE (`2.98×` Real `Qwen3-0.6B` `B=8`), Sparse Top-K Anchor-KL, and `--freeze-backbone`
 
 ### Breaking / SemVer Notes

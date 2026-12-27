@@ -66,13 +66,18 @@ impl GpuRouterWeights {
                     "Metal SparseRouterMlpOps requires mlp_hidden in 1..=256, got {r}"
                 ));
             }
-            let max_sb = dev.wgpu_device().limits().max_storage_buffers_per_shader_stage;
+            let max_sb = dev
+                .wgpu_device()
+                .limits()
+                .max_storage_buffers_per_shader_stage;
             if max_sb < 9 {
                 return Err(format!(
                     "Metal SparseRouterMlpOps requires >= 9 storage buffers per shader stage, adapter reports {max_sb}"
                 ));
             }
-            if norm_feature_scalar != 0.0 && (!raw.config.norm_eps.is_finite() || raw.config.norm_eps <= 0.0) {
+            if norm_feature_scalar != 0.0
+                && (!raw.config.norm_eps.is_finite() || raw.config.norm_eps <= 0.0)
+            {
                 return Err(
                     "Metal SparseRouterMlpOps requires norm_eps > 0 when norm_feature_weight != 0"
                         .to_owned(),

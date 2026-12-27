@@ -33,7 +33,7 @@ pub mod fused_q4 {
         quantize_q4_group64_f32, quantize_q8_group64_f16, quantize_q8_group64_f32, AddOp,
         ArgReduceOps, ComputeDevice, DenseProductOps, DeviceBuffer, ElementwiseOps, EmbeddingOps,
         FlashAttentionDecodeOps, FlashDecodeConfig, HeadMaskedFlashDecodeConfig, HephaestusError,
-        MohHeadExpandConfig, ModRouteConfig, MolHaltStepConfig, MulOp, Q4Group64Packed,
+        ModRouteConfig, MohHeadExpandConfig, MolHaltStepConfig, MulOp, Q4Group64Packed,
         Q8Group64Packed, QkNormRopeKvWriteConfig, QuantizedMatmulOps, RmsNormOps,
         RotaryEmbeddingOps, RowIndexedDecodeOps, SparseDepthLoopOps, SparseRouterConfig,
         SparseRouterMlpConfig, SparseRouterMlpOps, SparseRouterOps, SparseRouterScoreKind,
