@@ -284,7 +284,13 @@ fn parse_loop_distill_accepts_ce_weight_and_rejects_negative() {
         .expect("valid ce-weight")
         .expect("not help");
     assert_eq!(parsed.ce_weight, Some(1.25));
-    assert!(parse_loop_distill_args(&to_vec(&["--ce-weight", "-0.5"]))
-        .expect_err("negative ce-weight must fail")
-        .contains(">= 0"));
+    let zero = parse_loop_distill_args(&to_vec(&["--scratch", "--ce-weight", "0.0"]))
+        .expect("zero ce-weight allowed")
+        .expect("not help");
+    assert_eq!(zero.ce_weight, Some(0.0));
+    for bad in ["-0.5", "NaN", "inf"] {
+        assert!(parse_loop_distill_args(&to_vec(&["--ce-weight", bad]))
+            .expect_err(&format!("invalid ce-weight '{bad}' must fail"))
+            .contains(">= 0"));
+    }
 }

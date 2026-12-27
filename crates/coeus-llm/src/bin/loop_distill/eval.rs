@@ -126,7 +126,7 @@ pub(crate) fn run_looped_eval_answers<B>(
     model: &LoopedCausalLm<f32, B>,
     tokenizer: &LoadedTokenizer,
     template: ChatTemplate,
-    max_new_tokens_cap: Option<usize>,
+    max_new_tokens_override: Option<usize>,
     scratch: bool,
 ) -> Result<usize, String>
 where
@@ -151,7 +151,7 @@ where
         let cap = if scratch {
             16
         } else {
-            max_new_tokens_cap.unwrap_or(probe.max_new_tokens)
+            max_new_tokens_override.unwrap_or(probe.max_new_tokens)
         };
         let (p_ids, g_cfg) =
             prepare_generate_inputs(tokenizer, &probe.prompt, cap, 0.0, 1.0, template);
@@ -207,7 +207,7 @@ pub(crate) fn run_looped_quant_eval_and_bench<B>(
     batch_size: usize,
     eval_answers: bool,
     template: ChatTemplate,
-    max_new_tokens_cap: Option<usize>,
+    max_new_tokens_override: Option<usize>,
     scratch: bool,
 ) -> Result<(), String>
 where
@@ -282,7 +282,7 @@ where
             let cap = if scratch {
                 16
             } else {
-                max_new_tokens_cap.unwrap_or(probe.max_new_tokens)
+                max_new_tokens_override.unwrap_or(probe.max_new_tokens)
             };
             let (p_ids, g_cfg) =
                 prepare_generate_inputs(tokenizer, &probe.prompt, cap, 0.0, 1.0, template);

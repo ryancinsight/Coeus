@@ -248,11 +248,7 @@ where
             }
             // Cap extracted samples to avoid holding unbounded GPU teacher taps in VRAM.
             // Without hidden taps, allow up to 128 samples for fuller corpus coverage.
-            let max_cap = if eff_hid_w > 0.0 && need_teacher_targets {
-                64
-            } else {
-                128
-            };
+            let max_cap = if eff_hid_w > 0.0 { 64 } else { 128 };
             let sample_cap = args
                 .distill_steps
                 .max(args.router_warmup_steps)
