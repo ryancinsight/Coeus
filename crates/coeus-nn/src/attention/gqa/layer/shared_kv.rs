@@ -1,5 +1,5 @@
 use super::super::dispatch::{
-    build_head_tiered_causal_mask_var, build_positions_causal_mask_var, reshape_contig_3,
+    build_positions_causal_mask_var, explicit_head_tiered_attention, reshape_contig_3,
     SdpAttentionDispatch,
 };
 use super::super::kernels::{
@@ -489,34 +489,31 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         let v_flat = coeus_autograd::reshape(&v_rep, [batch * self.n_heads, seq_k, self.d_head])?;
 
         // Determine whether an explicit causal mask is required.
-        let attn_out = if let Some((num_shared_kv, r_win, r_sink)) = routed_tier {
-            let scale_v = Var::new(eff_scale_tensor, false)?;
-            let q_scaled = coeus_autograd::mul(&q_flat, &scale_v)?;
-            let k_t = coeus_autograd::permute(&k_flat, &[0, 2, 1])?;
-            let scores = coeus_autograd::matmul(&q_scaled, &k_t)?;
-            let end_positions: Vec<usize> = if let Some(pos) = positions {
-                pos.iter().map(|&p| p.saturating_add(1)).collect()
+        let attn_out = if let Some(tier) = routed_tier {
+            let owned_pos;
+            let q_pos = if let Some(pos) = positions {
+                pos
             } else {
-                (0..seq_q)
-                    .map(|qi| position_offset.saturating_add(qi).saturating_add(1))
-                    .collect()
+                owned_pos = (position_offset..position_offset.saturating_add(seq_q))
+                    .collect::<Vec<_>>();
+                &owned_pos
             };
-            let mask_4d = build_head_tiered_causal_mask_var(
+            explicit_head_tiered_attention(
+                &q_flat,
+                &k_flat,
+                &v_flat,
+                &eff_scale_tensor,
+                batch,
                 self.n_heads,
                 self.n_kv_heads,
+                seq_q,
                 seq_k,
-                &end_positions,
-                num_shared_kv,
-                r_win,
-                r_sink,
+                q_pos,
+                sink_len,
+                evicted,
+                tier,
                 &backend,
-            )?;
-            let scores_4d =
-                coeus_autograd::reshape(&scores, [batch, self.n_heads, seq_q, seq_k])?;
-            let masked_4d = coeus_autograd::add(&scores_4d, &mask_4d)?;
-            let masked = coeus_autograd::reshape(&masked_4d, [batch * self.n_heads, seq_q, seq_k])?;
-            let probs = coeus_autograd::softmax(&masked, 2)?;
-            coeus_autograd::matmul(&probs, &v_flat)?
+            )?
         } else if seq_q == 1
             && positions.is_none()
             && position_offset.saturating_add(1) >= total_seen

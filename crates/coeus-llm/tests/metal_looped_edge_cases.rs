@@ -54,16 +54,16 @@ fn base_cfg(num_layers: usize) -> CausalLmConfig {
     }
 }
 
+use std::sync::Mutex;
+
+static METAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 /// Verifies:
 /// 1. Per-row MoL early-exit parity between `B=1` and `B=4` batched decode when rows halt
 ///    on DIFFERENT loops (regression for cross-batch `p_mean` contamination).
 /// 2. Non-shared KV + MoL `exit_threshold < 1.0` stays KV-synchronized with CPU parity.
 /// 3. `prelude_layers = 0`, `coda_layers = 0`, `use_prelude_injection = false` with non-zero
 ///    `prelude_gate` does NOT read uninitialized `prelude_ctx_buf`.
-use std::sync::Mutex;
-
-static METAL_TEST_LOCK: Mutex<()> = Mutex::new(());
-
 #[test]
 fn metal_looped_per_row_mol_batched_non_shared_kv_and_empty_prelude_coda() {
     let _guard = METAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());

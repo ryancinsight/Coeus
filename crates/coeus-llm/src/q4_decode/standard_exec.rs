@@ -93,14 +93,15 @@ impl Q4FusedMetalLm {
         let kv_stride = ws.kv_stride;
         let need_full_logits = matches!(mode, LogitMode::AllTokensGreedy);
         let mut extra_mlp_inters = Vec::new();
-        let mut max_moe_top_k = 0usize;
-        let mut max_moe_inter = 0usize;
+        let mut moe_shapes = Vec::new();
         for ly in &self.layers {
             ly.ffn
                 .collect_distinct_inters(self.max_inter, &mut extra_mlp_inters);
             if let QuantizedFfn::Moe(ref m) = ly.ffn {
-                max_moe_top_k = max_moe_top_k.max(m.max_routed_top_k());
-                max_moe_inter = max_moe_inter.max(m.max_routed_inter());
+                let shape = (m.max_routed_top_k(), m.max_routed_inter());
+                if shape.0 > 0 && shape.1 > 0 && !moe_shapes.contains(&shape) {
+                    moe_shapes.push(shape);
+                }
             }
         }
         let extra = ExtraScratchSpec {
@@ -109,8 +110,7 @@ impl Q4FusedMetalLm {
                 .layers
                 .iter()
                 .any(|ly| matches!(&ly.ffn, QuantizedFfn::Moe(m) if m.shared_experts.len() > 1)),
-            max_moe_top_k,
-            max_moe_inter,
+            moe_shapes,
             extra_mlp_inters,
             ..ExtraScratchSpec::default()
         };

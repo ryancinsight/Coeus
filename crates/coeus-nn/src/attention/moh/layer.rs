@@ -78,21 +78,10 @@ where
         attn_scale_multiplier: f64,
     ) -> Result<MohOutput<T, B>, ModuleError<B::Error>> {
         let dec = self.head_gate.compute_head_weights(x)?;
-        let shared_kv_groups = if self.head_gate.config.route_by_kv_group {
-            self.head_gate.config.num_shared_heads
-        } else {
-            let n_rep = (self.attn.n_heads / self.attn.n_kv_heads.max(1)).max(1);
-            self.head_gate
-                .config
-                .num_shared_heads
-                .div_ceil(n_rep)
-                .min(self.attn.n_kv_heads)
-        };
         let routed_tier = self
             .head_gate
             .config
-            .routed_window_size
-            .map(|w| (shared_kv_groups, w, self.head_gate.config.routed_sink_tokens));
+            .routed_tier(self.attn.n_heads, self.attn.n_kv_heads);
         let output = self
             .attn
             .forward_with_rope_cache_mask_scale_head_weights_and_tier(
@@ -148,16 +137,10 @@ where
             && dec.active_kv_groups.len() < self.attn.n_kv_heads
             && !dec.active_kv_groups.is_empty()
         {
-            let shared_kv_groups = if self.head_gate.config.route_by_kv_group {
-                self.head_gate.config.num_shared_heads
-            } else {
-                let n_rep = (self.attn.n_heads / self.attn.n_kv_heads.max(1)).max(1);
-                self.head_gate
-                    .config
-                    .num_shared_heads
-                    .div_ceil(n_rep)
-                    .min(self.attn.n_kv_heads)
-            };
+            let routed_tier = self
+                .head_gate
+                .config
+                .routed_tier(self.attn.n_heads, self.attn.n_kv_heads);
             sparse_shared_kv_single_token_decode_tiered(
                 &self.attn,
                 x,
@@ -167,10 +150,7 @@ where
                 attn_scale_multiplier,
                 &dec.active_kv_groups,
                 &dec.single_token_head_weights,
-                self.head_gate
-                    .config
-                    .routed_window_size
-                    .map(|w| (shared_kv_groups, w, self.head_gate.config.routed_sink_tokens)),
+                routed_tier,
             )?
         } else {
             self.attn
@@ -183,25 +163,9 @@ where
                     kv_batch_idx,
                     attn_scale_multiplier,
                     Some(&dec.head_weights),
-                    {
-                        let shared_kv_groups = if self.head_gate.config.route_by_kv_group {
-                            self.head_gate.config.num_shared_heads
-                        } else {
-                            let n_rep = (self.attn.n_heads / self.attn.n_kv_heads.max(1)).max(1);
-                            self.head_gate
-                                .config
-                                .num_shared_heads
-                                .div_ceil(n_rep)
-                                .min(self.attn.n_kv_heads)
-                        };
-                        self.head_gate.config.routed_window_size.map(|w| {
-                            (
-                                shared_kv_groups,
-                                w,
-                                self.head_gate.config.routed_sink_tokens,
-                            )
-                        })
-                    },
+                    self.head_gate
+                        .config
+                        .routed_tier(self.attn.n_heads, self.attn.n_kv_heads),
                 )?
         };
         Ok(MohOutput {
@@ -298,6 +262,18 @@ where
     B: SdpAttentionDispatch<T> + coeus_ops::RotateHalfOps<T> + coeus_ops::CatOps<T> + Default,
     B::Error: From<BackendError>,
 {
+    if let Some((_, r_win, _)) = routed_tier {
+        if r_win == 0 {
+            return Err(ModuleError::Backend {
+                module: "MixtureOfHeadsAttention",
+                source: BackendError::Storage {
+                    operation: "sparse_shared_kv_single_token_decode_tiered",
+                    reason: "routed_window_size must be > 0".to_owned(),
+                }
+                .into(),
+            });
+        }
+    }
     let Some((k_ret, v_ret)) = shared_cache.snapshot_kv()? else {
         return Err(ModuleError::Backend {
             module: "MixtureOfHeadsAttention",

@@ -126,7 +126,7 @@ pub(crate) fn quantize_all_parallel(
     Ok((quantized_layers, lm_head_res?))
 }
 
-fn count_packed(p: &PackedWeights, w_cnt: &mut u64, bytes: &mut u64) {
+pub(super) fn count_packed(p: &PackedWeights, w_cnt: &mut u64, bytes: &mut u64) {
     *w_cnt += p.weight_count;
     *bytes += ((p.q_weights.len() + p.scales_biases.len()) * 4) as u64;
 }
@@ -196,6 +196,7 @@ pub(crate) fn upload_quantized_layers(
                 routed_experts,
             } => {
                 let router = GpuRouterWeights::upload(dev, &router)?;
+                non_linear_f16_bytes += router.device_bytes();
                 let shared = shared_experts
                     .iter()
                     .map(|e| upload_swiglu(dev, e, &mut linear_weight_count, &mut linear_q4_bytes))
@@ -216,13 +217,17 @@ pub(crate) fn upload_quantized_layers(
         };
 
         let moh = match ql.moh {
-            Some(ref m) => Some(MetalMohGate {
-                config: m.config.clone(),
-                n_heads: m.n_heads,
-                n_kv_heads: m.n_kv_heads,
-                router: GpuRouterWeights::upload(dev, &m.router)?,
-                routed_scale: m.routed_scale,
-            }),
+            Some(ref m) => {
+                let router = GpuRouterWeights::upload(dev, &m.router)?;
+                non_linear_f16_bytes += router.device_bytes();
+                Some(MetalMohGate {
+                    config: m.config.clone(),
+                    n_heads: m.n_heads,
+                    n_kv_heads: m.n_kv_heads,
+                    router,
+                    routed_scale: m.routed_scale,
+                })
+            }
             None => None,
         };
 

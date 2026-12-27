@@ -67,6 +67,12 @@ impl GpuRouterWeights {
         }
     }
 
+    pub(crate) fn device_bytes(&self) -> u64 {
+        self.pre_norm_buf.wgpu_buffer().raw().size()
+            + self.gate_w.wgpu_buffer().raw().size()
+            + self.load_balance_bias.wgpu_buffer().raw().size()
+    }
+
     pub(crate) fn collect_raw<'a>(&'a self, out: &mut Vec<&'a Buffer>) {
         out.push(self.pre_norm_buf.wgpu_buffer().raw());
         out.push(self.gate_w.wgpu_buffer().raw());
@@ -94,19 +100,9 @@ impl MetalMohGate {
     }
 
     /// Number of leading KV groups treated as shared/global for head-tiered KV windows.
-    ///
-    /// For per-query-head routing, rounds up (`div_ceil`) so no shared query head
-    /// sharing a KV group with a routed head ever has its KV context truncated.
     pub(crate) fn num_shared_kv_heads(&self) -> usize {
-        if self.config.route_by_kv_group {
-            self.config.num_shared_heads
-        } else {
-            let n_rep = (self.n_heads / self.n_kv_heads.max(1)).max(1);
-            self.config
-                .num_shared_heads
-                .div_ceil(n_rep)
-                .min(self.n_kv_heads)
-        }
+        self.config
+            .num_shared_kv_heads(self.n_heads, self.n_kv_heads)
     }
 
     pub(crate) fn collect_raw<'a>(&'a self, out: &mut Vec<&'a Buffer>) {
@@ -138,11 +134,28 @@ impl PackedMoeExperts {
             return Ok(None);
         }
         let inter = experts[0].inter;
+        let gq0 = experts[0].gate.q_weights.len();
+        let gsb0 = experts[0].gate.scales_biases.len();
+        let uq0 = experts[0].up.q_weights.len();
+        let usb0 = experts[0].up.scales_biases.len();
+        let dq0 = experts[0].down.q_weights.len();
+        let dsb0 = experts[0].down.scales_biases.len();
         for (ei, e) in experts.iter().enumerate() {
             if e.inter != inter {
                 return Err(format!(
                     "GPU indexed SparseMoE requires uniform routed expert intermediate_size; expert 0 has {inter}, expert {ei} has {}",
                     e.inter
+                ));
+            }
+            if e.gate.q_weights.len() != gq0
+                || e.gate.scales_biases.len() != gsb0
+                || e.up.q_weights.len() != uq0
+                || e.up.scales_biases.len() != usb0
+                || e.down.q_weights.len() != dq0
+                || e.down.scales_biases.len() != dsb0
+            {
+                return Err(format!(
+                    "GPU indexed SparseMoE expert {ei} packed slab lengths differ from expert 0"
                 ));
             }
         }
@@ -160,8 +173,7 @@ impl PackedMoeExperts {
         };
         for e in experts {
             for p in [&e.gate, &e.up, &e.down] {
-                *w_cnt += p.weight_count;
-                *bytes += ((p.q_weights.len() + p.scales_biases.len()) * 4) as u64;
+                super::weights_pack::count_packed(p, w_cnt, bytes);
             }
         }
         let (gq, gsb) = stack(|e| &e.gate);

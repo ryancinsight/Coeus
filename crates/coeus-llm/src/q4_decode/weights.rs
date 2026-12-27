@@ -86,13 +86,7 @@ impl QuantizedFfn {
     pub(crate) fn max_inter(&self) -> usize {
         match self {
             Self::Dense(s) => s.inter,
-            Self::Moe(m) => m
-                .shared_experts
-                .iter()
-                .map(|e| e.inter)
-                .chain(m.routed_experts.iter().map(|e| e.inter))
-                .max()
-                .unwrap_or(0),
+            Self::Moe(m) => m.shared_experts.iter().map(|e| e.inter).max().unwrap_or(0),
         }
     }
 

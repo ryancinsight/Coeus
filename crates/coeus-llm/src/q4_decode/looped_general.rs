@@ -382,7 +382,7 @@ impl LoopedQ4FusedMetalLm {
     ) -> Result<(), String> {
         self.device
             .with_batch(|dev| {
-                Self::run_dense_block_in_batch::<K>(
+                Self::run_block_in_batch::<K>(
                     dev,
                     &self.config.base,
                     layer,

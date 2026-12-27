@@ -63,8 +63,11 @@ where
     let moh_summary = moh_cfg.as_ref().map_or_else(
         || "off".to_owned(),
         |c| {
+            let win = c
+                .routed_window_size
+                .map_or_else(String::new, |w| format!(", win={w}+sink{}", c.routed_sink_tokens));
             format!(
-                "shared={}+top{} ({})",
+                "shared={}+top{} ({}{win})",
                 c.num_shared_heads,
                 c.top_k_routed,
                 if c.route_by_kv_group { "kv" } else { "head" }
@@ -119,7 +122,9 @@ where
     } else {
         LoopedCausalLm::<f32, B>::new(looped_cfg, args.lora_rank, 7)?
     };
-    if !args.scratch {
+    if args.freeze_backbone {
+        model.freeze_backbone_preserving_routing()?;
+    } else if !args.scratch {
         model.freeze_embeddings()?;
     }
     let stats = model.memory_stats(teacher_opt.as_ref().map(CausalLm::total_parameters));
@@ -210,10 +215,9 @@ where
     let eff_hid_w = args
         .hidden_weight
         .unwrap_or(if args.scratch { 0.0 } else { 0.5 });
-    let eff_anchor_w = if args.scratch { 0.0 } else { args.anchor_kl };
+    let eff_anchor_w = args.anchor_kl.unwrap_or(0.0);
     let eff_ce_w = if args.scratch { 1.0 } else { 0.5 };
-    let need_teacher_targets =
-        !args.scratch && (eff_kd_w > 0.0 || eff_hid_w > 0.0 || eff_anchor_w > 0.0);
+    let need_teacher_targets = eff_kd_w > 0.0 || eff_hid_w > 0.0 || eff_anchor_w > 0.0;
 
     type PreparedSample<Bk> = (
         LoopedDistillSample,
@@ -369,15 +373,15 @@ where
         ))
         .map_err(|e| e.to_string())?;
 
-        let warmup = args.adapter_warmup_steps.min(args.distill_steps);
+        let warmup = if args.freeze_backbone {
+            0
+        } else {
+            args.adapter_warmup_steps.min(args.distill_steps)
+        };
         let mut carried_projs: Option<HiddenDistillProjectors<f32, B>> = None;
         let mut global_step = 0usize;
         if warmup > 0 {
-            if args.freeze_backbone {
-                model.freeze_backbone_preserving_routing()?;
-            } else {
-                model.freeze_core_for_adapter_stage()?;
-            }
+            model.freeze_core_for_adapter_stage()?;
             let mut wt = LoopedDistillTrainer::new_with_projectors(
                 &model,
                 args.lr * 3.0,
@@ -403,16 +407,12 @@ where
             }
             carried_projs = wt.projectors.take();
             drop(wt);
-            if !args.freeze_backbone {
-                model.unfreeze_transformer_blocks()?;
-            }
+            model.unfreeze_transformer_blocks()?;
         }
 
         let remaining = args.distill_steps.saturating_sub(warmup);
         if remaining > 0 {
-            if args.freeze_backbone {
-                model.freeze_backbone_preserving_routing()?;
-            } else if !args.scratch {
+            if !args.freeze_backbone && !args.scratch {
                 model.freeze_embeddings()?;
             }
             let stage1b_projs = match carried_projs {

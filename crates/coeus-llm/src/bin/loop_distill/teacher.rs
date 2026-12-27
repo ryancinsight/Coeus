@@ -10,35 +10,39 @@ pub(crate) struct TeacherTargets<B: coeus_ops::BackendOps<f32> + Default> {
     pub(crate) anchor_top_k: usize,
 }
 
-fn push_topk_row(
-    host_row: &[f32],
-    inv_t: f64,
-    k: usize,
-    row_scaled: &mut Vec<f64>,
-    row_pairs: &mut Vec<(u32, f64)>,
-    out_ids: &mut Vec<u32>,
-    out_lps: &mut Vec<f32>,
-) -> Result<(), String> {
-    let v = host_row.len();
-    row_scaled.clear();
+fn compute_row_lse(host_row: &[f32], inv_t: f64) -> f64 {
     let mut max_u = f64::NEG_INFINITY;
     for &val in host_row {
         let u = f64::from(val) * inv_t;
         if u > max_u {
             max_u = u;
         }
-        row_scaled.push(u);
     }
     let mut sum_exp = 0.0_f64;
-    for &u in row_scaled.iter() {
-        sum_exp += (u - max_u).exp();
+    for &val in host_row {
+        sum_exp += (f64::from(val) * inv_t - max_u).exp();
     }
-    let lse = max_u + sum_exp.ln();
+    max_u + sum_exp.ln()
+}
+
+fn push_topk_row_shared(
+    host_row: &[f32],
+    inv_t: f64,
+    k: usize,
+    want_kd: bool,
+    want_anc: bool,
+    row_pairs: &mut Vec<(u32, f32)>,
+    kd_ids: &mut Vec<u32>,
+    kd_lps: &mut Vec<f32>,
+    anc_ids: &mut Vec<u32>,
+    anc_lps: &mut Vec<f32>,
+) -> Result<(), String> {
+    let v = host_row.len();
     row_pairs.clear();
-    for (c, &u) in row_scaled.iter().enumerate() {
+    for (c, &val) in host_row.iter().enumerate() {
         row_pairs.push((
             u32::try_from(c).map_err(|_| format!("vocab index {c} overflows u32"))?,
-            u - lse,
+            val,
         ));
     }
     if k < v {
@@ -46,9 +50,23 @@ fn push_topk_row(
         row_pairs.truncate(k);
     }
     row_pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
-    for &(id, lp) in row_pairs.iter() {
-        out_ids.push(id);
-        out_lps.push(lp as f32);
+    let kd_lse = want_kd.then(|| compute_row_lse(host_row, inv_t));
+    let anc_lse = want_anc.then(|| {
+        if (inv_t - 1.0).abs() <= f64::EPSILON {
+            kd_lse.unwrap_or_else(|| compute_row_lse(host_row, 1.0))
+        } else {
+            compute_row_lse(host_row, 1.0)
+        }
+    });
+    for &(id, raw) in row_pairs.iter() {
+        if let Some(lse) = kd_lse {
+            kd_ids.push(id);
+            kd_lps.push((f64::from(raw) * inv_t - lse) as f32);
+        }
+        if let Some(lse) = anc_lse {
+            anc_ids.push(id);
+            anc_lps.push((f64::from(raw) - lse) as f32);
+        }
     }
     Ok(())
 }
@@ -141,8 +159,7 @@ where
             } else {
                 Vec::new()
             };
-            let mut row_scaled = Vec::with_capacity(v);
-            let mut row_pairs: Vec<(u32, f64)> = Vec::with_capacity(v);
+            let mut row_pairs: Vec<(u32, f32)> = Vec::with_capacity(v);
             let mut start = 0usize;
             while start < n {
                 let end = (start + chunk_tokens.max(1)).min(n);
@@ -155,28 +172,18 @@ where
                     .map_err(|e| e.to_string())?;
                 for local_row in 0..(end - start) {
                     let row = &host[local_row * v..(local_row + 1) * v];
-                    if want_kd {
-                        push_topk_row(
-                            row,
-                            inv_t,
-                            k,
-                            &mut row_scaled,
-                            &mut row_pairs,
-                            &mut kd_ids,
-                            &mut kd_lps,
-                        )?;
-                    }
-                    if want_anc {
-                        push_topk_row(
-                            row,
-                            1.0,
-                            k,
-                            &mut row_scaled,
-                            &mut row_pairs,
-                            &mut anc_ids,
-                            &mut anc_lps,
-                        )?;
-                    }
+                    push_topk_row_shared(
+                        row,
+                        inv_t,
+                        k,
+                        want_kd,
+                        want_anc,
+                        &mut row_pairs,
+                        &mut kd_ids,
+                        &mut kd_lps,
+                        &mut anc_ids,
+                        &mut anc_lps,
+                    )?;
                 }
                 start = end;
             }

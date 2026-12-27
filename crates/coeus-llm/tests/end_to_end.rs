@@ -5049,10 +5049,15 @@ fn cycle16_sparse_anchor_kl_freeze_backbone_and_wave_eq_eval() {
     for ans in [
         "∇²p - (1/c^2) d^2p(r, t)/dt^2 = 0",
         "∇^2 p - (1/c_0^2) d²p(r,t)/dt² = 0",
+        "∇²p - (1/c_0^2) d^2 p(r, t)/dt^2 = 0",
     ] {
         let (ok, _, why) = score_answer_probe(wave, ans);
         assert!(ok, "wave equation probe rejected '{ans}': {why:?}");
     }
+    assert!(
+        !score_answer_probe(wave, "∇²p - (1/c_0^2) = 0").0,
+        "wave equation probe must reject missing time derivative"
+    );
 
     // 2. `freeze_backbone_preserving_routing` freezes dense/shared weights while
     //    keeping MoH gate, MoE router + routed experts + routed_scale, and loop adapters trainable.
@@ -5084,8 +5089,19 @@ fn cycle16_sparse_anchor_kl_freeze_backbone_and_wave_eq_eval() {
     let mut model = LoopedCausalLm::<f32, MoiraiBackend>::new(looped_cfg, 4, 707).unwrap();
     model.freeze_backbone_preserving_routing().unwrap();
     assert!(model.embed_tokens.weight.grad.is_none());
+    assert!(model.prelude[0].self_attn.q_proj.weight.grad.is_none());
     assert!(model.core[0].self_attn.q_proj.weight.grad.is_none());
     assert!(model.core[0].input_layernorm.weight.grad.is_none());
+    assert!(model.norm.weight.grad.is_none());
+    if let Some(ref lm_head) = model.lm_head {
+        assert!(lm_head.weight.grad.is_none());
+    }
+    for gate in &model.mol_halting_gates {
+        assert!(gate.weight.grad.is_some());
+        if let Some(ref bias) = gate.bias {
+            assert!(bias.grad.is_some());
+        }
+    }
     let moe = model.core[0].moe.as_ref().unwrap();
     assert!(moe.shared_experts[0].gate_proj.weight.grad.is_none());
     assert!(moe.router.gate.weight.grad.is_some());
@@ -5096,7 +5112,7 @@ fn cycle16_sparse_anchor_kl_freeze_backbone_and_wave_eq_eval() {
     assert!(moh.routed_scale.grad.is_some());
     assert!(model.loop_adapters[0][0].residual_scale.grad.is_some());
 
-    // 3. Sparse top-K anchor KL: finite loss/grad, and mismatched length returns Err.
+    // 3. Sparse top-K anchor KL: finite loss/grad, and mismatched/invalid anchor inputs return Err.
     let seq = vec![1, 5, 9, 13, 17, 21];
     let k = 4usize;
     let mut a_ids = Vec::with_capacity(seq.len() * k);
@@ -5131,11 +5147,35 @@ fn cycle16_sparse_anchor_kl_freeze_backbone_and_wave_eq_eval() {
         .unwrap();
     assert!(m.total_loss.is_finite() && m.grad_norm.is_finite() && m.grad_norm > 0.0);
 
-    let bad_anchor = LoopedDistillSample {
+    let bad_len = LoopedDistillSample {
         anchor_top_ids: Some(vec![0u32; 2]),
+        ..sample.clone()
+    };
+    assert!(trainer
+        .train_step(&mut model, &bad_len, None, None, None)
+        .is_err());
+
+    let bad_pair = LoopedDistillSample {
+        anchor_top_logprobs: None,
+        ..sample.clone()
+    };
+    assert!(trainer
+        .train_step(&mut model, &bad_pair, None, None, None)
+        .is_err());
+
+    let bad_zero_k = LoopedDistillSample {
+        anchor_top_k: 0,
+        ..sample.clone()
+    };
+    assert!(trainer
+        .train_step(&mut model, &bad_zero_k, None, None, None)
+        .is_err());
+
+    let bad_big_k = LoopedDistillSample {
+        anchor_top_k: base.vocab_size + 1,
         ..sample
     };
     assert!(trainer
-        .train_step(&mut model, &bad_anchor, None, None, None)
+        .train_step(&mut model, &bad_big_k, None, None, None)
         .is_err());
 }

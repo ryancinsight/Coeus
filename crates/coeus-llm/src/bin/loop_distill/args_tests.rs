@@ -184,7 +184,7 @@ fn parse_loop_distill_accepts_cycle16_anchor_kl_freeze_and_routed_window() {
         .expect("valid cycle16 flags")
         .expect("not help");
     assert!(parsed.freeze_backbone);
-    assert!((parsed.anchor_kl - 0.3).abs() < 1e-12);
+    assert_eq!(parsed.anchor_kl, Some(0.3));
     assert!(parsed.moh_enabled);
     assert_eq!(parsed.moh_routed_window, Some(128));
 

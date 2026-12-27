@@ -774,19 +774,9 @@ impl<
             Ok((out, None))
         } else if let Some(ref gate) = self.moh_gate {
             let dec = gate.compute_head_weights(&normed)?;
-            let shared_kv_groups = if gate.config.route_by_kv_group {
-                gate.config.num_shared_heads
-            } else {
-                let n_rep = (self.self_attn.n_heads / self.self_attn.n_kv_heads.max(1)).max(1);
-                gate.config
-                    .num_shared_heads
-                    .div_ceil(n_rep)
-                    .min(self.self_attn.n_kv_heads)
-            };
             let routed_tier = gate
                 .config
-                .routed_window_size
-                .map(|w| (shared_kv_groups, w, gate.config.routed_sink_tokens));
+                .routed_tier(self.self_attn.n_heads, self.self_attn.n_kv_heads);
             let out = self
                 .self_attn
                 .forward_with_rope_cache_mask_scale_head_weights_and_tier(
@@ -936,15 +926,9 @@ impl<
                 && dec.active_kv_groups.len() < self.self_attn.n_kv_heads
                 && !dec.active_kv_groups.is_empty()
             {
-                let shared_kv_groups = if gate.config.route_by_kv_group {
-                    gate.config.num_shared_heads
-                } else {
-                    let n_rep = (self.self_attn.n_heads / self.self_attn.n_kv_heads.max(1)).max(1);
-                    gate.config
-                        .num_shared_heads
-                        .div_ceil(n_rep)
-                        .min(self.self_attn.n_kv_heads)
-                };
+                let routed_tier = gate
+                    .config
+                    .routed_tier(self.self_attn.n_heads, self.self_attn.n_kv_heads);
                 sparse_shared_kv_single_token_decode_tiered(
                     &self.self_attn,
                     &normed,
@@ -954,9 +938,7 @@ impl<
                     attn_scale_multiplier,
                     &dec.active_kv_groups,
                     &dec.single_token_head_weights,
-                    gate.config.routed_window_size.map(|w| {
-                        (shared_kv_groups, w, gate.config.routed_sink_tokens)
-                    }),
+                    routed_tier,
                 )?
             } else {
                 self.self_attn
@@ -969,22 +951,8 @@ impl<
                         kv_batch_idx,
                         attn_scale_multiplier,
                         Some(&dec.head_weights),
-                        {
-                            let shared_kv_groups = if gate.config.route_by_kv_group {
-                                gate.config.num_shared_heads
-                            } else {
-                                let n_rep =
-                                    (self.self_attn.n_heads / self.self_attn.n_kv_heads.max(1))
-                                        .max(1);
-                                gate.config
-                                    .num_shared_heads
-                                    .div_ceil(n_rep)
-                                    .min(self.self_attn.n_kv_heads)
-                            };
-                            gate.config.routed_window_size.map(|w| {
-                                (shared_kv_groups, w, gate.config.routed_sink_tokens)
-                            })
-                        },
+                        gate.config
+                            .routed_tier(self.self_attn.n_heads, self.self_attn.n_kv_heads),
                     )?
             };
             Ok((out, Some(dec)))
@@ -1112,6 +1080,9 @@ impl<
     /// Freeze or unfreeze dense/shared backbone weights inside this block while
     /// preserving `moh_gate` and MoE router + routed experts + `routed_scale`
     /// in their current `requires_grad` state.
+    ///
+    /// Assumes no block-level LoRA adapters are attached (e.g., `LoopedCausalLm`,
+    /// whose `loop_adapters` live outside `DecoderBlock`).
     ///
     /// # Errors
     ///

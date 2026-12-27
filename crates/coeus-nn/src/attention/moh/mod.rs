@@ -169,6 +169,28 @@ impl MixtureOfHeadsConfig {
         <f64 as FloatElement>::from_count(self.num_shared_heads + self.top_k_routed)
             / <f64 as FloatElement>::from_count(total_slots)
     }
+
+    /// Number of leading KV groups treated as shared/global for head-tiered KV windows.
+    ///
+    /// For per-query-head routing, rounds up (`div_ceil`) so no shared query head
+    /// sharing a KV group with a routed head ever has its KV context truncated.
+    #[must_use]
+    pub fn num_shared_kv_heads(&self, n_heads: usize, n_kv_heads: usize) -> usize {
+        if self.route_by_kv_group {
+            self.num_shared_heads.min(n_kv_heads)
+        } else {
+            let n_rep = (n_heads / n_kv_heads.max(1)).max(1);
+            self.num_shared_heads.div_ceil(n_rep).min(n_kv_heads)
+        }
+    }
+
+    /// Optional head-tiered routed KV window tuple `(num_shared_kv_heads,
+    /// routed_window_size, routed_sink_tokens)`.
+    #[must_use]
+    pub fn routed_tier(&self, n_heads: usize, n_kv_heads: usize) -> Option<(usize, usize, usize)> {
+        self.routed_window_size
+            .map(|w| (self.num_shared_kv_heads(n_heads, n_kv_heads), w, self.routed_sink_tokens))
+    }
 }
 
 /// Output of [`MohHeadGate::compute_head_weights`].

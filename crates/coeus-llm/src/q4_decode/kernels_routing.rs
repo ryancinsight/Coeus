@@ -78,21 +78,12 @@ pub(crate) fn encode_moe_ffn_sparse_into<K: QuantKernel>(
         }
     }
 
+    let mut wrote_out = has_shared;
     if let Some(ref packed) = moe.routed_experts {
         let top_k = moe.router.config.top_k;
         if top_k > 0 {
-            let moe_indices = scratch
-                .moe_indices_buf
-                .as_ref()
-                .ok_or_else(|| hephaestus_core_err("missing moe_indices_buf for GPU SparseMoE"))?;
-            let moe_weights = scratch
-                .moe_weights_buf
-                .as_ref()
-                .ok_or_else(|| hephaestus_core_err("missing moe_weights_buf for GPU SparseMoE"))?;
-            let moe_mlp = scratch
-                .moe_mlp_buf
-                .as_ref()
-                .ok_or_else(|| hephaestus_core_err("missing moe_mlp_buf for GPU SparseMoE"))?;
+            let (moe_indices, moe_weights, moe_mlp) =
+                scratch.moe_buffers_for(top_k, packed.inter)?;
 
             MetalSparseRouterOps::default().sparse_router_topk_into(
                 dev,
@@ -134,10 +125,12 @@ pub(crate) fn encode_moe_ffn_sparse_into<K: QuantKernel>(
                 packed.inter,
                 has_shared,
             )?;
+            wrote_out = true;
         }
-    } else if !has_shared {
+    }
+    if !wrote_out {
         return Err(hephaestus_core_err(
-            "quantized MoE layer has neither shared nor routed experts",
+            "quantized MoE layer produced no output (no shared experts and top_k == 0)",
         ));
     }
     Ok(())

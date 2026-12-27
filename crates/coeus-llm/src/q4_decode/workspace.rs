@@ -32,8 +32,8 @@ pub(crate) struct ExtraScratchSpec {
     pub(crate) max_lora_rank: usize,
     pub(crate) need_moh_weights: bool,
     pub(crate) need_moe_tmp: bool,
-    pub(crate) max_moe_top_k: usize,
-    pub(crate) max_moe_inter: usize,
+    /// Distinct `(top_k, routed_inter)` shapes required by indexed GPU SparseMoE layers.
+    pub(crate) moe_shapes: Vec<(usize, usize)>,
     pub(crate) need_mol_weighted: bool,
     /// Distinct FFN intermediate widths other than the primary `mlp_buf` width
     /// (e.g., when routed MoE experts have a different width than shared experts).
@@ -62,9 +62,9 @@ pub(crate) struct Q4StepScratch {
     pub(crate) lora_mid_buf: Option<MetalBuffer<F16>>,
     pub(crate) moh_weights_buf: Option<MetalBuffer<F16>>,
     pub(crate) moe_tmp_buf: Option<MetalBuffer<F16>>,
-    pub(crate) moe_indices_buf: Option<MetalBuffer<u32>>,
-    pub(crate) moe_weights_buf: Option<MetalBuffer<f32>>,
-    pub(crate) moe_mlp_buf: Option<MetalBuffer<F16>>,
+    /// Exact-sized `(top_k, inter, indices, weights, mlp_in)` buffers per SparseMoE shape.
+    pub(crate) moe_scratch_by_shape:
+        Vec<(usize, usize, MetalBuffer<u32>, MetalBuffer<f32>, MetalBuffer<F16>)>,
 }
 
 impl Q4StepScratch {
@@ -193,26 +193,34 @@ impl Q4StepScratch {
             None
         };
 
-        let (moe_indices_buf, moe_weights_buf, moe_mlp_buf) =
-            if extra.max_moe_top_k > 0 && extra.max_moe_inter > 0 {
-                let idx_len = m * extra.max_moe_top_k;
-                (
-                    Some(
-                        dev.alloc_uninitialized::<u32>(idx_len)
-                            .map_err(|e| format!("Q4 scratch alloc moe_indices_buf: {e}"))?,
-                    ),
-                    Some(
-                        dev.alloc_uninitialized::<f32>(idx_len)
-                            .map_err(|e| format!("Q4 scratch alloc moe_weights_buf: {e}"))?,
-                    ),
-                    Some(
-                        dev.alloc_uninitialized::<F16>(idx_len * extra.max_moe_inter)
-                            .map_err(|e| format!("Q4 scratch alloc moe_mlp_buf: {e}"))?,
-                    ),
-                )
-            } else {
-                (None, None, None)
-            };
+        let mut moe_scratch_by_shape: Vec<(
+            usize,
+            usize,
+            MetalBuffer<u32>,
+            MetalBuffer<f32>,
+            MetalBuffer<F16>,
+        )> = Vec::new();
+        for &(top_k, r_inter) in &extra.moe_shapes {
+            if top_k == 0
+                || r_inter == 0
+                || moe_scratch_by_shape
+                    .iter()
+                    .any(|&(tk, ri, _, _, _)| tk == top_k && ri == r_inter)
+            {
+                continue;
+            }
+            let idx_len = m * top_k;
+            let idx_buf = dev
+                .alloc_uninitialized::<u32>(idx_len)
+                .map_err(|e| format!("Q4 scratch alloc moe_indices_buf({top_k}): {e}"))?;
+            let w_buf = dev
+                .alloc_uninitialized::<f32>(idx_len)
+                .map_err(|e| format!("Q4 scratch alloc moe_weights_buf({top_k}): {e}"))?;
+            let mlp_buf = dev
+                .alloc_uninitialized::<F16>(idx_len * r_inter)
+                .map_err(|e| format!("Q4 scratch alloc moe_mlp_buf({top_k}x{r_inter}): {e}"))?;
+            moe_scratch_by_shape.push((top_k, r_inter, idx_buf, w_buf, mlp_buf));
+        }
 
         Ok(Self {
             token_ids,
@@ -235,9 +243,7 @@ impl Q4StepScratch {
             lora_mid_buf,
             moh_weights_buf,
             moe_tmp_buf,
-            moe_indices_buf,
-            moe_weights_buf,
-            moe_mlp_buf,
+            moe_scratch_by_shape,
         })
     }
 
@@ -279,7 +285,6 @@ impl Q4StepScratch {
             &self.lora_mid_buf,
             &self.moh_weights_buf,
             &self.moe_tmp_buf,
-            &self.moe_mlp_buf,
         ]
         .into_iter()
         .flatten()
@@ -291,15 +296,30 @@ impl Q4StepScratch {
         for (_, buf) in &self.extra_mlp_bufs {
             out.push(buf.wgpu_buffer().raw());
         }
-        for opt_u in [&self.argmax_buf, &self.moe_indices_buf]
-            .into_iter()
-            .flatten()
-        {
-            out.push(opt_u.wgpu_buffer().raw());
+        for (_, _, idx_b, w_b, mlp_b) in &self.moe_scratch_by_shape {
+            out.push(idx_b.wgpu_buffer().raw());
+            out.push(w_b.wgpu_buffer().raw());
+            out.push(mlp_b.wgpu_buffer().raw());
         }
-        if let Some(ref b) = self.moe_weights_buf {
+        if let Some(ref b) = self.argmax_buf {
             out.push(b.wgpu_buffer().raw());
         }
+    }
+
+    /// Return the exact-sized `(indices, weights, mlp_in)` buffers for `(top_k, inter)`.
+    pub(crate) fn moe_buffers_for(
+        &self,
+        top_k: usize,
+        inter: usize,
+    ) -> Result<(&MetalBuffer<u32>, &MetalBuffer<f32>, &MetalBuffer<F16>), HephaestusError> {
+        for (tk, ri, idx_b, w_b, mlp_b) in &self.moe_scratch_by_shape {
+            if *tk == top_k && *ri == inter {
+                return Ok((idx_b, w_b, mlp_b));
+            }
+        }
+        Err(hephaestus_core_err(&format!(
+            "missing exact-sized GPU SparseMoE scratch buffers for top_k={top_k}, inter={inter}"
+        )))
     }
 
     /// Return the exact-sized `[m, inter]` FFN scratch buffer for `inter`.

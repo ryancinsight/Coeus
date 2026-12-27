@@ -73,8 +73,7 @@ impl LoopedQ4FusedMetalLm {
         let need_mol_host = use_mol_hard || use_mol_soft;
 
         let mut extra_mlp_inters = Vec::new();
-        let mut max_moe_top_k = 0usize;
-        let mut max_moe_inter = 0usize;
+        let mut moe_shapes = Vec::new();
         for ly in self
             .prelude
             .iter()
@@ -84,8 +83,10 @@ impl LoopedQ4FusedMetalLm {
             ly.ffn
                 .collect_distinct_inters(self.max_inter, &mut extra_mlp_inters);
             if let QuantizedFfn::Moe(ref m) = ly.ffn {
-                max_moe_top_k = max_moe_top_k.max(m.max_routed_top_k());
-                max_moe_inter = max_moe_inter.max(m.max_routed_inter());
+                let shape = (m.max_routed_top_k(), m.max_routed_inter());
+                if shape.0 > 0 && shape.1 > 0 && !moe_shapes.contains(&shape) {
+                    moe_shapes.push(shape);
+                }
             }
         }
         let extra = ExtraScratchSpec {
@@ -104,8 +105,7 @@ impl LoopedQ4FusedMetalLm {
                 .chain(self.core.iter())
                 .chain(self.coda.iter())
                 .any(|ly| matches!(&ly.ffn, QuantizedFfn::Moe(m) if m.shared_experts.len() > 1)),
-            max_moe_top_k,
-            max_moe_inter,
+            moe_shapes,
             need_mol_weighted: self.config.mol.enabled && self.config.num_loops > 1,
             extra_mlp_inters,
         };
@@ -214,7 +214,7 @@ impl LoopedQ4FusedMetalLm {
                     &scratch.h_buf,
                 )?;
                 for (i, layer) in self.prelude.iter().enumerate() {
-                    Self::run_dense_block_in_batch::<K>(
+                    Self::run_block_in_batch::<K>(
                         dev,
                         &self.config.base,
                         layer,
@@ -252,7 +252,7 @@ impl LoopedQ4FusedMetalLm {
                         if ad.is_noop && readonly {
                             continue;
                         }
-                        Self::run_dense_block_in_batch::<K>(
+                        Self::run_block_in_batch::<K>(
                             dev,
                             &self.config.base,
                             layer,
@@ -272,7 +272,7 @@ impl LoopedQ4FusedMetalLm {
                     }
                 }
                 for (i, layer) in self.coda.iter().enumerate() {
-                    Self::run_dense_block_in_batch::<K>(
+                    Self::run_block_in_batch::<K>(
                         dev,
                         &self.config.base,
                         layer,
@@ -316,7 +316,7 @@ impl LoopedQ4FusedMetalLm {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_dense_block_in_batch<K: QuantKernel>(
+    pub(super) fn run_block_in_batch<K: QuantKernel>(
         dev: &MetalDevice,
         cfg: &crate::config::CausalLmConfig,
         layer: &Q4Layer,

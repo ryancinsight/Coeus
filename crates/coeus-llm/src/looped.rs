@@ -3301,6 +3301,99 @@ impl<
             .map(|(&t, &m)| if m { t } else { IGNORE_INDEX })
             .collect();
 
+        // Validate teacher/anchor shapes and sparse top-K pairings before forward pass.
+        let vocab = model.config.base.vocab_size;
+        if self.loss_cfg.kd_weight > 0.0 {
+            if let Some(t_logits) = teacher_logits {
+                if t_logits.shape() != [seq, vocab] {
+                    return Err(format!(
+                        "teacher_logits shape mismatch: expected [{seq}, {vocab}], got {:?}",
+                        t_logits.shape()
+                    ));
+                }
+            } else {
+                match (&sample.teacher_top_ids, &sample.teacher_top_logprobs) {
+                    (Some(ids), Some(lps)) if sample.top_k > 0 => {
+                        if sample.top_k > vocab {
+                            return Err(format!(
+                                "sparse teacher top_k ({}) exceeds vocab_size ({vocab})",
+                                sample.top_k
+                            ));
+                        }
+                        let expected = seq
+                            .checked_mul(sample.top_k)
+                            .ok_or_else(|| "seq * top_k overflows usize".to_owned())?;
+                        if ids.len() != expected || lps.len() != expected {
+                            return Err(format!(
+                                "sparse teacher top-K length mismatch: expected {expected} (seq={seq}, top_k={}), got ids={} logprobs={}",
+                                sample.top_k,
+                                ids.len(),
+                                lps.len()
+                            ));
+                        }
+                    }
+                    (Some(ids), Some(lps)) if !ids.is_empty() || !lps.is_empty() => {
+                        return Err(
+                            "sparse teacher top_k must be > 0 when teacher_top_ids/logprobs are non-empty"
+                                .to_owned(),
+                        );
+                    }
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(
+                            "sparse teacher_top_ids and teacher_top_logprobs must both be Some or both None"
+                                .to_owned(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if self.loss_cfg.anchor_kl_weight > 0.0 {
+            if let Some(a_logits) = anchor_logits {
+                if a_logits.shape() != [seq, vocab] {
+                    return Err(format!(
+                        "anchor_logits shape mismatch: expected [{seq}, {vocab}], got {:?}",
+                        a_logits.shape()
+                    ));
+                }
+            } else {
+                match (&sample.anchor_top_ids, &sample.anchor_top_logprobs) {
+                    (Some(ids), Some(lps)) if sample.anchor_top_k > 0 => {
+                        if sample.anchor_top_k > vocab {
+                            return Err(format!(
+                                "sparse anchor_top_k ({}) exceeds vocab_size ({vocab})",
+                                sample.anchor_top_k
+                            ));
+                        }
+                        let expected = seq
+                            .checked_mul(sample.anchor_top_k)
+                            .ok_or_else(|| "seq * anchor_top_k overflows usize".to_owned())?;
+                        if ids.len() != expected || lps.len() != expected {
+                            return Err(format!(
+                                "sparse anchor top-K length mismatch: expected {expected} (seq={seq}, anchor_top_k={}), got ids={} logprobs={}",
+                                sample.anchor_top_k,
+                                ids.len(),
+                                lps.len()
+                            ));
+                        }
+                    }
+                    (Some(ids), Some(lps)) if !ids.is_empty() || !lps.is_empty() => {
+                        return Err(
+                            "sparse anchor_top_k must be > 0 when anchor_top_ids/logprobs are non-empty"
+                                .to_owned(),
+                        );
+                    }
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(
+                            "sparse anchor_top_ids and anchor_top_logprobs must both be Some or both None"
+                                .to_owned(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let (
             total_loss_val,
             mol_val,
@@ -3316,61 +3409,7 @@ impl<
             moe_slot_loads,
         ) = run_in_batch(&backend, || {
             let aux = model.forward_with_hidden_taps_and_aux(&sample.input_ids, 1, 0, None)?;
-            let vocab = model.config.base.vocab_size;
             let d_model = aux.hidden.tensor.shape()[2];
-            // Validate teacher/anchor shapes and sparse top-K lengths before chunk slicing.
-            if self.loss_cfg.kd_weight > 0.0 {
-                if let Some(t_logits) = teacher_logits {
-                    if t_logits.shape() != [seq, vocab] {
-                        return Err(format!(
-                            "teacher_logits shape mismatch: expected [{seq}, {vocab}], got {:?}",
-                            t_logits.shape()
-                        ));
-                    }
-                } else if let (Some(ids), Some(lps)) =
-                    (&sample.teacher_top_ids, &sample.teacher_top_logprobs)
-                {
-                    if sample.top_k > 0 {
-                        let expected = seq
-                            .checked_mul(sample.top_k)
-                            .ok_or_else(|| "seq * top_k overflows usize".to_owned())?;
-                        if ids.len() != expected || lps.len() != expected {
-                            return Err(format!(
-                                    "sparse teacher top-K length mismatch: expected {expected} (seq={seq}, top_k={}), got ids={} logprobs={}",
-                                    sample.top_k,
-                                    ids.len(),
-                                    lps.len()
-                                ));
-                        }
-                    }
-                }
-            }
-            if self.loss_cfg.anchor_kl_weight > 0.0 {
-                if let Some(a_logits) = anchor_logits {
-                    if a_logits.shape() != [seq, vocab] {
-                        return Err(format!(
-                            "anchor_logits shape mismatch: expected [{seq}, {vocab}], got {:?}",
-                            a_logits.shape()
-                        ));
-                    }
-                } else if let (Some(ids), Some(lps)) =
-                    (&sample.anchor_top_ids, &sample.anchor_top_logprobs)
-                {
-                    if sample.anchor_top_k > 0 {
-                        let expected = seq
-                            .checked_mul(sample.anchor_top_k)
-                            .ok_or_else(|| "seq * anchor_top_k overflows usize".to_owned())?;
-                        if ids.len() != expected || lps.len() != expected {
-                            return Err(format!(
-                                "sparse anchor top-K length mismatch: expected {expected} (seq={seq}, anchor_top_k={}), got ids={} logprobs={}",
-                                sample.anchor_top_k,
-                                ids.len(),
-                                lps.len()
-                            ));
-                        }
-                    }
-                }
-            }
             // Keep `[chunk_toks, vocab] <= 8.4M` elems (`<= 32,768` WGs, `< 34 MiB`)
             // so WebGPU/Metal 1D dispatch limits (`65,535` WGs) are never exceeded.
             let chunk_toks =
