@@ -298,3 +298,89 @@ fn router_warmup_soft_to_sparse_holds_final_quarter_at_one() {
     assert!((hist[6].soft_alpha - 1.0).abs() < 1e-6);
     assert!((hist[7].soft_alpha - 1.0).abs() < 1e-6);
 }
+
+#[test]
+fn sparse_mod_preserves_loop0_pretrained_parity_on_rezero_init() {
+    let mut base = CausalLmConfig::tiny_scratch(259);
+    base.num_hidden_layers = 4;
+    base.num_attention_heads = 4;
+    base.num_key_value_heads = 2;
+    base.head_dim = 16;
+    base.hidden_size = 64;
+    base.intermediate_size = 128;
+    let teacher = CausalLm::<f32, MoiraiBackend>::new(base.clone(), 23).expect("teacher");
+    let make_cfg = |mod_enabled: bool| LoopedConfig {
+        base: base.clone(),
+        prelude_layers: 0,
+        core_blocks: 2,
+        num_loops: 2,
+        coda_layers: 0,
+        shared_kv_across_loops: true,
+        use_prelude_injection: false,
+        log_length_scale_alpha: 0.1,
+        rope_table_cap: 256,
+        mol: crate::looped::MolConfig {
+            enabled: false,
+            target_avg_loops: 2.0,
+            ..crate::looped::MolConfig::default()
+        },
+        mod_cfg: crate::looped::ModConfig {
+            enabled: mod_enabled,
+            capacity_ratio: 0.5,
+            min_seq_len: 4,
+            aux_loss_weight: 0.02,
+            decode_threshold: 0.5,
+            causal_predictor_weight: 0.1,
+            sparse_decode: mod_enabled,
+        },
+        moh: None,
+        moe: None,
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+    let baseline = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
+        &teacher,
+        make_cfg(false),
+        LoopInitStrategy::StridedFirst,
+        0,
+        7,
+    )
+    .expect("baseline");
+    let sparse_mod = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
+        &teacher,
+        make_cfg(true),
+        LoopInitStrategy::StridedFirst,
+        0,
+        7,
+    )
+    .expect("sparse_mod");
+    let ids = [1usize, 2, 3, 4, 5, 6, 7, 8];
+    let (base_logits, _) = baseline.forward_logits_and_aux(&ids, 1).expect("base fwd");
+    let (mod_logits, aux) = sparse_mod.forward_logits_and_aux(&ids, 1).expect("mod fwd");
+    let b_vals = base_logits.tensor.to_vec().expect("base vec");
+    let m_vals = mod_logits.tensor.to_vec().expect("mod vec");
+    let max_diff = b_vals
+        .iter()
+        .zip(m_vals.iter())
+        .map(|(&a, &b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff < 1e-5,
+        "SparseMoD step-0 ReZero must preserve Loop-0 pretrained baseline, max_diff={max_diff}"
+    );
+    assert!(
+        aux.mod_tokens_skipped_pct > 0.0,
+        "expected Loop-1 MoD to skip tokens, got {}",
+        aux.mod_tokens_skipped_pct
+    );
+    aux.mod_aux_loss.backward().expect("mod aux backward");
+    let g = sparse_mod.mod_routers[0]
+        .weight
+        .grad()
+        .expect("mod router grad")
+        .to_vec()
+        .expect("grad vec");
+    assert!(
+        g.iter().any(|&v| v.abs() > 0.0),
+        "expected non-zero grad on mod_routers[0].weight"
+    );
+}

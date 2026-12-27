@@ -1911,7 +1911,16 @@ impl<
             let h_out = coeus_autograd::add(h_in, &scaled_delta).map_err(|e| e.to_string())?;
             return Ok((h_out, None, batch - active.len(), batch, r_aux));
         }
+        // For zero-D2H SparseMoD with Shared-KV and multiple loops, keep Loop 0
+        // un-gated during prefill/training just like decode (`loop_idx >= 1`):
+        // Loop 0 preserves the full pretrained backbone and Shared-KV without
+        // step-0 `sigmoid(0) = 0.5` MLP halving, while Loops 1..R route via MoD.
+        let skip_mod_on_loop0 = mod_cfg.sparse_decode
+            && self.config.shared_kv_across_loops
+            && self.config.num_loops > 1
+            && loop_idx == 0;
         let mod_active = mod_cfg.enabled
+            && !skip_mod_on_loop0
             && seq >= mod_cfg.min_seq_len
             && mod_cfg.capacity_ratio < 1.0
             && seq > 1;
