@@ -90,12 +90,16 @@ where
     }
     let samples: Vec<LoopedDistillSample> = prepared.iter().map(|(s, _)| s.clone()).collect();
     let default_kd = if args.scratch { 0.0 } else { 1.0 };
+    let warmup_kd = match args.kd_weight {
+        Some(w) if w > 0.0 => w,
+        _ => default_kd,
+    };
     let wcfg = RouterOracleConfig {
         oracle_weight: args.router_oracle_weight,
         warmup_steps: args.router_warmup_steps,
         soft_to_sparse: args.soft_to_sparse,
         warmup_lr: args.lr,
-        kd_weight: args.kd_weight.unwrap_or(default_kd).max(0.0),
+        kd_weight: warmup_kd.max(0.0),
         temperature: 2.0,
         max_grad_norm: 1.0,
     };

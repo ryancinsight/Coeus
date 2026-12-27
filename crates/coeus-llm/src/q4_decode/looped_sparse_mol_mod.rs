@@ -454,4 +454,84 @@ mod tests {
             "hephaestus-wgpu 0.48.1 scales active heads by hw; non-unit MoH + MLP router must use zero-D2H path"
         );
     }
+
+    #[test]
+    fn post_distill_step_preserves_sparse_mol_mod_with_frozen_incompatible_adapters() {
+        use crate::distill::HybridDistillationConfig;
+        use crate::looped::{LoopedDistillSample, LoopedDistillTrainer};
+        use coeus_autograd::DivergenceKind;
+
+        let mut base = CausalLmConfig::tiny_scratch(259);
+        base.hidden_size = 64;
+        base.intermediate_size = 128;
+        base.num_hidden_layers = 2;
+        base.num_attention_heads = 4;
+        base.num_key_value_heads = 2;
+        base.head_dim = 16;
+        base.tie_word_embeddings = true;
+        let cfg = LoopedConfig {
+            base,
+            prelude_layers: 0,
+            core_blocks: 1,
+            num_loops: 2,
+            coda_layers: 0,
+            shared_kv_across_loops: true,
+            use_prelude_injection: false,
+            log_length_scale_alpha: 0.0,
+            rope_table_cap: 128,
+            mol: MolConfig {
+                enabled: true,
+                target_avg_loops: 1.4,
+                budget_loss_weight: 0.05,
+                exit_threshold: 0.80,
+                min_loops: 1,
+                sparse_decode: true,
+            },
+            mod_cfg: ModConfig::default(),
+            moh: None,
+            moe: None,
+            moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+        };
+        let mut model =
+            LoopedCausalLm::<f32, MoiraiBackend>::new(cfg, 0, 913).expect("build model");
+        model
+            .freeze_sparse_incompatible_adapters()
+            .expect("freeze sparse-incompatible adapters");
+        let loss_cfg = HybridDistillationConfig {
+            ce_weight: 1.0,
+            kd_weight: 0.0,
+            anchor_kl_weight: 0.0,
+            temperature: 2.0,
+            divergence: DivergenceKind::ForwardKl,
+            ..HybridDistillationConfig::default()
+        };
+        let mut trainer = LoopedDistillTrainer::new_with_projectors(
+            &model, 1e-2, 0.0, 1.0, 1, 1, loss_cfg, 0.0, None,
+        )
+        .expect("build trainer");
+        let sample = LoopedDistillSample {
+            input_ids: vec![1, 2, 3, 4],
+            target_ids: vec![2, 3, 4, 5],
+            assistant_mask: vec![true, true, true, true],
+            teacher_top_ids: None,
+            teacher_top_logprobs: None,
+            top_k: 0,
+            anchor_top_ids: None,
+            anchor_top_logprobs: None,
+            anchor_top_k: 0,
+        };
+        trainer
+            .train_step(&mut model, &sample, None, None, None)
+            .expect("run train_step");
+        let qm = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
+            &model,
+            QuantScheme::Q8Group64,
+            false,
+        )
+        .expect("convert post-distill model to Q8 Metal");
+        assert!(
+            qm.can_run_sparse_mol_mod(1, true),
+            "post-distill model with frozen prelude_gate/norm_bias_scale and lora_rank=0 must stay on zero-D2H path"
+        );
+    }
 }

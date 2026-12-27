@@ -1599,6 +1599,27 @@ impl<
         Ok(())
     }
 
+    /// Freeze `prelude_gate` and `norm_bias_scale` on all recurrent loop adapters
+    /// (keeping `residual_scale` trainable) so post-distill models remain eligible
+    /// for the zero-D2H compacted GPU decode path (`can_run_sparse_mol_mod`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if updating `requires_grad` fails.
+    pub fn freeze_sparse_incompatible_adapters(&mut self) -> Result<(), String> {
+        for row in &mut self.loop_adapters {
+            for ad in row {
+                if let Some(ref mut pg) = ad.prelude_gate {
+                    *pg = Var::new(pg.tensor.clone(), false).map_err(|e| e.to_string())?;
+                }
+                if let Some(ref mut nb) = ad.norm_bias_scale {
+                    *nb = Var::new(nb.tensor.clone(), false).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Unfreeze `embed_tokens`, `prelude`, `core`, `coda`, `norm`, and `lm_head`
     /// for low-LR full recovery fine-tuning.
     ///
@@ -2427,8 +2448,11 @@ impl<
         let mut mod_total = 0usize;
         let unique_n = self.prelude.len() + self.core.len() + self.coda.len();
         let mut moh_aux_acc: Option<Var<T, B>> = None;
+        let mut moh_aux_count = 0usize;
         let mut moe_aux_acc: Option<Var<T, B>> = None;
+        let mut moe_aux_count = 0usize;
         let mut router_z_acc: Option<Var<T, B>> = None;
+        let mut router_z_count = 0usize;
         let mut moh_ratio_sum = 0.0_f64;
         let mut moh_ratio_cnt = 0usize;
         let mut moe_cv_sum = 0.0_f64;
@@ -2443,12 +2467,15 @@ impl<
             |blk_slot: usize, r_aux: BlockRoutingAux<T, B>| -> Result<(), String> {
                 if let Some(v) = r_aux.moh_balance_loss {
                     add_opt_loss(&mut moh_aux_acc, v)?;
+                    moh_aux_count += 1;
                 }
                 if let Some(v) = r_aux.moe_balance_loss {
                     add_opt_loss(&mut moe_aux_acc, v)?;
+                    moe_aux_count += 1;
                 }
                 if let Some(v) = r_aux.router_z_loss {
                     add_opt_loss(&mut router_z_acc, v)?;
+                    router_z_count += 1;
                 }
                 if let Some(r) = r_aux.moh_active_head_ratio {
                     moh_ratio_sum += r;
@@ -2770,18 +2797,21 @@ impl<
             )
             .map_err(|e| e.to_string())
         };
-        let moh_aux_loss = match moh_aux_acc {
-            Some(v) => v,
-            None => zero_loss()?,
-        };
-        let moe_aux_loss = match moe_aux_acc {
-            Some(v) => v,
-            None => zero_loss()?,
-        };
-        let router_z_loss = match router_z_acc {
-            Some(v) => v,
-            None => zero_loss()?,
-        };
+        let normalize_aux =
+            |acc: Option<Var<T, B>>, count: usize| -> Result<Var<T, B>, String> {
+                match acc {
+                    Some(v) if count > 1 => {
+                        let inv =
+                            scalar_var(1.0 / <f64 as FloatElement>::from_count(count), &backend)?;
+                        coeus_autograd::mul(&v, &inv).map_err(|e| e.to_string())
+                    }
+                    Some(v) => Ok(v),
+                    None => zero_loss(),
+                }
+            };
+        let moh_aux_loss = normalize_aux(moh_aux_acc, moh_aux_count)?;
+        let moe_aux_loss = normalize_aux(moe_aux_acc, moe_aux_count)?;
+        let router_z_loss = normalize_aux(router_z_acc, router_z_count)?;
         let moh_active_head_ratio = if moh_ratio_cnt > 0 {
             moh_ratio_sum / <f64 as FloatElement>::from_count(moh_ratio_cnt)
         } else {
@@ -3965,5 +3995,87 @@ impl<
             grad_norm,
             learning_rate: lr_f64,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coeus_nn::MoeConfig;
+
+    #[test]
+    fn moh_moe_and_router_z_aux_losses_are_depth_normalized() {
+        let make_model = |num_loops: usize| -> LoopedCausalLm<f32, MoiraiBackend> {
+            let mut base = CausalLmConfig::tiny_scratch(259);
+            base.hidden_size = 32;
+            base.intermediate_size = 64;
+            base.num_hidden_layers = 4;
+            base.num_attention_heads = 4;
+            base.num_key_value_heads = 2;
+            base.head_dim = 8;
+            base.tie_word_embeddings = true;
+            let mut moh = MixtureOfHeadsConfig::kv_grouped(2, 1, 1);
+            moh.router.balance_loss_weight = 0.05;
+            moh.router.z_loss_weight = 0.02;
+            let mut moe = MoeConfig::with_shared_expert(2, 1, 32, 32);
+            moe.router.balance_loss_weight = 0.05;
+            moe.router.z_loss_weight = 0.02;
+            let cfg = LoopedConfig {
+                base,
+                prelude_layers: 0,
+                core_blocks: 1,
+                num_loops,
+                coda_layers: 0,
+                shared_kv_across_loops: true,
+                use_prelude_injection: false,
+                log_length_scale_alpha: 0.0,
+                rope_table_cap: 64,
+                mol: MolConfig {
+                    enabled: false,
+                    target_avg_loops: 1.0,
+                    ..MolConfig::default()
+                },
+                mod_cfg: ModConfig::default(),
+                moh: Some(moh),
+                moe: Some(moe),
+                moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+            };
+            LoopedCausalLm::new(cfg, 0, 123).expect("build looped MoH+MoE test model")
+        };
+
+        let ids = [1_usize, 5, 9, 13, 17, 21, 25, 29];
+        let m1 = make_model(1);
+        let m3 = make_model(3);
+        let aux1 = m1
+            .forward_with_hidden_taps_and_aux(&ids, 1, 0, None)
+            .expect("m1 forward_with_hidden_taps_and_aux");
+        let aux3 = m3
+            .forward_with_hidden_taps_and_aux(&ids, 1, 0, None)
+            .expect("m3 forward_with_hidden_taps_and_aux");
+
+        let scalar = |v: &Var<f32, MoiraiBackend>| -> f32 {
+            v.tensor.to_vec().expect("aux to_vec")[0]
+        };
+        let (moh1, moh3) = (scalar(&aux1.moh_aux_loss), scalar(&aux3.moh_aux_loss));
+        let (moe1, moe3) = (scalar(&aux1.moe_aux_loss), scalar(&aux3.moe_aux_loss));
+        let (z1, z3) = (scalar(&aux1.router_z_loss), scalar(&aux3.router_z_loss));
+
+        assert!(moh1 > 0.0 && moh3.is_finite(), "moh1={moh1}, moh3={moh3}");
+        assert!(moe1 > 0.0 && moe3.is_finite(), "moe1={moe1}, moe3={moe3}");
+        assert!(z1 > 0.0 && z3.is_finite(), "z1={z1}, z3={z3}");
+
+        // Without depth normalization, 3 loops would be ~3x the 1-loop sum.
+        assert!(
+            moh3 < moh1 * 1.8,
+            "moh_aux_loss must be depth-normalized (moh1={moh1}, moh3={moh3})"
+        );
+        assert!(
+            moe3 < moe1 * 1.8,
+            "moe_aux_loss must be depth-normalized (moe1={moe1}, moe3={moe3})"
+        );
+        assert!(
+            z3 < z1 * 1.8,
+            "router_z_loss must be depth-normalized (z1={z1}, z3={z3})"
+        );
     }
 }
