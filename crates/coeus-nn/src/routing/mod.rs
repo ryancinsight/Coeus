@@ -58,6 +58,14 @@ pub struct RouterConfig {
     pub bias_clamp: f64,
     /// Renormalize selected top-K slot weights to sum to `1.0` per token.
     pub norm_topk_prob: bool,
+    /// Optional bottleneck hidden width for a 2-layer SiLU MLP router (`None` = linear gate).
+    pub mlp_hidden: Option<usize>,
+    /// Enable learnable bias on router linear projection(s).
+    pub use_bias: bool,
+    /// Add a learnable scalar feature `w * ln(rms(x) + norm_eps)` to router logits.
+    pub use_norm_feature: bool,
+    /// Smooth annealing mix in `[0.0, 1.0]`: `0.0` = dense soft routing, `1.0` = strict sparse top-K.
+    pub soft_to_sparse_alpha: f64,
 }
 
 impl RouterConfig {
@@ -76,6 +84,10 @@ impl RouterConfig {
             bias_update_rate: 1e-3,
             bias_clamp: 2.0,
             norm_topk_prob: true,
+            mlp_hidden: None,
+            use_bias: false,
+            use_norm_feature: false,
+            soft_to_sparse_alpha: 1.0,
         }
     }
 
@@ -131,6 +143,19 @@ impl RouterConfig {
                 self.bias_clamp
             ));
         }
+        if let Some(r) = self.mlp_hidden {
+            if r == 0 {
+                return Err("RouterConfig mlp_hidden must be >= 1 when enabled".to_owned());
+            }
+        }
+        if !self.soft_to_sparse_alpha.is_finite()
+            || !(0.0..=1.0).contains(&self.soft_to_sparse_alpha)
+        {
+            return Err(format!(
+                "RouterConfig soft_to_sparse_alpha must be in [0, 1], got {}",
+                self.soft_to_sparse_alpha
+            ));
+        }
         Ok(())
     }
 }
@@ -154,8 +179,11 @@ pub struct RouterStabilityMetrics {
 
 /// Differentiable routing decision plus sparse host indices for compute-skipping dispatch.
 pub struct RoutingDecision<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> {
-    /// Sparse differentiable routing weights `[batch, seq_len, num_slots]`.
+    /// Sparse (or soft-to-sparse annealed) differentiable routing weights `[batch, seq_len, num_slots]`.
     pub weights: Var<T, B>,
+    /// Unmasked dense differentiable slot probabilities `[batch, seq_len, num_slots]`
+    /// (for teacher-oracle router distillation).
+    pub raw_probs: Var<T, B>,
     /// Selected top-K slot indices per flattened token (`len == batch * seq_len`, sorted ascending).
     pub active_slots: Vec<Vec<usize>>,
     /// Effective normalized weights aligned with `active_slots` for sparse inference dispatch.

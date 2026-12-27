@@ -85,3 +85,106 @@ fn dynamic_bias_balancing_reduces_load_cv() {
         "dynamic bias balancing must converge to near-uniform load CV: before={cv0:.4}, final={final_cv:.4}, loads={cur_loads:?}"
     );
 }
+
+#[test]
+fn mlp_bias_norm_feature_soft_to_sparse_and_direction_init() {
+    let backend = MoiraiBackend::new();
+    let d_model = 12usize;
+    let num_slots = 4usize;
+    let mut cfg = RouterConfig::new(num_slots, 1);
+    cfg.mlp_hidden = Some(6);
+    cfg.use_bias = true;
+    cfg.use_norm_feature = true;
+    cfg.soft_to_sparse_alpha = 0.5;
+    cfg.logit_softcap = None;
+    let mut router = SparseRouter::<f32, MoiraiBackend>::new(d_model, cfg, 11).expect("mlp router");
+    // Orthogonal basis directions -> each basis input must route to its own slot.
+    let dirs: Vec<Vec<f64>> = (0..num_slots)
+        .map(|s| {
+            let mut v = vec![0.0; d_model];
+            v[s] = 1.0;
+            v
+        })
+        .collect();
+    router
+        .init_from_directions(&dirs, 0.5)
+        .expect("init_from_directions");
+    let mut x_vals = vec![0.0_f32; num_slots * d_model];
+    for s in 0..num_slots {
+        x_vals[s * d_model + s] = 1.0;
+    }
+    let x = Var::new(
+        Tensor::from_slice_on([1, num_slots, d_model], &x_vals, &backend).expect("x"),
+        true,
+    )
+    .expect("var");
+    let dec = router.route(&x).expect("route");
+    assert_eq!(dec.raw_probs.tensor.shape(), &[1, num_slots, num_slots]);
+    let w = dec.weights.tensor.to_vec().expect("w");
+    for s in 0..num_slots {
+        assert_eq!(
+            dec.active_slots[s][0], s,
+            "direction-initialized MLP router must pick slot {s} on basis input {s}"
+        );
+        // With alpha = 0.5, inactive slots carry non-zero soft probability mass.
+        let inactive_sum: f32 = (0..num_slots)
+            .filter(|&k| k != s)
+            .map(|k| w[s * num_slots + k])
+            .sum();
+        assert!(
+            inactive_sum > 0.01,
+            "expected soft blend mass > 0.01, got {inactive_sum}"
+        );
+    }
+    let loss = coeus_autograd::mean(&dec.weights).expect("mean");
+    loss.backward().expect("backward");
+    assert!(router
+        .mlp_up
+        .as_ref()
+        .expect("mlp_up")
+        .weight
+        .grad()
+        .is_some());
+    assert!(router
+        .norm_feature_weight
+        .as_ref()
+        .expect("nfw")
+        .grad()
+        .is_some());
+    assert_eq!(
+        router
+            .norm_feature_weight
+            .as_ref()
+            .expect("nfw")
+            .tensor
+            .shape(),
+        &[num_slots]
+    );
+    assert_eq!(
+        router.parameters().len(),
+        router.named_parameters("r").len()
+    );
+    router.set_soft_to_sparse_alpha(1.0);
+    assert_eq!(router.config.soft_to_sparse_alpha, 1.0);
+
+    // Verify `mlp_hidden < num_slots` gives non-zero gate weights for ALL slots (s >= mlp_hidden).
+    let mut cfg_small = RouterConfig::new(num_slots, 1);
+    cfg_small.mlp_hidden = Some(2);
+    cfg_small.use_bias = true;
+    let mut r_small =
+        SparseRouter::<f32, MoiraiBackend>::new(d_model, cfg_small, 21).expect("small");
+    r_small
+        .init_from_directions(&dirs, 0.5)
+        .expect("init small");
+    let w2 = r_small.gate.weight.tensor.to_vec().expect("w2");
+    for s in 0..num_slots {
+        let row_norm: f32 = (0..2)
+            .map(|c| w2[s * 2 + c] * w2[s * 2 + c])
+            .sum::<f32>()
+            .sqrt();
+        assert!(
+            row_norm > 1e-3,
+            "slot {s} collapsed to zero weight when mlp_hidden < num_slots"
+        );
+    }
+}

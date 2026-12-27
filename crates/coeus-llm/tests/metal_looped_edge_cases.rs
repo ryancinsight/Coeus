@@ -91,6 +91,7 @@ fn metal_looped_per_row_mol_batched_non_shared_kv_and_empty_prelude_coda() {
             budget_loss_weight: 0.0,
             exit_threshold: 0.52,
             min_loops: 1,
+            ..MolConfig::default()
         },
         mod_cfg: ModConfig::default(),
         moh: None,
@@ -183,6 +184,7 @@ fn metal_looped_per_row_mol_batched_non_shared_kv_and_empty_prelude_coda() {
             budget_loss_weight: 0.0,
             exit_threshold: 1.0,
             min_loops: 1,
+            ..MolConfig::default()
         },
         mod_cfg: ModConfig::default(),
         moh: None,
@@ -259,6 +261,7 @@ fn metal_long_context_past_rope_cap_mixed_dense_moe_and_full_combo_b8() {
             budget_loss_weight: 0.0,
             exit_threshold: 1.0,
             min_loops: 1,
+            ..MolConfig::default()
         },
         mod_cfg: ModConfig::default(),
         moh: None,
@@ -374,6 +377,7 @@ fn metal_long_context_past_rope_cap_mixed_dense_moe_and_full_combo_b8() {
             budget_loss_weight: 0.01,
             exit_threshold: 0.55,
             min_loops: 1,
+            ..MolConfig::default()
         },
         mod_cfg: ModConfig::default(),
         moh: Some(moh_pq),

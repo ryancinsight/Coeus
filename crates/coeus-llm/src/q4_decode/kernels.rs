@@ -168,7 +168,7 @@ pub(crate) fn execute_layer_attention_into<K: QuantKernel>(
             .moh_weights_buf
             .as_ref()
             .ok_or_else(|| hephaestus_core_err("missing moh_weights_buf"))?;
-        encode_moh_router_into(dev, moh, &scratch.normed_buf, mbuf, l)?;
+        encode_moh_router_into(dev, moh, &scratch.normed_buf, mbuf, l.m, l.d)?;
         Some((moh, mbuf))
     } else {
         None

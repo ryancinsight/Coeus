@@ -15,6 +15,8 @@ mod looped_adapter;
 mod looped_exec;
 mod looped_gen;
 mod looped_general;
+mod looped_sparse_block;
+mod looped_sparse_mol_mod;
 mod standard;
 mod standard_batch;
 mod standard_exec;
@@ -73,6 +75,8 @@ impl QuantScheme {
 /// Sealed compile-time kernel selector eliminating per-projection `QuantScheme`
 /// branching inside hot Metal decode loops.
 pub(crate) trait QuantKernel {
+    const IS_Q8: bool;
+
     #[allow(clippy::too_many_arguments)]
     fn matmul_into(
         dev: &MetalDevice,
@@ -154,6 +158,8 @@ pub(crate) trait QuantKernel {
 pub(crate) struct Q4Kernel;
 
 impl QuantKernel for Q4Kernel {
+    const IS_Q8: bool = false;
+
     fn matmul_into(
         dev: &MetalDevice,
         a: &MetalBuffer<F16>,
@@ -282,6 +288,8 @@ impl QuantKernel for Q4Kernel {
 pub(crate) struct Q8Kernel;
 
 impl QuantKernel for Q8Kernel {
+    const IS_Q8: bool = true;
+
     fn matmul_into(
         dev: &MetalDevice,
         a: &MetalBuffer<F16>,

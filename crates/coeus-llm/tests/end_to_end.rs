@@ -3321,6 +3321,7 @@ fn looped_from_causal_lm_init_strategies_compression_and_1m_rope() {
                 budget_loss_weight: 0.05,
                 exit_threshold: 0.85,
                 min_loops: 1,
+                ..MolConfig::default()
             },
             mod_cfg: ModConfig::default(),
             moh: None,
@@ -3380,12 +3381,14 @@ fn looped_shared_kv_chunked_prefill_mol_early_exit_and_mod_causality() {
             budget_loss_weight: 0.0,
             exit_threshold: 0.99,
             min_loops: 1,
+            ..MolConfig::default()
         },
         mod_cfg: ModConfig {
             enabled: false,
             capacity_ratio: 1.0,
             min_seq_len: 4,
             aux_loss_weight: 0.0,
+            ..ModConfig::default()
         },
         moh: None,
         moe: None,
@@ -3432,6 +3435,7 @@ fn looped_shared_kv_chunked_prefill_mol_early_exit_and_mod_causality() {
             budget_loss_weight: 0.05,
             exit_threshold: 0.5,
             min_loops: 1,
+            ..MolConfig::default()
         },
         ..looped_exact.config.clone()
     };
@@ -3478,6 +3482,7 @@ fn looped_shared_kv_chunked_prefill_mol_early_exit_and_mod_causality() {
             capacity_ratio: 0.5,
             min_seq_len: 4,
             aux_loss_weight: 0.05,
+            ..ModConfig::default()
         },
         ..looped_exact.config.clone()
     };
@@ -3612,12 +3617,14 @@ fn looped_stage1_distill_and_stage2_grpo_cpu() {
             budget_loss_weight: 0.05,
             exit_threshold: 0.85,
             min_loops: 1,
+            ..MolConfig::default()
         },
         mod_cfg: ModConfig {
             enabled: true,
             capacity_ratio: 0.5,
             min_seq_len: 4,
             aux_loss_weight: 0.02,
+            ..ModConfig::default()
         },
         moh: None,
         moe: None,
@@ -3808,6 +3815,7 @@ fn grpo_deterministic_opposite_logprob_deltas_and_reference_kl() {
             budget_loss_weight: 0.01,
             exit_threshold: 0.85,
             min_loops: 1,
+            ..MolConfig::default()
         },
         mod_cfg: ModConfig::default(),
         moh: None,
@@ -3910,12 +3918,14 @@ fn looped_batch2_mod_non_shared_kv_mol_grads_and_chunked_mod_beyond_cap() {
             budget_loss_weight: 0.1,
             exit_threshold: 0.5,
             min_loops: 2,
+            ..MolConfig::default()
         },
         mod_cfg: ModConfig {
             enabled: true,
             capacity_ratio: 0.5,
             min_seq_len: 4,
             aux_loss_weight: 0.05,
+            ..ModConfig::default()
         },
         moh: None,
         moe: None,
@@ -4148,12 +4158,14 @@ fn looped_freeze_embeddings_chunked_kd_and_single_token_decode_parity() {
             budget_loss_weight: 0.05,
             exit_threshold: 1.0,
             min_loops: 1,
+            ..MolConfig::default()
         },
         mod_cfg: ModConfig {
             enabled: false,
             capacity_ratio: 1.0,
             min_seq_len: 8,
             aux_loss_weight: 0.0,
+            ..ModConfig::default()
         },
         moh: None,
         moe: None,
@@ -4321,6 +4333,7 @@ fn looped_multichunk_grad_parity_error_guards_untied_freeze_and_rezero_mol_decod
             budget_loss_weight: 0.05,
             exit_threshold: 0.99,
             min_loops: 1,
+            ..MolConfig::default()
         },
         mod_cfg: ModConfig::default(),
         moh: None,
@@ -4581,6 +4594,7 @@ fn looped_moh_and_moe_stability_distill_bias_update_and_decode_parity() {
             budget_loss_weight: 0.05,
             exit_threshold: 0.9,
             min_loops: 1,
+            ..MolConfig::default()
         },
         mod_cfg: ModConfig::default(),
         moh: Some(moh_cfg),
@@ -4722,12 +4736,14 @@ fn looped_mod_with_moh_moe_aux_and_non_shared_kv_mol_decode_regressions() {
             budget_loss_weight: 0.05,
             exit_threshold: 0.85,
             min_loops: 1,
+            ..MolConfig::default()
         },
         mod_cfg: ModConfig {
             enabled: true,
             capacity_ratio: 0.5,
             aux_loss_weight: 0.01,
             min_seq_len: 4,
+            ..ModConfig::default()
         },
         moh: Some(moh_cfg),
         moe: Some(moe_cfg),
@@ -4965,6 +4981,7 @@ fn grpo_moh_moe_propagates_router_aux_and_updates_load_balance_bias() {
             budget_loss_weight: 0.02,
             exit_threshold: 0.85,
             min_loops: 1,
+            ..MolConfig::default()
         },
         mod_cfg: ModConfig::default(),
         moh: Some(moh_cfg),
@@ -5080,6 +5097,7 @@ fn cycle16_sparse_anchor_kl_freeze_backbone_and_wave_eq_eval() {
             budget_loss_weight: 0.0,
             exit_threshold: 1.0,
             min_loops: 1,
+            ..MolConfig::default()
         },
         mod_cfg: ModConfig::default(),
         moh: Some(moh_cfg),

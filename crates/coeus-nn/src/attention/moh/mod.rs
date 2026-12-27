@@ -272,6 +272,152 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         })
     }
 
+    /// Initialize a [`MohHeadGate`] from pretrained `q_proj` (`[n_heads * d_head, d_model]`)
+    /// and `o_proj` (`[d_model, n_heads * d_head]`) weights using 16-step power iteration
+    /// on `Q_g^T Q_g` per routed head/KV-group, sign-aligned, plus centered log output-energy
+    /// bias when `config.router.use_bias` is enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on invalid config, shape mismatch, or tensor failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_gqa_weights(
+        q_proj: &crate::linear::Linear<T, B>,
+        o_proj: &crate::linear::Linear<T, B>,
+        d_model: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        config: MixtureOfHeadsConfig,
+        seed: u64,
+    ) -> Result<Self, String> {
+        let mut gate = Self::new(d_model, n_heads, n_kv_heads, config.clone(), seed)?;
+        let q_sh = q_proj.weight.tensor.shape();
+        let o_sh = o_proj.weight.tensor.shape();
+        if q_sh.len() != 2
+            || o_sh.len() != 2
+            || q_sh[1] != d_model
+            || o_sh[0] != d_model
+            || q_sh[0] == 0
+            || q_sh[0] != o_sh[1]
+            || !q_sh[0].is_multiple_of(n_heads.max(1))
+        {
+            return Err(format!(
+                "MohHeadGate::from_gqa_weights shape mismatch: q={q_sh:?} o={o_sh:?} d_model={d_model} n_heads={n_heads}"
+            ));
+        }
+        let q_dim = q_sh[0];
+        let d_head = q_dim / n_heads.max(1);
+        let q_f64: Vec<f64> = q_proj
+            .weight
+            .tensor
+            .to_vec()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(<T as NumericElement>::to_f64)
+            .collect();
+        let o_f64: Vec<f64> = o_proj
+            .weight
+            .tensor
+            .to_vec()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(<T as NumericElement>::to_f64)
+            .collect();
+        let n_rep = n_heads / n_kv_heads.max(1);
+        let slots = config.router.num_slots;
+        let shared = config.num_shared_heads;
+        let mut dirs = Vec::with_capacity(slots);
+        let mut log_energies = Vec::with_capacity(slots);
+        let mut tmp_q = vec![0.0_f64; q_dim.min(n_rep * d_head).max(d_head)];
+        for s in 0..slots {
+            let group_or_head = shared + s;
+            let (h_start, h_end) = if config.route_by_kv_group {
+                (group_or_head * n_rep, (group_or_head + 1) * n_rep)
+            } else {
+                (group_or_head, group_or_head + 1)
+            };
+            let row_start = h_start * d_head;
+            let row_end = (h_end * d_head).min(q_dim);
+            let n_rows = row_end.saturating_sub(row_start);
+            // Deterministic seed vector.
+            let mut v: Vec<f64> = (0..d_model)
+                .map(|c| {
+                    let t = ((c + s * 17 + 1) as f64) * 0.618_033_988_75;
+                    t.sin()
+                })
+                .collect();
+            let v0_n = v.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
+            for x in &mut v {
+                *x /= v0_n;
+            }
+            for _ in 0..16 {
+                // tmp_q = Q_g * v
+                for r in 0..n_rows {
+                    let qr = &q_f64[(row_start + r) * d_model..(row_start + r + 1) * d_model];
+                    tmp_q[r] = qr.iter().zip(v.iter()).map(|(a, b)| a * b).sum();
+                }
+                // next_v = Q_g^T * tmp_q
+                let mut nv = vec![0.0_f64; d_model];
+                for r in 0..n_rows {
+                    let qr = &q_f64[(row_start + r) * d_model..(row_start + r + 1) * d_model];
+                    let tv = tmp_q[r];
+                    for c in 0..d_model {
+                        nv[c] += qr[c] * tv;
+                    }
+                }
+                let n = nv.iter().map(|x| x * x).sum::<f64>().sqrt();
+                if n > 1e-12 {
+                    for x in &mut nv {
+                        *x /= n;
+                    }
+                    v = nv;
+                } else {
+                    break;
+                }
+            }
+            // Sign-align deterministically to first significant component.
+            if let Some(&first_sig) = v.iter().find(|&&x| x.abs() > 1e-6) {
+                if first_sig < 0.0 {
+                    for x in &mut v {
+                        *x = -*x;
+                    }
+                }
+            }
+            dirs.push(v);
+            let mut o_sq = 0.0_f64;
+            for r in 0..d_model {
+                for c in row_start..row_end.min(o_sh[1]) {
+                    let val = o_f64[r * o_sh[1] + c];
+                    o_sq += val * val;
+                }
+            }
+            log_energies.push((o_sq.sqrt() + 1e-6).ln());
+        }
+        gate.router.init_from_directions(&dirs, 0.5)?;
+        if config.router.use_bias {
+            let mean_le = log_energies.iter().sum::<f64>() / (slots.max(1) as f64);
+            let b_vals: Vec<T> = log_energies
+                .iter()
+                .map(|&le| <T as FloatElement>::from_f64((le - mean_le) * 0.25))
+                .collect();
+            let backend = B::default();
+            let req_grad = gate
+                .router
+                .gate
+                .bias
+                .as_ref()
+                .is_some_and(|b| b.grad.is_some());
+            gate.router.gate.bias = Some(
+                Var::new(
+                    Tensor::from_slice_on([slots], &b_vals, &backend).map_err(|e| e.to_string())?,
+                    req_grad,
+                )
+                .map_err(|e| e.to_string())?,
+            );
+        }
+        Ok(gate)
+    }
+
     /// Compute differentiable per-head routing weights `[batch, seq_len, n_heads, 1]`
     /// and sparse single-token active KV groups for `x: [batch, seq_len, d_model]`.
     ///
@@ -350,6 +496,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 .first()
                 .map_or(1.0, |&v| <T as NumericElement>::to_f64(v));
             single_token_head_weights = vec![0.0_f64; self.n_heads];
+            let soft_blend = self.router.config.soft_to_sparse_alpha < 1.0 - 1e-12;
             if self.config.route_by_kv_group {
                 for g in 0..shared_slots {
                     active_kv_groups.push(g);
@@ -357,11 +504,28 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                         single_token_head_weights[g * n_rep + r] = self.config.shared_weight_scale;
                     }
                 }
-                for (&slot, &wt) in dec.active_slots[0].iter().zip(dec.active_weights[0].iter()) {
-                    let g = shared_slots + slot;
-                    active_kv_groups.push(g);
-                    for r in 0..n_rep {
-                        single_token_head_weights[g * n_rep + r] = wt * r_scale;
+                if soft_blend {
+                    let w_host = dec.weights.tensor.to_vec()?;
+                    for (slot, &w_val) in
+                        w_host.iter().enumerate().take(self.config.router.num_slots)
+                    {
+                        let wt = <T as NumericElement>::to_f64(w_val);
+                        if wt.abs() > 1e-12 {
+                            let g = shared_slots + slot;
+                            active_kv_groups.push(g);
+                            for r in 0..n_rep {
+                                single_token_head_weights[g * n_rep + r] = wt * r_scale;
+                            }
+                        }
+                    }
+                } else {
+                    for (&slot, &wt) in dec.active_slots[0].iter().zip(dec.active_weights[0].iter())
+                    {
+                        let g = shared_slots + slot;
+                        active_kv_groups.push(g);
+                        for r in 0..n_rep {
+                            single_token_head_weights[g * n_rep + r] = wt * r_scale;
+                        }
                     }
                 }
                 active_kv_groups.sort_unstable();
@@ -372,10 +536,25 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                     single_token_head_weights[h] = self.config.shared_weight_scale;
                     kv_seen[h / n_rep] = true;
                 }
-                for (&slot, &wt) in dec.active_slots[0].iter().zip(dec.active_weights[0].iter()) {
-                    let h = shared_slots + slot;
-                    single_token_head_weights[h] = wt * r_scale;
-                    kv_seen[h / n_rep] = true;
+                if soft_blend {
+                    let w_host = dec.weights.tensor.to_vec()?;
+                    for (slot, &w_val) in
+                        w_host.iter().enumerate().take(self.config.router.num_slots)
+                    {
+                        let wt = <T as NumericElement>::to_f64(w_val);
+                        if wt.abs() > 1e-12 {
+                            let h = shared_slots + slot;
+                            single_token_head_weights[h] = wt * r_scale;
+                            kv_seen[h / n_rep] = true;
+                        }
+                    }
+                } else {
+                    for (&slot, &wt) in dec.active_slots[0].iter().zip(dec.active_weights[0].iter())
+                    {
+                        let h = shared_slots + slot;
+                        single_token_head_weights[h] = wt * r_scale;
+                        kv_seen[h / n_rep] = true;
+                    }
                 }
                 for (g, &used) in kv_seen.iter().enumerate() {
                     if used {

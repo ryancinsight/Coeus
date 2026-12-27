@@ -57,7 +57,11 @@ impl QuantizedSwiGlu {
 pub(crate) struct HostRouterRaw {
     pub(crate) config: RouterConfig,
     pub(crate) pre_norm: Option<Vec<f32>>,
+    pub(crate) mlp_w1: Option<Vec<f32>>,
+    pub(crate) mlp_b1: Option<Vec<f32>>,
     pub(crate) gate_w: Vec<f32>,
+    pub(crate) gate_b: Option<Vec<f32>>,
+    pub(crate) norm_feature_weight: Option<Vec<f32>>,
     pub(crate) load_balance_bias: Vec<f64>,
 }
 
@@ -162,6 +166,7 @@ pub(crate) struct HostSwiGluRaw {
     pub(crate) down: Vec<f32>,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum HostFfnRaw {
     Dense(HostSwiGluRaw),
     Moe {
@@ -346,13 +351,45 @@ where
         None => ones_head,
     };
 
+    let extract_router = |router: &coeus_nn::SparseRouter<T, B>| -> Result<HostRouterRaw, String> {
+        let pre_norm = match router.pre_norm {
+            Some(ref n) => Some(tensor_to_f32_vec(&n.weight.tensor)?),
+            None => None,
+        };
+        let (mlp_w1, mlp_b1) = match router.mlp_up {
+            Some(ref up) => (
+                Some(tensor_to_f32_vec(&up.weight.tensor)?),
+                match up.bias {
+                    Some(ref b) => Some(tensor_to_f32_vec(&b.tensor)?),
+                    None => None,
+                },
+            ),
+            None => (None, None),
+        };
+        let gate_w = tensor_to_f32_vec(&router.gate.weight.tensor)?;
+        let gate_b = match router.gate.bias {
+            Some(ref b) => Some(tensor_to_f32_vec(&b.tensor)?),
+            None => None,
+        };
+        let norm_feature_weight = match router.norm_feature_weight {
+            Some(ref nfw) => Some(tensor_to_f32_vec(&nfw.tensor)?),
+            None => None,
+        };
+        Ok(HostRouterRaw {
+            config: router.config.clone(),
+            pre_norm,
+            mlp_w1,
+            mlp_b1,
+            gate_w,
+            gate_b,
+            norm_feature_weight,
+            load_balance_bias: router.load_balance_bias.clone(),
+        })
+    };
+
     let moh = match layer.moh_gate {
         Some(ref gate) => {
-            let pre_norm = match gate.router.pre_norm {
-                Some(ref n) => Some(tensor_to_f32_vec(&n.weight.tensor)?),
-                None => None,
-            };
-            let gate_w = tensor_to_f32_vec(&gate.router.gate.weight.tensor)?;
+            let router = extract_router(&gate.router)?;
             let routed_scale = tensor_to_f32_vec(&gate.routed_scale.tensor)?
                 .first()
                 .copied()
@@ -361,12 +398,7 @@ where
                 config: gate.config.clone(),
                 n_heads: gate.n_heads,
                 n_kv_heads: gate.n_kv_heads,
-                router: HostRouterRaw {
-                    config: gate.router.config.clone(),
-                    pre_norm,
-                    gate_w,
-                    load_balance_bias: gate.router.load_balance_bias.clone(),
-                },
+                router,
                 routed_scale,
             })
         }
@@ -374,11 +406,7 @@ where
     };
 
     let ffn = if let Some(ref moe) = layer.moe {
-        let pre_norm = match moe.router.pre_norm {
-            Some(ref n) => Some(tensor_to_f32_vec(&n.weight.tensor)?),
-            None => None,
-        };
-        let gate_w = tensor_to_f32_vec(&moe.router.gate.weight.tensor)?;
+        let router = extract_router(&moe.router)?;
         let routed_scale = tensor_to_f32_vec(&moe.routed_scale.tensor)?
             .first()
             .copied()
@@ -409,12 +437,7 @@ where
             .map(extract_exp)
             .collect::<Result<Vec<_>, _>>()?;
         HostFfnRaw::Moe {
-            router: HostRouterRaw {
-                config: moe.router.config.clone(),
-                pre_norm,
-                gate_w,
-                load_balance_bias: moe.router.load_balance_bias.clone(),
-            },
+            router,
             routed_scale,
             shared_experts,
             routed_experts,

@@ -18,8 +18,10 @@ pub struct LoopedQ4GenerationOutput {
     /// Generated tokens and prefill/decode timings.
     pub generation: GenerationOutput,
     /// Mean number of recurrent core loops executed per decode token.
+    /// Note: zero-D2H `sparse_decode` skips mid-step readbacks and reports `num_loops`.
     pub avg_loops_per_token: f64,
     /// Histogram of decode token exits indexed by 0-based loop index (`len == num_loops`).
+    /// Note: zero-D2H `sparse_decode` records `num_loops - 1` (no mid-step readback).
     pub loop_exit_histogram: Vec<usize>,
     /// Packing, allocation, caching, and bandwidth telemetry.
     pub telemetry: Q4DecodeTelemetry,
@@ -41,6 +43,7 @@ pub struct LoopedQ4BatchedOutput {
     /// Mean decode step latency in milliseconds.
     pub step_ms: f64,
     /// Mean loops executed per batched decode step.
+    /// Note: zero-D2H `sparse_decode` skips mid-step readbacks and reports `num_loops`.
     pub avg_loops_per_step: f64,
     /// Packing, allocation, caching, and bandwidth telemetry.
     pub telemetry: Q4DecodeTelemetry,
@@ -236,6 +239,29 @@ impl MetalLoopAdapter {
             )?;
         }
         Ok(())
+    }
+}
+
+pub(crate) struct GpuScalarGateWeights {
+    pub(crate) weight: MetalBuffer<f32>,
+    pub(crate) bias: f32,
+}
+
+impl GpuScalarGateWeights {
+    pub(crate) fn upload(dev: &MetalDevice, weight: &[f32], bias: f32) -> Result<Self, String> {
+        let w = if weight.is_empty() {
+            &[0.0_f32][..]
+        } else {
+            weight
+        };
+        Ok(Self {
+            weight: dev.upload(w).map_err(|e| e.to_string())?,
+            bias,
+        })
+    }
+
+    pub(crate) fn collect_raw<'a>(&'a self, out: &mut Vec<&'a Buffer>) {
+        out.push(self.weight.wgpu_buffer().raw());
     }
 }
 

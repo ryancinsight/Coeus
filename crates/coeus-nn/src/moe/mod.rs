@@ -12,11 +12,13 @@
 //! - Zero-shock dense-to-MoE upcycling ([`SparseMoe::from_dense_swiglu`]) with
 //!   ReZero-initialized `routed_scale` (`0.0`) or width-split expert initialization.
 
+mod cluster;
 mod expert;
 mod layer;
 #[cfg(test)]
 mod tests;
 
+pub use cluster::{cluster_dense_swiglu_neurons, ClusteredNeurons};
 pub use expert::SwiGluExpert;
 pub use layer::SparseMoe;
 
@@ -34,6 +36,10 @@ pub enum MoeUpcycleStrategy {
     /// Partition the dense intermediate channels across shared and routed experts
     /// to preserve a tight parameter budget while unlocking sparse routing.
     SplitWidth,
+    /// MoEfication neuron-clustering split: ranks neurons by `||gate||*||down||`
+    /// for shared experts, runs capacity-balanced spherical k-means on `gate+up`
+    /// for routed experts, and initializes the router from cluster centroids.
+    ClusteredSplit,
 }
 
 /// Configuration for [`SparseMoe`].

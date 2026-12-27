@@ -105,12 +105,16 @@ where
             budget_loss_weight: 0.05,
             exit_threshold: args.mol_exit_threshold,
             min_loops: 1,
+            sparse_decode: args.sparse_mol,
         },
         mod_cfg: ModConfig {
-            enabled: args.mod_capacity < 1.0,
+            enabled: args.mod_capacity < 1.0 || args.sparse_mod,
             capacity_ratio: args.mod_capacity,
             min_seq_len: 8,
             aux_loss_weight: 0.02,
+            decode_threshold: args.mod_decode_threshold,
+            causal_predictor_weight: 0.1,
+            sparse_decode: args.sparse_mod,
         },
         moh: moh_cfg,
         moe: moe_cfg,
@@ -227,7 +231,9 @@ where
     let mut teacher_tap_count = 0usize;
     let mut teacher_dim = model.config.base.hidden_size;
 
-    if args.distill_steps > 0 {
+    let need_prepared =
+        args.distill_steps > 0 || args.router_warmup_steps > 0 || args.retention_eval;
+    if need_prepared {
         let turn_sets: Vec<Vec<ChatTurn>> = if args.scratch {
             vec![scratch_demo_turns()]
         } else if let Some(ref replay_path) = args.replay {
@@ -239,7 +245,12 @@ where
                 ));
             }
             // Cap extracted samples to avoid holding unbounded GPU teacher taps in VRAM.
-            let sample_cap = args.distill_steps.min(buf.len()).min(64);
+            let sample_cap = args
+                .distill_steps
+                .max(args.router_warmup_steps)
+                .max(if args.retention_eval { 4 } else { 0 })
+                .min(buf.len())
+                .min(64);
             let rcfg = coeus_llm::continual::ReplayConfig {
                 new_ratio: 0.0,
                 ..coeus_llm::continual::ReplayConfig::default()
@@ -335,8 +346,33 @@ where
         }
     }
 
-    // Reclaim teacher GPU memory (~2.4 GiB for Qwen3-0.6B f32) before AdamW allocates states.
-    drop(teacher_opt);
+    // Evaluate pre-warmup retention while teacher is live; if `!retention_eval`,
+    // reclaim teacher GPU memory (~2.4 GiB for Qwen3-0.6B f32) BEFORE warmup.
+    let pre_kl = super::router_warmup::maybe_eval_retention(
+        args,
+        teacher_opt.as_ref(),
+        &model,
+        &prepared,
+        "Pre-warmup",
+        None,
+    )?;
+    if !args.retention_eval {
+        drop(teacher_opt);
+        super::router_warmup::maybe_run_router_warmup(args, &mut model, &prepared)?;
+    } else {
+        super::router_warmup::maybe_run_router_warmup(args, &mut model, &prepared)?;
+        if args.router_warmup_steps > 0 {
+            let _ = super::router_warmup::maybe_eval_retention(
+                args,
+                teacher_opt.as_ref(),
+                &model,
+                &prepared,
+                "Post-warmup",
+                pre_kl,
+            )?;
+        }
+        drop(teacher_opt);
+    }
 
     if args.distill_steps > 0 {
         let loss_cfg = HybridDistillationConfig {

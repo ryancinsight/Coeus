@@ -35,6 +35,7 @@ pub(crate) struct ExtraScratchSpec {
     /// Distinct `(top_k, routed_inter)` shapes required by indexed GPU SparseMoE layers.
     pub(crate) moe_shapes: Vec<(usize, usize)>,
     pub(crate) need_mol_weighted: bool,
+    pub(crate) need_sparse_mol_mod: bool,
     /// Distinct FFN intermediate widths other than the primary `mlp_buf` width
     /// (e.g., when routed MoE experts have a different width than shared experts).
     pub(crate) extra_mlp_inters: Vec<usize>,
@@ -52,6 +53,82 @@ pub(crate) type MoeBufferTriple<'a> = (
     &'a MetalBuffer<f32>,
     &'a MetalBuffer<F16>,
 );
+
+/// Device-resident zero-D2H scratch buffers for SparseMoL halting & SparseMoD compaction.
+pub(crate) struct SparseDepthScratch {
+    pub(crate) dummy_norm_buf: MetalBuffer<F16>,
+    pub(crate) dummy_hw_buf: MetalBuffer<F16>,
+    pub(crate) mol_remain_buf: MetalBuffer<f32>,
+    pub(crate) mol_cum_halt_buf: MetalBuffer<f32>,
+    pub(crate) mol_active_mask_buf: MetalBuffer<u32>,
+    pub(crate) mol_active_rows_buf: MetalBuffer<u32>,
+    pub(crate) mol_active_count_buf: MetalBuffer<u32>,
+    pub(crate) mod_selected_rows_buf: MetalBuffer<u32>,
+    pub(crate) mod_selected_weights_buf: MetalBuffer<f32>,
+    pub(crate) mod_active_count_buf: MetalBuffer<u32>,
+    pub(crate) compact_h_buf: MetalBuffer<F16>,
+    pub(crate) compact_delta_buf: MetalBuffer<F16>,
+    pub(crate) ones_weights_buf: MetalBuffer<f32>,
+}
+
+impl SparseDepthScratch {
+    fn allocate(dev: &MetalDevice, batch: usize, d: usize) -> Result<Self, String> {
+        let one_f16 = [F16::from_f32(1.0)];
+        let ones = vec![1.0_f32; batch.max(1)];
+        let mk = |name: &str, e: HephaestusError| format!("Q4 scratch alloc {name}: {e}");
+        Ok(Self {
+            dummy_norm_buf: dev.upload(&one_f16).map_err(|e| mk("dummy_norm_buf", e))?,
+            dummy_hw_buf: dev.upload(&one_f16).map_err(|e| mk("dummy_hw_buf", e))?,
+            mol_remain_buf: dev
+                .alloc_zeroed::<f32>(batch)
+                .map_err(|e| mk("mol_remain_buf", e))?,
+            mol_cum_halt_buf: dev
+                .alloc_zeroed::<f32>(batch)
+                .map_err(|e| mk("mol_cum_halt_buf", e))?,
+            mol_active_mask_buf: dev
+                .alloc_zeroed::<u32>(batch)
+                .map_err(|e| mk("mol_active_mask_buf", e))?,
+            mol_active_rows_buf: dev
+                .alloc_zeroed::<u32>(batch)
+                .map_err(|e| mk("mol_active_rows_buf", e))?,
+            mol_active_count_buf: dev
+                .alloc_zeroed::<u32>(4)
+                .map_err(|e| mk("mol_active_count_buf", e))?,
+            mod_selected_rows_buf: dev
+                .alloc_zeroed::<u32>(batch)
+                .map_err(|e| mk("mod_selected_rows_buf", e))?,
+            mod_selected_weights_buf: dev
+                .alloc_zeroed::<f32>(batch)
+                .map_err(|e| mk("mod_selected_weights_buf", e))?,
+            mod_active_count_buf: dev
+                .alloc_zeroed::<u32>(4)
+                .map_err(|e| mk("mod_active_count_buf", e))?,
+            compact_h_buf: dev
+                .alloc_zeroed::<F16>(batch * d)
+                .map_err(|e| mk("compact_h_buf", e))?,
+            compact_delta_buf: dev
+                .alloc_zeroed::<F16>(batch * d)
+                .map_err(|e| mk("compact_delta_buf", e))?,
+            ones_weights_buf: dev.upload(&ones).map_err(|e| mk("ones_weights_buf", e))?,
+        })
+    }
+
+    fn collect_raw<'a>(&'a self, out: &mut Vec<&'a Buffer>) {
+        out.push(self.dummy_norm_buf.wgpu_buffer().raw());
+        out.push(self.dummy_hw_buf.wgpu_buffer().raw());
+        out.push(self.mol_remain_buf.wgpu_buffer().raw());
+        out.push(self.mol_cum_halt_buf.wgpu_buffer().raw());
+        out.push(self.mol_active_mask_buf.wgpu_buffer().raw());
+        out.push(self.mol_active_rows_buf.wgpu_buffer().raw());
+        out.push(self.mol_active_count_buf.wgpu_buffer().raw());
+        out.push(self.mod_selected_rows_buf.wgpu_buffer().raw());
+        out.push(self.mod_selected_weights_buf.wgpu_buffer().raw());
+        out.push(self.mod_active_count_buf.wgpu_buffer().raw());
+        out.push(self.compact_h_buf.wgpu_buffer().raw());
+        out.push(self.compact_delta_buf.wgpu_buffer().raw());
+        out.push(self.ones_weights_buf.wgpu_buffer().raw());
+    }
+}
 
 pub(crate) struct Q4StepScratch {
     pub(crate) token_ids: MetalBuffer<u32>,
@@ -77,6 +154,8 @@ pub(crate) struct Q4StepScratch {
     pub(crate) moe_tmp_buf: Option<MetalBuffer<F16>>,
     /// Exact-sized `(top_k, inter, indices, weights, mlp_in)` buffers per SparseMoE shape.
     pub(crate) moe_scratch_by_shape: Vec<MoeShapeScratch>,
+    /// Optional zero-D2H SparseMoL/SparseMoD compaction buffers.
+    pub(crate) sparse_depth: Option<SparseDepthScratch>,
 }
 
 impl Q4StepScratch {
@@ -228,6 +307,12 @@ impl Q4StepScratch {
             moe_scratch_by_shape.push((top_k, r_inter, idx_buf, w_buf, mlp_buf));
         }
 
+        let sparse_depth = if extra.need_sparse_mol_mod {
+            Some(SparseDepthScratch::allocate(dev, batch, d)?)
+        } else {
+            None
+        };
+
         Ok(Self {
             token_ids,
             h_buf,
@@ -250,7 +335,20 @@ impl Q4StepScratch {
             moh_weights_buf,
             moe_tmp_buf,
             moe_scratch_by_shape,
+            sparse_depth,
         })
+    }
+
+    pub(crate) fn ensure_sparse_depth(
+        &mut self,
+        dev: &MetalDevice,
+        batch: usize,
+        d: usize,
+    ) -> Result<(), String> {
+        if self.sparse_depth.is_none() {
+            self.sparse_depth = Some(SparseDepthScratch::allocate(dev, batch, d)?);
+        }
+        Ok(())
     }
 
     pub(crate) fn ensure_full_logits(
@@ -309,6 +407,9 @@ impl Q4StepScratch {
         }
         if let Some(ref b) = self.argmax_buf {
             out.push(b.wgpu_buffer().raw());
+        }
+        if let Some(ref sd) = self.sparse_depth {
+            sd.collect_raw(out);
         }
     }
 

@@ -87,6 +87,7 @@ fn metal_looped_q4_and_q8_parity_adapters_mol_batched_and_eviction() {
             budget_loss_weight: 0.0,
             exit_threshold: 1.0,
             min_loops: 1,
+            ..MolConfig::default()
         },
         mod_cfg: ModConfig::default(),
         moh: None,
@@ -202,6 +203,7 @@ fn metal_looped_q4_and_q8_parity_adapters_mol_batched_and_eviction() {
         budget_loss_weight: 0.05,
         exit_threshold: 0.55,
         min_loops: 1,
+        ..MolConfig::default()
     };
     let mut cpu_mol = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
         &teacher,
@@ -363,6 +365,7 @@ fn metal_moh_and_sparse_moe_q4_q8_parity_and_long_context_stability() {
             z_loss_weight: 1e-3,
             bias_update_rate: 0.005,
             bias_clamp: 2.0,
+            ..RouterConfig::new(1, 1)
         },
         routed_window_size: None,
         routed_sink_tokens: 0,
@@ -386,6 +389,7 @@ fn metal_moh_and_sparse_moe_q4_q8_parity_and_long_context_stability() {
             z_loss_weight: 1e-3,
             bias_update_rate: 0.005,
             bias_clamp: 2.0,
+            ..RouterConfig::new(1, 1)
         },
     };
 
@@ -405,6 +409,7 @@ fn metal_moh_and_sparse_moe_q4_q8_parity_and_long_context_stability() {
             budget_loss_weight: 0.0,
             exit_threshold: 1.0,
             min_loops: 1,
+            ..MolConfig::default()
         },
         mod_cfg: ModConfig::default(),
         moh: Some(moh_cfg.clone()),
@@ -689,6 +694,7 @@ fn bench_metal_looped_q4_q8_0_6b_scale_throughput() {
             budget_loss_weight: 0.0,
             exit_threshold: 1.0,
             min_loops: 1,
+            ..MolConfig::default()
         },
         mod_cfg: ModConfig::default(),
         moh: None,
@@ -750,6 +756,7 @@ fn bench_metal_looped_q4_q8_0_6b_scale_throughput() {
         budget_loss_weight: 0.0,
         exit_threshold: 0.85,
         min_loops: 2,
+        ..MolConfig::default()
     };
     if let Some(ref mut bias) = looped_cpu.mol_halting_gates[1].bias {
         bias.tensor = Tensor::from_slice_on([1], &[2.5_f32], &mb).unwrap();
@@ -808,6 +815,7 @@ fn bench_metal_looped_q4_q8_0_6b_scale_throughput() {
             budget_loss_weight: 0.0,
             exit_threshold: 1.0,
             min_loops: 1,
+            ..MolConfig::default()
         },
         mod_cfg: ModConfig::default(),
         moh: Some(MixtureOfHeadsConfig {
@@ -828,6 +836,7 @@ fn bench_metal_looped_q4_q8_0_6b_scale_throughput() {
                 z_loss_weight: 1e-3,
                 bias_update_rate: 0.005,
                 bias_clamp: 2.0,
+                ..RouterConfig::new(1, 1)
             },
             routed_window_size: None,
             routed_sink_tokens: 0,
@@ -851,6 +860,7 @@ fn bench_metal_looped_q4_q8_0_6b_scale_throughput() {
                 z_loss_weight: 1e-3,
                 bias_update_rate: 0.005,
                 bias_clamp: 2.0,
+                ..RouterConfig::new(1, 1)
             },
         }),
         moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
@@ -926,6 +936,7 @@ fn metal_sparse_moh_tiered_window_parity_and_zero_steady_misses() {
             z_loss_weight: 1e-3,
             bias_update_rate: 0.0,
             bias_clamp: 2.0,
+            ..RouterConfig::new(1, 1)
         },
         routed_window_size: Some(4),
         routed_sink_tokens: 2,
@@ -949,6 +960,7 @@ fn metal_sparse_moh_tiered_window_parity_and_zero_steady_misses() {
             z_loss_weight: 1e-3,
             bias_update_rate: 0.0,
             bias_clamp: 2.0,
+            ..RouterConfig::new(1, 1)
         },
     };
     let looped_cfg = LoopedConfig {
@@ -967,6 +979,7 @@ fn metal_sparse_moh_tiered_window_parity_and_zero_steady_misses() {
             budget_loss_weight: 0.0,
             exit_threshold: 1.0,
             min_loops: 1,
+            ..MolConfig::default()
         },
         mod_cfg: ModConfig::default(),
         moh: Some(moh_cfg),

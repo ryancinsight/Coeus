@@ -166,3 +166,58 @@ fn routed_only_moe_and_multi_shared_rezero_edge_cases() {
         "ReZeroShared with 2 shared experts must preserve step-0 parity, diff={diff2}"
     );
 }
+
+#[test]
+fn clustered_split_upcycle_and_moh_gqa_geometry_init() {
+    let backend = MoiraiBackend::new();
+    let d_model = 16usize;
+    let src_inter = 32usize;
+    let gate = Linear::<f32, MoiraiBackend>::with_seed(d_model, src_inter, false, 21).expect("g");
+    let up = Linear::<f32, MoiraiBackend>::with_seed(d_model, src_inter, false, 22).expect("u");
+    let down = Linear::<f32, MoiraiBackend>::with_seed(src_inter, d_model, false, 23).expect("d");
+
+    let mut cfg = MoeConfig::with_shared_expert(4, 1, 8, 6);
+    cfg.router.mlp_hidden = Some(4);
+    cfg.router.use_bias = true;
+    let moe = SparseMoe::from_dense_swiglu(
+        &gate,
+        &up,
+        &down,
+        cfg,
+        MoeUpcycleStrategy::ClusteredSplit,
+        5,
+    )
+    .expect("clustered upcycle");
+    let x_vals: Vec<f32> = (0..6 * d_model)
+        .map(|i| ((i % 9) as f32 - 4.0) * 0.15)
+        .collect();
+    let x = Var::new(
+        Tensor::from_slice_on([2, 3, d_model], &x_vals, &backend).expect("x"),
+        true,
+    )
+    .expect("v");
+    let out = moe.forward_with_aux(&x).expect("clustered forward");
+    assert_eq!(out.output.tensor.shape(), &[2, 3, d_model]);
+    assert!(out.output.tensor.as_slice().iter().all(|v| v.is_finite()));
+    let loss = coeus_autograd::mean(&out.output).expect("mean");
+    loss.backward().expect("backward");
+    assert!(moe.router.gate.weight.grad().is_some());
+
+    // Verify MohHeadGate::from_gqa_weights produces finite weights & energy bias.
+    let q_proj = Linear::<f32, MoiraiBackend>::with_seed(d_model, 16, false, 31).expect("q");
+    let o_proj = Linear::<f32, MoiraiBackend>::with_seed(16, d_model, false, 32).expect("o");
+    let mut moh_cfg = crate::attention::moh::MixtureOfHeadsConfig::kv_grouped(4, 1, 1);
+    moh_cfg.router.use_bias = true;
+    let moh = crate::attention::moh::MohHeadGate::from_gqa_weights(
+        &q_proj, &o_proj, d_model, 4, 4, moh_cfg, 13,
+    )
+    .expect("moh gqa init");
+    assert!(moh.router.gate.bias.is_some());
+    let dec = moh.compute_head_weights(&x).expect("moh route");
+    assert!(dec
+        .head_weights
+        .tensor
+        .as_slice()
+        .iter()
+        .all(|v| v.is_finite()));
+}

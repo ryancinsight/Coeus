@@ -4,7 +4,8 @@ use super::workspace::{hephaestus_core_err, Q4StepScratch};
 use super::QuantKernel;
 use coeus_metal::fused_q4::{
     AddOp, ElementwiseOps, HephaestusError, MetalBuffer, MetalDevice, MetalElementwiseOps,
-    MetalSparseRouterOps, SparseRouterOps, StridedView,
+    MetalSparseRouterMlpOps, MetalSparseRouterOps, SparseRouterMlpOps, SparseRouterOps,
+    StridedView,
 };
 use eunomia::F16;
 
@@ -15,18 +16,73 @@ pub(crate) fn encode_moh_router_into(
     moh: &MetalMohGate,
     normed_buf: &MetalBuffer<F16>,
     out_head_weights: &MetalBuffer<F16>,
-    l: &StepLayouts,
+    rows: usize,
+    hidden: usize,
 ) -> Result<(), HephaestusError> {
-    MetalSparseRouterOps::default().moh_router_weights_into(
-        dev,
-        normed_buf,
-        &moh.router.pre_norm_buf,
-        &moh.router.gate_w,
-        &moh.router.load_balance_bias,
-        out_head_weights,
-        moh.router.router_cfg(l.m, l.d, moh.routed_scale),
-        moh.moh_expand_cfg(),
-    )
+    if let Some(mlp_cfg) = moh.router.router_mlp_cfg(rows, hidden, moh.routed_scale) {
+        MetalSparseRouterMlpOps::default().moh_router_mlp_weights_into(
+            dev,
+            normed_buf,
+            &moh.router.pre_norm_buf,
+            &moh.router.mlp_w1,
+            &moh.router.mlp_b1,
+            &moh.router.gate_w,
+            &moh.router.gate_b,
+            &moh.router.load_balance_bias,
+            out_head_weights,
+            mlp_cfg,
+            moh.moh_expand_cfg(),
+        )
+    } else {
+        MetalSparseRouterOps::default().moh_router_weights_into(
+            dev,
+            normed_buf,
+            &moh.router.pre_norm_buf,
+            &moh.router.gate_w,
+            &moh.router.load_balance_bias,
+            out_head_weights,
+            moh.router.router_cfg(rows, hidden, moh.routed_scale),
+            moh.moh_expand_cfg(),
+        )
+    }
+}
+
+/// Shared MoE top-K router dispatch (auto-selects bottleneck MLP vs linear kernel).
+pub(crate) fn encode_moe_router_into(
+    dev: &MetalDevice,
+    moe: &MetalMoeFfn,
+    normed_buf: &MetalBuffer<F16>,
+    moe_indices: &MetalBuffer<u32>,
+    moe_weights: &MetalBuffer<f32>,
+    rows: usize,
+    hidden: usize,
+) -> Result<(), HephaestusError> {
+    if let Some(mlp_cfg) = moe.router.router_mlp_cfg(rows, hidden, moe.routed_scale) {
+        MetalSparseRouterMlpOps::default().sparse_router_mlp_topk_into(
+            dev,
+            normed_buf,
+            &moe.router.pre_norm_buf,
+            &moe.router.mlp_w1,
+            &moe.router.mlp_b1,
+            &moe.router.gate_w,
+            &moe.router.gate_b,
+            &moe.router.load_balance_bias,
+            moe_indices,
+            moe_weights,
+            mlp_cfg,
+        )
+    } else {
+        MetalSparseRouterOps::default().sparse_router_topk_into(
+            dev,
+            normed_buf,
+            &moe.router.pre_norm_buf,
+            &moe.router.gate_w,
+            &moe.router.load_balance_bias,
+            moe_indices,
+            moe_weights,
+            moe.router.router_cfg(rows, hidden, moe.routed_scale),
+        )
+    }
 }
 
 /// Encode sparse top-K quantized MoE FFN (`shared_experts + indexed top_k routed_experts`)
@@ -85,15 +141,14 @@ pub(crate) fn encode_moe_ffn_sparse_into<K: QuantKernel>(
             let (moe_indices, moe_weights, moe_mlp) =
                 scratch.moe_buffers_for(top_k, packed.inter)?;
 
-            MetalSparseRouterOps::default().sparse_router_topk_into(
+            encode_moe_router_into(
                 dev,
+                moe,
                 &scratch.normed_buf,
-                &moe.router.pre_norm_buf,
-                &moe.router.gate_w,
-                &moe.router.load_balance_bias,
                 moe_indices,
                 moe_weights,
-                moe.router.router_cfg(l.m, l.d, moe.routed_scale),
+                l.m,
+                l.d,
             )?;
             K::moe_gate_up_swiglu_indexed_into(
                 dev,
