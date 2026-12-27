@@ -459,14 +459,25 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
     /// Returns an error string if updating gradient state fails.
     pub fn set_requires_grad(&mut self, requires_grad: bool) -> Result<(), String> {
         self.router.set_requires_grad(requires_grad)?;
-        for e in &mut self.shared_experts {
-            e.set_requires_grad(requires_grad)?;
-        }
+        self.set_shared_requires_grad(requires_grad)?;
         for e in &mut self.routed_experts {
             e.set_requires_grad(requires_grad)?;
         }
         self.routed_scale =
             Var::new(self.routed_scale.tensor.clone(), requires_grad).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Set `requires_grad` on always-active shared experts only, leaving the
+    /// sparse router, routed experts, and `routed_scale` in their current state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if updating gradient state fails.
+    pub fn set_shared_requires_grad(&mut self, requires_grad: bool) -> Result<(), String> {
+        for e in &mut self.shared_experts {
+            e.set_requires_grad(requires_grad)?;
+        }
         Ok(())
     }
 

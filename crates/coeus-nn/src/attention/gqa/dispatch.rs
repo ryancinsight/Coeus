@@ -114,6 +114,59 @@ pub(crate) fn build_causal_mask_var<
     )?)
 }
 
+/// Build a head-tiered causal additive mask `[1, n_heads, seq_q, seq_k]` matching
+/// Hephaestus `HeadMaskedFlashDecodeConfig`.
+///
+/// Shared KV groups (`kv_head < num_shared_kv_heads`) attend causally to all
+/// keys `< end_pos`. Routed KV groups (`kv_head >= num_shared_kv_heads`) attend
+/// only to `[0..sink_end]` plus `[win_start..end_pos]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_head_tiered_causal_mask_var<
+    T: Float + FloatElement,
+    B: coeus_ops::BackendOps<T> + Default,
+>(
+    n_heads: usize,
+    n_kv_heads: usize,
+    seq_k: usize,
+    end_positions: &[usize],
+    num_shared_kv_heads: usize,
+    routed_window_size: usize,
+    routed_sink_tokens: usize,
+    backend: &B,
+) -> Result<Var<T, B>, ModuleError<B::Error>> {
+    let seq_q = end_positions.len();
+    let n_rep = (n_heads / n_kv_heads.max(1)).max(1);
+    let mut mask_vals = vec![T::ZERO; n_heads * seq_q * seq_k];
+    let neg_inf = <T as FloatElement>::from_f64(f64::NEG_INFINITY);
+    for h in 0..n_heads {
+        let kv_head = h / n_rep;
+        let is_shared = kv_head < num_shared_kv_heads;
+        let h_base = h * seq_q * seq_k;
+        for (qi, &raw_end) in end_positions.iter().enumerate() {
+            let end_pos = raw_end.min(seq_k);
+            let row_base = h_base + qi * seq_k;
+            if is_shared {
+                for ki in end_pos..seq_k {
+                    mask_vals[row_base + ki] = neg_inf;
+                }
+            } else {
+                let sink_end = routed_sink_tokens.min(end_pos);
+                let win_start = end_pos.saturating_sub(routed_window_size).max(sink_end);
+                for ki in sink_end..win_start {
+                    mask_vals[row_base + ki] = neg_inf;
+                }
+                for ki in end_pos..seq_k {
+                    mask_vals[row_base + ki] = neg_inf;
+                }
+            }
+        }
+    }
+    Ok(Var::new(
+        Tensor::from_slice_on([1, n_heads, seq_q, seq_k], &mask_vals, backend)?,
+        false,
+    )?)
+}
+
 /// Build a causal additive mask `[1, seq_q, seq_k]` for arbitrary query positions
 /// `q_positions` attending to a possibly evicted KV cache (`sink_len`, `evicted`).
 pub(crate) fn build_positions_causal_mask_var<

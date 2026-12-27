@@ -17,7 +17,10 @@ mod layer;
 #[cfg(test)]
 mod tests;
 
-pub use layer::{sparse_shared_kv_single_token_decode, MixtureOfHeadsAttention, MohOutput};
+pub use layer::{
+    sparse_shared_kv_single_token_decode, sparse_shared_kv_single_token_decode_tiered,
+    MixtureOfHeadsAttention, MohOutput,
+};
 
 use crate::module::ModuleError;
 use crate::routing::{RouterConfig, RouterStabilityMetrics, SparseRouter};
@@ -44,6 +47,12 @@ pub struct MixtureOfHeadsConfig {
     /// Shared sparse router stability configuration (`num_slots` is validated against
     /// `total_slots - num_shared_heads`).
     pub router: RouterConfig,
+    /// Optional tighter sliding window applied only to routed KV groups during
+    /// head-tiered long-context SparseMoH decoding (`None` inherits the layer window).
+    pub routed_window_size: Option<usize>,
+    /// Number of leading sink tokens retained by routed KV groups when
+    /// `routed_window_size` is `Some`.
+    pub routed_sink_tokens: usize,
 }
 
 impl MixtureOfHeadsConfig {
@@ -64,6 +73,8 @@ impl MixtureOfHeadsConfig {
             shared_weight_scale: 1.0,
             routed_weight_scale: <f64 as FloatElement>::from_count(top_k_routed_kv_groups.max(1)),
             router,
+            routed_window_size: None,
+            routed_sink_tokens: 0,
         }
     }
 
@@ -84,6 +95,8 @@ impl MixtureOfHeadsConfig {
             shared_weight_scale: 1.0,
             routed_weight_scale: <f64 as FloatElement>::from_count(top_k_routed_heads.max(1)),
             router,
+            routed_window_size: None,
+            routed_sink_tokens: 0,
         }
     }
 
@@ -133,6 +146,11 @@ impl MixtureOfHeadsConfig {
                 "MoH routed_weight_scale must be finite, got {}",
                 self.routed_weight_scale
             ));
+        }
+        if let Some(win) = self.routed_window_size {
+            if win == 0 {
+                return Err("MoH routed_window_size must be > 0 when Some".to_owned());
+            }
         }
         self.router.validate()
     }

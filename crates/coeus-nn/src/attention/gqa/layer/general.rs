@@ -216,6 +216,44 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             prebuilt_mask,
             attn_scale_multiplier,
             head_weights,
+            None,
+            B::sdp_attention_dispatch,
+        )
+    }
+
+    /// Run GQA with RoPE, optional [`KvCache`], optional prebuilt causal mask,
+    /// multiplicative attention scale, optional per-head routing weights, and
+    /// optional head-tiered SparseMoH KV window `(num_shared_kv_heads,
+    /// routed_window_size, routed_sink_tokens)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on invalid rank, shape/offset mismatch, or backend failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_rope_cache_mask_scale_head_weights_and_tier(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        kv_cache: Option<&mut KvCache<T, B>>,
+        prebuilt_mask: Option<&Var<T, B>>,
+        attn_scale_multiplier: f64,
+        head_weights: Option<&Var<T, B>>,
+        routed_tier: Option<(usize, usize, usize)>,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>>
+    where
+        B: SdpAttentionDispatch<T> + coeus_ops::RotateHalfOps<T> + coeus_ops::CatOps<T>,
+        B::Error: From<coeus_core::BackendError>,
+    {
+        self.forward_gqa_with_dispatch_scale_and_head_weights(
+            x,
+            rope,
+            position_offset,
+            kv_cache,
+            prebuilt_mask,
+            attn_scale_multiplier,
+            head_weights,
+            routed_tier,
             B::sdp_attention_dispatch,
         )
     }
@@ -246,6 +284,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             kv_cache,
             prebuilt_mask,
             attn_scale_multiplier,
+            None,
             None,
             B::sdp_attention_dispatch,
         )

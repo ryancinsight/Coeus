@@ -1,7 +1,7 @@
 use super::looped_adapter::{MetalLoopAdapter, MetalMolGate};
 use super::weights::{
     extract_decoder_block_raw, quantize_all_parallel, tensor_to_f32_vec, to_f16_vec,
-    upload_quantized_layers, validate_q4_config, LmHeadStorage, Q4Layer, QuantizedFfn,
+    upload_quantized_layers, validate_q4_config, LmHeadStorage, Q4Layer,
 };
 use super::workspace::{ensure_workspace_generic, LogitMode, Q4Workspace, StepOutput};
 use super::{Q4Kernel, Q4WeightStats, Q8Kernel, QuantScheme};
@@ -45,7 +45,6 @@ pub struct LoopedQ4FusedMetalLm {
     pub(super) weight_stats: Q4WeightStats,
     pub(super) max_inter: usize,
     pub(super) max_lora_rank: usize,
-    pub(super) has_dynamic_routing: bool,
     pub(super) workspace: Mutex<Option<Q4Workspace>>,
 }
 
@@ -260,11 +259,6 @@ impl LoopedQ4FusedMetalLm {
             .map(|l| l.ffn.max_inter())
             .max()
             .unwrap_or(cfg.intermediate_size);
-        let has_dynamic_routing = prelude
-            .iter()
-            .chain(core.iter())
-            .chain(coda.iter())
-            .any(|l| l.moh.is_some() || matches!(l.ffn, QuantizedFfn::Moe(_)));
 
         Ok(Self {
             config: model.config.clone(),
@@ -287,7 +281,6 @@ impl LoopedQ4FusedMetalLm {
             weight_stats,
             max_inter,
             max_lora_rank,
-            has_dynamic_routing,
             workspace: Mutex::new(None),
         })
     }

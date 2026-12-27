@@ -1,4 +1,7 @@
 pub(crate) use super::weights_pack::{quantize_all_parallel, upload_quantized_layers};
+pub(crate) use super::weights_routing::{
+    GpuRouterWeights, MetalMoeFfn, MetalMohGate, PackedMoeExperts,
+};
 use super::QuantScheme;
 use crate::config::CausalLmConfig;
 use crate::model::{DecoderBlock, MaybeLoraLinear};
@@ -58,30 +61,12 @@ pub(crate) struct HostRouterRaw {
     pub(crate) load_balance_bias: Vec<f64>,
 }
 
-pub(crate) struct MetalMohGate {
+pub(crate) struct HostMohGateRaw {
     pub(crate) config: MixtureOfHeadsConfig,
     pub(crate) n_heads: usize,
     pub(crate) n_kv_heads: usize,
     pub(crate) router: HostRouterRaw,
     pub(crate) routed_scale: f32,
-}
-
-pub(crate) struct MetalMoeFfn {
-    pub(crate) router: HostRouterRaw,
-    pub(crate) routed_scale: f32,
-    pub(crate) shared_experts: Vec<QuantizedSwiGlu>,
-    pub(crate) routed_experts: Vec<QuantizedSwiGlu>,
-}
-
-impl MetalMoeFfn {
-    pub(crate) fn collect_raw<'a>(&'a self, out: &mut Vec<&'a Buffer>) {
-        for e in &self.shared_experts {
-            e.collect_raw(out);
-        }
-        for e in &self.routed_experts {
-            e.collect_raw(out);
-        }
-    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -104,8 +89,8 @@ impl QuantizedFfn {
             Self::Moe(m) => m
                 .shared_experts
                 .iter()
-                .chain(m.routed_experts.iter())
                 .map(|e| e.inter)
+                .chain(m.routed_experts.iter().map(|e| e.inter))
                 .max()
                 .unwrap_or(0),
         }
@@ -120,7 +105,7 @@ impl QuantizedFfn {
         match self {
             Self::Dense(s) => push(s.inter),
             Self::Moe(m) => {
-                for e in m.shared_experts.iter().chain(m.routed_experts.iter()) {
+                for e in &m.shared_experts {
                     push(e.inter);
                 }
             }
@@ -153,6 +138,9 @@ impl Q4Layer {
             qo.collect_raw(out);
         }
         self.o.collect_raw(out);
+        if let Some(ref moh) = self.moh {
+            moh.collect_raw(out);
+        }
         self.ffn.collect_raw(out);
     }
 }
@@ -198,7 +186,7 @@ pub(crate) struct HostLayerRaw {
     pub(crate) qkv: Vec<f32>,
     pub(crate) q_only: Option<Vec<f32>>,
     pub(crate) o: Vec<f32>,
-    pub(crate) moh: Option<MetalMohGate>,
+    pub(crate) moh: Option<HostMohGateRaw>,
     pub(crate) ffn: HostFfnRaw,
 }
 
@@ -227,7 +215,7 @@ pub(crate) struct HostLayerQuantized {
     pub(crate) qkv: PackedWeights,
     pub(crate) q_only: Option<PackedWeights>,
     pub(crate) o: PackedWeights,
-    pub(crate) moh: Option<MetalMohGate>,
+    pub(crate) moh: Option<HostMohGateRaw>,
     pub(crate) ffn: HostFfnQuantized,
 }
 
@@ -375,7 +363,7 @@ where
                 .first()
                 .copied()
                 .unwrap_or(1.0);
-            Some(MetalMohGate {
+            Some(HostMohGateRaw {
                 config: gate.config.clone(),
                 n_heads: gate.n_heads,
                 n_kv_heads: gate.n_kv_heads,

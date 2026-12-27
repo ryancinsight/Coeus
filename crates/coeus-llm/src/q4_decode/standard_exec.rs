@@ -1,7 +1,5 @@
 use super::kernels::{
-    download_step_output, eval_moh_weights_f16, execute_dense_layer_fused_into,
-    execute_layer_attention_into, execute_lm_head_into, execute_moe_ffn_sparse,
-    execute_quantized_swiglu_into, StepLayouts,
+    download_step_output, execute_layer_fused_into, execute_lm_head_into, StepLayouts,
 };
 use super::standard::Q4FusedMetalLm;
 use super::weights::QuantizedFfn;
@@ -95,16 +93,24 @@ impl Q4FusedMetalLm {
         let kv_stride = ws.kv_stride;
         let need_full_logits = matches!(mode, LogitMode::AllTokensGreedy);
         let mut extra_mlp_inters = Vec::new();
+        let mut max_moe_top_k = 0usize;
+        let mut max_moe_inter = 0usize;
         for ly in &self.layers {
             ly.ffn
                 .collect_distinct_inters(self.max_inter, &mut extra_mlp_inters);
+            if let QuantizedFfn::Moe(ref m) = ly.ffn {
+                max_moe_top_k = max_moe_top_k.max(m.max_routed_top_k());
+                max_moe_inter = max_moe_inter.max(m.max_routed_inter());
+            }
         }
         let extra = ExtraScratchSpec {
             need_moh_weights: self.layers.iter().any(|ly| ly.moh.is_some()),
-            need_moe_acc: self
+            need_moe_tmp: self
                 .layers
                 .iter()
-                .any(|ly| matches!(ly.ffn, QuantizedFfn::Moe(_))),
+                .any(|ly| matches!(&ly.ffn, QuantizedFfn::Moe(m) if m.shared_experts.len() > 1)),
+            max_moe_top_k,
+            max_moe_inter,
             extra_mlp_inters,
             ..ExtraScratchSpec::default()
         };
@@ -145,209 +151,62 @@ impl Q4FusedMetalLm {
         let last_logits_buf = &ws.last_logits_buf;
         let last_argmax_buf = &ws.last_argmax_buf;
 
-        if !self.has_dynamic_routing {
-            self.device
-                .with_batch(|dev| {
-                    MetalEmbeddingOps::default().gather_into_unchecked(
+        self.device
+            .with_batch(|dev| {
+                MetalEmbeddingOps::default().gather_into_unchecked(
+                    dev,
+                    &self.embed_tokens,
+                    l.vocab,
+                    l.d,
+                    &scratch.token_ids,
+                    &scratch.h_buf,
+                )?;
+                MetalRmsNormOps::default().rms_norm_into(
+                    dev,
+                    &scratch.h_buf,
+                    &self.layers[0].in_norm,
+                    &scratch.normed_buf,
+                    l.m,
+                    l.d,
+                    l.eps,
+                )?;
+                for (li, layer) in self.layers.iter().enumerate() {
+                    let next_norm = if li + 1 < self.layers.len() {
+                        &self.layers[li + 1].in_norm
+                    } else {
+                        &self.final_norm
+                    };
+                    execute_layer_fused_into::<K>(
                         dev,
-                        &self.embed_tokens,
-                        l.vocab,
-                        l.d,
-                        &scratch.token_ids,
-                        &scratch.h_buf,
-                    )?;
-                    MetalRmsNormOps::default().rms_norm_into(
-                        dev,
-                        &scratch.h_buf,
-                        &self.layers[0].in_norm,
-                        &scratch.normed_buf,
-                        l.m,
-                        l.d,
-                        l.eps,
-                    )?;
-                    for (li, layer) in self.layers.iter().enumerate() {
-                        let next_norm = if li + 1 < self.layers.len() {
-                            &self.layers[li + 1].in_norm
-                        } else {
-                            &self.final_norm
-                        };
-                        execute_dense_layer_fused_into::<K>(
-                            dev,
-                            &self.config,
-                            layer,
-                            next_norm,
-                            &self.cos_half,
-                            &self.sin_half,
-                            &k_caches[li],
-                            &v_caches[li],
-                            scratch,
-                            &l,
-                            pos_offset,
-                            kv_stride,
-                            kv_write_offset,
-                            kv_len_after,
-                            false,
-                        )?;
-                    }
-                    execute_lm_head_into::<K>(
-                        dev,
-                        &self.embed_tokens,
-                        &self.lm_head,
+                        &self.config,
+                        layer,
+                        next_norm,
+                        &self.cos_half,
+                        &self.sin_half,
+                        &k_caches[li],
+                        &v_caches[li],
                         scratch,
-                        last_normed_buf,
-                        last_logits_buf,
-                        last_argmax_buf,
                         &l,
-                        &mode,
-                    )
-                })
-                .map_err(|e| e.to_string())?;
-        } else {
-            self.device
-                .with_batch(|dev| {
-                    MetalEmbeddingOps::default().gather_into_unchecked(
-                        dev,
-                        &self.embed_tokens,
-                        l.vocab,
-                        l.d,
-                        &scratch.token_ids,
-                        &scratch.h_buf,
+                        pos_offset,
+                        kv_stride,
+                        kv_write_offset,
+                        kv_len_after,
+                        false,
                     )?;
-                    MetalRmsNormOps::default().rms_norm_into(
-                        dev,
-                        &scratch.h_buf,
-                        &self.layers[0].in_norm,
-                        &scratch.normed_buf,
-                        l.m,
-                        l.d,
-                        l.eps,
-                    )
-                })
-                .map_err(|e| e.to_string())?;
-
-            let mut normed_f16 = vec![F16::from_f32(0.0); l.m * l.d];
-            let mut normed_f32 = vec![0.0_f32; l.m * l.d];
-            for (li, layer) in self.layers.iter().enumerate() {
-                let apply_moh = if let Some(ref moh) = layer.moh {
-                    self.device
-                        .download(&scratch.normed_buf, &mut normed_f16)
-                        .map_err(|e| e.to_string())?;
-                    F16::widen_slice(&normed_f16, &mut normed_f32);
-                    let w_f16 = eval_moh_weights_f16(moh, &normed_f32, l.m, l.d);
-                    let mbuf = scratch
-                        .moh_weights_buf
-                        .as_ref()
-                        .ok_or_else(|| "missing moh_weights_buf".to_owned())?;
-                    self.device
-                        .write_buffer(mbuf, &w_f16)
-                        .map_err(|e| e.to_string())?;
-                    true
-                } else {
-                    false
-                };
-
-                self.device
-                    .with_batch(|dev| {
-                        execute_layer_attention_into::<K>(
-                            dev,
-                            &self.config,
-                            layer,
-                            &self.cos_half,
-                            &self.sin_half,
-                            &k_caches[li],
-                            &v_caches[li],
-                            scratch,
-                            &l,
-                            pos_offset,
-                            kv_stride,
-                            kv_write_offset,
-                            kv_len_after,
-                            false,
-                            apply_moh,
-                        )?;
-                        MetalRmsNormOps::default().rms_norm_residual_into(
-                            dev,
-                            &scratch.h_buf,
-                            &scratch.proj_buf,
-                            &layer.post_norm,
-                            &scratch.h_buf,
-                            &scratch.normed_buf,
-                            l.m,
-                            l.d,
-                            l.eps,
-                        )
-                    })
-                    .map_err(|e| e.to_string())?;
-
-                let next_norm = if li + 1 < self.layers.len() {
-                    &self.layers[li + 1].in_norm
-                } else {
-                    &self.final_norm
-                };
-                match &layer.ffn {
-                    QuantizedFfn::Dense(swiglu) => {
-                        self.device
-                            .with_batch(|dev| {
-                                let mlp_buf = scratch.mlp_buf_for(swiglu.inter)?;
-                                execute_quantized_swiglu_into::<K>(
-                                    dev,
-                                    swiglu,
-                                    &scratch.normed_buf,
-                                    mlp_buf,
-                                    &scratch.proj_buf,
-                                    l.m,
-                                    l.d,
-                                )?;
-                                MetalRmsNormOps::default().rms_norm_residual_into(
-                                    dev,
-                                    &scratch.h_buf,
-                                    &scratch.proj_buf,
-                                    next_norm,
-                                    &scratch.h_buf,
-                                    &scratch.normed_buf,
-                                    l.m,
-                                    l.d,
-                                    l.eps,
-                                )
-                            })
-                            .map_err(|e| e.to_string())?;
-                    }
-                    QuantizedFfn::Moe(moe) => {
-                        execute_moe_ffn_sparse::<K>(self.device, moe, scratch, &l)?;
-                        self.device
-                            .with_batch(|dev| {
-                                MetalRmsNormOps::default().rms_norm_residual_into(
-                                    dev,
-                                    &scratch.h_buf,
-                                    &scratch.proj_buf,
-                                    next_norm,
-                                    &scratch.h_buf,
-                                    &scratch.normed_buf,
-                                    l.m,
-                                    l.d,
-                                    l.eps,
-                                )
-                            })
-                            .map_err(|e| e.to_string())?;
-                    }
                 }
-            }
-            self.device
-                .with_batch(|dev| {
-                    execute_lm_head_into::<K>(
-                        dev,
-                        &self.embed_tokens,
-                        &self.lm_head,
-                        scratch,
-                        last_normed_buf,
-                        last_logits_buf,
-                        last_argmax_buf,
-                        &l,
-                        &mode,
-                    )
-                })
-                .map_err(|e| e.to_string())?;
-        }
+                execute_lm_head_into::<K>(
+                    dev,
+                    &self.embed_tokens,
+                    &self.lm_head,
+                    scratch,
+                    last_normed_buf,
+                    last_logits_buf,
+                    last_argmax_buf,
+                    &l,
+                    &mode,
+                )
+            })
+            .map_err(|e| e.to_string())?;
 
         download_step_output(self.device, ws, seq_len, m, l.vocab, &mode)
     }

@@ -1,5 +1,6 @@
 use super::super::dispatch::{
-    build_positions_causal_mask_var, reshape_contig_3, SdpAttentionDispatch,
+    build_head_tiered_causal_mask_var, build_positions_causal_mask_var, reshape_contig_3,
+    SdpAttentionDispatch,
 };
 use super::super::kernels::{
     repeat_kv_tracked, unmasked_single_tier_attention, unmasked_single_tier_attention_windowed,
@@ -124,6 +125,47 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             + coeus_ops::EmbeddingOps<T>,
         B::Error: From<coeus_core::BackendError>,
     {
+        self.forward_with_rope_shared_kv_batch_row_head_weights_and_tier(
+            x,
+            rope,
+            position_offset,
+            positions,
+            shared_cache,
+            kv_batch_idx,
+            attn_scale_multiplier,
+            head_weights,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::forward_with_rope_shared_kv_batch_row_and_head_weights`]
+    /// with optional head-tiered SparseMoH KV windowing `(num_shared_kv_heads,
+    /// routed_window_size, routed_sink_tokens)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] if `shared_cache` is empty, `kv_batch_idx` is out
+    /// of bounds, shapes disagree, or backend ops fail.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_rope_shared_kv_batch_row_head_weights_and_tier(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        positions: Option<&[usize]>,
+        shared_cache: &KvCache<T, B>,
+        kv_batch_idx: Option<usize>,
+        attn_scale_multiplier: f64,
+        head_weights: Option<&Var<T, B>>,
+        routed_tier: Option<(usize, usize, usize)>,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>>
+    where
+        B: SdpAttentionDispatch<T>
+            + coeus_ops::RotateHalfOps<T>
+            + coeus_ops::CatOps<T>
+            + coeus_ops::EmbeddingOps<T>,
+        B::Error: From<coeus_core::BackendError>,
+    {
         let x_shape = x.tensor.shape();
         if x_shape.len() != 3 {
             return Err(ModuleError::InvalidRank {
@@ -184,7 +226,8 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         };
 
         // Fast fused zero-concat, zero-repeat-KV decode path for `seq_q == 1` inference.
-        let fused_window: Option<(Option<usize>, usize)> = if seq_q == 1
+        let fused_window: Option<(Option<usize>, usize)> = if routed_tier.is_none()
+            && seq_q == 1
             && !coeus_autograd::is_grad_enabled()
             && positions.is_none()
             && kv_batch_idx.is_none()
@@ -446,7 +489,35 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         let v_flat = coeus_autograd::reshape(&v_rep, [batch * self.n_heads, seq_k, self.d_head])?;
 
         // Determine whether an explicit causal mask is required.
-        let attn_out = if seq_q == 1
+        let attn_out = if let Some((num_shared_kv, r_win, r_sink)) = routed_tier {
+            let scale_v = Var::new(eff_scale_tensor, false)?;
+            let q_scaled = coeus_autograd::mul(&q_flat, &scale_v)?;
+            let k_t = coeus_autograd::permute(&k_flat, &[0, 2, 1])?;
+            let scores = coeus_autograd::matmul(&q_scaled, &k_t)?;
+            let end_positions: Vec<usize> = if let Some(pos) = positions {
+                pos.iter().map(|&p| p.saturating_add(1)).collect()
+            } else {
+                (0..seq_q)
+                    .map(|qi| position_offset.saturating_add(qi).saturating_add(1))
+                    .collect()
+            };
+            let mask_4d = build_head_tiered_causal_mask_var(
+                self.n_heads,
+                self.n_kv_heads,
+                seq_k,
+                &end_positions,
+                num_shared_kv,
+                r_win,
+                r_sink,
+                &backend,
+            )?;
+            let scores_4d =
+                coeus_autograd::reshape(&scores, [batch, self.n_heads, seq_q, seq_k])?;
+            let masked_4d = coeus_autograd::add(&scores_4d, &mask_4d)?;
+            let masked = coeus_autograd::reshape(&masked_4d, [batch * self.n_heads, seq_q, seq_k])?;
+            let probs = coeus_autograd::softmax(&masked, 2)?;
+            coeus_autograd::matmul(&probs, &v_flat)?
+        } else if seq_q == 1
             && positions.is_none()
             && position_offset.saturating_add(1) >= total_seen
         {

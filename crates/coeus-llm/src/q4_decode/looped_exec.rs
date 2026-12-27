@@ -1,6 +1,6 @@
 use super::kernels::{
-    download_step_output, execute_layer_attention_into, execute_lm_head_into,
-    execute_quantized_swiglu_into, StepLayouts,
+    download_step_output, encode_moe_ffn_sparse_into, execute_layer_attention_into,
+    execute_lm_head_into, execute_quantized_swiglu_into, StepLayouts,
 };
 use super::looped::LoopedQ4FusedMetalLm;
 use super::looped_adapter::MetalLoopAdapter;
@@ -73,6 +73,8 @@ impl LoopedQ4FusedMetalLm {
         let need_mol_host = use_mol_hard || use_mol_soft;
 
         let mut extra_mlp_inters = Vec::new();
+        let mut max_moe_top_k = 0usize;
+        let mut max_moe_inter = 0usize;
         for ly in self
             .prelude
             .iter()
@@ -81,6 +83,10 @@ impl LoopedQ4FusedMetalLm {
         {
             ly.ffn
                 .collect_distinct_inters(self.max_inter, &mut extra_mlp_inters);
+            if let QuantizedFfn::Moe(ref m) = ly.ffn {
+                max_moe_top_k = max_moe_top_k.max(m.max_routed_top_k());
+                max_moe_inter = max_moe_inter.max(m.max_routed_inter());
+            }
         }
         let extra = ExtraScratchSpec {
             need_loop_buffers: true,
@@ -92,12 +98,14 @@ impl LoopedQ4FusedMetalLm {
                 .chain(self.core.iter())
                 .chain(self.coda.iter())
                 .any(|ly| ly.moh.is_some()),
-            need_moe_acc: self
+            need_moe_tmp: self
                 .prelude
                 .iter()
                 .chain(self.core.iter())
                 .chain(self.coda.iter())
-                .any(|ly| matches!(ly.ffn, QuantizedFfn::Moe(_))),
+                .any(|ly| matches!(&ly.ffn, QuantizedFfn::Moe(m) if m.shared_experts.len() > 1)),
+            max_moe_top_k,
+            max_moe_inter,
             need_mol_weighted: self.config.mol.enabled && self.config.num_loops > 1,
             extra_mlp_inters,
         };
@@ -135,7 +143,7 @@ impl LoopedQ4FusedMetalLm {
         let (cos_half, sin_half, rope_pos_offset) =
             self.resolve_rope_tables(ws, pos_offset, seq_len)?;
 
-        let executed_loops = if !self.has_dynamic_routing && !need_mol_host {
+        let executed_loops = if !need_mol_host {
             self.run_dense_single_batch::<K>(
                 ws,
                 seq_len,
@@ -325,11 +333,6 @@ impl LoopedQ4FusedMetalLm {
         shared_kv_readonly: bool,
         adapter: Option<&MetalLoopAdapter>,
     ) -> Result<(), HephaestusError> {
-        let QuantizedFfn::Dense(ref swiglu) = layer.ffn else {
-            return Err(hephaestus_core_err(
-                "run_dense_block_in_batch called on MoE block",
-            ));
-        };
         if let Some(ad) = adapter {
             if !ad.is_identity {
                 let prev = scratch
@@ -367,7 +370,6 @@ impl LoopedQ4FusedMetalLm {
             kv_write_offset,
             kv_len_after,
             shared_kv_readonly,
-            false,
         )?;
         MetalRmsNormOps::default().rms_norm_residual_into(
             dev,
@@ -380,16 +382,23 @@ impl LoopedQ4FusedMetalLm {
             l.d,
             l.eps,
         )?;
-        let mlp_buf = scratch.mlp_buf_for(swiglu.inter)?;
-        execute_quantized_swiglu_into::<K>(
-            dev,
-            swiglu,
-            &scratch.normed_buf,
-            mlp_buf,
-            &scratch.proj_buf,
-            l.m,
-            l.d,
-        )?;
+        match &layer.ffn {
+            QuantizedFfn::Dense(swiglu) => {
+                let mlp_buf = scratch.mlp_buf_for(swiglu.inter)?;
+                execute_quantized_swiglu_into::<K>(
+                    dev,
+                    swiglu,
+                    &scratch.normed_buf,
+                    mlp_buf,
+                    &scratch.proj_buf,
+                    l.m,
+                    l.d,
+                )?;
+            }
+            QuantizedFfn::Moe(moe) => {
+                encode_moe_ffn_sparse_into::<K>(dev, moe, scratch, l)?;
+            }
+        }
         MetalElementwiseOps::default().binary_update_inplace_into::<AddOp, 2>(
             dev,
             StridedView::new(&scratch.h_buf, &l.md_2d),

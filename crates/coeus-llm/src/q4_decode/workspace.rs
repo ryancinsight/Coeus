@@ -31,7 +31,9 @@ pub(crate) struct ExtraScratchSpec {
     pub(crate) need_prelude_ctx: bool,
     pub(crate) max_lora_rank: usize,
     pub(crate) need_moh_weights: bool,
-    pub(crate) need_moe_acc: bool,
+    pub(crate) need_moe_tmp: bool,
+    pub(crate) max_moe_top_k: usize,
+    pub(crate) max_moe_inter: usize,
     pub(crate) need_mol_weighted: bool,
     /// Distinct FFN intermediate widths other than the primary `mlp_buf` width
     /// (e.g., when routed MoE experts have a different width than shared experts).
@@ -59,8 +61,10 @@ pub(crate) struct Q4StepScratch {
     pub(crate) mol_row_weights_buf: Option<MetalBuffer<F16>>,
     pub(crate) lora_mid_buf: Option<MetalBuffer<F16>>,
     pub(crate) moh_weights_buf: Option<MetalBuffer<F16>>,
-    pub(crate) moe_acc_buf: Option<MetalBuffer<F16>>,
     pub(crate) moe_tmp_buf: Option<MetalBuffer<F16>>,
+    pub(crate) moe_indices_buf: Option<MetalBuffer<u32>>,
+    pub(crate) moe_weights_buf: Option<MetalBuffer<f32>>,
+    pub(crate) moe_mlp_buf: Option<MetalBuffer<F16>>,
 }
 
 impl Q4StepScratch {
@@ -180,20 +184,35 @@ impl Q4StepScratch {
         } else {
             None
         };
-        let (moe_acc_buf, moe_tmp_buf) = if extra.need_moe_acc {
-            (
-                Some(
-                    dev.alloc_uninitialized::<F16>(m * d)
-                        .map_err(|e| format!("Q4 scratch alloc moe_acc_buf: {e}"))?,
-                ),
-                Some(
-                    dev.alloc_uninitialized::<F16>(m * d)
-                        .map_err(|e| format!("Q4 scratch alloc moe_tmp_buf: {e}"))?,
-                ),
+        let moe_tmp_buf = if extra.need_moe_tmp {
+            Some(
+                dev.alloc_uninitialized::<F16>(m * d)
+                    .map_err(|e| format!("Q4 scratch alloc moe_tmp_buf: {e}"))?,
             )
         } else {
-            (None, None)
+            None
         };
+
+        let (moe_indices_buf, moe_weights_buf, moe_mlp_buf) =
+            if extra.max_moe_top_k > 0 && extra.max_moe_inter > 0 {
+                let idx_len = m * extra.max_moe_top_k;
+                (
+                    Some(
+                        dev.alloc_uninitialized::<u32>(idx_len)
+                            .map_err(|e| format!("Q4 scratch alloc moe_indices_buf: {e}"))?,
+                    ),
+                    Some(
+                        dev.alloc_uninitialized::<f32>(idx_len)
+                            .map_err(|e| format!("Q4 scratch alloc moe_weights_buf: {e}"))?,
+                    ),
+                    Some(
+                        dev.alloc_uninitialized::<F16>(idx_len * extra.max_moe_inter)
+                            .map_err(|e| format!("Q4 scratch alloc moe_mlp_buf: {e}"))?,
+                    ),
+                )
+            } else {
+                (None, None, None)
+            };
 
         Ok(Self {
             token_ids,
@@ -215,8 +234,10 @@ impl Q4StepScratch {
             mol_row_weights_buf,
             lora_mid_buf,
             moh_weights_buf,
-            moe_acc_buf,
             moe_tmp_buf,
+            moe_indices_buf,
+            moe_weights_buf,
+            moe_mlp_buf,
         })
     }
 
@@ -257,8 +278,8 @@ impl Q4StepScratch {
             &self.mol_row_weights_buf,
             &self.lora_mid_buf,
             &self.moh_weights_buf,
-            &self.moe_acc_buf,
             &self.moe_tmp_buf,
+            &self.moe_mlp_buf,
         ]
         .into_iter()
         .flatten()
@@ -270,7 +291,13 @@ impl Q4StepScratch {
         for (_, buf) in &self.extra_mlp_bufs {
             out.push(buf.wgpu_buffer().raw());
         }
-        if let Some(ref b) = self.argmax_buf {
+        for opt_u in [&self.argmax_buf, &self.moe_indices_buf]
+            .into_iter()
+            .flatten()
+        {
+            out.push(opt_u.wgpu_buffer().raw());
+        }
+        if let Some(ref b) = self.moe_weights_buf {
             out.push(b.wgpu_buffer().raw());
         }
     }

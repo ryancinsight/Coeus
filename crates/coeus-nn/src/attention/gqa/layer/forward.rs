@@ -1,4 +1,4 @@
-use super::super::dispatch::build_causal_mask_var;
+use super::super::dispatch::{build_causal_mask_var, build_head_tiered_causal_mask_var};
 use super::super::kernels::repeat_kv_tracked;
 use super::super::kv_cache::ops::{compact_dim2_if_needed, concat_dim2};
 use super::super::kv_cache::KvCache;
@@ -41,6 +41,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             prebuilt_mask,
             1.0,
             None,
+            None,
             dispatch_sdp,
         )
     }
@@ -55,6 +56,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         prebuilt_mask: Option<&Var<T, B>>,
         attn_scale_multiplier: f64,
         head_weights: Option<&Var<T, B>>,
+        routed_tier: Option<(usize, usize, usize)>,
         dispatch_sdp: F,
     ) -> Result<Var<T, B>, ModuleError<B::Error>>
     where
@@ -154,7 +156,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         // Fast single-token decode path across Full (2-tier online softmax),
         // SlidingWindow (O(1) block eviction + optional CacheRelative RoPE),
         // and BlockSparse (Quest min/max top-k block retrieval).
-        if seq_q == 1 {
+        if seq_q == 1 && routed_tier.is_none() {
             if let Some(cache) = kv_cache {
                 return self.forward_single_token_decode_fast(
                     &mut q_h,
@@ -261,7 +263,32 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         let k_flat = coeus_autograd::reshape(&k_rep, [batch * self.n_heads, seq_k, self.d_head])?;
         let v_flat = coeus_autograd::reshape(&v_rep, [batch * self.n_heads, seq_k, self.d_head])?;
 
-        let attn_out = if seq_q == 1 && seq_k >= 1 {
+        let attn_out = if let Some((num_shared_kv, r_win, r_sink)) = routed_tier {
+            let backend = B::default();
+            let scale_t = Var::new(eff_scale_t.clone(), false)?;
+            let q_scaled = coeus_autograd::mul(&q_flat, &scale_t)?;
+            let k_t = coeus_autograd::permute(&k_flat, &[0, 2, 1])?;
+            let scores = coeus_autograd::matmul(&q_scaled, &k_t)?;
+            let end_positions: Vec<usize> = (0..seq_q)
+                .map(|qi| causal_offset.saturating_add(qi).saturating_add(1))
+                .collect();
+            let mask_4d = build_head_tiered_causal_mask_var(
+                self.n_heads,
+                self.n_kv_heads,
+                seq_k,
+                &end_positions,
+                num_shared_kv,
+                r_win,
+                r_sink,
+                &backend,
+            )?;
+            let scores_4d =
+                coeus_autograd::reshape(&scores, [batch, self.n_heads, seq_q, seq_k])?;
+            let masked_4d = coeus_autograd::add(&scores_4d, &mask_4d)?;
+            let masked = coeus_autograd::reshape(&masked_4d, [batch * self.n_heads, seq_q, seq_k])?;
+            let probs = coeus_autograd::softmax(&masked, 2)?;
+            coeus_autograd::matmul(&probs, &v_flat)?
+        } else if seq_q == 1 && seq_k >= 1 {
             // Single-token decode step attends to all cached past keys and itself.
             dispatch_sdp(&q_flat, &k_flat, &v_flat, eff_scale, false)?
         } else if causal_offset == 0 && seq_q == seq_k {

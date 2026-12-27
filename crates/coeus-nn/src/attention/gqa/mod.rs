@@ -11,6 +11,7 @@ mod layer;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use dispatch::slice_window_kv_dim1;
 pub use dispatch::SdpAttentionDispatch;
 pub use kv_cache::{KvCache, KvPair, KV_BLOCK_SIZE};
 pub use layer::GroupedQueryAttention;

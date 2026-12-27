@@ -1,11 +1,8 @@
-use super::kernels::{
-    eval_moh_weights_f16, execute_layer_attention_into, execute_lm_head_into,
-    execute_moe_ffn_sparse, execute_quantized_swiglu_into, StepLayouts,
-};
+use super::kernels::{execute_lm_head_into, StepLayouts};
 use super::looped::LoopedQ4FusedMetalLm;
 use super::looped_adapter::MetalLoopAdapter;
-use super::weights::{Q4Layer, QuantizedFfn};
-use super::workspace::{hephaestus_core_err, LogitMode, Q4StepScratch, Q4Workspace};
+use super::weights::Q4Layer;
+use super::workspace::{LogitMode, Q4StepScratch, Q4Workspace};
 use super::QuantKernel;
 use coeus_metal::fused_q4::{
     AddOp, ComputeDevice, ElementwiseOps, EmbeddingOps, Layout, MetalBuffer, MetalElementwiseOps,
@@ -383,81 +380,9 @@ impl LoopedQ4FusedMetalLm {
         shared_kv_readonly: bool,
         adapter: Option<&MetalLoopAdapter>,
     ) -> Result<(), String> {
-        if layer.moh.is_none() && matches!(layer.ffn, QuantizedFfn::Dense(_)) {
-            return self
-                .device
-                .with_batch(|dev| {
-                    Self::run_dense_block_in_batch::<K>(
-                        dev,
-                        &self.config.base,
-                        layer,
-                        cos_half,
-                        sin_half,
-                        k_cache,
-                        v_cache,
-                        scratch,
-                        l,
-                        pos_offset,
-                        kv_stride,
-                        kv_write_offset,
-                        kv_len_after,
-                        shared_kv_readonly,
-                        adapter,
-                    )
-                })
-                .map_err(|e| e.to_string());
-        }
-
         self.device
             .with_batch(|dev| {
-                if let Some(ad) = adapter {
-                    if !ad.is_identity {
-                        let prev = scratch
-                            .loop_prev_buf
-                            .as_ref()
-                            .ok_or_else(|| hephaestus_core_err("missing loop_prev_buf"))?;
-                        MetalElementwiseOps::default().copy_strided_into::<2>(
-                            dev,
-                            StridedView::new(&scratch.h_buf, &l.md_2d),
-                            StridedView::new(prev, &l.md_2d),
-                        )?;
-                    }
-                }
-                MetalRmsNormOps::default().rms_norm_into(
-                    dev,
-                    &scratch.h_buf,
-                    &layer.in_norm,
-                    &scratch.normed_buf,
-                    l.m,
-                    l.d,
-                    l.eps,
-                )
-            })
-            .map_err(|e| e.to_string())?;
-
-        let apply_moh = if let Some(ref moh) = layer.moh {
-            let mut normed_f16 = vec![F16::from_f32(0.0); l.m * l.d];
-            let mut normed_f32 = vec![0.0_f32; l.m * l.d];
-            self.device
-                .download(&scratch.normed_buf, &mut normed_f16)
-                .map_err(|e| e.to_string())?;
-            F16::widen_slice(&normed_f16, &mut normed_f32);
-            let w_f16 = eval_moh_weights_f16(moh, &normed_f32, l.m, l.d);
-            let mbuf = scratch
-                .moh_weights_buf
-                .as_ref()
-                .ok_or_else(|| "missing moh_weights_buf".to_owned())?;
-            self.device
-                .write_buffer(mbuf, &w_f16)
-                .map_err(|e| e.to_string())?;
-            true
-        } else {
-            false
-        };
-
-        self.device
-            .with_batch(|dev| {
-                execute_layer_attention_into::<K>(
+                Self::run_dense_block_in_batch::<K>(
                     dev,
                     &self.config.base,
                     layer,
@@ -472,63 +397,9 @@ impl LoopedQ4FusedMetalLm {
                     kv_write_offset,
                     kv_len_after,
                     shared_kv_readonly,
-                    apply_moh,
-                )?;
-                MetalRmsNormOps::default().rms_norm_residual_into(
-                    dev,
-                    &scratch.h_buf,
-                    &scratch.proj_buf,
-                    &layer.post_norm,
-                    &scratch.h_buf,
-                    &scratch.normed_buf,
-                    l.m,
-                    l.d,
-                    l.eps,
+                    adapter,
                 )
             })
-            .map_err(|e| e.to_string())?;
-
-        match &layer.ffn {
-            QuantizedFfn::Dense(swiglu) => self
-                .device
-                .with_batch(|dev| {
-                    let mlp_buf = scratch.mlp_buf_for(swiglu.inter)?;
-                    execute_quantized_swiglu_into::<K>(
-                        dev,
-                        swiglu,
-                        &scratch.normed_buf,
-                        mlp_buf,
-                        &scratch.proj_buf,
-                        l.m,
-                        l.d,
-                    )?;
-                    MetalElementwiseOps::default().binary_update_inplace_into::<AddOp, 2>(
-                        dev,
-                        StridedView::new(&scratch.h_buf, &l.md_2d),
-                        StridedView::new(&scratch.proj_buf, &l.md_2d),
-                    )?;
-                    if let Some(ad) = adapter {
-                        ad.apply_into(dev, scratch, l)?;
-                    }
-                    Ok(())
-                })
-                .map_err(|e| e.to_string()),
-            QuantizedFfn::Moe(moe) => {
-                execute_moe_ffn_sparse::<K>(self.device, moe, scratch, l)?;
-                self.device
-                    .with_batch(|dev| {
-                        MetalElementwiseOps::default().binary_update_inplace_into::<AddOp, 2>(
-                            dev,
-                            StridedView::new(&scratch.h_buf, &l.md_2d),
-                            StridedView::new(&scratch.proj_buf, &l.md_2d),
-                        )?;
-                        if let Some(ad) = adapter {
-                            ad.apply_into(dev, scratch, l)?;
-                        }
-                        Ok(())
-                    })
-                    .map_err(|e| e.to_string())
-            }
-        }
+            .map_err(|e| e.to_string())
     }
 }
