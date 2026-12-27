@@ -43,21 +43,6 @@ impl LoopedQ4FusedMetalLm {
         if !(use_mod || (use_mol && self.config.mol.sparse_decode)) {
             return false;
         }
-        // Guard against `hephaestus-wgpu-0.48.0`'s `flash_decode_row_indexed_shader`, which
-        // masks `hw == 0.0` but does not scale active heads by non-unit `hw`. Fall back cleanly
-        // to `run_general_pipeline` (`flash_decode_head_masked_into`) when any core MoH layer
-        // can produce active head weights != 1.0.
-        for layer in &self.core {
-            if let Some(ref moh) = layer.moh {
-                let non_unit_active = moh.config.top_k_routed > 1
-                    || !moh.router.config.norm_topk_prob
-                    || (moh.routed_scale - 1.0).abs() > 1e-6
-                    || (moh.config.shared_weight_scale - 1.0).abs() > 1e-6;
-                if non_unit_active {
-                    return false;
-                }
-            }
-        }
         // Only take the compacted delta fast-path when recurrent adapters have no LoRA,
         // prelude-injection gate, or per-channel norm-bias scale.
         for row in self.loop_adapters.iter().skip(1) {
@@ -398,5 +383,74 @@ impl LoopedQ4FusedMetalLm {
             })
             .map_err(|e| e.to_string())?;
         Ok(num_loops)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CausalLmConfig;
+    use crate::looped::{LoopedCausalLm, LoopedConfig, ModConfig, MolConfig};
+    use crate::q4_decode::QuantScheme;
+    use coeus_core::MoiraiBackend;
+    use coeus_nn::{MixtureOfHeadsConfig, MoeUpcycleStrategy};
+
+    #[test]
+    fn non_unit_moh_with_mlp_router_uses_sparse_mol_mod() {
+        let mut base = CausalLmConfig::tiny_scratch(259);
+        base.hidden_size = 128;
+        base.intermediate_size = 256;
+        base.num_hidden_layers = 3;
+        base.num_attention_heads = 4;
+        base.num_key_value_heads = 4;
+        base.head_dim = 32;
+        base.tie_word_embeddings = true;
+        let mut moh = MixtureOfHeadsConfig::kv_grouped(4, 1, 2);
+        moh.routed_weight_scale = 0.75;
+        moh.shared_weight_scale = 1.25;
+        moh.router.mlp_hidden = Some(32);
+        moh.router.use_bias = true;
+        let cfg = LoopedConfig {
+            base,
+            prelude_layers: 1,
+            core_blocks: 1,
+            num_loops: 2,
+            coda_layers: 1,
+            shared_kv_across_loops: true,
+            use_prelude_injection: false,
+            log_length_scale_alpha: 0.05,
+            rope_table_cap: 256,
+            mol: MolConfig {
+                enabled: true,
+                target_avg_loops: 1.5,
+                budget_loss_weight: 0.05,
+                exit_threshold: 0.85,
+                min_loops: 1,
+                sparse_decode: true,
+            },
+            mod_cfg: ModConfig {
+                enabled: true,
+                capacity_ratio: 0.5,
+                min_seq_len: 8,
+                aux_loss_weight: 0.02,
+                decode_threshold: 0.5,
+                causal_predictor_weight: 0.1,
+                sparse_decode: true,
+            },
+            moh: Some(moh),
+            moe: None,
+            moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+        };
+        let cpu = LoopedCausalLm::<f32, MoiraiBackend>::new(cfg, 0, 831).unwrap();
+        let qm = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
+            &cpu,
+            QuantScheme::Q8Group64,
+            false,
+        )
+        .unwrap();
+        assert!(
+            qm.can_run_sparse_mol_mod(1, true),
+            "hephaestus-wgpu 0.48.1 scales active heads by hw; non-unit MoH + MLP router must use zero-D2H path"
+        );
     }
 }
