@@ -19,7 +19,8 @@ pub struct RouterOracleConfig {
     pub oracle_weight: f64,
     /// Number of frozen-backbone router-only warmup steps (`0` skips warmup).
     pub warmup_steps: usize,
-    /// Enable linear `soft_to_sparse_alpha` annealing (`0.0 -> 1.0`) during warmup.
+    /// Enable `soft_to_sparse_alpha` annealing during warmup (linear `0.0 -> 1.0`
+    /// over the first 75% of steps, then holding `1.0` for the final 25%).
     pub soft_to_sparse: bool,
     /// Learning rate for router-only warmup steps.
     pub warmup_lr: f64,
@@ -295,8 +296,9 @@ where
 }
 
 /// Run frozen-backbone router-only warmup over `samples` using chunked teacher top-K
-/// logit KL plus 4-axis router oracle/aux/stability loss and linear
-/// `soft_to_sparse_alpha` annealing (`0.0 -> 1.0`).
+/// logit KL plus 4-axis router oracle/aux/stability loss and soft-to-sparse
+/// annealing (linear `0.0 -> 1.0` over the first 75% of steps, then holding `1.0`
+/// for the final 25% of steps).
 ///
 /// Updates model weights in place via `AdamW::step_external`, updates DeepSeek-V3
 /// load-balance biases outside autograd, restores `soft_to_sparse_alpha = 1.0`, and
@@ -362,7 +364,8 @@ where
             if steps <= 1 {
                 1.0
             } else {
-                (step as f64) / ((steps - 1) as f64)
+                let ramp_steps = ((steps * 3) / 4).max(1);
+                ((step as f64) / (ramp_steps as f64)).min(1.0)
             }
         } else {
             1.0

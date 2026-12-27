@@ -67,6 +67,11 @@ where
     Ok(Some(m.mean_kl))
 }
 
+pub(crate) fn resolve_router_warmup_lr(args: &LoopDistillArgs) -> f64 {
+    args.router_warmup_lr
+        .unwrap_or_else(|| (args.lr * 40.0).clamp(5e-4, 2e-3))
+}
+
 pub(crate) fn maybe_run_router_warmup<B>(
     args: &LoopDistillArgs,
     model: &mut LoopedCausalLm<f32, B>,
@@ -90,18 +95,22 @@ where
     }
     let samples: Vec<LoopedDistillSample> = prepared.iter().map(|(s, _)| s.clone()).collect();
     let default_kd = if args.scratch { 0.0 } else { 1.0 };
+    let warmup_kd = match args.kd_weight {
+        Some(w) if w > 0.0 => w,
+        _ => default_kd,
+    };
     let wcfg = RouterOracleConfig {
         oracle_weight: args.router_oracle_weight,
         warmup_steps: args.router_warmup_steps,
         soft_to_sparse: args.soft_to_sparse,
-        warmup_lr: args.lr,
-        kd_weight: args.kd_weight.unwrap_or(default_kd).max(0.0),
+        warmup_lr: resolve_router_warmup_lr(args),
+        kd_weight: warmup_kd.max(0.0),
         temperature: 2.0,
         max_grad_norm: 1.0,
     };
     write_line(&format!(
-        "--- Stage 0: Router Warmup (steps={}, aux_w={:.3}, soft_to_sparse={}, lr={:.1e}) ---",
-        wcfg.warmup_steps, wcfg.oracle_weight, wcfg.soft_to_sparse, wcfg.warmup_lr
+        "--- Stage 0: Router Warmup (steps={}, kd_w={:.2}, aux_w={:.3}, soft_to_sparse={}, lr={:.1e}) ---",
+        wcfg.warmup_steps, wcfg.kd_weight, wcfg.oracle_weight, wcfg.soft_to_sparse, wcfg.warmup_lr
     ))
     .map_err(|e| e.to_string())?;
     let hist = run_router_oracle_warmup(model, &samples, &wcfg, args.freeze_backbone)?;

@@ -96,7 +96,7 @@ where
         num_loops: args.loops,
         coda_layers: args.coda,
         shared_kv_across_loops: args.shared_kv,
-        use_prelude_injection: true,
+        use_prelude_injection: args.prelude > 0,
         log_length_scale_alpha: 0.1,
         rope_table_cap: 4096,
         mol: MolConfig {
@@ -130,6 +130,10 @@ where
         model.freeze_backbone_preserving_routing()?;
     } else if !args.scratch {
         model.freeze_embeddings()?;
+    }
+    let preserve_zero_d2h = (args.sparse_mol || args.sparse_mod) && args.lora_rank == 0;
+    if preserve_zero_d2h {
+        model.freeze_sparse_incompatible_adapters()?;
     }
     let stats = model.memory_stats(teacher_opt.as_ref().map(CausalLm::total_parameters));
     write_line(&format!(
@@ -223,7 +227,8 @@ where
     let eff_ce_w = args
         .ce_weight
         .unwrap_or(if args.scratch { 1.0 } else { 0.5 });
-    let need_teacher_targets = eff_kd_w > 0.0 || eff_hid_w > 0.0 || eff_anchor_w > 0.0;
+    let extract_kd = eff_kd_w > 0.0 || (!args.scratch && args.router_warmup_steps > 0);
+    let need_teacher_targets = extract_kd || eff_hid_w > 0.0 || eff_anchor_w > 0.0;
 
     type PreparedSample<Bk> = (
         LoopedDistillSample,
@@ -309,7 +314,7 @@ where
                         2.0,
                         32,
                         eff_hid_w > 0.0,
-                        eff_kd_w > 0.0,
+                        extract_kd,
                         eff_anchor_w > 0.0,
                     )?)
                 } else {
@@ -376,6 +381,9 @@ where
             )?;
         }
         drop(teacher_opt);
+    }
+    if preserve_zero_d2h {
+        model.freeze_sparse_incompatible_adapters()?;
     }
 
     if args.distill_steps > 0 {
@@ -454,6 +462,9 @@ where
         if remaining > 0 {
             if !args.freeze_backbone && !args.scratch {
                 model.freeze_embeddings()?;
+            }
+            if preserve_zero_d2h {
+                model.freeze_sparse_incompatible_adapters()?;
             }
             let stage1b_projs = match carried_projs {
                 Some(p) => Some(p),

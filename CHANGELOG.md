@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.35.0] - 2026-12-27 - Staged 4D Sparsity 6/6 Validation, Loop-0 SparseMoD Parity, Router Warmup LR & Zero-D2H Aliasing Fixes
+
+### Added
+
+- `[minor]` `coeus-llm`: Added `pub fn LoopedCausalLm::freeze_sparse_incompatible_adapters(&mut self) -> Result<(), String>` to freeze `prelude_gate` and `norm_bias_scale` (keeping `residual_scale` trainable) when running zero-D2H `--sparse-mol` / `--sparse-mod` with `--lora-rank 0`.
+- Added `--router-warmup-lr <lr>` CLI flag to `coeus-llm loop-distill` (defaulting to `(lr * 40.0).clamp(5e-4, 2e-3)` instead of `args.lr`).
+
+### Fixed
+
+- Depth-normalized `moh_aux_loss`, `moe_aux_loss`, and `router_z_loss` by active block-execution count in `crates/coeus-llm/src/looped.rs`.
+- Eliminated a Metal buffer-aliasing failure on non-unit `residual_scale` inside `crates/coeus-llm/src/q4_decode/looped_sparse_block.rs` by writing `scalar_into` to `&scratch.proj_buf` before `copy_strided_into` to `&sd.compact_delta_buf`.
+- Fixed Stage 0 router warmup in `router_warmup.rs` / `run.rs` to run teacher-KL (`kd_w=1.00`) even when Stage 1 sets `--kd-weight 0.0`, use router-scale warmup LR, and anneal `soft_to_sparse_alpha` linearly over the first 75% of warmup steps before holding `1.0` for the final 25% (reducing Stage 0 retention KL by 52.5%–62.8% across Stages 2–4).
+- Skipped Loop-0 MoD gating during prefill/training when `mod_cfg.sparse_decode && shared_kv_across_loops && num_loops > 1` so Loop 0 preserves the full pretrained backbone and Shared-KV cache with exact train/decode and step-0 parity (eliminating the `KL 0.895 -> 7.739` / `gnorm 900.8` spike when enabling `SparseMoD`).
+- Bumped workspace version cohort `0.34.1 -> 0.35.0` (`apollo-fft` stays `"0.34.0"`, `coeus-core` remains `0.16.2`, `coeus-python` remains `0.12.1`, `coeus-spatial` remains `0.1.0`).
+
+### Verification
+
+- Verified `6/6 (100%)` on `AnswerEvalSuite::atlas_default()` across all four incremental sparse stages on real `Qwen/Qwen3-0.6B` (`Q8`, `0+28×2+0`, `strided`, `shared-kv`, `--lora-rank 0`, non-leaked 48-record v7 corpus, Apple M4 Max, `steady_misses=+0`, `pool_misses=+0`):
+  - Stage 1 (`SparseMoL` zero-D2H): `6/6`, `B=1 43.9 tok/s`, `B=8 287.2 agg tok/s`.
+  - Stage 2 (`SparseMoL + SparseMoH shared=4+top3 win=128+sink4`): `6/6`, `KL 0.895 -> 0.342 (-61.8%)`, `B=1 68.7 tok/s (mean 72.4)`, `B=8 453.0 agg tok/s`.
+  - Stage 3 (`+ SparseMoE ReZeroShared 4×512 top-2 + 1×3072 shared`): `6/6`, `KL 0.895 -> 0.333 (-62.8%)`, `cv=0.435, ent=0.999`, `B=1 44.7 tok/s (mean 46.4)`, `B=8 285.0 agg tok/s`.
+  - Stage 4 (Full 4D `+ SparseMoD zero-D2H mod_cap=0.75 thr=0.45`): `6/6`, `KL 0.895 -> 0.425 (-52.5%)`, `mod_skip=11.9–12.5%`, `cv=0.466, ent=0.999`, `B=1 18.6 tok/s (mean 19.1)`, `B=8 75.6 agg tok/s`.
+
 ## [0.34.1] - 2026-12-27 - Hephaestus 0.50.1/0.48.1 4D Shader Fixes, Batched General MoL Decode & 6/6 Looped Qwen3-0.6B Validation
 
 ### Dependencies
