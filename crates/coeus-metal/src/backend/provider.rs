@@ -46,27 +46,32 @@ fn acquire_metal_device() -> hephaestus_core::Result<MetalDevice> {
     const BUFFER_TIERS: [u64; 4] = [2_u64 << 30, 1_u64 << 30, 512_u64 << 20, 256_u64 << 20];
     let optional_features = [DeviceFeature::ShaderF16, DeviceFeature::Subgroups];
 
-    for max_buffer_size in BUFFER_TIERS {
-        let required_limits = DeviceLimits {
-            max_buffer_size,
-            max_compute_workgroup_size_x: 256,
-            max_compute_workgroup_size_y: 256,
-            max_compute_workgroup_size_z: 64,
-            max_compute_invocations_per_workgroup: 256,
-            max_compute_workgroup_storage_size: 16_352,
-            max_storage_buffers_per_shader_stage: Some(8),
-            max_buffers_and_acceleration_structures_per_shader_stage: None,
-            max_storage_buffer_binding_size: Some(max_buffer_size),
-            max_uniform_buffer_binding_size: None,
-            max_immediate_size: 0,
-        };
-        if let Ok(device) = MetalDevice::try_acquire_device(
-            "hephaestus-metal-device",
-            DevicePreference::HighPerformance,
-            &optional_features,
-            required_limits,
-        ) {
-            return Ok(device);
+    // Prefer >=10 storage buffers per stage (Cycle 17 9-storage SparseMoL/MLP-router kernels);
+    // degrade cleanly to 8 on portable adapters that reject 10.
+    const STORAGE_TIERS: [(u32, Option<u32>); 2] = [(10, Some(11)), (8, None)];
+    for (storage_limit, total_bufs) in STORAGE_TIERS {
+        for max_buffer_size in BUFFER_TIERS {
+            let required_limits = DeviceLimits {
+                max_buffer_size,
+                max_compute_workgroup_size_x: 256,
+                max_compute_workgroup_size_y: 256,
+                max_compute_workgroup_size_z: 64,
+                max_compute_invocations_per_workgroup: 256,
+                max_compute_workgroup_storage_size: 16_352,
+                max_storage_buffers_per_shader_stage: Some(storage_limit),
+                max_buffers_and_acceleration_structures_per_shader_stage: total_bufs,
+                max_storage_buffer_binding_size: Some(max_buffer_size),
+                max_uniform_buffer_binding_size: None,
+                max_immediate_size: 0,
+            };
+            if let Ok(device) = MetalDevice::try_acquire_device(
+                "hephaestus-metal-device",
+                DevicePreference::HighPerformance,
+                &optional_features,
+                required_limits,
+            ) {
+                return Ok(device);
+            }
         }
     }
     MetalDevice::try_default()

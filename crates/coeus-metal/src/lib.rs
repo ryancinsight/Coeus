@@ -33,16 +33,18 @@ pub mod fused_q4 {
         quantize_q4_group64_f32, quantize_q8_group64_f16, quantize_q8_group64_f32, AddOp,
         ArgReduceOps, ComputeDevice, DenseProductOps, DeviceBuffer, ElementwiseOps, EmbeddingOps,
         FlashAttentionDecodeOps, FlashDecodeConfig, HeadMaskedFlashDecodeConfig, HephaestusError,
-        MohHeadExpandConfig, MulOp, Q4Group64Packed, Q8Group64Packed, QkNormRopeKvWriteConfig,
-        QuantizedMatmulOps, RmsNormOps, RotaryEmbeddingOps, SparseRouterConfig, SparseRouterOps,
-        SparseRouterScoreKind, StridedView, SubOp, FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q,
-        Q4_GROUP_SIZE, Q4_WEIGHTS_PER_U32, Q8_GROUP_SIZE, Q8_WEIGHTS_PER_U32,
-        SPARSE_ROUTER_MAX_SLOTS,
+        MohHeadExpandConfig, ModRouteConfig, MolHaltStepConfig, MulOp, Q4Group64Packed,
+        Q8Group64Packed, QkNormRopeKvWriteConfig, QuantizedMatmulOps, RmsNormOps,
+        RotaryEmbeddingOps, RowIndexedDecodeOps, SparseDepthLoopOps, SparseRouterConfig,
+        SparseRouterMlpConfig, SparseRouterMlpOps, SparseRouterOps, SparseRouterScoreKind,
+        StridedView, SubOp, FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q, Q4_GROUP_SIZE, Q4_WEIGHTS_PER_U32,
+        Q8_GROUP_SIZE, Q8_WEIGHTS_PER_U32, SPARSE_ROUTER_MAX_SLOTS,
     };
     pub use hephaestus_metal::{
         MetalArgReduceOps, MetalBuffer, MetalDenseProductOps, MetalDevice, MetalElementwiseOps,
         MetalEmbeddingOps, MetalFlashAttentionDecodeOps, MetalQuantizedMatmulOps, MetalRmsNormOps,
-        MetalRotaryEmbeddingOps, MetalSparseRouterOps,
+        MetalRotaryEmbeddingOps, MetalRowIndexedDecodeOps, MetalSparseDepthLoopOps,
+        MetalSparseRouterMlpOps, MetalSparseRouterOps,
     };
     pub use hephaestus_wgpu::wgpu::Buffer;
     pub use leto::Layout;
@@ -92,8 +94,8 @@ mod tests {
             limits.max_storage_buffer_binding_size
         );
         assert!(
-            limits.max_storage_buffers_per_shader_stage.unwrap_or(0) >= 8,
-            "expected >= 8 storage buffers per stage, got {:?}",
+            limits.max_storage_buffers_per_shader_stage.unwrap_or(0) >= 10,
+            "expected >= 10 storage buffers per stage, got {:?}",
             limits.max_storage_buffers_per_shader_stage
         );
         let _has_f16 = metal_supports_f16().unwrap();
