@@ -6,7 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Physical distance maps and level-set operators on Cartesian grids"
+description = "Morphology, physical distance maps and level-set operators on Cartesian grids"
 
 [dependencies]
 aequitas.workspace = true

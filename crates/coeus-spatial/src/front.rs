@@ -178,7 +178,9 @@ pub fn maintain_distance(
     }
 
     let [nz, ny, nx] = grid.dims;
-    if phi.is_empty() || !phi.iter().any(|&v| (v < 0.0) != (phi[0] < 0.0)) {
+    // A zero sample is itself a seed, even on a domain face with all
+    // other samples strictly positive. Negating phi must preserve that seed.
+    if phi.iter().all(|&v| v > 0.) || phi.iter().all(|&v| v < 0.) {
         return Ok(());
     }
     let spacing = grid.spacing;

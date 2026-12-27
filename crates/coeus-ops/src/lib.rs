@@ -45,10 +45,10 @@ pub mod resize;
 pub mod rotate_half;
 /// Shape manipulation operations (cat, stack, reshape, flip, sort, etc.).
 pub mod shape;
-/// Physical distance transforms and level-set primitives for contiguous tensor storage.
-pub mod spatial;
 /// Sparse tensor operations (SpMM, SpMV, format conversions).
 pub mod sparse;
+/// Morphology, physical distance transforms and level-set primitives for contiguous tensor storage.
+pub mod spatial;
 /// Element-wise unary operations (activations, math functions).
 pub mod unary;
 

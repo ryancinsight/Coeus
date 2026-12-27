@@ -5,5 +5,5 @@ pub mod rope;
 /// Sinusoidal (non-learnable) positional encoding.
 pub mod sinusoidal;
 
-pub use rope::{RopeScaling, RotaryEmbedding};
+pub use rope::{dca_relative_distance, RopeScaling, RotaryEmbedding};
 pub use sinusoidal::SinusoidalEncoding;

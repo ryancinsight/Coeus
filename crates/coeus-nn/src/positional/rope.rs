@@ -50,29 +50,58 @@ pub enum RopeScaling {
         /// Original pretrained context window length (`>= 1`).
         original_max_position_embeddings: usize,
     },
+    /// Dual Chunk Attention combined with YaRN frequency scaling for
+    /// 1M-token context windows with bounded relative rotary positions.
+    DualChunkYarn {
+        /// Context extension scale factor (`>= 1.0`).
+        factor: f64,
+        /// Original pretrained context window length (`>= 1`).
+        original_max_position_embeddings: usize,
+        /// High-frequency boundary rotation count (`> beta_slow`).
+        beta_fast: f64,
+        /// Low-frequency boundary rotation count (`> 0.0`).
+        beta_slow: f64,
+        /// Intra-chunk span size (`>= 1`).
+        chunk_size: usize,
+        /// Local continuity window size (`>= 1`).
+        local_window: usize,
+    },
 }
 
 /// Rotary Positional Embedding (RoPE) layer.
 ///
-/// Precomputes `cos` and `sin` tables of shape `[max_len, d_head]`,
-/// and applies them to query/key tensors of shape `[batch, seq_len, num_heads, d_head]`.
+/// Precomputes `cos` and `sin` tables of shape `[cached_len, d_head]` where
+/// `cached_len = max_len.min(table_cap.max(1))`, and applies them to query/key
+/// tensors of shape `[batch, seq_len, num_heads, d_head]`. Positions beyond
+/// `cached_len` (up to `max_len`) are evaluated on demand in `f64` from
+/// `inv_freqs` for drift-free long-context support without gigabyte table allocations.
 #[derive(Clone)]
 pub struct RotaryEmbedding<T: Scalar, B: coeus_ops::BackendOps<T> + Default = MoiraiBackend> {
-    /// Precomputed cos table: `[max_len, d_head]`.
+    /// Precomputed cos table: `[cached_len, d_head]`.
     pub cos: Tensor<T, B>,
-    /// Precomputed sin table: `[max_len, d_head]`.
+    /// Precomputed sin table: `[cached_len, d_head]`.
     pub sin: Tensor<T, B>,
-    /// Precomputed half-width cos table: `[max_len, d_head / 2]` for fused RoPE kernels.
+    /// Precomputed half-width cos table: `[cached_len, d_head / 2]` for fused RoPE kernels.
     pub cos_half: Tensor<T, B>,
-    /// Precomputed half-width sin table: `[max_len, d_head / 2]` for fused RoPE kernels.
+    /// Precomputed half-width sin table: `[cached_len, d_head / 2]` for fused RoPE kernels.
     pub sin_half: Tensor<T, B>,
-    /// Maximum sequence length supported by the precomputed tables.
+    /// Scaled inverse frequencies (`len == d_head / 2`) retained in `f64` for exact on-demand trig.
+    inv_freqs: Vec<f64>,
+    /// Linear position scaling multiplier (`1.0 / factor` for [`RopeScaling::Linear`], `1.0` otherwise).
+    pos_scale: f64,
+    /// Attention temperature multiplier (`0.1 * ln(factor) + 1.0` for YaRN variants, `1.0` otherwise).
+    mscale: f64,
+    /// Maximum number of positions cached in device `cos`/`sin` tables.
+    table_cap: usize,
+    /// Maximum sequence length supported (including on-demand evaluation beyond `table_cap`).
     pub max_len: usize,
     /// Dimension per attention head (must be even).
     pub d_head: usize,
     /// Scaling strategy used to construct the tables.
     pub scaling: RopeScaling,
 }
+
+type CosSinPair<T, B> = (Tensor<T, B>, Tensor<T, B>);
 
 impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbedding<T, B> {
     /// Create a new unscaled Rotary Embedding layer.
@@ -90,11 +119,36 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
 
     /// Create a Rotary Embedding layer with an explicit [`RopeScaling`] strategy.
     ///
+    /// Precomputes tables up to `max_len`. For 1M-token contexts, prefer
+    /// [`Self::with_scaling_capped`] to bound device table memory.
+    ///
     /// # Errors
     ///
     /// Returns [`crate::init::InitializationError`] if backend table upload fails.
     pub fn with_scaling(
         max_len: usize,
+        d_head: usize,
+        base: f64,
+        scaling: RopeScaling,
+    ) -> Result<Self, crate::init::InitializationError<B::Error>> {
+        Self::with_scaling_capped(max_len, max_len, d_head, base, scaling)
+    }
+
+    /// Create a Rotary Embedding layer with an explicit [`RopeScaling`] strategy
+    /// and a cap on the precomputed table length (`cached_len = max_len.min(table_cap.max(1))`).
+    ///
+    /// Positions in `[cached_len, max_len)` are evaluated on demand in `f64` from
+    /// the stored inverse frequencies, enabling e.g. `max_len = 1_048_576` with
+    /// `table_cap = 4096` in ~6 MiB of device memory instead of ~1.5 GiB.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::init::InitializationError`] if parameters are invalid or
+    /// backend table upload fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn with_scaling_capped(
+        max_len: usize,
+        table_cap: usize,
         d_head: usize,
         base: f64,
         scaling: RopeScaling,
@@ -113,6 +167,8 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
         }
         let backend = B::default();
         let half_dim = d_head / 2;
+        let effective_cap = table_cap.max(1);
+        let cached_len = max_len.min(effective_cap);
 
         let (effective_base, pos_scale, mscale, yarn_params, llama3_params) = match scaling {
             RopeScaling::None => (base, 1.0, 1.0, None, None),
@@ -142,34 +198,52 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
                 beta_fast,
                 beta_slow,
             } => {
-                if base <= 1.0 {
-                    return Err(crate::init::InitializationError::NonFiniteParameter {
-                        parameter: "rope_yarn_base",
-                        value: base,
-                    });
-                }
-                if !factor.is_finite() || factor < 1.0 {
-                    return Err(crate::init::InitializationError::NonFiniteParameter {
-                        parameter: "rope_yarn_factor",
-                        value: factor,
-                    });
-                }
-                if original_max_position_embeddings == 0 {
+                validate_yarn_params(
+                    base,
+                    factor,
+                    original_max_position_embeddings,
+                    beta_fast,
+                    beta_slow,
+                )?;
+                let m = 0.1 * factor.ln() + 1.0;
+                (
+                    base,
+                    1.0,
+                    m,
+                    Some((
+                        factor,
+                        original_max_position_embeddings,
+                        beta_fast,
+                        beta_slow,
+                    )),
+                    None,
+                )
+            }
+            RopeScaling::DualChunkYarn {
+                factor,
+                original_max_position_embeddings,
+                beta_fast,
+                beta_slow,
+                chunk_size,
+                local_window,
+            } => {
+                validate_yarn_params(
+                    base,
+                    factor,
+                    original_max_position_embeddings,
+                    beta_fast,
+                    beta_slow,
+                )?;
+                if chunk_size == 0 {
                     return Err(crate::init::InitializationError::InvalidFan {
-                        parameter: "rope_yarn_original_max_position_embeddings",
+                        parameter: "rope_dca_chunk_size",
                         value: 0,
                     });
                 }
-                if !beta_fast.is_finite() || beta_fast <= 0.0 {
-                    return Err(crate::init::InitializationError::NonFiniteParameter {
-                        parameter: "rope_yarn_beta_fast",
-                        value: beta_fast,
-                    });
-                }
-                if !beta_slow.is_finite() || beta_slow <= 0.0 || beta_fast <= beta_slow {
-                    return Err(crate::init::InitializationError::NonFiniteParameter {
-                        parameter: "rope_yarn_beta_slow",
-                        value: beta_slow,
+                if local_window == 0 {
+                    return Err(crate::init::InitializationError::InvalidFan {
+                        parameter: "rope_dca_local_window",
+                        value: 0,
                     });
                 }
                 let m = 0.1 * factor.ln() + 1.0;
@@ -231,10 +305,7 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
             }
         };
 
-        let mut cos_values = vec![T::ZERO; max_len * d_head];
-        let mut sin_values = vec![T::ZERO; max_len * d_head];
-        let mut cos_half_values = vec![T::ZERO; max_len * half_dim];
-        let mut sin_half_values = vec![T::ZERO; max_len * half_dim];
+        let mut inv_freqs = Vec::with_capacity(half_dim);
         let d_f64 = <f64 as FloatElement>::from_count(d_head);
 
         for i in 0..half_dim {
@@ -267,9 +338,18 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
             } else {
                 inv_freq
             };
+            inv_freqs.push(freq);
+        }
 
-            for pos in 0..max_len {
-                let angle = <f64 as FloatElement>::from_count(pos) * pos_scale * freq;
+        let mut cos_values = vec![T::ZERO; cached_len * d_head];
+        let mut sin_values = vec![T::ZERO; cached_len * d_head];
+        let mut cos_half_values = vec![T::ZERO; cached_len * half_dim];
+        let mut sin_half_values = vec![T::ZERO; cached_len * half_dim];
+
+        for (i, &freq) in inv_freqs.iter().enumerate() {
+            for pos in 0..cached_len {
+                let eff_pos = effective_position_for(scaling, pos, pos_scale);
+                let angle = eff_pos * freq;
                 let c = <T as FloatElement>::from_f64(angle.cos() * mscale);
                 let s = <T as FloatElement>::from_f64(angle.sin() * mscale);
 
@@ -282,22 +362,206 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
                 sin_half_values[pos * half_dim + i] = s;
             }
         }
-        let cos_table = Tensor::from_slice_on([max_len, d_head], &cos_values, &backend)?;
-        let sin_table = Tensor::from_slice_on([max_len, d_head], &sin_values, &backend)?;
+        let cos_table = Tensor::from_slice_on([cached_len, d_head], &cos_values, &backend)?;
+        let sin_table = Tensor::from_slice_on([cached_len, d_head], &sin_values, &backend)?;
         let cos_half_table =
-            Tensor::from_slice_on([max_len, half_dim], &cos_half_values, &backend)?;
+            Tensor::from_slice_on([cached_len, half_dim], &cos_half_values, &backend)?;
         let sin_half_table =
-            Tensor::from_slice_on([max_len, half_dim], &sin_half_values, &backend)?;
+            Tensor::from_slice_on([cached_len, half_dim], &sin_half_values, &backend)?;
 
         Ok(Self {
             cos: cos_table,
             sin: sin_table,
             cos_half: cos_half_table,
             sin_half: sin_half_table,
+            inv_freqs,
+            pos_scale,
+            mscale,
+            table_cap: effective_cap,
             max_len,
             d_head,
             scaling,
         })
+    }
+
+    /// Attention temperature multiplier (`mscale`) derived from the RoPE scaling configuration.
+    ///
+    /// **Note:** This factor is already baked into the `cos` and `sin` tables (and
+    /// on-demand trig evaluation). Callers must **not** multiply `mscale()` into the
+    /// attention softmax scale factor, or it will be cubed (`mscale³`).
+    #[must_use]
+    pub fn mscale(&self) -> f64 {
+        self.mscale
+    }
+
+    /// Configured cap on the precomputed device `cos`/`sin` table row count.
+    #[must_use]
+    pub fn table_cap(&self) -> usize {
+        self.table_cap
+    }
+
+    /// Actual number of positions cached in the precomputed device `cos`/`sin` tables.
+    #[must_use]
+    pub fn cached_len(&self) -> usize {
+        self.cos.shape().first().copied().unwrap_or(0)
+    }
+
+    /// Scaled inverse frequencies (`len == d_head / 2`) stored in `f64`.
+    #[must_use]
+    pub fn inv_freqs(&self) -> &[f64] {
+        &self.inv_freqs
+    }
+
+    /// Return a sliced [`RotaryEmbedding`] covering positions `[start..end)`.
+    ///
+    /// Zero-copy when `end <= self.cached_len()`; evaluates exact `f64` trig
+    /// tables on demand when `end` extends past the cached table cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError::ShapeMismatch`] if `start > end` or `end > self.max_len`.
+    pub fn slice_window(&self, start: usize, end: usize) -> Result<Self, ModuleError<B::Error>> {
+        if start > end {
+            return Err(ModuleError::ShapeMismatch {
+                module: "RotaryEmbedding",
+                parameter: "slice_window start <= end",
+                expected: vec![end],
+                actual: vec![start],
+            });
+        }
+        if end > self.max_len {
+            return Err(ModuleError::ShapeMismatch {
+                module: "RotaryEmbedding",
+                parameter: "slice_window range",
+                expected: vec![self.max_len],
+                actual: vec![end],
+            });
+        }
+        let seq_len = end - start;
+        let half_dim = self.d_head / 2;
+        if end <= self.cached_len() {
+            Ok(Self {
+                cos: self.cos.slice(&[(start, end), (0, self.d_head)]),
+                sin: self.sin.slice(&[(start, end), (0, self.d_head)]),
+                cos_half: self.cos_half.slice(&[(start, end), (0, half_dim)]),
+                sin_half: self.sin_half.slice(&[(start, end), (0, half_dim)]),
+                inv_freqs: self.inv_freqs.clone(),
+                pos_scale: self.pos_scale,
+                mscale: self.mscale,
+                table_cap: seq_len.max(1),
+                max_len: seq_len,
+                d_head: self.d_head,
+                scaling: self.scaling,
+            })
+        } else {
+            let backend = B::default();
+            let mut cos_values = vec![T::ZERO; seq_len * self.d_head];
+            let mut sin_values = vec![T::ZERO; seq_len * self.d_head];
+            let mut cos_half_values = vec![T::ZERO; seq_len * half_dim];
+            let mut sin_half_values = vec![T::ZERO; seq_len * half_dim];
+            for row in 0..seq_len {
+                let eff_pos = self.dca_effective_position(start + row);
+                let full_base = row * self.d_head;
+                let half_base = row * half_dim;
+                for (i, &freq) in self.inv_freqs.iter().enumerate() {
+                    let angle = eff_pos * freq;
+                    let c = <T as FloatElement>::from_f64(angle.cos() * self.mscale);
+                    let s = <T as FloatElement>::from_f64(angle.sin() * self.mscale);
+                    cos_values[full_base + i] = c;
+                    cos_values[full_base + i + half_dim] = c;
+                    sin_values[full_base + i] = s;
+                    sin_values[full_base + i + half_dim] = s;
+                    cos_half_values[half_base + i] = c;
+                    sin_half_values[half_base + i] = s;
+                }
+            }
+            let cos = Tensor::from_slice_on([seq_len, self.d_head], &cos_values, &backend)?;
+            let sin = Tensor::from_slice_on([seq_len, self.d_head], &sin_values, &backend)?;
+            let cos_half = Tensor::from_slice_on([seq_len, half_dim], &cos_half_values, &backend)?;
+            let sin_half = Tensor::from_slice_on([seq_len, half_dim], &sin_half_values, &backend)?;
+            Ok(Self {
+                cos,
+                sin,
+                cos_half,
+                sin_half,
+                inv_freqs: self.inv_freqs.clone(),
+                pos_scale: self.pos_scale,
+                mscale: self.mscale,
+                table_cap: seq_len.max(1),
+                max_len: seq_len,
+                d_head: self.d_head,
+                scaling: self.scaling,
+            })
+        }
+    }
+
+    /// Effective rotary position mapped for `pos`.
+    ///
+    /// Always strictly monotonic (`pos as f64 * pos_scale`) for all scalings
+    /// including [`RopeScaling::DualChunkYarn`] so `cos`/`sin` tables never
+    /// collide or jump backward across chunk boundaries. For 3-mode Dual Chunk
+    /// Attention relative distances, use [`dca_relative_distance`].
+    #[must_use]
+    pub fn dca_effective_position(&self, pos: usize) -> f64 {
+        effective_position_for(self.scaling, pos, self.pos_scale)
+    }
+
+    /// Compute exact `[seq_len, d_head]` `(cos, sin)` tensors on demand using
+    /// `f64` trig for positions `start_pos..start_pos + seq_len`.
+    fn compute_cos_sin_range(
+        &self,
+        start_pos: usize,
+        seq_len: usize,
+        backend: &B,
+    ) -> Result<CosSinPair<T, B>, ModuleError<B::Error>> {
+        let half_dim = self.d_head / 2;
+        let mut cos_values = vec![T::ZERO; seq_len * self.d_head];
+        let mut sin_values = vec![T::ZERO; seq_len * self.d_head];
+        for row in 0..seq_len {
+            let eff_pos = self.dca_effective_position(start_pos + row);
+            let base_idx = row * self.d_head;
+            for (i, &freq) in self.inv_freqs.iter().enumerate() {
+                let angle = eff_pos * freq;
+                let c = <T as FloatElement>::from_f64(angle.cos() * self.mscale);
+                let s = <T as FloatElement>::from_f64(angle.sin() * self.mscale);
+                cos_values[base_idx + i] = c;
+                cos_values[base_idx + i + half_dim] = c;
+                sin_values[base_idx + i] = s;
+                sin_values[base_idx + i + half_dim] = s;
+            }
+        }
+        let cos_t = Tensor::from_slice_on([seq_len, self.d_head], &cos_values, backend)?;
+        let sin_t = Tensor::from_slice_on([seq_len, self.d_head], &sin_values, backend)?;
+        Ok((cos_t, sin_t))
+    }
+
+    /// Compute exact `[positions.len(), d_head]` `(cos, sin)` tensors on demand
+    /// using `f64` trig for arbitrary explicit position indices.
+    fn compute_cos_sin_for_positions(
+        &self,
+        positions: &[usize],
+        backend: &B,
+    ) -> Result<CosSinPair<T, B>, ModuleError<B::Error>> {
+        let seq_len = positions.len();
+        let half_dim = self.d_head / 2;
+        let mut cos_values = vec![T::ZERO; seq_len * self.d_head];
+        let mut sin_values = vec![T::ZERO; seq_len * self.d_head];
+        for (row, &pos) in positions.iter().enumerate() {
+            let eff_pos = self.dca_effective_position(pos);
+            let base_idx = row * self.d_head;
+            for (i, &freq) in self.inv_freqs.iter().enumerate() {
+                let angle = eff_pos * freq;
+                let c = <T as FloatElement>::from_f64(angle.cos() * self.mscale);
+                let s = <T as FloatElement>::from_f64(angle.sin() * self.mscale);
+                cos_values[base_idx + i] = c;
+                cos_values[base_idx + i + half_dim] = c;
+                sin_values[base_idx + i] = s;
+                sin_values[base_idx + i + half_dim] = s;
+            }
+        }
+        let cos_t = Tensor::from_slice_on([seq_len, self.d_head], &cos_values, backend)?;
+        let sin_t = Tensor::from_slice_on([seq_len, self.d_head], &sin_values, backend)?;
+        Ok((cos_t, sin_t))
     }
 
     /// Forward pass applying RoPE starting at position `0`.
@@ -365,9 +629,10 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
             });
         }
 
+        let cached_len = self.cached_len();
         // Fast fused path for single-token `[B, 1, H, D]`, whose contiguous layout
-        // matches heads-first `[B, H, 1, D]`.
-        if !coeus_autograd::is_grad_enabled() && ndim == 4 && seq_len == 1 {
+        // matches heads-first `[B, H, 1, D]`, when covered by the precomputed table.
+        if !coeus_autograd::is_grad_enabled() && ndim == 4 && seq_len == 1 && end <= cached_len {
             let batch = shape[0];
             let heads = shape[2];
             if let Some(out) =
@@ -378,8 +643,15 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
             }
         }
 
-        let cos_slice = extract_pe_slice(&self.cos, position_offset, end, self.d_head);
-        let sin_slice = extract_pe_slice(&self.sin, position_offset, end, self.d_head);
+        let (cos_slice, sin_slice) = if end <= cached_len {
+            (
+                extract_pe_slice(&self.cos, position_offset, end, self.d_head),
+                extract_pe_slice(&self.sin, position_offset, end, self.d_head),
+            )
+        } else {
+            let backend = B::default();
+            self.compute_cos_sin_range(position_offset, seq_len, &backend)?
+        };
 
         let mut broadcast_shape = vec![1; ndim];
         broadcast_shape[1] = seq_len;
@@ -412,10 +684,14 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
         B: coeus_ops::RotateHalfOps<T>,
     {
         let half = self.d_head / 2;
-        let min_table = position_offset
-            .checked_add(seq_len)
-            .and_then(|end| end.checked_mul(half));
-        let Some(min_table) = min_table else {
+        let end = position_offset.checked_add(seq_len);
+        let Some(end) = end else {
+            return Ok(None);
+        };
+        if end > self.cached_len() {
+            return Ok(None);
+        }
+        let Some(min_table) = end.checked_mul(half) else {
             return Ok(None);
         };
         let x_ok = x.is_contiguous() && x.layout().offset() == 0 && x.storage().len() == x.numel();
@@ -532,6 +808,11 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
     /// Gathers `cos`/`sin` rows via [`coeus_ops::embedding_on_device`] without
     /// downloading the precomputed tables to the host. `positions` must be rank-1
     /// with length equal to `x.shape()[1]`.
+    ///
+    /// **Important:** Because indices remain device-resident, every index in
+    /// `positions` must be strictly `< self.cached_len()` (no on-demand fallback
+    /// for indices in `[cached_len, max_len)`). Use [`Self::forward_with_positions`]
+    /// if host positions may exceed `table_cap`.
     ///
     /// # Errors
     ///
@@ -654,35 +935,44 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> RotaryEmbed
                 actual: vec![positions.len()],
             });
         }
-        let pos_limit = self
-            .max_len
-            .min(self.cos.shape().first().copied().unwrap_or(0))
+        let cached_len = self
+            .cached_len()
             .min(self.sin.shape().first().copied().unwrap_or(0));
+        let mut all_cached = true;
         let mut pos_u32 = Vec::with_capacity(positions.len());
         for &pos in positions {
-            if pos >= pos_limit {
+            if pos >= self.max_len {
                 return Err(ModuleError::ShapeMismatch {
                     module: "RotaryEmbedding",
                     parameter: "position index",
-                    expected: vec![pos_limit],
+                    expected: vec![self.max_len],
                     actual: vec![pos],
                 });
             }
-            let idx = u32::try_from(pos).map_err(|_| ModuleError::ShapeMismatch {
-                module: "RotaryEmbedding",
-                parameter: "position index fits in u32",
-                expected: vec![u32::MAX as usize],
-                actual: vec![pos],
-            })?;
-            pos_u32.push(idx);
+            if pos >= cached_len {
+                all_cached = false;
+            }
+            if all_cached {
+                let idx = u32::try_from(pos).map_err(|_| ModuleError::ShapeMismatch {
+                    module: "RotaryEmbedding",
+                    parameter: "position index fits in u32",
+                    expected: vec![u32::MAX as usize],
+                    actual: vec![pos],
+                })?;
+                pos_u32.push(idx);
+            }
         }
         let backend = B::default();
-        let pos_tensor = Tensor::from_slice_on([pos_u32.len()], &pos_u32, &backend)?;
-        // Positions were bounds-checked against `min(max_len, cos.rows, sin.rows)` above.
-        let cos_gathered =
-            coeus_ops::embedding_on_device_unchecked(&self.cos, &pos_tensor, &backend)?;
-        let sin_gathered =
-            coeus_ops::embedding_on_device_unchecked(&self.sin, &pos_tensor, &backend)?;
+        let (cos_gathered, sin_gathered) = if all_cached {
+            let pos_tensor = Tensor::from_slice_on([pos_u32.len()], &pos_u32, &backend)?;
+            // Positions were bounds-checked against `min(cached_len, cos.rows, sin.rows)` above.
+            (
+                coeus_ops::embedding_on_device_unchecked(&self.cos, &pos_tensor, &backend)?,
+                coeus_ops::embedding_on_device_unchecked(&self.sin, &pos_tensor, &backend)?,
+            )
+        } else {
+            self.compute_cos_sin_for_positions(positions, &backend)?
+        };
 
         let mut broadcast_shape = vec![1; ndim];
         broadcast_shape[1] = seq_len;
@@ -716,6 +1006,73 @@ where
     }
 }
 
+fn validate_yarn_params<E: std::error::Error + 'static>(
+    base: f64,
+    factor: f64,
+    original_max_position_embeddings: usize,
+    beta_fast: f64,
+    beta_slow: f64,
+) -> Result<(), crate::init::InitializationError<E>> {
+    if base <= 1.0 {
+        return Err(crate::init::InitializationError::NonFiniteParameter {
+            parameter: "rope_yarn_base",
+            value: base,
+        });
+    }
+    if !factor.is_finite() || factor < 1.0 {
+        return Err(crate::init::InitializationError::NonFiniteParameter {
+            parameter: "rope_yarn_factor",
+            value: factor,
+        });
+    }
+    if original_max_position_embeddings == 0 {
+        return Err(crate::init::InitializationError::InvalidFan {
+            parameter: "rope_yarn_original_max_position_embeddings",
+            value: 0,
+        });
+    }
+    if !beta_fast.is_finite() || beta_fast <= 0.0 {
+        return Err(crate::init::InitializationError::NonFiniteParameter {
+            parameter: "rope_yarn_beta_fast",
+            value: beta_fast,
+        });
+    }
+    if !beta_slow.is_finite() || beta_slow <= 0.0 || beta_fast <= beta_slow {
+        return Err(crate::init::InitializationError::NonFiniteParameter {
+            parameter: "rope_yarn_beta_slow",
+            value: beta_slow,
+        });
+    }
+    Ok(())
+}
+
+/// Compute the 3-mode Dual Chunk Attention (DCA) relative rotary distance
+/// between query position `q_pos` and key position `k_pos` (`q_pos >= k_pos`).
+///
+/// - **Intra-chunk** (`q_pos / chunk_size == k_pos / chunk_size`): exact `q_pos - k_pos`.
+/// - **Successive-chunk local window** (`q_pos - k_pos <= local_window`): exact `q_pos - k_pos`.
+/// - **Inter-chunk** (earlier chunk beyond `local_window`): capped at `chunk_size.max(local_window)`.
+#[must_use]
+pub fn dca_relative_distance(
+    q_pos: usize,
+    k_pos: usize,
+    chunk_size: usize,
+    local_window: usize,
+) -> usize {
+    let cs = chunk_size.max(1);
+    let lw = local_window.max(1);
+    let dist = q_pos.saturating_sub(k_pos);
+    if q_pos / cs == k_pos / cs || dist <= lw {
+        dist
+    } else {
+        cs.max(lw)
+    }
+}
+
+fn effective_position_for(_scaling: RopeScaling, pos: usize, pos_scale: f64) -> f64 {
+    <f64 as FloatElement>::from_count(pos) * pos_scale
+}
+
 fn extract_pe_slice<T: Float, B: coeus_ops::BackendOps<T> + Default>(
     table: &Tensor<T, B>,
     start: usize,
@@ -723,4 +1080,210 @@ fn extract_pe_slice<T: Float, B: coeus_ops::BackendOps<T> + Default>(
     d_model: usize,
 ) -> Tensor<T, B> {
     table.slice(&[(start, end), (0, d_model)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_send_sync<U: Send + Sync + Clone>() {}
+
+    #[test]
+    fn capped_rope_1m_memory_and_exact_trig_parity() {
+        assert_send_sync::<RotaryEmbedding<f32, MoiraiBackend>>();
+
+        let max_len = 1_048_576_usize;
+        let table_cap = 4096_usize;
+        let d_head = 128_usize;
+        let base = 1_000_000.0_f64;
+        let rope = RotaryEmbedding::<f32, MoiraiBackend>::with_scaling_capped(
+            max_len,
+            table_cap,
+            d_head,
+            base,
+            RopeScaling::None,
+        )
+        .expect("build capped 1M rope");
+
+        assert_eq!(rope.cached_len(), table_cap);
+        assert_eq!(rope.table_cap(), table_cap);
+        assert_eq!(rope.max_len, max_len);
+        assert_eq!(rope.cos.numel(), table_cap * d_head);
+        assert_eq!(rope.sin.numel(), table_cap * d_head);
+        assert_eq!(rope.cos_half.numel(), table_cap * (d_head / 2));
+        assert_eq!(rope.sin_half.numel(), table_cap * (d_head / 2));
+
+        let total_bytes =
+            (rope.cos.numel() + rope.sin.numel() + rope.cos_half.numel() + rope.sin_half.numel())
+                * std::mem::size_of::<f32>();
+        assert!(
+            total_bytes <= 6 * 1024 * 1024,
+            "expected <= 6 MiB, got {total_bytes} bytes"
+        );
+
+        let backend = MoiraiBackend;
+        let half = d_head / 2;
+        let mut x_vals = vec![0.0_f32; d_head];
+        for (i, v) in x_vals.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.13).sin() + 0.5;
+        }
+        let x_var = Var::new(
+            Tensor::from_slice_on([1, 1, 1, d_head], &x_vals, &backend).expect("x tensor"),
+            false,
+        )
+        .expect("x var");
+
+        for &pos in &[0_usize, 4095, 4096, 131_072, 1_048_575] {
+            let out = rope
+                .forward_with_offset(&x_var, pos)
+                .expect("forward_with_offset");
+            let actual = out.tensor.to_vec().expect("out to_vec");
+            let mut max_diff = 0.0_f64;
+            for i in 0..half {
+                let freq = base.powf(-2.0 * (i as f64) / (d_head as f64));
+                let angle = (pos as f64) * freq;
+                let c = angle.cos();
+                let s = angle.sin();
+                let x1 = f64::from(x_vals[i]);
+                let x2 = f64::from(x_vals[i + half]);
+                let exp1 = x1 * c - x2 * s;
+                let exp2 = x2 * c + x1 * s;
+                max_diff = max_diff.max((f64::from(actual[i]) - exp1).abs());
+                max_diff = max_diff.max((f64::from(actual[i + half]) - exp2).abs());
+            }
+            assert!(max_diff < 1e-5, "pos {pos}: max_diff {max_diff} >= 1e-5");
+        }
+    }
+
+    #[test]
+    fn dual_chunk_yarn_validation_and_bounded_distance() {
+        let base = 1_000_000.0;
+        assert!(RotaryEmbedding::<f32, MoiraiBackend>::with_scaling_capped(
+            16,
+            8,
+            8,
+            base,
+            RopeScaling::DualChunkYarn {
+                factor: 4.0,
+                original_max_position_embeddings: 4096,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                chunk_size: 0,
+                local_window: 512,
+            }
+        )
+        .is_err());
+
+        assert!(RotaryEmbedding::<f32, MoiraiBackend>::with_scaling_capped(
+            16,
+            8,
+            8,
+            base,
+            RopeScaling::DualChunkYarn {
+                factor: 4.0,
+                original_max_position_embeddings: 4096,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                chunk_size: 4096,
+                local_window: 0,
+            }
+        )
+        .is_err());
+
+        assert!(RotaryEmbedding::<f32, MoiraiBackend>::with_scaling_capped(
+            16,
+            8,
+            8,
+            base,
+            RopeScaling::DualChunkYarn {
+                factor: 0.5,
+                original_max_position_embeddings: 4096,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                chunk_size: 4096,
+                local_window: 512,
+            }
+        )
+        .is_err());
+
+        assert!(RotaryEmbedding::<f32, MoiraiBackend>::with_scaling_capped(
+            16,
+            8,
+            8,
+            1.0,
+            RopeScaling::DualChunkYarn {
+                factor: 4.0,
+                original_max_position_embeddings: 4096,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                chunk_size: 4096,
+                local_window: 512,
+            }
+        )
+        .is_err());
+
+        let chunk_size = 4096_usize;
+        let local_window = 512_usize;
+        let rope = RotaryEmbedding::<f32, MoiraiBackend>::with_scaling_capped(
+            1_048_576,
+            1024,
+            16,
+            base,
+            RopeScaling::DualChunkYarn {
+                factor: 256.0,
+                original_max_position_embeddings: 4096,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                chunk_size,
+                local_window,
+            },
+        )
+        .expect("build DualChunkYarn rope");
+        assert!(rope.mscale() > 1.0);
+        // Effective positions are strictly monotonic with zero cross-chunk collisions.
+        let p0 = rope.dca_effective_position(0);
+        let p4095 = rope.dca_effective_position(4095);
+        let p4096 = rope.dca_effective_position(4096);
+        let p8192 = rope.dca_effective_position(8192);
+        let p1m = rope.dca_effective_position(1_000_000);
+        assert!(p0 < p4095 && p4095 < p4096 && p4096 < p8192 && p8192 < p1m);
+        assert!((p4096 - p4095 - 1.0).abs() < 1e-12);
+        assert!(p1m.is_finite());
+
+        // Exact 3-mode DCA relative distance helper checks.
+        // 1. Intra-chunk
+        assert_eq!(dca_relative_distance(100, 20, chunk_size, local_window), 80);
+        // 2. Successive-chunk local window across chunk boundary
+        assert_eq!(
+            dca_relative_distance(4200, 4000, chunk_size, local_window),
+            200
+        );
+        // 3. Inter-chunk capped distance
+        assert_eq!(
+            dca_relative_distance(1_000_000, 0, chunk_size, local_window),
+            chunk_size.max(local_window)
+        );
+
+        let backend = MoiraiBackend;
+        let x = Var::new(
+            Tensor::full_on([1, 2, 1, 16], 1.0_f32, &backend).expect("x tensor"),
+            false,
+        )
+        .expect("x var");
+        let y = rope
+            .forward_with_positions(&x, &[12, 1_000_000])
+            .expect("forward_with_positions beyond cap");
+        let vals = y.tensor.to_vec().expect("y to_vec");
+        assert!(vals.iter().all(|v| v.is_finite()));
+
+        // Verify slice_window rejects start > end and builds compact contiguous half tables beyond cap.
+        assert!(rope.slice_window(10, 5).is_err());
+        let win = rope
+            .slice_window(5000, 5004)
+            .expect("uncached slice_window");
+        assert_eq!(win.cached_len(), 4);
+        assert!(win.cos_half.is_contiguous());
+        assert_eq!(win.cos_half.layout().offset(), 0);
+        assert_eq!(win.cos_half.storage().len(), 4 * 8);
+    }
 }

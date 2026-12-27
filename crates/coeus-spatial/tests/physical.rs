@@ -164,3 +164,14 @@ fn signed_distances_match_scipy_on_the_whole_rectangular_volume() {
         .collect();
     assert_eq!(result, reference);
 }
+
+#[test]
+fn exact_zero_at_a_boundary_seeds_both_signs() {
+    let grid = Grid3::new([1, 1, 5], [1.; 3]).expect("grid");
+    for sign in [-1., 1.] {
+        let mut phi = [0., 9., 18., 27., 36.].map(|v| sign * v);
+        maintain_distance(&mut phi, &mut [0.; 5], grid).expect("signed restoration");
+        // The local map saturates two voxels from the front on this short grid.
+        assert_eq!(phi, [0., 1., 2., 2., 2.].map(|v| sign * v));
+    }
+}

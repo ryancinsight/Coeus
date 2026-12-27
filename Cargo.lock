@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-accelerator"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "aequitas",
  "coeus-core",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-autograd"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "aequitas",
  "apollo-fft",
@@ -444,6 +444,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "tracing-subscriber",
+ "tyche-core",
 ]
 
 [[package]]
@@ -457,11 +458,13 @@ dependencies = [
  "smallvec",
  "themis-topology",
  "thiserror",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
 name = "coeus-cpu"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "coeus-core",
  "leto",
@@ -470,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-cuda"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "coeus-accelerator",
  "coeus-autograd",
@@ -491,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-dist"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "coeus-autograd",
  "coeus-core",
@@ -507,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-fft"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "apollo-fft",
  "coeus-autograd",
@@ -521,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-llm"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "coeus-autograd",
  "coeus-core",
@@ -536,11 +539,12 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tracing",
+ "tyche-core",
 ]
 
 [[package]]
 name = "coeus-metal"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "coeus-accelerator",
  "coeus-core",
@@ -559,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-nn"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "coeus-autograd",
  "coeus-core",
@@ -574,11 +578,12 @@ dependencies = [
  "thiserror",
  "tracing",
  "tracing-subscriber",
+ "tyche-core",
 ]
 
 [[package]]
 name = "coeus-ops"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "aequitas",
  "coeus-core",
@@ -598,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-optim"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "coeus-autograd",
  "coeus-core",
@@ -631,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-rocm"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "coeus-accelerator",
  "coeus-core",
@@ -667,7 +672,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-tensor"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "coeus-autograd",
  "coeus-core",
@@ -691,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-wgpu"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "coeus-accelerator",
  "coeus-autograd",
@@ -1994,9 +1999,9 @@ dependencies = [
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.109"
+version = "1.0.112"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34611df00ec4384840ce3db3961b9140195898b223594a99760834a95c39a2b0"
+checksum = "98498feb02bb59e43915480cf71e8e2f2fa2e787c29705f563aab7b4a7916263"
 dependencies = [
  "unicode-ident",
 ]
@@ -2763,6 +2768,15 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-log",
+]
+
+[[package]]
+name = "tyche-core"
+version = "0.7.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "adbb0c4c1b0af5de5834fb36b75fa065f8c6ae49b401127b31762f1f0d1e8151"
+dependencies = [
+ "eunomia",
 ]
 
 [[package]]

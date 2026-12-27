@@ -1,6 +1,8 @@
 //! Command-line interface for Coeus LLM inspection, conversation ingestion,
 //! verification, scratch distillation demos, and generation.
 
+mod loop_distill;
+
 use coeus_autograd::DivergenceKind;
 use coeus_core::MoiraiBackend;
 use coeus_llm::continual::ingest::import_antigravity_transcript_with_limit;
@@ -384,22 +386,17 @@ fn parse_pos_usize(raw: &str, flag: &str) -> Result<usize, String> {
     Ok(v)
 }
 
-fn parse_pos_f64(raw: &str, flag: &str) -> Result<f64, String> {
+fn parse_f64_with(
+    raw: &str,
+    flag: &str,
+    constraint: &str,
+    predicate: impl FnOnce(f64) -> bool,
+) -> Result<f64, String> {
     let v: f64 = raw
         .parse()
         .map_err(|_| format!("invalid {flag} float '{raw}'"))?;
-    if !v.is_finite() || v <= 0.0 {
-        return Err(format!("{flag} must be finite and > 0, got {v}"));
-    }
-    Ok(v)
-}
-
-fn parse_nonneg_f64(raw: &str, flag: &str) -> Result<f64, String> {
-    let v: f64 = raw
-        .parse()
-        .map_err(|_| format!("invalid {flag} float '{raw}'"))?;
-    if !v.is_finite() || v < 0.0 {
-        return Err(format!("{flag} must be finite and >= 0, got {v}"));
+    if !v.is_finite() || !predicate(v) {
+        return Err(format!("{flag} must be finite and {constraint}, got {v}"));
     }
     Ok(v)
 }
@@ -726,7 +723,11 @@ fn parse_distill_args(args: &[String]) -> Result<Option<DistillArgs>, String> {
             }
             "--lr" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
-                set_once(&mut lr, parse_pos_f64(raw, flag)?, flag)?;
+                set_once(
+                    &mut lr,
+                    parse_f64_with(raw, flag, "> 0", |v| v > 0.0)?,
+                    flag,
+                )?;
             }
             "--rank" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
@@ -734,7 +735,11 @@ fn parse_distill_args(args: &[String]) -> Result<Option<DistillArgs>, String> {
             }
             "--anchor-kl" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
-                set_once(&mut anchor_kl, parse_nonneg_f64(raw, flag)?, flag)?;
+                set_once(
+                    &mut anchor_kl,
+                    parse_f64_with(raw, flag, ">= 0", |v| v >= 0.0)?,
+                    flag,
+                )?;
             }
             "--eval-per-domain" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
@@ -1652,7 +1657,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     "--temperature" => {
                         let raw = take_flag_value(&args, &mut i, flag, inline)?;
-                        set_once(&mut temperature, parse_pos_f64(raw, flag)?, flag)?;
+                        set_once(
+                            &mut temperature,
+                            parse_f64_with(raw, flag, "> 0", |v| v > 0.0)?,
+                            flag,
+                        )?;
                     }
                     "--chunk-tokens" => {
                         let raw = take_flag_value(&args, &mut i, flag, inline)?;
@@ -1973,15 +1982,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Err(err) => Err(err),
         },
+        "loop-distill" => match loop_distill::parse_loop_distill_args(&args[2..]) {
+            Ok(Some(la)) => match la.device {
+                DeviceKind::Cpu => loop_distill::run_loop_distill_on::<MoiraiBackend>(&la, "cpu"),
+                DeviceKind::Metal => {
+                    #[cfg(feature = "metal")]
+                    {
+                        loop_distill::run_loop_distill_on::<coeus_metal::MetalBackend>(&la, "metal")
+                    }
+                    #[cfg(not(feature = "metal"))]
+                    {
+                        Err(
+                            "Metal backend not compiled in; rebuild with `--features metal`"
+                                .to_owned(),
+                        )
+                    }
+                }
+            },
+            Ok(None) => write_line(&format!("usage: coeus-llm {}", loop_distill::LOOP_DISTILL_USAGE))
+                .map_err(|e| e.to_string()),
+            Err(err) => Err(err),
+        },
         "distill-scratch-demo" => match parse_device_flag(&args[2..]) {
             Ok(Some(device)) => run_scratch_demo(device),
             Ok(None) => write_line("usage: coeus-llm distill-scratch-demo [--device cpu|metal]")
                 .map_err(|e| e.to_string()),
             Err(err) => Err(err),
         },
-        "help" | "--help" | "-h" => write_line(
-            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  merge-adapter --model-dir <dir> --adapter <path> --output-dir <dir> [--dtype f32|f16]\n  eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal] [--json]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=8>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal]",
-        )
+        "help" | "--help" | "-h" => write_line(&format!(
+            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  {}\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  merge-adapter --model-dir <dir> --adapter <path> --output-dir <dir> [--dtype f32|f16]\n  eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal] [--json]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=8>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal]",
+            loop_distill::LOOP_DISTILL_USAGE,
+        ))
         .map_err(|e| e.to_string()),
         other => Err(format!(
             "unknown command '{other}' (try `coeus-llm --help`)"
@@ -2131,7 +2162,11 @@ fn parse_eval_answers_args(args: &[String]) -> Result<Option<EvalAnswersArgs>, S
             }
             "--temperature" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
-                set_once(&mut temperature, parse_nonneg_f64(raw, flag)?, flag)?;
+                set_once(
+                    &mut temperature,
+                    parse_f64_with(raw, flag, ">= 0", |v| v >= 0.0)?,
+                    flag,
+                )?;
             }
             "--speculative-draft" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
@@ -2283,11 +2318,19 @@ fn parse_generate_args(args: &[String]) -> Result<Option<GenerateArgs>, String> 
             }
             "--temperature" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
-                set_once(&mut temperature, parse_nonneg_f64(raw, flag)?, flag)?;
+                set_once(
+                    &mut temperature,
+                    parse_f64_with(raw, flag, ">= 0", |v| v >= 0.0)?,
+                    flag,
+                )?;
             }
             "--repetition-penalty" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
-                set_once(&mut repetition_penalty, parse_pos_f64(raw, flag)?, flag)?;
+                set_once(
+                    &mut repetition_penalty,
+                    parse_f64_with(raw, flag, "> 0", |v| v > 0.0)?,
+                    flag,
+                )?;
             }
             "--sliding-window" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;

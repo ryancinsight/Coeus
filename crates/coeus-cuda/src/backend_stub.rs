@@ -97,10 +97,8 @@ unsafe impl ComputeBackend for CudaBackend {
     }
 }
 
-// SAFETY: the feature-disabled backend delegates to the sequential CPU
-// dispatch, which calls the closure exactly once for each index in
-// `[start, end)` and for no other index, and returns only after every call
-// has completed.
+// SAFETY: SequentialBackend executes callbacks inline and retains no pending
+// invocation on either normal return or unwind; this delegation adds no task.
 unsafe impl Backend for CudaBackend {
     #[inline]
     fn parallel_for<F>(&self, start: usize, end: usize, operation: F)

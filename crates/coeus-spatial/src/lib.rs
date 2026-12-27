@@ -1,4 +1,4 @@
-//! Cartesian distance and level-set kernels for contiguous host tensor storage.
+//! Cartesian morphology, distance and level-set kernels for contiguous host tensor storage.
 //!
 //! All buffers have storage order [z, y, x], with x contiguous. Geometry,
 //! distances and level-set samples use one common unit. A singleton z axis
@@ -11,6 +11,7 @@ use gaia_cartesian::CartesianSampling;
 
 mod distance;
 mod front;
+pub mod morphology;
 pub use distance::{distance_map, Measure};
 pub use front::{
     arrival, flat_row, maintain_distance, redistance_sample, seed_distance, upwind, upwind_band,

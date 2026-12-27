@@ -17,6 +17,8 @@ pub mod distill;
 pub mod generate;
 /// Hybrid causal language models combining GatedDeltaNet and GQA layers.
 pub mod hybrid;
+/// Looped/recurrent-depth causal language model with MoL, Shared-KV, and MoD routing.
+pub mod looped;
 /// Decoder-only causal language model (`Llama`, `Qwen2.5`, `Qwen3`).
 pub mod model;
 /// Reusable continual distillation pipelines, checkpointing, and lineage manifests.
@@ -36,10 +38,16 @@ pub use generate::{
 pub use hybrid::{
     HybridCausalLm, HybridConfig, HybridLayer, HybridLayerState, HybridMixer, LayerKind,
 };
-pub use model::{CausalLm, DecoderBlock, MaybeLoraLinear, SwiGluMlp};
+pub use looped::{
+    LoopInitStrategy, LoopStepAdapter, LoopedAuxOutput, LoopedCausalLm, LoopedConfig,
+    LoopedDistillSample, LoopedDistillStepMetrics, LoopedDistillTrainer, LoopedGenerationOutput,
+    LoopedLogitsAndAux, LoopedMemoryStats, ModConfig, MolConfig,
+};
+pub use model::{BlockRoutingAux, CausalLm, DecoderBlock, MaybeLoraLinear, SwiGluMlp};
 #[cfg(feature = "metal")]
 pub use q4_decode::{
-    evaluate_answer_suite_q4, Q4BatchedOutput, Q4DecodeTelemetry, Q4FusedMetalLm,
+    evaluate_answer_suite_q4, LoopedQ4BatchedOutput, LoopedQ4FusedMetalLm,
+    LoopedQ4GenerationOutput, Q4BatchedOutput, Q4DecodeTelemetry, Q4FusedMetalLm,
     Q4GenerationOutput, Q4SpeculativeOutput, Q4WeightStats, QuantScheme, Q4_MAX_BATCH_SIZE,
 };
 pub use tokenizer::{

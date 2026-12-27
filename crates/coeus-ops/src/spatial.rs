@@ -5,9 +5,9 @@ use coeus_tensor::Tensor;
 
 /// Distinguish invalid image data or geometry from a backend storage error.
 #[derive(Debug, thiserror::Error)]
-pub enum DistanceError<E> {
-    /// The mask does not match the physical grid.
-    #[error("invalid mask: {0}")]
+pub enum SpatialError<E> {
+    /// Invalid geometry, sample, or array dimensions.
+    #[error("invalid spatial input: {0}")]
     Invalid(&'static str),
     /// Tensor materialisation or output allocation failed.
     #[error("spatial tensor storage: {0}")]
@@ -23,18 +23,40 @@ pub fn distance_map_on<B: ComputeBackend>(
     grid: Grid3,
     measure: Measure,
     backend: &B,
-) -> Result<Tensor<f32, B>, DistanceError<B::Error>> {
+) -> Result<Tensor<f32, B>, SpatialError<B::Error>> {
     if mask.shape() != grid.dims().as_slice() {
-        return Err(DistanceError::Invalid("shape does not match physical grid"));
+        return Err(SpatialError::Invalid("shape does not match physical grid"));
     }
-    let values = mask.host_cow_on(backend).map_err(DistanceError::Storage)?;
+    let values = mask.host_cow_on(backend).map_err(SpatialError::Storage)?;
     if values.iter().any(|v| !v.is_finite()) {
-        return Err(DistanceError::Invalid("nonfinite sample"));
+        return Err(SpatialError::Invalid("nonfinite sample"));
     }
     let sites = values.iter().map(|&v| v > 0.).collect::<Vec<_>>();
     drop(values);
-    let result = distance_map(&sites, grid, measure).map_err(DistanceError::Invalid)?;
-    Tensor::from_slice_on(grid.dims(), &result, backend).map_err(DistanceError::Storage)
+    let result = distance_map(&sites, grid, measure).map_err(SpatialError::Invalid)?;
+    Tensor::from_slice_on(grid.dims(), &result, backend).map_err(SpatialError::Storage)
+}
+
+/// Apply a reusable N-dimensional flat morphology plan on a tensor.
+/// CPU views are read in logical order. Device execution uses host staging.
+pub fn morphology_on<B: ComputeBackend, const D: usize>(
+    image: &Tensor<f32, B>,
+    plan: &morphology::Plan<D>,
+    operation: morphology::Operation,
+    samples: morphology::Samples,
+    backend: &B,
+) -> Result<Tensor<f32, B>, SpatialError<B::Error>> {
+    if image.shape() != plan.shape().as_slice() {
+        return Err(SpatialError::Invalid(
+            "shape does not match morphology plan",
+        ));
+    }
+    let input = image.host_cow_on(backend).map_err(SpatialError::Storage)?;
+    let output = plan
+        .apply(&input, operation, samples)
+        .map_err(SpatialError::Invalid)?;
+    drop(input);
+    Tensor::from_slice_on(plan.shape().as_slice(), &output, backend).map_err(SpatialError::Storage)
 }
 
 #[cfg(test)]
@@ -74,7 +96,19 @@ mod tests {
         let grid = Grid3::new([2, 2, 3], [3., 2., 0.5]).expect("grid");
         assert!(matches!(
             distance_map_on(&source, grid, Measure::Signed, &cpu),
-            Err(DistanceError::Invalid(_))
+            Err(SpatialError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn morphology_preserves_logical_order_on_transposed_views() {
+        use morphology::{Operation::Dilate, Plan, Samples::Grayscale};
+        let cpu = SequentialBackend;
+        let data = Tensor::from_slice_on([2, 3], &[1., -2., 3., 4., 5., 6.], &cpu).expect("tensor");
+        let plan = Plan::new([3, 2], [1, 2], &[true, true], [0, 1]).expect("plan");
+        assert!(morphology_on(&data, &plan, Dilate, Grayscale, &cpu).is_err());
+        let dst = morphology_on(&data.t_nd(), &plan, Dilate, Grayscale, &cpu).expect("dilation");
+        assert_eq!(dst.shape(), &[3, 2]);
+        assert_eq!(dst.as_slice(), &[4., 4., 5., 5., 6., 6.]);
     }
 }

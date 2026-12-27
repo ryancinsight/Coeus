@@ -4,41 +4,42 @@ use crate::var::Var;
 use coeus_core::{Float, Scalar};
 use coeus_tensor::Tensor;
 use std::sync::Arc;
+use tyche_core::{Counter, Seed, SplitMix64, UserDomain};
 
-/// A simple, fast, deterministic pseudo-random number generator (Xorshift64).
+const DROPOUT_DOMAIN_TAG: u64 = u64::from_le_bytes(*b"cudrop01");
+type DropoutStream = Counter<UserDomain<DROPOUT_DOMAIN_TAG>, SplitMix64>;
+
+/// Deterministic counter-addressed pseudo-random number generator backed by
+/// Tyche's domain-separated [`SplitMix64`] stream.
 pub struct Xorshift64 {
-    state: u64,
+    seed: Seed,
+    draw: u64,
 }
 
 impl Xorshift64 {
-    /// Create a new generator with a seed. Seed must be non-zero.
+    /// Create a new generator with a seed.
     #[inline]
     pub fn new(seed: u64) -> Self {
         Self {
-            state: if seed == 0 { 1337 } else { seed },
+            seed: Seed::new(seed),
+            draw: 0,
         }
     }
 
     /// Draw the next raw 64-bit generator word.
     #[inline]
     pub fn next_word(&mut self) -> u64 {
-        let mut x = self.state;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.state = x;
-        x
+        let draw = self.draw;
+        self.draw = draw.wrapping_add(1);
+        DropoutStream::word(self.seed, 0, draw)
     }
 
     /// Draw a value uniformly from the half-open unit interval `[0.0, 1.0)`.
-    ///
-    /// Uses the high 53 bits, the exact mantissa width of `f64`, so the result
-    /// is exactly representable and can never round up to `1.0`. Dividing the
-    /// full word by `u64::MAX as f64` (which rounds to `2^64`) can.
     #[inline]
     pub fn next_unit(&mut self) -> f64 {
-        const SCALE: f64 = 1.0 / (1_u64 << 53) as f64;
-        (self.next_word() >> 11) as f64 * SCALE
+        let draw = self.draw;
+        self.draw = draw.wrapping_add(1);
+        DropoutStream::unit::<f64>(self.seed, 0, draw)
     }
 }
 
@@ -97,13 +98,14 @@ pub fn dropout<T: Float + coeus_core::FloatElement, B: coeus_ops::BackendOps<T> 
     }
 
     let scale = 1.0 / (1.0 - p);
-    let rng = std::cell::RefCell::new(Xorshift64::new(seed));
+    let seed = Seed::new(seed);
     let shape = input.tensor.shape_cloned();
 
     let target_backend = B::default();
     let mask_values: Vec<T> = (0..input.tensor.numel())
-        .map(|_| {
-            let r = rng.borrow_mut().next_unit();
+        .zip(0_u64..)
+        .map(|(_, draw)| {
+            let r = DropoutStream::unit::<f64>(seed, 0, draw);
             if r < p {
                 T::ZERO
             } else {

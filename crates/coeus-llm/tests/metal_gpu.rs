@@ -8137,3 +8137,118 @@ fn metal_q4_workspace_clear_resize_and_drop_evict_bind_group_cache() {
         "selective eviction must not disturb unrelated resident model's cached bind groups"
     );
 }
+
+#[test]
+fn metal_looped_distill_mod_and_grpo_smoke() {
+    use coeus_llm::distill::{GrpoConfig, GrpoPrompt, GrpoTrainer, GrpoVerifierKind};
+    use coeus_llm::{
+        LoopInitStrategy, LoopedCausalLm, LoopedConfig, LoopedDistillSample, LoopedDistillTrainer,
+        ModConfig, MolConfig,
+    };
+
+    let mut base = CausalLmConfig::tiny_scratch(ByteTokenizer.vocab_size());
+    base.num_hidden_layers = 4;
+    base.max_position_embeddings = 128;
+    let teacher = CausalLm::<f32, MetalBackend>::new(base.clone(), 42).unwrap();
+    let cfg = LoopedConfig {
+        base,
+        prelude_layers: 1,
+        core_blocks: 1,
+        num_loops: 3,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: true,
+        log_length_scale_alpha: 0.05,
+        rope_table_cap: 64,
+        mol: MolConfig {
+            enabled: true,
+            target_avg_loops: 2.0,
+            budget_loss_weight: 0.05,
+            exit_threshold: 0.85,
+            min_loops: 1,
+        },
+        mod_cfg: ModConfig {
+            enabled: true,
+            capacity_ratio: 0.5,
+            min_seq_len: 4,
+            aux_loss_weight: 0.02,
+        },
+        moh: None,
+        moe: None,
+        moe_upcycle: coeus_nn::MoeUpcycleStrategy::ReZeroShared,
+    };
+    let mut model = LoopedCausalLm::<f32, MetalBackend>::from_causal_lm(
+        &teacher,
+        cfg,
+        LoopInitStrategy::LayerAverage,
+        4,
+        17,
+    )
+    .unwrap();
+    let sample = LoopedDistillSample {
+        input_ids: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        target_ids: vec![2, 3, 4, 5, 6, 7, 8, 9],
+        assistant_mask: vec![false, false, true, true, true, true, true, true],
+        teacher_top_ids: None,
+        teacher_top_logprobs: None,
+        top_k: 0,
+    };
+    let mut trainer = LoopedDistillTrainer::new(
+        &model,
+        5e-3,
+        0.0,
+        1.0,
+        1,
+        6,
+        HybridDistillationConfig {
+            ce_weight: 1.0,
+            kd_weight: 0.0,
+            anchor_kl_weight: 0.0,
+            ..HybridDistillationConfig::default()
+        },
+        0.0,
+    )
+    .unwrap();
+    let m1 = trainer
+        .train_step(&mut model, &sample, None, None, None)
+        .unwrap();
+    assert!(m1.total_loss.is_finite());
+    assert!(m1.mod_tokens_skipped_pct > 0.0);
+    let mut last_loss = m1.total_loss;
+    for _ in 0..5 {
+        let m = trainer
+            .train_step(&mut model, &sample, None, None, None)
+            .unwrap();
+        assert!(m.total_loss.is_finite());
+        last_loss = m.total_loss;
+    }
+    assert!(
+        last_loss < m1.total_loss,
+        "Metal looped distill loss did not decrease: start={} end={last_loss}",
+        m1.total_loss
+    );
+
+    let mut grpo = GrpoTrainer::new(
+        &model,
+        GrpoConfig {
+            group_size: 2,
+            max_new_tokens: 6,
+            lr: 1e-4,
+            ..GrpoConfig::default()
+        },
+        99,
+    )
+    .unwrap();
+    let prompt = GrpoPrompt {
+        id: "metal_think".to_owned(),
+        prompt: "hi".to_owned(),
+        domain: "test".to_owned(),
+        verifier: GrpoVerifierKind::BalancedThink,
+    };
+    let (gm, rollouts) = grpo
+        .train_step(&mut model, None, &ByteTokenizer, &prompt, &[])
+        .unwrap();
+    assert_eq!(rollouts.len(), 2);
+    assert!(gm.mean_kl.is_finite());
+    assert!(gm.policy_loss.is_finite());
+}

@@ -1,6 +1,6 @@
 [package]
 name = "coeus-autograd"
-version = "0.30.0"
+version = "0.32.0"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -17,6 +17,7 @@ physical-units = ["dep:aequitas"]
 [dependencies]
 aequitas = { workspace = true, optional = true }
 eunomia = { workspace = true }
+tyche-core = { workspace = true }
 coeus-core   = { workspace = true }
 coeus-tensor = { workspace = true }
 coeus-ops    = { workspace = true, default-features = false }
@@ -31,7 +32,7 @@ eunomia = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt"] }
 coeus-nn = { path = "../coeus-nn", default-features = false }
-coeus-cpu = { version = "0.30.0", path = "../coeus-cpu" }
+coeus-cpu = { version = "0.32.0", path = "../coeus-cpu" }
 
 [lints]
 workspace = true
