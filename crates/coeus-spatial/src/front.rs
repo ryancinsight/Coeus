@@ -1,5 +1,5 @@
 //! Subvoxel crossing, Eikonal and upwind primitives for Cartesian fronts.
-//! Derived from the RITK kernels at d1e2064, in storage order [z,y,x].
+//! Derived from the RITK kernels at d1e2064, in storage order `[z, y, x]`.
 use crate::Grid3;
 
 /// Sentinel for unreached / not-yet-computed voxels (ITK `m_LargeValue`).

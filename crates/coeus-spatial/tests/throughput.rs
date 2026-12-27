@@ -53,15 +53,17 @@ fn grayscale_dilation() {
     run(&mut actual);
     assert_eq!(reference, actual);
     let mut samples = [[0.; 9]; 2];
-    for r in 0..9 {
+    let [planned, scalar] = &mut samples;
+    for (r, (fast, slow)) in planned.iter_mut().zip(scalar).enumerate() {
         for method in [r % 2, 1 - r % 2] {
             let start = Instant::now();
             if method == 0 {
                 run(black_box(&mut actual));
+                *fast = start.elapsed().as_secs_f64();
             } else {
                 direct(&input, black_box(&mut reference), n);
+                *slow = start.elapsed().as_secs_f64();
             }
-            samples[method][r] = start.elapsed().as_secs_f64();
         }
     }
     for series in &mut samples {

@@ -39,7 +39,7 @@ struct Segment {
 
 /// For i < u, the cost at i minus the cost at u increases linearly
 /// with slope 2(u−i)s². Its unique root is
-/// (i+u)/2 + (g[u]−g[i])/(2(u−i)s²). Equal heights give an exact
+/// `(i+u)/2 + (g[u]−g[i])/(2(u−i)s²)`. Equal heights give an exact
 /// integer bisector test. For extreme scales, use staged division
 /// if the slope would lose its normal representation.
 ///

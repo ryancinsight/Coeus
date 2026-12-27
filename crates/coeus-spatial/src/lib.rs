@@ -1,6 +1,6 @@
 //! Cartesian morphology, distance and level-set kernels for contiguous host tensor storage.
 //!
-//! All buffers have storage order [z, y, x], with x contiguous. Geometry,
+//! The 3-D kernels use `[z, y, x]` with x contiguous. Morphology accepts any positive rank. Geometry,
 //! distances and level-set samples use one common unit. A singleton z axis
 //! represents a 2-D plane. No device transfers are performed here.
 #![forbid(unsafe_code)]

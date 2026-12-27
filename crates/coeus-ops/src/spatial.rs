@@ -14,7 +14,7 @@ pub enum SpatialError<E> {
     Storage(E),
 }
 
-/// Apply a physical distance transform to a [z,y,x] tensor using the supplied backend.
+/// Apply a physical distance transform to a `[z, y, x]` tensor using the supplied backend.
 /// A finite positive sample is foreground. The output has the same shape.
 /// Device buffers are transferred to the host for the transform.
 /// Non-contiguous views are materialised once in logical index order.
