@@ -19,7 +19,8 @@ pub struct RouterOracleConfig {
     pub oracle_weight: f64,
     /// Number of frozen-backbone router-only warmup steps (`0` skips warmup).
     pub warmup_steps: usize,
-    /// Enable linear `soft_to_sparse_alpha` annealing (`0.0 -> 1.0`) during warmup.
+    /// Enable `soft_to_sparse_alpha` annealing during warmup (linear `0.0 -> 1.0`
+    /// over the first 75% of steps, then holding `1.0` for the final 25%).
     pub soft_to_sparse: bool,
     /// Learning rate for router-only warmup steps.
     pub warmup_lr: f64,

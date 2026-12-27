@@ -533,6 +533,16 @@ mod tests {
             qm.can_run_sparse_mol_mod(1, true),
             "post-distill model with frozen prelude_gate/norm_bias_scale and lora_rank=0 must stay on zero-D2H path"
         );
+        let has_non_unit_rs = qm
+            .loop_adapters
+            .iter()
+            .skip(1)
+            .flatten()
+            .any(|ad| (ad.residual_scale - 1.0).abs() >= 1e-6);
+        assert!(
+            has_non_unit_rs,
+            "expected at least one recurrent adapter with non-unit residual_scale after train_step"
+        );
         // Also execute live Metal decode with non-unit residual_scale (regression for aliasing bug).
         if coeus_metal::metal_supports_f16().unwrap_or(false) {
             let gen_cfg = crate::generate::GenerationConfig {
