@@ -16,13 +16,13 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = (ROOT / ".github" / "workflows" / "rust-release.yml").read_text()
 CPU_COHORT = {
-    "coeus-core": "0.16.2", "coeus-cpu": "0.30.0", "coeus-tensor": "0.30.0",
-    "coeus-sparse": "0.16.1", "coeus-ops": "0.30.0", "coeus-autograd": "0.30.0",
-    "coeus-nn": "0.30.0", "coeus-optim": "0.30.0",
+    "coeus-core": "0.16.2", "coeus-cpu": "0.32.0", "coeus-tensor": "0.32.0",
+    "coeus-sparse": "0.32.0", "coeus-ops": "0.32.0", "coeus-autograd": "0.32.0",
+    "coeus-nn": "0.32.0", "coeus-optim": "0.32.0",
 }
 CPU_PACKAGES = set(CPU_COHORT)
 # The dispatch names the batch by its release line, the highest member version.
-CPU_LINE = "0.30.0"
+CPU_LINE = "0.32.0"
 
 
 @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "needs Bash and jq")
@@ -49,6 +49,22 @@ class ReleaseRouteTests(unittest.TestCase):
                 text=True,
             )
             return result, dict(row.split("=", 1) for row in output.read_text().splitlines())
+
+    def test_planned_versions_match_workspace_and_prerequisite_order(self) -> None:
+        metadata = json.loads(subprocess.check_output(
+            ["cargo", "metadata", "--no-deps", "--locked", "--format-version=1"],
+            cwd=ROOT,
+        ))
+        packages = {entry["name"]: entry for entry in metadata["packages"]}
+        seen = set()
+        for name, version in CPU_COHORT.items():
+            package = packages[name]
+            self.assertEqual(package["version"], version, name)
+            for dependency in package["dependencies"]:
+                if dependency["kind"] == "dev" or dependency["name"] not in CPU_COHORT:
+                    continue
+                self.assertIn(dependency["name"], seen, name)
+            seen.add(name)
 
     def test_exact_manual_cohort_is_read_only_and_complete(self) -> None:
         result, route = self.run_route("workflow_dispatch", package="coeus-cpu-cohort", version=CPU_LINE)
@@ -86,7 +102,7 @@ class ReleaseRouteTests(unittest.TestCase):
 
     def test_wrong_manual_version_fails_closed(self) -> None:
         # 0.16.2 is a member's version but not the batch's line.
-        for version in ("", "0.16.0", "0.30.0-alpha.1", "0.16.1", "0.16.2", "0.17.0", "0.18.0", "0.19.0", "0.20.0", "0.21.0", "0.22.0", "0.23.0", "0.24.0", "0.25.0", "0.26.0", "0.27.0", "0.28.0", "0.29.0", "0.30.1"):
+        for version in ("", "0.16.0", "0.32.0-alpha.1", "0.16.1", "0.16.2", "0.17.0", "0.18.0", "0.19.0", "0.20.0", "0.21.0", "0.22.0", "0.23.0", "0.24.0", "0.25.0", "0.26.0", "0.27.0", "0.28.0", "0.29.0", "0.30.0", "0.30.1", "0.31.0", "0.32.1"):
             with self.subTest(version=version):
                 result, route = self.run_route("workflow_dispatch", package="coeus-cpu-cohort", version=version)
                 self.assertNotEqual(result.returncode, 0)

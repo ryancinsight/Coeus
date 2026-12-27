@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-sparse"
-version = "0.16.1"
+version = "0.32.0"
 dependencies = [
  "coeus-core",
  "coeus-ops",
