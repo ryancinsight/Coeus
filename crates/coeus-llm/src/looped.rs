@@ -1424,7 +1424,19 @@ impl<
     ///
     /// Returns an error string if updating `requires_grad` fails.
     pub fn freeze_core_for_adapter_stage(&mut self) -> Result<(), String> {
-        self.set_backbone_requires_grad(false)
+        self.set_backbone_requires_grad(false, true)
+    }
+
+    /// Freeze dense/shared pretrained backbone weights (`embed_tokens`, norms,
+    /// attention projections, dense MLPs, MoE shared experts, and `lm_head`)
+    /// while leaving per-loop adapters, MoL/MoD gates, MoH head gates, and MoE
+    /// routers + routed experts + `routed_scale` trainable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if updating `requires_grad` fails.
+    pub fn freeze_backbone_preserving_routing(&mut self) -> Result<(), String> {
+        self.set_backbone_requires_grad(false, false)
     }
 
     /// Unfreeze `embed_tokens`, `prelude`, `core`, `coda`, `norm`, and `lm_head`
@@ -1434,10 +1446,14 @@ impl<
     ///
     /// Returns an error string if updating `requires_grad` fails.
     pub fn unfreeze_core(&mut self) -> Result<(), String> {
-        self.set_backbone_requires_grad(true)
+        self.set_backbone_requires_grad(true, true)
     }
 
-    fn set_backbone_requires_grad(&mut self, requires_grad: bool) -> Result<(), String> {
+    fn set_backbone_requires_grad(
+        &mut self,
+        requires_grad: bool,
+        include_routing: bool,
+    ) -> Result<(), String> {
         self.embed_tokens.weight = Var::new(self.embed_tokens.weight.tensor.clone(), requires_grad)
             .map_err(|e| e.to_string())?;
         for blk in self
@@ -1446,7 +1462,11 @@ impl<
             .chain(self.core.iter_mut())
             .chain(self.coda.iter_mut())
         {
-            blk.set_base_requires_grad(requires_grad)?;
+            if include_routing {
+                blk.set_base_requires_grad(requires_grad)?;
+            } else {
+                blk.set_dense_backbone_requires_grad(requires_grad)?;
+            }
         }
         self.norm.weight =
             Var::new(self.norm.weight.tensor.clone(), requires_grad).map_err(|e| e.to_string())?;
@@ -3052,12 +3072,18 @@ pub struct LoopedDistillSample {
     pub target_ids: Vec<usize>,
     /// Assistant-only loss mask.
     pub assistant_mask: Vec<bool>,
-    /// Optional sparse top-K teacher IDs (`[len * k]`).
+    /// Optional sparse top-K teacher IDs (`[len * top_k]`).
     pub teacher_top_ids: Option<Vec<u32>>,
-    /// Optional sparse top-K teacher log-probs (`[len * k]`).
+    /// Optional sparse top-K teacher log-probs (`[len * top_k]`).
     pub teacher_top_logprobs: Option<Vec<f32>>,
     /// Top-K width (`0` if absent).
     pub top_k: usize,
+    /// Optional sparse top-K anchor IDs (`[len * anchor_top_k]`) at `T = 1.0`.
+    pub anchor_top_ids: Option<Vec<u32>>,
+    /// Optional sparse top-K anchor log-probs (`[len * anchor_top_k]`) at `T = 1.0`.
+    pub anchor_top_logprobs: Option<Vec<f32>>,
+    /// Anchor top-K width (`0` if absent).
+    pub anchor_top_k: usize,
 }
 
 /// Stage-1 knowledge distillation trainer for [`LoopedCausalLm`].
@@ -3327,6 +3353,22 @@ impl<
                             a_logits.shape()
                         ));
                     }
+                } else if let (Some(ids), Some(lps)) =
+                    (&sample.anchor_top_ids, &sample.anchor_top_logprobs)
+                {
+                    if sample.anchor_top_k > 0 {
+                        let expected = seq
+                            .checked_mul(sample.anchor_top_k)
+                            .ok_or_else(|| "seq * anchor_top_k overflows usize".to_owned())?;
+                        if ids.len() != expected || lps.len() != expected {
+                            return Err(format!(
+                                "sparse anchor top-K length mismatch: expected {expected} (seq={seq}, anchor_top_k={}), got ids={} logprobs={}",
+                                sample.anchor_top_k,
+                                ids.len(),
+                                lps.len()
+                            ));
+                        }
+                    }
                 }
             }
             // Keep `[chunk_toks, vocab] <= 8.4M` elems (`<= 32,768` WGs, `< 34 MiB`)
@@ -3421,16 +3463,47 @@ impl<
                     }
 
                     if self.loss_cfg.anchor_kl_weight > 0.0 {
-                        if let Some(a_logits) = anchor_logits {
+                        let anc_opt = if let Some(a_logits) = anchor_logits {
                             let a_chunk = a_logits.slice(&[(c0, c1), (0, vocab)]);
-                            let anc = distillation_kl_loss_dense(
-                                &logits_chunk,
-                                &a_chunk,
-                                1.0,
-                                coeus_autograd::DivergenceKind::ForwardKl,
-                                Some(chunk_mask),
+                            Some(
+                                distillation_kl_loss_dense(
+                                    &logits_chunk,
+                                    &a_chunk,
+                                    1.0,
+                                    coeus_autograd::DivergenceKind::ForwardKl,
+                                    Some(chunk_mask),
+                                )
+                                .map_err(|e| e.to_string())?,
                             )
-                            .map_err(|e| e.to_string())?;
+                        } else if let (Some(ids), Some(lps)) =
+                            (&sample.anchor_top_ids, &sample.anchor_top_logprobs)
+                        {
+                            if sample.anchor_top_k > 0 {
+                                let k = sample.anchor_top_k;
+                                let ids_chunk = &ids[c0 * k..c1 * k];
+                                let lps_t: Vec<T> = lps[c0 * k..c1 * k]
+                                    .iter()
+                                    .map(|&v| <T as FloatElement>::from_f64(f64::from(v)))
+                                    .collect();
+                                Some(
+                                    distillation_kl_loss_sparse_topk(
+                                        &logits_chunk,
+                                        ids_chunk,
+                                        &lps_t,
+                                        k,
+                                        1.0,
+                                        coeus_autograd::DivergenceKind::ForwardKl,
+                                        Some(chunk_mask),
+                                    )
+                                    .map_err(|e| e.to_string())?,
+                                )
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(anc) = anc_opt {
                             let w = scalar_var(self.loss_cfg.anchor_kl_weight * frac, &backend)?;
                             add_opt_loss(
                                 &mut total_var,

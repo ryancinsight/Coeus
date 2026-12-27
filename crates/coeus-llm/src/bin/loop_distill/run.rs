@@ -210,8 +210,10 @@ where
     let eff_hid_w = args
         .hidden_weight
         .unwrap_or(if args.scratch { 0.0 } else { 0.5 });
+    let eff_anchor_w = if args.scratch { 0.0 } else { args.anchor_kl };
     let eff_ce_w = if args.scratch { 1.0 } else { 0.5 };
-    let need_teacher_targets = !args.scratch && (eff_kd_w > 0.0 || eff_hid_w > 0.0);
+    let need_teacher_targets =
+        !args.scratch && (eff_kd_w > 0.0 || eff_hid_w > 0.0 || eff_anchor_w > 0.0);
 
     type PreparedSample<Bk> = (
         LoopedDistillSample,
@@ -278,9 +280,9 @@ where
             let input_ids = enc.input_ids[..len].to_vec();
             let target_ids = enc.target_ids[..len].to_vec();
             let assistant_mask = enc.assistant_mask[..len].to_vec();
-            let (t_taps, t_ids, t_lps, top_k) = if need_teacher_targets {
+            let tt = if need_teacher_targets {
                 if let Some(ref teacher) = teacher_opt {
-                    extract_teacher_taps_and_topk(
+                    Some(extract_teacher_taps_and_topk(
                         teacher,
                         &input_ids,
                         &tap_layers,
@@ -289,12 +291,25 @@ where
                         32,
                         eff_hid_w > 0.0,
                         eff_kd_w > 0.0,
-                    )?
+                        eff_anchor_w > 0.0,
+                    )?)
                 } else {
-                    (None, None, None, 0)
+                    None
                 }
             } else {
-                (None, None, None, 0)
+                None
+            };
+            let (t_taps, t_ids, t_lps, top_k, a_ids, a_lps, a_top_k) = match tt {
+                Some(t) => (
+                    t.taps,
+                    t.kd_ids,
+                    t.kd_lps,
+                    t.kd_top_k,
+                    t.anchor_ids,
+                    t.anchor_lps,
+                    t.anchor_top_k,
+                ),
+                None => (None, None, None, 0, None, None, 0),
             };
             prepared.push((
                 LoopedDistillSample {
@@ -304,6 +319,9 @@ where
                     teacher_top_ids: t_ids,
                     teacher_top_logprobs: t_lps,
                     top_k,
+                    anchor_top_ids: a_ids,
+                    anchor_top_logprobs: a_lps,
+                    anchor_top_k: a_top_k,
                 },
                 t_taps,
             ));
@@ -320,7 +338,7 @@ where
         let loss_cfg = HybridDistillationConfig {
             ce_weight: eff_ce_w,
             kd_weight: eff_kd_w,
-            anchor_kl_weight: 0.0,
+            anchor_kl_weight: eff_anchor_w,
             temperature: 2.0,
             divergence: DivergenceKind::ForwardKl,
             ..HybridDistillationConfig::default()
@@ -340,11 +358,13 @@ where
         };
 
         write_line(&format!(
-            "--- Stage 1: Distillation ({} samples, ce={:.2}, kd={:.2}, hid={:.2}, warmup={}) ---",
+            "--- Stage 1: Distillation ({} samples, ce={:.2}, kd={:.2}, anchor_kl={:.2}, hid={:.2}, freeze_bb={}, warmup={}) ---",
             prepared.len(),
             eff_ce_w,
             eff_kd_w,
+            eff_anchor_w,
             eff_hid_w,
+            args.freeze_backbone,
             args.adapter_warmup_steps
         ))
         .map_err(|e| e.to_string())?;
@@ -353,7 +373,11 @@ where
         let mut carried_projs: Option<HiddenDistillProjectors<f32, B>> = None;
         let mut global_step = 0usize;
         if warmup > 0 {
-            model.freeze_core_for_adapter_stage()?;
+            if args.freeze_backbone {
+                model.freeze_backbone_preserving_routing()?;
+            } else {
+                model.freeze_core_for_adapter_stage()?;
+            }
             let mut wt = LoopedDistillTrainer::new_with_projectors(
                 &model,
                 args.lr * 3.0,
@@ -379,12 +403,16 @@ where
             }
             carried_projs = wt.projectors.take();
             drop(wt);
-            model.unfreeze_transformer_blocks()?;
+            if !args.freeze_backbone {
+                model.unfreeze_transformer_blocks()?;
+            }
         }
 
         let remaining = args.distill_steps.saturating_sub(warmup);
         if remaining > 0 {
-            if !args.scratch {
+            if args.freeze_backbone {
+                model.freeze_backbone_preserving_routing()?;
+            } else if !args.scratch {
                 model.freeze_embeddings()?;
             }
             let stage1b_projs = match carried_projs {
