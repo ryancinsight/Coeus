@@ -6,10 +6,10 @@ use crate::config::CausalLmConfig;
 use coeus_autograd::{Parameter, Var};
 use coeus_core::{Float, FloatElement, MoiraiBackend};
 use coeus_nn::{
-    silu, sparse_shared_kv_single_token_decode, swiglu_activate, Embedding, GroupedQueryAttention,
-    KvCache, KvCachePolicy, Linear, LoraConfig, LoraLinear, MixtureOfHeadsConfig, Module,
-    ModuleError, MoeConfig, MoeOutput, MoeUpcycleStrategy, MohHeadDecision, MohHeadGate, RMSNorm,
-    RotaryEmbedding, SdpAttentionDispatch, SparseMoe,
+    silu, sparse_shared_kv_single_token_decode_tiered, swiglu_activate, Embedding,
+    GroupedQueryAttention, KvCache, KvCachePolicy, Linear, LoraConfig, LoraLinear,
+    MixtureOfHeadsConfig, Module, ModuleError, MoeConfig, MoeOutput, MoeUpcycleStrategy,
+    MohHeadDecision, MohHeadGate, RMSNorm, RotaryEmbedding, SdpAttentionDispatch, SparseMoe,
 };
 use coeus_tensor::{
     load_safetensors, load_safetensors_sharded, save_safetensors, StateDict, StateLimits, Tensor,
@@ -773,9 +773,12 @@ impl<
             Ok((out, None))
         } else if let Some(ref gate) = self.moh_gate {
             let dec = gate.compute_head_weights(&normed)?;
+            let routed_tier = gate
+                .config
+                .routed_tier(self.self_attn.n_heads, self.self_attn.n_kv_heads);
             let out = self
                 .self_attn
-                .forward_with_rope_cache_mask_scale_and_head_weights(
+                .forward_with_rope_cache_mask_scale_head_weights_and_tier(
                     &normed,
                     rope,
                     position_offset,
@@ -783,6 +786,7 @@ impl<
                     prebuilt_mask,
                     attn_scale_multiplier,
                     Some(&dec.head_weights),
+                    routed_tier,
                 )?;
             Ok((out, Some(dec)))
         } else {
@@ -921,7 +925,10 @@ impl<
                 && dec.active_kv_groups.len() < self.self_attn.n_kv_heads
                 && !dec.active_kv_groups.is_empty()
             {
-                sparse_shared_kv_single_token_decode(
+                let routed_tier = gate
+                    .config
+                    .routed_tier(self.self_attn.n_heads, self.self_attn.n_kv_heads);
+                sparse_shared_kv_single_token_decode_tiered(
                     &self.self_attn,
                     &normed,
                     rope,
@@ -930,10 +937,11 @@ impl<
                     attn_scale_multiplier,
                     &dec.active_kv_groups,
                     &dec.single_token_head_weights,
+                    routed_tier,
                 )?
             } else {
                 self.self_attn
-                    .forward_with_rope_shared_kv_batch_row_and_head_weights(
+                    .forward_with_rope_shared_kv_batch_row_head_weights_and_tier(
                         &normed,
                         rope,
                         position_offset,
@@ -942,6 +950,8 @@ impl<
                         kv_batch_idx,
                         attn_scale_multiplier,
                         Some(&dec.head_weights),
+                        gate.config
+                            .routed_tier(self.self_attn.n_heads, self.self_attn.n_kv_heads),
                     )?
             };
             Ok((out, Some(dec)))
@@ -1063,6 +1073,28 @@ impl<
     ///
     /// Returns an error string if creating gradient buffers fails.
     pub fn set_base_requires_grad(&mut self, requires_grad: bool) -> Result<(), String> {
+        self.set_backbone_inner(requires_grad, true)
+    }
+
+    /// Freeze or unfreeze dense/shared backbone weights inside this block while
+    /// preserving `moh_gate` and MoE router + routed experts + `routed_scale`
+    /// in their current `requires_grad` state.
+    ///
+    /// Assumes no block-level LoRA adapters are attached (e.g., `LoopedCausalLm`,
+    /// whose `loop_adapters` live outside `DecoderBlock`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if updating gradient state fails.
+    pub fn set_dense_backbone_requires_grad(&mut self, requires_grad: bool) -> Result<(), String> {
+        self.set_backbone_inner(requires_grad, false)
+    }
+
+    fn set_backbone_inner(
+        &mut self,
+        requires_grad: bool,
+        include_routing: bool,
+    ) -> Result<(), String> {
         let set_var = |v: &mut Var<T, B>| -> Result<(), String> {
             *v = Var::new(v.tensor.clone(), requires_grad).map_err(|e| e.to_string())?;
             Ok(())
@@ -1085,8 +1117,10 @@ impl<
         if let Some(ref mut kn) = self.self_attn.k_norm {
             set_var(&mut kn.weight)?;
         }
-        if let Some(ref mut moh) = self.moh_gate {
-            moh.set_requires_grad(requires_grad)?;
+        if include_routing {
+            if let Some(ref mut moh) = self.moh_gate {
+                moh.set_requires_grad(requires_grad)?;
+            }
         }
         set_var(&mut self.post_attention_layernorm.weight)?;
         for l in [
@@ -1126,7 +1160,11 @@ impl<
             }
         }
         if let Some(ref mut moe) = self.moe {
-            moe.set_requires_grad(requires_grad)?;
+            if include_routing {
+                moe.set_requires_grad(requires_grad)?;
+            } else {
+                moe.set_shared_requires_grad(requires_grad)?;
+            }
         }
         Ok(())
     }

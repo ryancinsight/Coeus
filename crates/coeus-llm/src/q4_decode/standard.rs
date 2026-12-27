@@ -1,7 +1,7 @@
 use super::weights::{
     extract_decoder_block_raw, quantize_all_parallel, tensor_to_f32_vec, to_f16_vec,
     upload_quantized_layers, validate_q4_config, HostFfnRaw, HostLayerRaw, HostSwiGluRaw,
-    LmHeadStorage, Q4Layer, QuantizedFfn,
+    LmHeadStorage, Q4Layer,
 };
 use super::workspace::Q4Workspace;
 use super::{Q4WeightStats, QuantScheme};
@@ -32,7 +32,6 @@ pub struct Q4FusedMetalLm {
     pub(super) sin_half: MetalBuffer<F16>,
     pub(super) weight_stats: Q4WeightStats,
     pub(super) max_inter: usize,
-    pub(super) has_dynamic_routing: bool,
     pub(super) workspace: Mutex<Option<Q4Workspace>>,
 }
 
@@ -404,9 +403,6 @@ impl Q4FusedMetalLm {
             .map(|l| l.ffn.max_inter())
             .max()
             .unwrap_or(cfg.intermediate_size);
-        let has_dynamic_routing = layers
-            .iter()
-            .any(|l| l.moh.is_some() || matches!(l.ffn, QuantizedFfn::Moe(_)));
 
         Ok(Self {
             config: cfg,
@@ -420,7 +416,6 @@ impl Q4FusedMetalLm {
             sin_half,
             weight_stats,
             max_inter,
-            has_dynamic_routing,
             workspace: Mutex::new(None),
         })
     }

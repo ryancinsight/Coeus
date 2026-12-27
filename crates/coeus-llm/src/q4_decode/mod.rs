@@ -21,6 +21,7 @@ mod standard_exec;
 mod standard_gen;
 mod weights;
 mod weights_pack;
+mod weights_routing;
 mod workspace;
 
 pub use looped::LoopedQ4FusedMetalLm;
@@ -97,6 +98,56 @@ pub(crate) trait QuantKernel {
         n: usize,
         k: usize,
     ) -> Result<(), HephaestusError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_gate_up_swiglu_indexed_into(
+        dev: &MetalDevice,
+        a: &MetalBuffer<F16>,
+        expert_indices: &MetalBuffer<u32>,
+        gate_q: &MetalBuffer<u32>,
+        gate_sb: &MetalBuffer<u32>,
+        up_q: &MetalBuffer<u32>,
+        up_sb: &MetalBuffer<u32>,
+        out: &MetalBuffer<F16>,
+        m: usize,
+        num_experts: usize,
+        top_k: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), HephaestusError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_down_reduce_indexed_into(
+        dev: &MetalDevice,
+        mlp_in: &MetalBuffer<F16>,
+        expert_indices: &MetalBuffer<u32>,
+        expert_weights: &MetalBuffer<f32>,
+        down_q: &MetalBuffer<u32>,
+        down_sb: &MetalBuffer<u32>,
+        out: &MetalBuffer<F16>,
+        m: usize,
+        num_experts: usize,
+        top_k: usize,
+        n: usize,
+        k: usize,
+        accumulate: bool,
+    ) -> Result<(), HephaestusError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_head_masked_into(
+        dev: &MetalDevice,
+        a: &MetalBuffer<F16>,
+        q: &MetalBuffer<u32>,
+        sb: &MetalBuffer<u32>,
+        head_weights: &MetalBuffer<F16>,
+        out: &MetalBuffer<F16>,
+        m: usize,
+        n: usize,
+        k: usize,
+        n_heads: usize,
+        d_head: usize,
+        mask_output_heads: bool,
+    ) -> Result<(), HephaestusError>;
 }
 
 /// Zero-sized monomorphized `Q4Group64` kernel dispatcher.
@@ -131,6 +182,100 @@ impl QuantKernel for Q4Kernel {
         MetalQuantizedMatmulOps::default()
             .q4_gate_up_swiglu_into(dev, a, gate_q, gate_sb, up_q, up_sb, out, m, n, k)
     }
+
+    fn moe_gate_up_swiglu_indexed_into(
+        dev: &MetalDevice,
+        a: &MetalBuffer<F16>,
+        expert_indices: &MetalBuffer<u32>,
+        gate_q: &MetalBuffer<u32>,
+        gate_sb: &MetalBuffer<u32>,
+        up_q: &MetalBuffer<u32>,
+        up_sb: &MetalBuffer<u32>,
+        out: &MetalBuffer<F16>,
+        m: usize,
+        num_experts: usize,
+        top_k: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), HephaestusError> {
+        MetalQuantizedMatmulOps::default().q4_moe_gate_up_swiglu_indexed_into(
+            dev,
+            a,
+            expert_indices,
+            gate_q,
+            gate_sb,
+            up_q,
+            up_sb,
+            out,
+            m,
+            num_experts,
+            top_k,
+            n,
+            k,
+        )
+    }
+
+    fn moe_down_reduce_indexed_into(
+        dev: &MetalDevice,
+        mlp_in: &MetalBuffer<F16>,
+        expert_indices: &MetalBuffer<u32>,
+        expert_weights: &MetalBuffer<f32>,
+        down_q: &MetalBuffer<u32>,
+        down_sb: &MetalBuffer<u32>,
+        out: &MetalBuffer<F16>,
+        m: usize,
+        num_experts: usize,
+        top_k: usize,
+        n: usize,
+        k: usize,
+        accumulate: bool,
+    ) -> Result<(), HephaestusError> {
+        MetalQuantizedMatmulOps::default().q4_moe_down_reduce_indexed_into(
+            dev,
+            mlp_in,
+            expert_indices,
+            expert_weights,
+            down_q,
+            down_sb,
+            out,
+            m,
+            num_experts,
+            top_k,
+            n,
+            k,
+            accumulate,
+        )
+    }
+
+    fn matmul_head_masked_into(
+        dev: &MetalDevice,
+        a: &MetalBuffer<F16>,
+        q: &MetalBuffer<u32>,
+        sb: &MetalBuffer<u32>,
+        head_weights: &MetalBuffer<F16>,
+        out: &MetalBuffer<F16>,
+        m: usize,
+        n: usize,
+        k: usize,
+        n_heads: usize,
+        d_head: usize,
+        mask_output_heads: bool,
+    ) -> Result<(), HephaestusError> {
+        MetalQuantizedMatmulOps::default().q4_matmul_head_masked_into(
+            dev,
+            a,
+            q,
+            sb,
+            head_weights,
+            out,
+            m,
+            n,
+            k,
+            n_heads,
+            d_head,
+            mask_output_heads,
+        )
+    }
 }
 
 /// Zero-sized monomorphized `Q8Group64` kernel dispatcher.
@@ -164,6 +309,100 @@ impl QuantKernel for Q8Kernel {
     ) -> Result<(), HephaestusError> {
         MetalQuantizedMatmulOps::default()
             .q8_gate_up_swiglu_into(dev, a, gate_q, gate_sb, up_q, up_sb, out, m, n, k)
+    }
+
+    fn moe_gate_up_swiglu_indexed_into(
+        dev: &MetalDevice,
+        a: &MetalBuffer<F16>,
+        expert_indices: &MetalBuffer<u32>,
+        gate_q: &MetalBuffer<u32>,
+        gate_sb: &MetalBuffer<u32>,
+        up_q: &MetalBuffer<u32>,
+        up_sb: &MetalBuffer<u32>,
+        out: &MetalBuffer<F16>,
+        m: usize,
+        num_experts: usize,
+        top_k: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), HephaestusError> {
+        MetalQuantizedMatmulOps::default().q8_moe_gate_up_swiglu_indexed_into(
+            dev,
+            a,
+            expert_indices,
+            gate_q,
+            gate_sb,
+            up_q,
+            up_sb,
+            out,
+            m,
+            num_experts,
+            top_k,
+            n,
+            k,
+        )
+    }
+
+    fn moe_down_reduce_indexed_into(
+        dev: &MetalDevice,
+        mlp_in: &MetalBuffer<F16>,
+        expert_indices: &MetalBuffer<u32>,
+        expert_weights: &MetalBuffer<f32>,
+        down_q: &MetalBuffer<u32>,
+        down_sb: &MetalBuffer<u32>,
+        out: &MetalBuffer<F16>,
+        m: usize,
+        num_experts: usize,
+        top_k: usize,
+        n: usize,
+        k: usize,
+        accumulate: bool,
+    ) -> Result<(), HephaestusError> {
+        MetalQuantizedMatmulOps::default().q8_moe_down_reduce_indexed_into(
+            dev,
+            mlp_in,
+            expert_indices,
+            expert_weights,
+            down_q,
+            down_sb,
+            out,
+            m,
+            num_experts,
+            top_k,
+            n,
+            k,
+            accumulate,
+        )
+    }
+
+    fn matmul_head_masked_into(
+        dev: &MetalDevice,
+        a: &MetalBuffer<F16>,
+        q: &MetalBuffer<u32>,
+        sb: &MetalBuffer<u32>,
+        head_weights: &MetalBuffer<F16>,
+        out: &MetalBuffer<F16>,
+        m: usize,
+        n: usize,
+        k: usize,
+        n_heads: usize,
+        d_head: usize,
+        mask_output_heads: bool,
+    ) -> Result<(), HephaestusError> {
+        MetalQuantizedMatmulOps::default().q8_matmul_head_masked_into(
+            dev,
+            a,
+            q,
+            sb,
+            head_weights,
+            out,
+            m,
+            n,
+            k,
+            n_heads,
+            d_head,
+            mask_output_heads,
+        )
     }
 }
 

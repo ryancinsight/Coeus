@@ -8192,6 +8192,9 @@ fn metal_looped_distill_mod_and_grpo_smoke() {
         teacher_top_ids: None,
         teacher_top_logprobs: None,
         top_k: 0,
+        anchor_top_ids: None,
+        anchor_top_logprobs: None,
+        anchor_top_k: 0,
     };
     let mut trainer = LoopedDistillTrainer::new(
         &model,

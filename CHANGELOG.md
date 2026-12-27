@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.33.0] - 2026-12-26 - Zero-D2H GPU SparseMoH (`3.55×` DRAM Flash-Decode), Head-Tiered KV Windows, Indexed SparseMoE (`2.98×` Real `Qwen3-0.6B` `B=8`), Sparse Top-K Anchor-KL, and `--freeze-backbone`
+
+### Breaking / SemVer Notes
+
+- Workspace dependencies bumped to `hephaestus-core 0.49.0`, `hephaestus-host 0.46.0`, and `hephaestus-{wgpu,metal,cuda,rocm} 0.47.0`.
+- Workspace version cohort bumped `0.32.0 -> 0.33.0` (`coeus-sparse` follows workspace cohort per PR #806; `coeus-core` remains `0.16.2`, `coeus-python` remains `0.12.1`, `coeus-spatial` remains `0.1.0`).
+
+### Added / Changed / Fixed / Performance
+
+- [minor] `coeus-metal`:
+  - Upgrade to `hephaestus 0.49.0 / 0.47.0` and re-export sparse routing, head-masked Flash-Decode, and indexed SparseMoE kernel seams.
+
+- [minor] `coeus-nn`:
+  - Add uniform head-tiered SparseMoH KV windowing (`routed_window_size`, `routed_sink_tokens`) across CPU and Metal on all layers (`prelude`, `core`, `coda`) for both prefill and decode, with evicted-cache `sink_len`/`evicted` causal bounds (`build_head_tiered_causal_mask_var`, `explicit_head_tiered_attention`) and `routed_window_size == 0` guards.
+  - Consolidate `MixtureOfHeadsConfig::{num_shared_kv_heads, routed_tier}` helpers across `coeus-nn` and `coeus-llm`.
+
+- [minor] `coeus-llm`:
+  - Wire **zero-D2H GPU SparseMoH** (`moh_router_weights_into`, `flash_decode_head_masked_into`, `flash_decode_multi_query_head_masked_into`, head-masked `o_proj`) and **indexed SparseMoE** (`sparse_router_topk_into`, `moe_gate_up_swiglu_indexed_into`, `moe_down_reduce_indexed_into`) into `q4_decode/` with exact-sized `moe_scratch_by_shape` buffers, `wrote_out` safety guards, router `device_bytes()` accounting, and zero steady-state `BindGroupCache`/`StoragePool` misses.
+  - Add sparse top-K anchor-KL distillation (`LoopedDistillSample::anchor_top_*`, pre-forward shape/pair/bounds validation), `--freeze-backbone` (`freeze_backbone_preserving_routing()` applied before Stage 1/2 so `--distill-steps 0 --grpo-steps > 0` stays frozen), `--moh-routed-window`, shared single-sort teacher top-K extraction (`push_topk_row_shared`), and spaced/`\frac` derivative matchers in `physics_wave_equation`.
+
+- Live Apple M4 Max Metal verification (`--release --features metal`, `0` steady `BindGroupCache` / `StoragePool` misses, `0` leaks after drop):
+  - **GPU-Synchronized SparseMoH Flash-Decode KV-Bandwidth (`bench_metal_sparse_moh_long_context_kv_speedup`)**:
+    - `KV_LEN=4096 B=1 (28L)`: `dense=2.626 ms` | `SparseMoH(2/8 KV)=2.082 ms` (**`1.26×`**) | `SparseMoH(2/8 KV + win=128)=1.996 ms` (**`1.32×`**).
+    - `KV_LEN=8192 B=8 (4L, ~1.07 GiB KV read)`: `dense=2.508 ms` (`~428 GB/s`) | `SparseMoH(2/8 KV)=0.933 ms` (**`2.69×`**) | `SparseMoH(2/8 KV + win=128)=0.706 ms` (**`3.55×`**).
+  - **0.6B-Scale Synthetic `MoH+SparseMoE` (`2+4×3+2`, `16` eff L, `8` KV)**: `Q4` (`236.0 MiB`) `222.6 / 763.8 / 1,323.2 tok/s` (`B=1/4/8`, **`1.57× / 1.94× / 1.91×`** vs `0.32.0`); `Q8` (`388.0 MiB`) `204.0 / 719.7 / 1,286.2 tok/s` (`1.45× / 1.85× / 1.85×`).
+  - **Real `Qwen/Qwen3-0.6B` `2+4×3+2` `SparseMoH+SparseMoE` (`win=128+sink4`, `shared=1(3072) + 4×1536 top-1`)**: `Q4` `B=1: 316.3 tok/s` (**`1.39×`**) | **`B=8: 1,506.1 tok/s`** (`5.31 ms/step`, **`2.98×`** vs `0.32.0` `504.9 tok/s`); `Q8` `B=1: 234.1 tok/s` | **`B=8: 1,511.7 tok/s`** (`5.25 ms/step`).
+  - **Real `Qwen/Qwen3-0.6B` Looped `Q8`**: `2+4×6+2` Shared-KV pre-distill `769.5 tok/s` (`B=1`); `0+28×2+0` ReZero `--freeze-backbone --anchor-kl 0.3` (`loss 1.5000 -> 0.5862`, `avg_loops 1.62 -> 1.38`, `150.3 tok/s` `B=1` / `768.4 tok/s` `B=8` across 56 eff. Q8 layers). Non-leaked 10–30 record replay runs documented `<think>` vs non-`<think>` `anchor_kl` mode conflict and tiny-corpus formula bleed on 0.6B (`0/6`, carrying `<think>`-aligned distillation + larger corpus into Cycle 17).
+
 ## [0.32.0] - 2026-12-26 - Modularized `gqa/` & `q4_decode/`, Stabilized MoH & SparseMoE, Monomorphized `LoopedQ4FusedMetalLm` (`3,163–3,872 tok/s` at `B=8`), and `loop-distill` MoH/MoE/Q4/Q8 CLI
 
 ### Breaking / SemVer Notes

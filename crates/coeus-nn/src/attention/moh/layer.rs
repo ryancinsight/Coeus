@@ -1,5 +1,7 @@
 use super::{MixtureOfHeadsConfig, MohHeadGate};
-use crate::attention::gqa::{GroupedQueryAttention, KvCache, SdpAttentionDispatch};
+use crate::attention::gqa::{
+    slice_window_kv_dim1, GroupedQueryAttention, KvCache, SdpAttentionDispatch,
+};
 use crate::attention::sparse::KvCachePolicy;
 use crate::module::{Module, ModuleError};
 use crate::positional::RotaryEmbedding;
@@ -76,9 +78,13 @@ where
         attn_scale_multiplier: f64,
     ) -> Result<MohOutput<T, B>, ModuleError<B::Error>> {
         let dec = self.head_gate.compute_head_weights(x)?;
+        let routed_tier = self
+            .head_gate
+            .config
+            .routed_tier(self.attn.n_heads, self.attn.n_kv_heads);
         let output = self
             .attn
-            .forward_with_rope_cache_mask_scale_and_head_weights(
+            .forward_with_rope_cache_mask_scale_head_weights_and_tier(
                 x,
                 rope,
                 position_offset,
@@ -86,6 +92,7 @@ where
                 prebuilt_mask,
                 attn_scale_multiplier,
                 Some(&dec.head_weights),
+                routed_tier,
             )?;
         Ok(MohOutput {
             output,
@@ -130,7 +137,11 @@ where
             && dec.active_kv_groups.len() < self.attn.n_kv_heads
             && !dec.active_kv_groups.is_empty()
         {
-            sparse_shared_kv_single_token_decode(
+            let routed_tier = self
+                .head_gate
+                .config
+                .routed_tier(self.attn.n_heads, self.attn.n_kv_heads);
+            sparse_shared_kv_single_token_decode_tiered(
                 &self.attn,
                 x,
                 rope,
@@ -139,10 +150,11 @@ where
                 attn_scale_multiplier,
                 &dec.active_kv_groups,
                 &dec.single_token_head_weights,
+                routed_tier,
             )?
         } else {
             self.attn
-                .forward_with_rope_shared_kv_batch_row_and_head_weights(
+                .forward_with_rope_shared_kv_batch_row_head_weights_and_tier(
                     x,
                     rope,
                     position_offset,
@@ -151,6 +163,9 @@ where
                     kv_batch_idx,
                     attn_scale_multiplier,
                     Some(&dec.head_weights),
+                    self.head_gate
+                        .config
+                        .routed_tier(self.attn.n_heads, self.attn.n_kv_heads),
                 )?
         };
         Ok(MohOutput {
@@ -208,6 +223,57 @@ where
     B: SdpAttentionDispatch<T> + coeus_ops::RotateHalfOps<T> + coeus_ops::CatOps<T> + Default,
     B::Error: From<BackendError>,
 {
+    sparse_shared_kv_single_token_decode_tiered(
+        attn,
+        x,
+        rope,
+        position_offset,
+        shared_cache,
+        attn_scale_multiplier,
+        active_kv_groups,
+        head_weights,
+        None,
+    )
+}
+
+/// Variant of [`sparse_shared_kv_single_token_decode`] with optional head-tiered
+/// routed KV windowing: `Some((num_shared_kv_heads, routed_window_size, routed_sink_tokens))`.
+///
+/// Routed KV groups (`g >= num_shared_kv_heads`) attend only to `[0..sink_end]` plus
+/// the trailing `routed_window_size` positions while shared KV groups keep full context.
+///
+/// # Errors
+///
+/// Returns [`ModuleError`] if `shared_cache` is empty or backend ops fail.
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_shared_kv_single_token_decode_tiered<T, B>(
+    attn: &GroupedQueryAttention<T, B>,
+    x: &Var<T, B>,
+    rope: &RotaryEmbedding<T, B>,
+    position_offset: usize,
+    shared_cache: &KvCache<T, B>,
+    attn_scale_multiplier: f64,
+    active_kv_groups: &[usize],
+    head_weights: &[f64],
+    routed_tier: Option<(usize, usize, usize)>,
+) -> Result<Var<T, B>, ModuleError<B::Error>>
+where
+    T: Float + FloatElement + coeus_cpu::RealScalar,
+    B: SdpAttentionDispatch<T> + coeus_ops::RotateHalfOps<T> + coeus_ops::CatOps<T> + Default,
+    B::Error: From<BackendError>,
+{
+    if let Some((_, r_win, _)) = routed_tier {
+        if r_win == 0 {
+            return Err(ModuleError::Backend {
+                module: "MixtureOfHeadsAttention",
+                source: BackendError::Storage {
+                    operation: "sparse_shared_kv_single_token_decode_tiered",
+                    reason: "routed_window_size must be > 0".to_owned(),
+                }
+                .into(),
+            });
+        }
+    }
     let Some((k_ret, v_ret)) = shared_cache.snapshot_kv()? else {
         return Err(ModuleError::Backend {
             module: "MixtureOfHeadsAttention",
@@ -250,14 +316,25 @@ where
 
     let mut merged_host = vec![T::ZERO; n_heads * d_head];
     for &g in active_kv_groups {
-        let k_slice = k_ret.slice(&[(0, 1), (g, g + 1), (0, seq_k), (0, d_head)]);
-        let v_slice = v_ret.slice(&[(0, 1), (g, g + 1), (0, seq_k), (0, d_head)]);
-        let k_contig = k_slice.to_contiguous_on(&backend)?;
-        let v_contig = v_slice.to_contiguous_on(&backend)?;
-        let k_var = Var::new(k_contig, false)?;
-        let v_var = Var::new(v_contig, false)?;
-        let k_2d = coeus_autograd::reshape(&k_var, [1, seq_k, d_head])?;
-        let v_2d = coeus_autograd::reshape(&v_var, [1, seq_k, d_head])?;
+        let k_contig = k_ret
+            .slice(&[(0, 1), (g, g + 1), (0, seq_k), (0, d_head)])
+            .to_contiguous_on(&backend)?;
+        let v_contig = v_ret
+            .slice(&[(0, 1), (g, g + 1), (0, seq_k), (0, d_head)])
+            .to_contiguous_on(&backend)?;
+        let k_full = k_contig.reshape([1, seq_k, d_head]);
+        let v_full = v_contig.reshape([1, seq_k, d_head]);
+        let (k_eff, v_eff) = if let Some((num_shared_kv, r_win, r_sink)) = routed_tier {
+            if g >= num_shared_kv {
+                slice_window_kv_dim1(&k_full, &v_full, Some(r_win), r_sink, &backend)?
+            } else {
+                (k_full, v_full)
+            }
+        } else {
+            (k_full, v_full)
+        };
+        let k_2d = Var::new(k_eff, false)?;
+        let v_2d = Var::new(v_eff, false)?;
 
         for r in 0..n_rep {
             let h = g * n_rep + r;

@@ -1,14 +1,14 @@
 pub(crate) use super::kernels_lm_head::{download_step_output, execute_lm_head_into};
-pub(crate) use super::kernels_routing::{eval_moh_weights_f16, execute_moe_ffn_sparse};
+pub(crate) use super::kernels_routing::{encode_moe_ffn_sparse_into, encode_moh_router_into};
 use super::weights::{Q4Layer, QuantizedFfn, QuantizedSwiGlu};
 use super::workspace::{hephaestus_core_err, LogitMode, Q4StepScratch};
 use super::QuantKernel;
 use crate::config::CausalLmConfig;
 use coeus_metal::fused_q4::{
-    ElementwiseOps, FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError, Layout,
-    MetalBuffer, MetalDevice, MetalElementwiseOps, MetalFlashAttentionDecodeOps, MetalRmsNormOps,
-    MetalRotaryEmbeddingOps, MulOp, QkNormRopeKvWriteConfig, RmsNormOps, RotaryEmbeddingOps,
-    StridedView,
+    ElementwiseOps, FlashAttentionDecodeOps, FlashDecodeConfig, HeadMaskedFlashDecodeConfig,
+    HephaestusError, Layout, MetalBuffer, MetalDevice, MetalElementwiseOps,
+    MetalFlashAttentionDecodeOps, MetalRmsNormOps, MetalRotaryEmbeddingOps,
+    QkNormRopeKvWriteConfig, RmsNormOps, RotaryEmbeddingOps, StridedView,
 };
 use eunomia::F16;
 
@@ -141,9 +141,11 @@ impl StepLayouts {
 }
 
 /// Execute quantized attention (either standard KV-write or read-only Shared-KV
-/// `q_only` path) + Flash-Decode + optional pre-uploaded MoH head scaling + `o_proj`.
+/// `q_only` path) + Flash-Decode (or zero-KV-bandwidth head-masked SparseMoH
+/// Flash-Decode) + `o_proj` (head-masked when `d_head` is a multiple of 64).
 ///
 /// Leaves the attention output delta `[m, d]` in `scratch.proj_buf`.
+/// When `layer.moh.is_some()`, executes 100% on GPU inside the active batch.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_layer_attention_into<K: QuantKernel>(
     dev: &MetalDevice,
@@ -160,22 +162,49 @@ pub(crate) fn execute_layer_attention_into<K: QuantKernel>(
     kv_write_offset: usize,
     kv_len_after: usize,
     shared_kv_readonly: bool,
-    apply_moh_weights_from_buf: bool,
 ) -> Result<(), HephaestusError> {
+    let moh_buf = if let Some(ref moh) = layer.moh {
+        let mbuf = scratch
+            .moh_weights_buf
+            .as_ref()
+            .ok_or_else(|| hephaestus_core_err("missing moh_weights_buf"))?;
+        encode_moh_router_into(dev, moh, &scratch.normed_buf, mbuf, l)?;
+        Some((moh, mbuf))
+    } else {
+        None
+    };
+
     if shared_kv_readonly {
         let q_mat = layer.q_only.as_ref().ok_or_else(|| {
             hephaestus_core_err("missing q_only matrix for read-only Shared-KV loop")
         })?;
-        K::matmul_into(
-            dev,
-            &scratch.normed_buf,
-            &q_mat.q,
-            &q_mat.sb,
-            &scratch.q_rot_buf,
-            l.m,
-            l.q_dim,
-            l.d,
-        )?;
+        if let Some((_, mbuf)) = moh_buf {
+            K::matmul_head_masked_into(
+                dev,
+                &scratch.normed_buf,
+                &q_mat.q,
+                &q_mat.sb,
+                mbuf,
+                &scratch.q_rot_buf,
+                l.m,
+                l.q_dim,
+                l.d,
+                l.n_q,
+                l.d_head,
+                true,
+            )?;
+        } else {
+            K::matmul_into(
+                dev,
+                &scratch.normed_buf,
+                &q_mat.q,
+                &q_mat.sb,
+                &scratch.q_rot_buf,
+                l.m,
+                l.q_dim,
+                l.d,
+            )?;
+        }
         if cfg.qk_norm {
             MetalRmsNormOps::default().rms_norm_into(
                 dev,
@@ -273,7 +302,45 @@ pub(crate) fn execute_layer_attention_into<K: QuantKernel>(
         window_size: cfg.sliding_window,
         num_sink_tokens: cfg.num_sink_tokens,
     };
-    if l.seq_len == 1 {
+    if let Some((moh, mbuf)) = moh_buf {
+        let hm_cfg = HeadMaskedFlashDecodeConfig {
+            base: fd_cfg,
+            num_shared_kv_heads: moh.num_shared_kv_heads(),
+            routed_window_size: moh.config.routed_window_size,
+            routed_sink_tokens: moh.config.routed_sink_tokens,
+        };
+        if l.seq_len == 1 {
+            MetalFlashAttentionDecodeOps::default().flash_decode_head_masked_into(
+                dev,
+                &scratch.q_rot_buf,
+                k_cache,
+                v_cache,
+                mbuf,
+                &scratch.attn_raw_buf,
+                hm_cfg,
+            )?;
+        } else {
+            MetalFlashAttentionDecodeOps::default().flash_decode_multi_query_head_masked_into(
+                dev,
+                &scratch.q_rot_buf,
+                k_cache,
+                v_cache,
+                mbuf,
+                &scratch.attn_raw_buf,
+                hm_cfg,
+                l.seq_len,
+            )?;
+            if let (Some((ref src_l, ref dst_l)), Some(ref merged)) =
+                (&l.attn_transpose, &scratch.attn_merged_buf)
+            {
+                MetalElementwiseOps::default().copy_strided_into::<4>(
+                    dev,
+                    StridedView::new(&scratch.attn_raw_buf, src_l),
+                    StridedView::new(merged, dst_l),
+                )?;
+            }
+        }
+    } else if l.seq_len == 1 {
         MetalFlashAttentionDecodeOps::default().flash_decode_into(
             dev,
             &scratch.q_rot_buf,
@@ -308,22 +375,24 @@ pub(crate) fn execute_layer_attention_into<K: QuantKernel>(
         _ => &scratch.attn_raw_buf,
     };
 
-    if apply_moh_weights_from_buf {
-        let moh_buf = scratch
-            .moh_weights_buf
-            .as_ref()
-            .ok_or_else(|| hephaestus_core_err("missing moh_weights_buf"))?;
-        let attn_3d = Layout::c_contiguous([l.m, l.n_q, l.d_head])
-            .map_err(|e| hephaestus_core_err(&e.to_string()))?;
-        let w_3d = Layout::try_new([l.m, l.n_q, 1], [l.n_q as isize, 1, 0], 0)
-            .map_err(|e| hephaestus_core_err(&e.to_string()))?;
-        MetalElementwiseOps::default().binary_update_inplace_into::<MulOp, 3>(
-            dev,
-            StridedView::new(attn_for_o, &attn_3d),
-            StridedView::new(moh_buf, &w_3d),
-        )?;
+    if let Some((_, mbuf)) = moh_buf {
+        if l.d_head.is_multiple_of(64) {
+            return K::matmul_head_masked_into(
+                dev,
+                attn_for_o,
+                &layer.o.q,
+                &layer.o.sb,
+                mbuf,
+                &scratch.proj_buf,
+                l.m,
+                l.d,
+                l.q_dim,
+                l.n_q,
+                l.d_head,
+                false,
+            );
+        }
     }
-
     K::matmul_into(
         dev,
         attn_for_o,
@@ -371,12 +440,13 @@ pub(crate) fn execute_quantized_swiglu_into<K: QuantKernel>(
     )
 }
 
-/// Helper to execute one dense layer inside an active `dev.with_batch` closure.
+/// Helper to execute one layer (dense, MoH, SparseMoE, or MoH+SparseMoE) inside
+/// an active `dev.with_batch` closure with **zero host synchronization**.
 ///
 /// Assumes `scratch.normed_buf` already holds `rms_norm(h_buf, layer.in_norm)`,
-/// and leaves `h_buf += attn_out + mlp_out` and `normed_buf = rms_norm(h_buf, next_norm)`.
+/// and leaves `h_buf += attn_out + ffn_out` and `normed_buf = rms_norm(h_buf, next_norm)`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_dense_layer_fused_into<K: QuantKernel>(
+pub(crate) fn execute_layer_fused_into<K: QuantKernel>(
     dev: &MetalDevice,
     cfg: &CausalLmConfig,
     layer: &Q4Layer,
@@ -393,12 +463,6 @@ pub(crate) fn execute_dense_layer_fused_into<K: QuantKernel>(
     kv_len_after: usize,
     shared_kv_readonly: bool,
 ) -> Result<(), HephaestusError> {
-    let QuantizedFfn::Dense(ref swiglu) = layer.ffn else {
-        return Err(hephaestus_core_err(
-            "execute_dense_layer_fused_into called on MoE layer",
-        ));
-    };
-    let mlp_buf = scratch.mlp_buf_for(swiglu.inter)?;
     execute_layer_attention_into::<K>(
         dev,
         cfg,
@@ -414,7 +478,6 @@ pub(crate) fn execute_dense_layer_fused_into<K: QuantKernel>(
         kv_write_offset,
         kv_len_after,
         shared_kv_readonly,
-        false,
     )?;
     MetalRmsNormOps::default().rms_norm_residual_into(
         dev,
@@ -427,15 +490,23 @@ pub(crate) fn execute_dense_layer_fused_into<K: QuantKernel>(
         l.d,
         l.eps,
     )?;
-    execute_quantized_swiglu_into::<K>(
-        dev,
-        swiglu,
-        &scratch.normed_buf,
-        mlp_buf,
-        &scratch.proj_buf,
-        l.m,
-        l.d,
-    )?;
+    match &layer.ffn {
+        QuantizedFfn::Dense(swiglu) => {
+            let mlp_buf = scratch.mlp_buf_for(swiglu.inter)?;
+            execute_quantized_swiglu_into::<K>(
+                dev,
+                swiglu,
+                &scratch.normed_buf,
+                mlp_buf,
+                &scratch.proj_buf,
+                l.m,
+                l.d,
+            )?;
+        }
+        QuantizedFfn::Moe(moe) => {
+            encode_moe_ffn_sparse_into::<K>(dev, moe, scratch, l)?;
+        }
+    }
     MetalRmsNormOps::default().rms_norm_residual_into(
         dev,
         &scratch.h_buf,

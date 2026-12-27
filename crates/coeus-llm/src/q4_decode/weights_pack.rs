@@ -1,7 +1,8 @@
 use super::weights::{
-    quantize_matrix, to_f16_vec, HostFfnQuantized, HostFfnRaw, HostLayerQuantized, HostLayerRaw,
-    HostSwiGluQuantized, HostSwiGluRaw, LmHeadStorage, MetalMoeFfn, PackedWeights, Q4Layer,
-    QuantizedFfn, QuantizedMatrix, QuantizedSwiGlu,
+    quantize_matrix, to_f16_vec, GpuRouterWeights, HostFfnQuantized, HostFfnRaw,
+    HostLayerQuantized, HostLayerRaw, HostSwiGluQuantized, HostSwiGluRaw, LmHeadStorage,
+    MetalMoeFfn, MetalMohGate, PackedMoeExperts, PackedWeights, Q4Layer, QuantizedFfn,
+    QuantizedMatrix, QuantizedSwiGlu,
 };
 use super::{Q4WeightStats, QuantScheme};
 use coeus_metal::fused_q4::{ComputeDevice, MetalDevice};
@@ -125,7 +126,7 @@ pub(crate) fn quantize_all_parallel(
     Ok((quantized_layers, lm_head_res?))
 }
 
-fn count_packed(p: &PackedWeights, w_cnt: &mut u64, bytes: &mut u64) {
+pub(super) fn count_packed(p: &PackedWeights, w_cnt: &mut u64, bytes: &mut u64) {
     *w_cnt += p.weight_count;
     *bytes += ((p.q_weights.len() + p.scales_biases.len()) * 4) as u64;
 }
@@ -194,14 +195,18 @@ pub(crate) fn upload_quantized_layers(
                 shared_experts,
                 routed_experts,
             } => {
+                let router = GpuRouterWeights::upload(dev, &router)?;
+                non_linear_f16_bytes += router.device_bytes();
                 let shared = shared_experts
                     .iter()
                     .map(|e| upload_swiglu(dev, e, &mut linear_weight_count, &mut linear_q4_bytes))
                     .collect::<Result<Vec<_>, _>>()?;
-                let routed = routed_experts
-                    .iter()
-                    .map(|e| upload_swiglu(dev, e, &mut linear_weight_count, &mut linear_q4_bytes))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let routed = PackedMoeExperts::pack_and_upload(
+                    dev,
+                    &routed_experts,
+                    &mut linear_weight_count,
+                    &mut linear_q4_bytes,
+                )?;
                 QuantizedFfn::Moe(Box::new(MetalMoeFfn {
                     router,
                     routed_scale,
@@ -209,6 +214,21 @@ pub(crate) fn upload_quantized_layers(
                     routed_experts: routed,
                 }))
             }
+        };
+
+        let moh = match ql.moh {
+            Some(ref m) => {
+                let router = GpuRouterWeights::upload(dev, &m.router)?;
+                non_linear_f16_bytes += router.device_bytes();
+                Some(MetalMohGate {
+                    config: m.config.clone(),
+                    n_heads: m.n_heads,
+                    n_kv_heads: m.n_kv_heads,
+                    router,
+                    routed_scale: m.routed_scale,
+                })
+            }
+            None => None,
         };
 
         layers.push(Q4Layer {
@@ -222,7 +242,7 @@ pub(crate) fn upload_quantized_layers(
                 None => None,
             },
             o: QuantizedMatrix::upload(dev, &ql.o)?,
-            moh: ql.moh,
+            moh,
             ffn,
         });
     }

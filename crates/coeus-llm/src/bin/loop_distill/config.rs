@@ -40,6 +40,10 @@ pub(crate) fn build_moh_config(
     if args.moh_rezero {
         cfg.routed_weight_scale = 0.0;
     }
+    if let Some(win) = args.moh_routed_window {
+        cfg.routed_window_size = Some(win);
+        cfg.routed_sink_tokens = 4;
+    }
     cfg.validate(base_cfg.num_attention_heads, base_cfg.num_key_value_heads)?;
     Ok(Some(cfg))
 }

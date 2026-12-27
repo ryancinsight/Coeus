@@ -114,6 +114,129 @@ pub(crate) fn build_causal_mask_var<
     )?)
 }
 
+/// Build a head-tiered causal additive mask `[1, n_heads, seq_q, seq_k]` matching
+/// Hephaestus `HeadMaskedFlashDecodeConfig`, accounting for evicted KV caches
+/// via `sink_len` and `evicted`.
+///
+/// Shared KV groups (`kv_head < num_shared_kv_heads`) attend causally to all
+/// keys with logical `key_pos <= q_pos`. Routed KV groups attend only to
+/// the leading `routed_sink_tokens` positions plus the trailing
+/// `routed_window_size` logical positions up to `q_pos`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_head_tiered_causal_mask_var<
+    T: Float + FloatElement,
+    B: coeus_ops::BackendOps<T> + Default,
+>(
+    n_heads: usize,
+    n_kv_heads: usize,
+    seq_k: usize,
+    q_positions: &[usize],
+    sink_len: usize,
+    evicted: usize,
+    num_shared_kv_heads: usize,
+    routed_window_size: usize,
+    routed_sink_tokens: usize,
+    backend: &B,
+) -> Result<Var<T, B>, ModuleError<B::Error>>
+where
+    B::Error: From<coeus_core::BackendError>,
+{
+    if routed_window_size == 0 {
+        return Err(ModuleError::Backend {
+            module: "GroupedQueryAttention",
+            source: coeus_core::BackendError::Storage {
+                operation: "build_head_tiered_causal_mask_var",
+                reason: "routed_window_size must be > 0".to_owned(),
+            }
+            .into(),
+        });
+    }
+    let seq_q = q_positions.len();
+    let n_rep = (n_heads / n_kv_heads.max(1)).max(1);
+    let mut mask_vals = vec![T::ZERO; n_heads * seq_q * seq_k];
+    let neg_inf = <T as FloatElement>::from_f64(f64::NEG_INFINITY);
+    for h in 0..n_heads {
+        let kv_head = h / n_rep;
+        let is_shared = kv_head < num_shared_kv_heads;
+        let h_base = h * seq_q * seq_k;
+        for (qi, &q_pos) in q_positions.iter().enumerate() {
+            let end_pos = q_pos.saturating_add(1);
+            let sink_end = routed_sink_tokens.min(end_pos);
+            let win_start = end_pos.saturating_sub(routed_window_size).max(sink_end);
+            let row_base = h_base + qi * seq_k;
+            for ki in 0..seq_k {
+                let key_pos = if ki < sink_len {
+                    ki
+                } else {
+                    ki.saturating_add(evicted)
+                };
+                let visible = if key_pos > q_pos {
+                    false
+                } else if is_shared {
+                    true
+                } else {
+                    key_pos < sink_end || key_pos >= win_start
+                };
+                if !visible {
+                    mask_vals[row_base + ki] = neg_inf;
+                }
+            }
+        }
+    }
+    Ok(Var::new(
+        Tensor::from_slice_on([1, n_heads, seq_q, seq_k], &mask_vals, backend)?,
+        false,
+    )?)
+}
+
+/// Explicit scaled dot-product attention with a head-tiered causal additive mask.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn explicit_head_tiered_attention<
+    T: Float + FloatElement + coeus_cpu::RealScalar,
+    B: coeus_ops::BackendOps<T> + Default,
+>(
+    q_flat: &Var<T, B>,
+    k_flat: &Var<T, B>,
+    v_flat: &Var<T, B>,
+    scale_t: &Tensor<T, B>,
+    batch: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    seq_q: usize,
+    seq_k: usize,
+    q_positions: &[usize],
+    sink_len: usize,
+    evicted: usize,
+    routed_tier: (usize, usize, usize),
+    backend: &B,
+) -> Result<Var<T, B>, ModuleError<B::Error>>
+where
+    B::Error: From<coeus_core::BackendError>,
+{
+    let (num_shared_kv, r_win, r_sink) = routed_tier;
+    let scale_v = Var::new(scale_t.clone(), false)?;
+    let q_scaled = coeus_autograd::mul(q_flat, &scale_v)?;
+    let k_t = coeus_autograd::permute(k_flat, &[0, 2, 1])?;
+    let scores = coeus_autograd::matmul(&q_scaled, &k_t)?;
+    let mask_4d = build_head_tiered_causal_mask_var(
+        n_heads,
+        n_kv_heads,
+        seq_k,
+        q_positions,
+        sink_len,
+        evicted,
+        num_shared_kv,
+        r_win,
+        r_sink,
+        backend,
+    )?;
+    let scores_4d = coeus_autograd::reshape(&scores, [batch, n_heads, seq_q, seq_k])?;
+    let masked_4d = coeus_autograd::add(&scores_4d, &mask_4d)?;
+    let masked = coeus_autograd::reshape(&masked_4d, [batch * n_heads, seq_q, seq_k])?;
+    let probs = coeus_autograd::softmax(&masked, 2)?;
+    Ok(coeus_autograd::matmul(&probs, v_flat)?)
+}
+
 /// Build a causal additive mask `[1, seq_q, seq_k]` for arbitrary query positions
 /// `q_positions` attending to a possibly evicted KV cache (`sink_len`, `evicted`).
 pub(crate) fn build_positions_causal_mask_var<

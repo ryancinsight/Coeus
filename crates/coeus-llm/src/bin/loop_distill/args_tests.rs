@@ -168,3 +168,41 @@ fn parse_loop_distill_defaults_and_split_upcycle() {
     assert_eq!(moe.shared_intermediate_size, 0);
     assert_eq!(moe.num_routed_experts, 4);
 }
+
+#[test]
+fn parse_loop_distill_accepts_cycle16_anchor_kl_freeze_and_routed_window() {
+    let args = to_vec(&[
+        "--model-dir",
+        "/tmp/qwen",
+        "--freeze-backbone",
+        "--anchor-kl",
+        "0.3",
+        "--moh-routed-window",
+        "128",
+    ]);
+    let parsed = parse_loop_distill_args(&args)
+        .expect("valid cycle16 flags")
+        .expect("not help");
+    assert!(parsed.freeze_backbone);
+    assert_eq!(parsed.anchor_kl, Some(0.3));
+    assert!(parsed.moh_enabled);
+    assert_eq!(parsed.moh_routed_window, Some(128));
+
+    let mut base = CausalLmConfig::tiny_scratch(259);
+    base.num_attention_heads = 16;
+    base.num_key_value_heads = 8;
+    let moh = build_moh_config(&parsed, &base)
+        .expect("valid moh config")
+        .expect("moh enabled");
+    assert_eq!(moh.routed_window_size, Some(128));
+    assert_eq!(moh.routed_sink_tokens, 4);
+
+    assert!(
+        parse_loop_distill_args(&to_vec(&["--moh-routed-window", "0"]))
+            .expect_err("zero routed window must fail")
+            .contains(">= 1")
+    );
+    assert!(parse_loop_distill_args(&to_vec(&["--anchor-kl", "-0.1"]))
+        .expect_err("negative anchor-kl must fail")
+        .contains(">= 0"));
+}

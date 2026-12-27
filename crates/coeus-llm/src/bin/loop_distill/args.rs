@@ -6,7 +6,7 @@ use coeus_llm::{ChatTemplate, LoopInitStrategy};
 use coeus_nn::MoeUpcycleStrategy;
 use std::path::PathBuf;
 
-pub(crate) const LOOP_DISTILL_USAGE: &str = "loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--dtype f32|q4|q8] [--batch-size <1..=8>] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--init strided|average|middle] [--shared-kv | --no-shared-kv] [--no-mol] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--moh] [--moh-shared <n>] [--moh-top-k <k>] [--moh-per-head] [--moh-rezero] [--moe] [--moe-experts <n>] [--moe-top-k <k>] [--moe-shared <n>] [--moe-inter <d>] [--moe-upcycle rezero|split] [--replay <jsonl>] [--distill-steps 24] [--adapter-warmup-steps 0] [--kd-weight 0.5] [--hidden-weight 0.5] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain|llama3]";
+pub(crate) const LOOP_DISTILL_USAGE: &str = "loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--dtype f32|q4|q8] [--batch-size <1..=8>] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--init strided|average|middle] [--shared-kv | --no-shared-kv] [--no-mol] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--moh] [--moh-shared <n>] [--moh-top-k <k>] [--moh-per-head] [--moh-rezero] [--moh-routed-window <w>] [--moe] [--moe-experts <n>] [--moe-top-k <k>] [--moe-shared <n>] [--moe-inter <d>] [--moe-upcycle rezero|split] [--replay <jsonl>] [--distill-steps 24] [--adapter-warmup-steps 0] [--freeze-backbone] [--kd-weight 0.5] [--anchor-kl 0.0] [--hidden-weight 0.5] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain|llama3]";
 
 #[derive(Debug, Clone)]
 pub(crate) struct LoopDistillArgs {
@@ -32,6 +32,7 @@ pub(crate) struct LoopDistillArgs {
     pub(crate) moh_top_k: Option<usize>,
     pub(crate) moh_per_head: bool,
     pub(crate) moh_rezero: bool,
+    pub(crate) moh_routed_window: Option<usize>,
     pub(crate) moe_enabled: bool,
     pub(crate) moe_experts: Option<usize>,
     pub(crate) moe_top_k: Option<usize>,
@@ -40,7 +41,9 @@ pub(crate) struct LoopDistillArgs {
     pub(crate) moe_upcycle: MoeUpcycleStrategy,
     pub(crate) distill_steps: usize,
     pub(crate) adapter_warmup_steps: usize,
+    pub(crate) freeze_backbone: bool,
     pub(crate) kd_weight: Option<f64>,
+    pub(crate) anchor_kl: Option<f64>,
     pub(crate) hidden_weight: Option<f64>,
     pub(crate) grpo_steps: usize,
     pub(crate) group_size: usize,
@@ -109,6 +112,7 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
     let mut moh_top_k = None;
     let mut moh_per_head = false;
     let mut moh_rezero = false;
+    let mut moh_routed_window = None;
     let mut moe_enabled = false;
     let mut moe_experts = None;
     let mut moe_top_k = None;
@@ -117,7 +121,9 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
     let mut moe_upcycle = None;
     let mut distill_steps = None;
     let mut adapter_warmup_steps = None;
+    let mut freeze_backbone = false;
     let mut kd_weight = None;
+    let mut anchor_kl = None;
     let mut hidden_weight = None;
     let mut grpo_steps = None;
     let mut group_size = None;
@@ -277,6 +283,11 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
                 moh_rezero = true;
                 i += 1;
             }
+            "--moh-routed-window" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                moh_enabled = true;
+                set_once(&mut moh_routed_window, parse_pos_usize(raw, flag)?, flag)?;
+            }
             "--moe" => {
                 reject_inline_value(inline, flag)?;
                 moe_enabled = true;
@@ -319,10 +330,23 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
                     flag,
                 )?;
             }
+            "--freeze-backbone" => {
+                reject_inline_value(inline, flag)?;
+                freeze_backbone = true;
+                i += 1;
+            }
             "--kd-weight" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
                 set_once(
                     &mut kd_weight,
+                    parse_f64_with(raw, flag, ">= 0", |v| v >= 0.0)?,
+                    flag,
+                )?;
+            }
+            "--anchor-kl" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(
+                    &mut anchor_kl,
                     parse_f64_with(raw, flag, ">= 0", |v| v >= 0.0)?,
                     flag,
                 )?;
@@ -446,6 +470,7 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
         moh_top_k,
         moh_per_head,
         moh_rezero,
+        moh_routed_window,
         moe_enabled,
         moe_experts,
         moe_top_k,
@@ -454,7 +479,9 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
         moe_upcycle: eff_upcycle,
         distill_steps: distill_steps.unwrap_or(24),
         adapter_warmup_steps: adapter_warmup_steps.unwrap_or(0),
+        freeze_backbone,
         kd_weight,
+        anchor_kl,
         hidden_weight,
         grpo_steps: grpo_steps.unwrap_or(4),
         group_size: group_size.unwrap_or(2),
