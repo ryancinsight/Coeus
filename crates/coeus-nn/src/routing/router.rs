@@ -8,6 +8,10 @@ use crate::normalization::RMSNorm;
 use coeus_autograd::{Parameter, Var};
 use coeus_core::{BackendError, Float, FloatElement, MoiraiBackend, NumericElement};
 use coeus_tensor::Tensor;
+use tyche_core::{Counter, Seed, SplitMix64 as TycheSplitMix64, UserDomain};
+
+const ROUTER_INIT_DOMAIN_TAG: u64 = u64::from_le_bytes(*b"cnnrout1");
+type RouterInitStream = Counter<UserDomain<ROUTER_INIT_DOMAIN_TAG>, TycheSplitMix64>;
 
 type AuxLossPair<T, B> = (Var<T, B>, f64);
 
@@ -25,27 +29,6 @@ pub struct SparseRouter<
     pub gate: Linear<T, B>,
     /// Non-differentiable DeepSeek-V3 load-balancing bias (`len == num_slots`).
     pub load_balance_bias: Vec<f64>,
-}
-
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn next_f64(&mut self) -> f64 {
-        const INV: f64 = 1.0 / ((1_u64 << 53) as f64);
-        let bits = self.next_u64() >> 11;
-        #[allow(clippy::cast_precision_loss)]
-        {
-            (bits as f64) * INV
-        }
-    }
 }
 
 impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T> + Default>
@@ -69,11 +52,12 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         } else {
             None
         };
-        let mut rng = SplitMix64(seed);
+        let tyche_seed = Seed::new(seed);
         let scale = 0.02 / <f64 as FloatElement>::from_count(d_model).sqrt();
-        let mut w_vals = Vec::with_capacity(config.num_slots * d_model);
-        for _ in 0..(config.num_slots * d_model) {
-            let u = rng.next_f64() * 2.0 - 1.0;
+        let total = config.num_slots * d_model;
+        let mut w_vals = Vec::with_capacity(total);
+        for draw in 0..total {
+            let u = RouterInitStream::unit::<f64>(tyche_seed, 0, draw as u64) * 2.0 - 1.0;
             w_vals.push(<T as FloatElement>::from_f64(u * scale));
         }
         let weight = Var::new(

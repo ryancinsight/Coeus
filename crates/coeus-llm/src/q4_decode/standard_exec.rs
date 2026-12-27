@@ -11,8 +11,8 @@ use super::workspace::{
 };
 use super::{Q4Kernel, Q8Kernel, QuantKernel, QuantScheme};
 use coeus_metal::fused_q4::{
-    AddOp, ComputeDevice, ElementwiseOps, EmbeddingOps, MetalElementwiseOps, MetalEmbeddingOps,
-    MetalRmsNormOps, RmsNormOps, StridedView, FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q,
+    ComputeDevice, EmbeddingOps, MetalEmbeddingOps, MetalRmsNormOps, RmsNormOps,
+    FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q,
 };
 use eunomia::F16;
 
@@ -316,16 +316,12 @@ impl Q4FusedMetalLm {
                         execute_moe_ffn_sparse::<K>(self.device, moe, scratch, &l)?;
                         self.device
                             .with_batch(|dev| {
-                                MetalElementwiseOps::default()
-                                    .binary_update_inplace_into::<AddOp, 2>(
-                                        dev,
-                                        StridedView::new(&scratch.h_buf, &l.md_2d),
-                                        StridedView::new(&scratch.proj_buf, &l.md_2d),
-                                    )?;
-                                MetalRmsNormOps::default().rms_norm_into(
+                                MetalRmsNormOps::default().rms_norm_residual_into(
                                     dev,
                                     &scratch.h_buf,
+                                    &scratch.proj_buf,
                                     next_norm,
+                                    &scratch.h_buf,
                                     &scratch.normed_buf,
                                     l.m,
                                     l.d,

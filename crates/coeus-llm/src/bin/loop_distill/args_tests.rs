@@ -1,4 +1,5 @@
-use super::args::{build_moe_config, build_moh_config, parse_loop_distill_args};
+use super::args::parse_loop_distill_args;
+use super::config::{build_moe_config, build_moh_config};
 use crate::{DeviceKind, DtypeKind};
 use coeus_llm::CausalLmConfig;
 use coeus_nn::MoeUpcycleStrategy;
@@ -81,6 +82,11 @@ fn parse_loop_distill_accepts_moh_moe_q4_q8_and_batch_flags() {
 
 #[test]
 fn parse_loop_distill_rejects_invalid_dtype_batch_moh_and_moe() {
+    assert!(
+        parse_loop_distill_args(&to_vec(&["--shared-kv", "--no-shared-kv"]))
+            .expect_err("conflicting shared-kv flags must fail")
+            .contains("mutually exclusive")
+    );
     assert!(parse_loop_distill_args(&to_vec(&["--dtype", "q4"]))
         .expect_err("q4 on cpu must fail")
         .contains("--device metal"));
@@ -159,5 +165,6 @@ fn parse_loop_distill_defaults_and_split_upcycle() {
         .expect("valid split moe config")
         .expect("moe enabled");
     assert_eq!(moe.num_shared_experts, 0);
+    assert_eq!(moe.shared_intermediate_size, 0);
     assert_eq!(moe.num_routed_experts, 4);
 }

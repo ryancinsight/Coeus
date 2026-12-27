@@ -4868,3 +4868,149 @@ fn cli_loop_distill_moh_moe_smoke_and_validation() {
     let bad_err = String::from_utf8_lossy(&bad.stderr);
     assert!(bad_err.contains("--device metal"), "stderr={bad_err}");
 }
+
+#[test]
+fn moh_moe_lora_mutual_exclusion_guards() {
+    use coeus_nn::{MixtureOfHeadsConfig, MoeConfig, MoeUpcycleStrategy};
+
+    let tok = ByteTokenizer;
+    let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    cfg.num_hidden_layers = 2;
+    cfg.max_position_embeddings = 32;
+
+    // 1. Active LoRA rejects enable_moh and upcycle_mlp_to_moe.
+    let mut lora_model = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 701).unwrap();
+    lora_model
+        .inject_lora(&LoraConfig::default(), 702)
+        .expect("inject_lora on dense model succeeds");
+    let moh_cfg = MixtureOfHeadsConfig::kv_grouped(cfg.num_key_value_heads, 1, 1);
+    let moe_cfg = MoeConfig::with_shared_expert(2, 1, cfg.intermediate_size, 64);
+    assert!(lora_model.layers[0]
+        .enable_moh(moh_cfg.clone(), 703)
+        .expect_err("enable_moh on LoRA block must fail")
+        .contains("LoRA"));
+    assert!(lora_model.layers[0]
+        .upcycle_mlp_to_moe(moe_cfg.clone(), MoeUpcycleStrategy::ReZeroShared, 704)
+        .expect_err("upcycle_mlp_to_moe on LoRA block must fail")
+        .contains("LoRA"));
+
+    // 2. Active MoH or MoE rejects inject_lora on both DecoderBlock and CausalLm.
+    let mut moh_model = CausalLm::<f32, MoiraiBackend>::new(cfg.clone(), 705).unwrap();
+    moh_model.layers[0].enable_moh(moh_cfg, 706).unwrap();
+    assert!(moh_model.layers[0]
+        .inject_lora(&LoraConfig::default(), 0, 707)
+        .is_err());
+    assert!(moh_model
+        .inject_lora(&LoraConfig::default(), 707)
+        .expect_err("CausalLm::inject_lora with active MoH must fail")
+        .contains("MoH or SparseMoe"));
+
+    let mut moe_model = CausalLm::<f32, MoiraiBackend>::new(cfg, 708).unwrap();
+    moe_model.layers[0]
+        .upcycle_mlp_to_moe(moe_cfg, MoeUpcycleStrategy::ReZeroShared, 709)
+        .unwrap();
+    assert!(moe_model.layers[0]
+        .inject_lora(&LoraConfig::default(), 0, 710)
+        .is_err());
+    assert!(moe_model
+        .inject_lora(&LoraConfig::default(), 710)
+        .expect_err("CausalLm::inject_lora with active MoE must fail")
+        .contains("MoH or SparseMoe"));
+}
+
+#[test]
+fn grpo_moh_moe_propagates_router_aux_and_updates_load_balance_bias() {
+    use coeus_llm::distill::{GrpoConfig, GrpoTrainer};
+    use coeus_llm::{LoopedCausalLm, LoopedConfig, ModConfig, MolConfig};
+    use coeus_nn::{MixtureOfHeadsConfig, MoeConfig, MoeUpcycleStrategy};
+
+    let tok = ByteTokenizer;
+    let mut base = CausalLmConfig::tiny_scratch(tok.vocab_size());
+    base.num_hidden_layers = 2;
+    base.max_position_embeddings = 64;
+
+    let mut moh_cfg = MixtureOfHeadsConfig::kv_grouped(base.num_key_value_heads, 0, 1);
+    moh_cfg.router.bias_update_rate = 0.05;
+    let mut moe_cfg = MoeConfig::with_shared_expert(4, 1, base.intermediate_size, 32);
+    moe_cfg.router.bias_update_rate = 0.05;
+
+    let lcfg = LoopedConfig {
+        base,
+        prelude_layers: 1,
+        core_blocks: 1,
+        num_loops: 2,
+        coda_layers: 0,
+        shared_kv_across_loops: true,
+        use_prelude_injection: true,
+        log_length_scale_alpha: 0.0,
+        rope_table_cap: 64,
+        mol: MolConfig {
+            enabled: true,
+            target_avg_loops: 1.5,
+            budget_loss_weight: 0.02,
+            exit_threshold: 0.85,
+            min_loops: 1,
+        },
+        mod_cfg: ModConfig::default(),
+        moh: Some(moh_cfg),
+        moe: Some(moe_cfg),
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+    let mut model = LoopedCausalLm::<f32, MoiraiBackend>::new(lcfg, 4, 801).unwrap();
+    let mut grpo = GrpoTrainer::new(
+        &model,
+        GrpoConfig {
+            group_size: 2,
+            kl_beta: 0.04,
+            clip_eps: 0.2,
+            max_new_tokens: 6,
+            temperature: 0.8,
+            mol_budget_weight: 0.02,
+            loop_efficiency_bonus: 0.1,
+            lr: 1e-3,
+            grad_clip: 1.0,
+            top_k_cap: 16,
+        },
+        802,
+    )
+    .unwrap();
+
+    // Verify all initial load_balance_bias vectors are zero.
+    let moe_bias_before = model.core[0]
+        .moe
+        .as_ref()
+        .unwrap()
+        .router
+        .load_balance_bias
+        .clone();
+    assert!(moe_bias_before.iter().all(|&b| b == 0.0));
+
+    let seqs = vec![vec![1, 65, 66, 67, 68, 69], vec![1, 65, 66, 70, 71, 72]];
+    let (metrics, _) = grpo
+        .apply_group_step(
+            &mut model,
+            None,
+            &seqs,
+            3,
+            &[1.0, 0.0],
+            &[true, false],
+            &[1.5, 2.0],
+        )
+        .unwrap();
+    assert!(metrics.policy_loss.is_finite());
+    assert!(metrics.grad_norm.is_finite() && metrics.grad_norm > 0.0);
+
+    // DeepSeek-V3 dynamic load-balance bias must update after the GRPO step!
+    let moe_bias_after = &model.core[0].moe.as_ref().unwrap().router.load_balance_bias;
+    let moh_bias_after = &model.core[0]
+        .moh_gate
+        .as_ref()
+        .unwrap()
+        .router
+        .load_balance_bias;
+    assert!(
+        moe_bias_after.iter().any(|&b| b.abs() > 1e-6)
+            || moh_bias_after.iter().any(|&b| b.abs() > 1e-6),
+        "expected GRPO step to update MoH/MoE load_balance_bias: moe={moe_bias_after:?} moh={moh_bias_after:?}"
+    );
+}

@@ -4,6 +4,10 @@ use crate::swiglu::swiglu_activate;
 use coeus_autograd::{Parameter, Var};
 use coeus_core::{Float, FloatElement, MoiraiBackend};
 use coeus_tensor::Tensor;
+use tyche_core::{Counter, Seed, SplitMix64 as TycheSplitMix64, UserDomain};
+
+const MOE_UPCYCLE_DOMAIN_TAG: u64 = u64::from_le_bytes(*b"cnnmoe01");
+type MoeUpcycleStream = Counter<UserDomain<MOE_UPCYCLE_DOMAIN_TAG>, TycheSplitMix64>;
 
 /// Single bias-free SwiGLU expert (`down_proj(silu(gate_proj(x)) * up_proj(x))`).
 #[derive(Clone)]
@@ -160,18 +164,15 @@ where
     let mut g_vals = Vec::with_capacity(dst_inter * d_model);
     let mut u_vals = Vec::with_capacity(dst_inter * d_model);
     let mut d_vals = vec![T::ZERO; d_model * dst_inter];
-    let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let tyche_seed = Seed::new(seed);
+    let mut draw = 0_u64;
     let mut next_jitter = || -> f64 {
         if perturb_scale <= 0.0 {
             return 0.0;
         }
-        s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = s;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        let bits = (z ^ (z >> 31)) >> 11;
-        #[allow(clippy::cast_precision_loss)]
-        let u = (bits as f64) * (1.0 / ((1_u64 << 53) as f64)) * 2.0 - 1.0;
+        let d_idx = draw;
+        draw = draw.wrapping_add(1);
+        let u = MoeUpcycleStream::unit::<f64>(tyche_seed, 0, d_idx) * 2.0 - 1.0;
         u * perturb_scale
     };
 
