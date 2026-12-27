@@ -67,6 +67,11 @@ where
     Ok(Some(m.mean_kl))
 }
 
+pub(crate) fn resolve_router_warmup_lr(args: &LoopDistillArgs) -> f64 {
+    args.router_warmup_lr
+        .unwrap_or_else(|| (args.lr * 40.0).clamp(5e-4, 2e-3))
+}
+
 pub(crate) fn maybe_run_router_warmup<B>(
     args: &LoopDistillArgs,
     model: &mut LoopedCausalLm<f32, B>,
@@ -98,7 +103,7 @@ where
         oracle_weight: args.router_oracle_weight,
         warmup_steps: args.router_warmup_steps,
         soft_to_sparse: args.soft_to_sparse,
-        warmup_lr: args.lr,
+        warmup_lr: resolve_router_warmup_lr(args),
         kd_weight: warmup_kd.max(0.0),
         temperature: 2.0,
         max_grad_norm: 1.0,

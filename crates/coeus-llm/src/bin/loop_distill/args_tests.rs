@@ -294,3 +294,33 @@ fn parse_loop_distill_accepts_ce_weight_and_rejects_negative() {
             .contains(">= 0"));
     }
 }
+
+#[test]
+fn parse_and_resolve_router_warmup_lr() {
+    let explicit = parse_loop_distill_args(&to_vec(&["--scratch", "--router-warmup-lr", "1.5e-3"]))
+        .expect("valid router-warmup-lr")
+        .expect("not help");
+    assert_eq!(explicit.router_warmup_lr, Some(1.5e-3));
+    assert_eq!(
+        super::router_warmup::resolve_router_warmup_lr(&explicit),
+        1.5e-3
+    );
+
+    let low = parse_loop_distill_args(&to_vec(&["--scratch", "--lr", "2.5e-5"]))
+        .expect("low lr")
+        .expect("not help");
+    assert!((super::router_warmup::resolve_router_warmup_lr(&low) - 1e-3).abs() < 1e-12);
+
+    let high = parse_loop_distill_args(&to_vec(&["--scratch", "--lr", "3e-4"]))
+        .expect("high lr")
+        .expect("not help");
+    assert!((super::router_warmup::resolve_router_warmup_lr(&high) - 2e-3).abs() < 1e-12);
+
+    for bad in ["0", "-1e-3", "NaN"] {
+        assert!(
+            parse_loop_distill_args(&to_vec(&["--router-warmup-lr", bad]))
+                .expect_err(&format!("invalid router-warmup-lr '{bad}' must fail"))
+                .contains("> 0")
+        );
+    }
+}

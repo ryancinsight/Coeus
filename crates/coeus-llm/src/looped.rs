@@ -2797,18 +2797,16 @@ impl<
             )
             .map_err(|e| e.to_string())
         };
-        let normalize_aux =
-            |acc: Option<Var<T, B>>, count: usize| -> Result<Var<T, B>, String> {
-                match acc {
-                    Some(v) if count > 1 => {
-                        let inv =
-                            scalar_var(1.0 / <f64 as FloatElement>::from_count(count), &backend)?;
-                        coeus_autograd::mul(&v, &inv).map_err(|e| e.to_string())
-                    }
-                    Some(v) => Ok(v),
-                    None => zero_loss(),
+        let normalize_aux = |acc: Option<Var<T, B>>, count: usize| -> Result<Var<T, B>, String> {
+            match acc {
+                Some(v) if count > 1 => {
+                    let inv = scalar_var(1.0 / <f64 as FloatElement>::from_count(count), &backend)?;
+                    coeus_autograd::mul(&v, &inv).map_err(|e| e.to_string())
                 }
-            };
+                Some(v) => Ok(v),
+                None => zero_loss(),
+            }
+        };
         let moh_aux_loss = normalize_aux(moh_aux_acc, moh_aux_count)?;
         let moe_aux_loss = normalize_aux(moe_aux_acc, moe_aux_count)?;
         let router_z_loss = normalize_aux(router_z_acc, router_z_count)?;
@@ -4053,9 +4051,8 @@ mod tests {
             .forward_with_hidden_taps_and_aux(&ids, 1, 0, None)
             .expect("m3 forward_with_hidden_taps_and_aux");
 
-        let scalar = |v: &Var<f32, MoiraiBackend>| -> f32 {
-            v.tensor.to_vec().expect("aux to_vec")[0]
-        };
+        let scalar =
+            |v: &Var<f32, MoiraiBackend>| -> f32 { v.tensor.to_vec().expect("aux to_vec")[0] };
         let (moh1, moh3) = (scalar(&aux1.moh_aux_loss), scalar(&aux3.moh_aux_loss));
         let (moe1, moe3) = (scalar(&aux1.moe_aux_loss), scalar(&aux3.moe_aux_loss));
         let (z1, z3) = (scalar(&aux1.router_z_loss), scalar(&aux3.router_z_loss));

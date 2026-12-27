@@ -235,3 +235,66 @@ fn causal_mod_predictor_bce_and_sparse_decode_skip() {
         .expect("generate with sparse mod");
     assert!(gen.mod_tokens_skipped_pct > 0.0);
 }
+
+#[test]
+fn router_warmup_soft_to_sparse_holds_final_quarter_at_one() {
+    let mut base = CausalLmConfig::tiny_scratch(259);
+    base.num_hidden_layers = 4;
+    base.num_attention_heads = 4;
+    base.num_key_value_heads = 2;
+    base.head_dim = 16;
+    base.hidden_size = 64;
+    base.intermediate_size = 128;
+    let teacher = CausalLm::<f32, MoiraiBackend>::new(base.clone(), 17).expect("teacher");
+    let looped_cfg = LoopedConfig {
+        base,
+        prelude_layers: 1,
+        core_blocks: 1,
+        num_loops: 2,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: true,
+        log_length_scale_alpha: 0.1,
+        rope_table_cap: 256,
+        mol: crate::looped::MolConfig {
+            target_avg_loops: 1.5,
+            ..crate::looped::MolConfig::default()
+        },
+        mod_cfg: crate::looped::ModConfig::default(),
+        moh: Some(MixtureOfHeadsConfig::kv_grouped(2, 1, 1)),
+        moe: None,
+        moe_upcycle: MoeUpcycleStrategy::SplitWidth,
+    };
+    let mut student = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
+        &teacher,
+        looped_cfg,
+        LoopInitStrategy::StridedFirst,
+        0,
+        7,
+    )
+    .expect("student");
+    let seq = [1usize, 5, 12, 3, 9, 2, 7];
+    let sample = LoopedDistillSample {
+        input_ids: seq[..seq.len() - 1].to_vec(),
+        target_ids: seq[1..].to_vec(),
+        assistant_mask: vec![true; seq.len() - 1],
+        teacher_top_ids: None,
+        teacher_top_logprobs: None,
+        top_k: 0,
+        anchor_top_ids: None,
+        anchor_top_logprobs: None,
+        anchor_top_k: 0,
+    };
+    let cfg = RouterOracleConfig {
+        warmup_steps: 8,
+        soft_to_sparse: true,
+        oracle_weight: 0.1,
+        warmup_lr: 1e-3,
+        ..RouterOracleConfig::default()
+    };
+    let hist = run_router_oracle_warmup(&mut student, &[sample], &cfg, true).expect("warmup");
+    assert_eq!(hist.len(), 8);
+    assert!((hist[0].soft_alpha - 0.0).abs() < 1e-6);
+    assert!((hist[6].soft_alpha - 1.0).abs() < 1e-6);
+    assert!((hist[7].soft_alpha - 1.0).abs() < 1e-6);
+}
