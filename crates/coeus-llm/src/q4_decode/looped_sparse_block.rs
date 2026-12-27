@@ -256,6 +256,11 @@ impl LoopedQ4FusedMetalLm {
                 dev,
                 StridedView::new(&sd.compact_delta_buf, &l.md_2d),
                 F16::from_f32(residual_scale),
+                StridedView::new(&scratch.proj_buf, &l.md_2d),
+            )?;
+            MetalElementwiseOps::default().copy_strided_into::<2>(
+                dev,
+                StridedView::new(&scratch.proj_buf, &l.md_2d),
                 StridedView::new(&sd.compact_delta_buf, &l.md_2d),
             )?;
         }

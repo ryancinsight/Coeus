@@ -104,8 +104,8 @@ where
         max_grad_norm: 1.0,
     };
     write_line(&format!(
-        "--- Stage 0: Router Warmup (steps={}, aux_w={:.3}, soft_to_sparse={}, lr={:.1e}) ---",
-        wcfg.warmup_steps, wcfg.oracle_weight, wcfg.soft_to_sparse, wcfg.warmup_lr
+        "--- Stage 0: Router Warmup (steps={}, kd_w={:.2}, aux_w={:.3}, soft_to_sparse={}, lr={:.1e}) ---",
+        wcfg.warmup_steps, wcfg.kd_weight, wcfg.oracle_weight, wcfg.soft_to_sparse, wcfg.warmup_lr
     ))
     .map_err(|e| e.to_string())?;
     let hist = run_router_oracle_warmup(model, &samples, &wcfg, args.freeze_backbone)?;

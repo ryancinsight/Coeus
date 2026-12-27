@@ -471,12 +471,12 @@ mod tests {
         base.tie_word_embeddings = true;
         let cfg = LoopedConfig {
             base,
-            prelude_layers: 0,
+            prelude_layers: 1,
             core_blocks: 1,
             num_loops: 2,
             coda_layers: 0,
             shared_kv_across_loops: true,
-            use_prelude_injection: false,
+            use_prelude_injection: true,
             log_length_scale_alpha: 0.0,
             rope_table_cap: 128,
             mol: MolConfig {
@@ -533,5 +533,18 @@ mod tests {
             qm.can_run_sparse_mol_mod(1, true),
             "post-distill model with frozen prelude_gate/norm_bias_scale and lora_rank=0 must stay on zero-D2H path"
         );
+        // Also execute live Metal decode with non-unit residual_scale (regression for aliasing bug).
+        if coeus_metal::metal_supports_f16().unwrap_or(false) {
+            let gen_cfg = crate::generate::GenerationConfig {
+                max_new_tokens: 2,
+                temperature: 0.0,
+                top_p: 1.0,
+                ..crate::generate::GenerationConfig::default()
+            };
+            let out = qm
+                .generate_with_metrics(&[1, 2, 3], &gen_cfg)
+                .expect("zero-D2H decode with non-unit residual_scale must not alias");
+            assert_eq!(out.generation.tokens.len(), 2);
+        }
     }
 }
