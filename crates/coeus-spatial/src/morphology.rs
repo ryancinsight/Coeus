@@ -8,8 +8,11 @@ use aequitas::{
 };
 use gaia_cartesian::CartesianSampling;
 
+use crate::KernelError;
+
 /// Each stage of a composed operation uses the same boundary rule.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub enum Operation {
     /// Minimum over the footprint.
     Erode,
@@ -23,6 +26,7 @@ pub enum Operation {
 
 /// Flat morphology of finite f32 samples.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub enum Samples {
     /// Nonzero is true. Outside is false. The result contains zeros and ones.
     Binary,
@@ -40,15 +44,15 @@ pub struct Plan<const D: usize> {
     offsets: Vec<[isize; D]>,
 }
 
-fn volume<const D: usize>(shape: [usize; D]) -> Result<usize, &'static str> {
+fn volume<const D: usize>(shape: [usize; D]) -> Result<usize, KernelError> {
     if D == 0 || shape.contains(&0) {
-        return Err("expected a positive rank and nonempty axes");
+        return Err(KernelError::Grid);
     }
     shape
         .into_iter()
         .try_fold(1usize, usize::checked_mul)
         .filter(|&n| n <= isize::MAX as usize / size_of::<f32>())
-        .ok_or("shape exceeds addressable storage")
+        .ok_or(KernelError::TooLarge)
 }
 
 fn coordinate<const D: usize>(mut i: usize, shape: [usize; D]) -> [usize; D] {
@@ -68,9 +72,9 @@ impl<const D: usize> Plan<D> {
         size: [usize; D],
         mask: &[bool],
         anchor: [usize; D],
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, KernelError> {
         if volume(size)? != mask.len() || (0..D).any(|a| anchor[a] >= size[a]) {
-            return Err("invalid footprint size or anchor");
+            return Err(KernelError::Footprint);
         }
         Self::compile(
             shape,
@@ -85,17 +89,17 @@ impl<const D: usize> Plan<D> {
     pub fn ball<U: Unit<dimensions::Length>>(
         grid: CartesianSampling<f64, U, D>,
         radius: Length,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, KernelError> {
         let r = radius.in_unit::<U>();
         if !r.is_finite() || r < 0.0 {
-            return Err("expected a finite nonnegative physical radius");
+            return Err(KernelError::Footprint);
         }
         let h = grid.spacing_in_unit();
         let mut anchor = [0; D];
         for a in 0..D {
             let extent = (r / h[a]).floor();
             if extent > (isize::MAX / 4) as f64 {
-                return Err("physical footprint is too large");
+                return Err(KernelError::TooLarge);
             }
             // Division can round down below a closed boundary even when
             // multiplying the next index by h gives exactly r.
@@ -123,13 +127,13 @@ impl<const D: usize> Plan<D> {
         anchor: [usize; D],
         selected: Option<usize>,
         include: impl Fn(usize, &[isize; D]) -> bool,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, KernelError> {
         let count = volume(shape)?;
         let n = volume(size)?;
         let mut offsets = Vec::new();
         offsets
             .try_reserve_exact(selected.unwrap_or(n))
-            .map_err(|_| "footprint allocation failed")?;
+            .map_err(|_| KernelError::TooLarge)?;
         for i in 0..n {
             let at = coordinate(i, size);
             let delta = std::array::from_fn(|a| at[a] as isize - anchor[a] as isize);
@@ -138,7 +142,7 @@ impl<const D: usize> Plan<D> {
             }
         }
         if offsets.is_empty() {
-            return Err("empty structuring element");
+            return Err(KernelError::Footprint);
         }
         offsets.shrink_to_fit();
         Ok(Self {
@@ -167,9 +171,9 @@ impl<const D: usize> Plan<D> {
         input: &[f32],
         op: Operation,
         samples: Samples,
-    ) -> Result<Vec<f32>, &'static str> {
+    ) -> Result<Vec<f32>, KernelError> {
         if input.len() != self.count {
-            return Err("wrong input length");
+            return Err(KernelError::Length);
         }
         let mut out = vec![0.; self.count];
         self.apply_into(
@@ -190,17 +194,17 @@ impl<const D: usize> Plan<D> {
         samples: Samples,
         out: &mut [f32],
         scratch: &mut [f32],
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), KernelError> {
         if input.len() != self.count
             || out.len() != self.count
             || scratch.len() < self.scratch_len(op)
         {
-            return Err("wrong buffer length");
+            return Err(KernelError::Length);
         }
         if matches!(samples,Samples::Constant(c) if !c.is_finite())
             || input.iter().any(|x| !x.is_finite())
         {
-            return Err("expected finite samples and boundary");
+            return Err(KernelError::NotFinite);
         }
         let pass = |src: &[f32], dst: &mut [f32], dilate: bool| match samples {
             Samples::Binary => self.pass::<true>(src, dst, dilate, Some(0.)),

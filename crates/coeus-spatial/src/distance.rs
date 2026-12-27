@@ -1,7 +1,7 @@
 //! Meijster–Roerdink–Hesselink (2000) core EDT routines.
 //!
 //! Adapted from RITK's exact physical EDT (ryancinsight/ritk, d1e2064).
-use crate::Grid3;
+use crate::{Grid3, KernelError};
 
 /// Index differences are exact for addressable image rows up to 2^53.
 /// Form the physical displacement before squaring, so even a spacing
@@ -114,6 +114,7 @@ fn meijster_row(costs: &[f64], spacing: f64, envelope: &mut Vec<Segment>, out: &
 
 /// Output convention. Unsigned transforms use true samples as sites.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Measure {
     /// Physical distance to a true voxel centre.
     Euclidean,
@@ -126,7 +127,7 @@ pub enum Measure {
 /// Exact separable transform, with f64 envelope calculations and f32 output.
 /// An absent target class has infinite distance. For signed all-true data
 /// the result is negative infinity. The two signs share both work buffers.
-pub fn distance_map(fg: &[bool], grid: Grid3, measure: Measure) -> Result<Vec<f32>, &'static str> {
+pub fn distance_map(fg: &[bool], grid: Grid3, measure: Measure) -> Result<Vec<f32>, KernelError> {
     grid.check(fg.len())?;
     let mut output = vec![0.0; fg.len()];
     let mut first = vec![0.0; fg.len()];

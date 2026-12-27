@@ -17,6 +17,27 @@ pub use front::{
     arrival, flat_row, maintain_distance, redistance_sample, seed_distance, upwind, upwind_band,
 };
 
+/// Why a kernel refused its input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum KernelError {
+    /// An extent is zero, the rank is zero, or a spacing is not positive and finite.
+    #[error("expected positive extents and finite positive spacing")]
+    Grid,
+    /// The shape or the footprint exceeds addressable storage.
+    #[error("shape or footprint exceeds addressable storage")]
+    TooLarge,
+    /// A buffer does not match the grid, or the active band and its buffers differ.
+    #[error("buffer length differs from the grid or the active band")]
+    Length,
+    /// A sample, a speed or the value beyond the image is not finite.
+    #[error("expected finite samples, speeds and boundary")]
+    NotFinite,
+    /// The footprint is empty, or its size, anchor or radius is not valid.
+    #[error("invalid footprint, anchor or radius")]
+    Footprint,
+}
+
 /// Validated Cartesian lattice with axes in tensor storage order.
 #[derive(Clone, Copy, Debug)]
 pub struct Grid3 {
@@ -27,15 +48,15 @@ pub struct Grid3 {
 
 impl Grid3 {
     /// Accept dimensions and spacings in the same order, in one chosen length unit.
-    pub fn new(dims: [usize; 3], spacing: [f64; 3]) -> Result<Self, &'static str> {
+    pub fn new(dims: [usize; 3], spacing: [f64; 3]) -> Result<Self, KernelError> {
         if dims.contains(&0) || spacing.iter().any(|&h| !h.is_finite() || h <= 0.0) {
-            return Err("expected positive extents and finite positive spacing");
+            return Err(KernelError::Grid);
         }
         let count = dims
             .into_iter()
             .try_fold(1usize, usize::checked_mul)
             .filter(|&n| n <= isize::MAX as usize / size_of::<f64>())
-            .ok_or("grid exceeds addressable physical storage")?;
+            .ok_or(KernelError::TooLarge)?;
         Ok(Self {
             dims,
             spacing,
@@ -46,7 +67,7 @@ impl Grid3 {
     /// Import Gaia sampling in the caller's coordinate unit and axis order.
     pub fn from_sampling<U: Unit<dimensions::Length>>(
         sampling: CartesianSampling<f64, U, 3>,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, KernelError> {
         Self::new(sampling.shape(), sampling.spacing_in_unit())
     }
 
@@ -65,10 +86,14 @@ impl Grid3 {
         self.spacing
     }
 
-    fn check(self, len: usize) -> Result<(), &'static str> {
+    fn check(self, len: usize) -> Result<(), KernelError> {
         if len != self.count {
-            return Err("buffer length differs from grid size");
+            return Err(KernelError::Length);
         }
         Ok(())
     }
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeExample;

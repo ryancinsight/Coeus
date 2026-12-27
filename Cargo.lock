@@ -678,6 +678,7 @@ dependencies = [
  "aequitas 0.14.2",
  "gaia-cartesian",
  "moirai-runtime",
+ "thiserror",
 ]
 
 [[package]]
