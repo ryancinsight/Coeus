@@ -57,8 +57,13 @@ fn q4_friendly_base_cfg(num_layers: usize) -> CausalLmConfig {
     }
 }
 
+use std::sync::Mutex;
+
+static METAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[test]
 fn metal_looped_q4_and_q8_parity_adapters_mol_batched_and_eviction() {
+    let _guard = METAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !coeus_metal::metal_supports_f16().unwrap_or(false) {
         return;
     }
@@ -324,6 +329,7 @@ fn metal_looped_q4_and_q8_parity_adapters_mol_batched_and_eviction() {
 
 #[test]
 fn metal_moh_and_sparse_moe_q4_q8_parity_and_long_context_stability() {
+    let _guard = METAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !coeus_metal::metal_supports_f16().unwrap_or(false) {
         return;
     }
@@ -358,6 +364,8 @@ fn metal_moh_and_sparse_moe_q4_q8_parity_and_long_context_stability() {
             bias_update_rate: 0.005,
             bias_clamp: 2.0,
         },
+        routed_window_size: None,
+        routed_sink_tokens: 0,
     };
     let moe_cfg = MoeConfig {
         num_shared_experts: 1,
@@ -414,6 +422,9 @@ fn metal_moh_and_sparse_moe_q4_q8_parity_and_long_context_stability() {
         teacher_top_ids: None,
         teacher_top_logprobs: None,
         top_k: 0,
+        anchor_top_ids: None,
+        anchor_top_logprobs: None,
+        anchor_top_k: 0,
     };
     let mut trainer = LoopedDistillTrainer::new(
         &metal_model,
@@ -581,6 +592,7 @@ fn metal_moh_and_sparse_moe_q4_q8_parity_and_long_context_stability() {
 #[test]
 #[ignore = "explicit M4 Max 0.6B-scale throughput benchmark"]
 fn bench_metal_looped_q4_q8_0_6b_scale_throughput() {
+    let _guard = METAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !coeus_metal::metal_supports_f16().unwrap_or(false) {
         return;
     }
@@ -817,6 +829,8 @@ fn bench_metal_looped_q4_q8_0_6b_scale_throughput() {
                 bias_update_rate: 0.005,
                 bias_clamp: 2.0,
             },
+            routed_window_size: None,
+            routed_sink_tokens: 0,
         }),
         moe: Some(MoeConfig {
             num_shared_experts: 1,
@@ -879,4 +893,261 @@ fn bench_metal_looped_q4_q8_0_6b_scale_throughput() {
             mm_b8.aggregate_tok_per_sec,
         );
     }
+}
+
+#[test]
+fn metal_sparse_moh_tiered_window_parity_and_zero_steady_misses() {
+    let _guard = METAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !coeus_metal::metal_supports_f16().unwrap_or(false) {
+        return;
+    }
+    let mut base = q4_friendly_base_cfg(4);
+    base.hidden_size = 128;
+    base.intermediate_size = 256;
+    base.num_attention_heads = 4;
+    base.num_key_value_heads = 2;
+    base.head_dim = 64; // triggers head-masked o_proj kernel too (d_head % 64 == 0)
+
+    let moh_cfg = MixtureOfHeadsConfig {
+        num_shared_heads: 1,
+        top_k_routed: 1,
+        route_by_kv_group: true,
+        shared_weight_scale: 1.0,
+        routed_weight_scale: 1.0,
+        router: RouterConfig {
+            num_slots: 1,
+            top_k: 1,
+            score_kind: RouterScoreKind::Sigmoid,
+            norm_topk_prob: true,
+            pre_norm: true,
+            norm_eps: 1e-6,
+            logit_softcap: Some(20.0),
+            balance_loss_weight: 0.01,
+            z_loss_weight: 1e-3,
+            bias_update_rate: 0.0,
+            bias_clamp: 2.0,
+        },
+        routed_window_size: Some(4),
+        routed_sink_tokens: 2,
+    };
+    let moe_cfg = MoeConfig {
+        num_shared_experts: 1,
+        num_routed_experts: 4,
+        top_k_experts: 2,
+        shared_intermediate_size: 128,
+        expert_intermediate_size: 64,
+        routed_scale_init: 0.75,
+        router: RouterConfig {
+            num_slots: 4,
+            top_k: 2,
+            score_kind: RouterScoreKind::Softmax,
+            norm_topk_prob: true,
+            pre_norm: true,
+            norm_eps: 1e-6,
+            logit_softcap: Some(20.0),
+            balance_loss_weight: 0.01,
+            z_loss_weight: 1e-3,
+            bias_update_rate: 0.0,
+            bias_clamp: 2.0,
+        },
+    };
+    let looped_cfg = LoopedConfig {
+        base: base.clone(),
+        prelude_layers: 1,
+        core_blocks: 1,
+        num_loops: 2,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: true,
+        log_length_scale_alpha: 0.05,
+        rope_table_cap: 256,
+        mol: MolConfig {
+            enabled: false,
+            target_avg_loops: 2.0,
+            budget_loss_weight: 0.0,
+            exit_threshold: 1.0,
+            min_loops: 1,
+        },
+        mod_cfg: ModConfig::default(),
+        moh: Some(moh_cfg),
+        moe: Some(moe_cfg),
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+    let cpu_model = LoopedCausalLm::<f32, MoiraiBackend>::new(looped_cfg, 0, 909).unwrap();
+
+    // Prompt length 12 > sink(2) + routed_window(4) exercises head-tiered KV windowing.
+    let prompt: Vec<usize> = vec![3, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43];
+    let vocab = base.vocab_size;
+
+    let (ref_all, _) = cpu_model.forward_logits_and_aux(&prompt, 1).unwrap();
+    let ref_slice = ref_all.tensor.as_slice();
+    let ref_last = ref_slice[(prompt.len() - 1) * vocab..prompt.len() * vocab].to_vec();
+    assert_eq!(ref_last.len(), vocab);
+
+    let gen_cfg = GenerationConfig {
+        max_new_tokens: 12,
+        temperature: 0.0,
+        repetition_penalty: 1.0,
+        stop_token_ids: vec![2],
+        ..GenerationConfig::default()
+    };
+    let prompts_b8: Vec<&[usize]> = vec![prompt.as_slice(); 8];
+
+    for (tag, scheme, min_cos) in [
+        ("Q8", QuantScheme::Q8Group64, 0.999),
+        ("Q4", QuantScheme::Q4Group64, 0.94),
+    ] {
+        let m_q =
+            LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(&cpu_model, scheme, false)
+                .unwrap();
+        let got_last = m_q.forward_last_logits_f32(&prompt).unwrap();
+        let cos = cosine_sim(&ref_last, &got_last);
+        assert!(
+            cos > min_cos,
+            "SparseMoH+SparseMoE {tag} tiered window parity failed: cos={cos:.6} <= {min_cos}"
+        );
+        // Warmup then measure steady-state cache/pool misses.
+        let _ = m_q.generate_with_metrics(&prompt, &gen_cfg).unwrap();
+        let b1 = m_q.generate_with_metrics(&prompt, &gen_cfg).unwrap();
+        assert_eq!(
+            b1.telemetry.steady_bind_group_misses, 0,
+            "{tag} SparseMoH+MoE B=1 must have 0 steady bind-group misses"
+        );
+        assert_eq!(
+            b1.telemetry.decode_storage_pool_misses, 0,
+            "{tag} SparseMoH+MoE B=1 must have 0 storage-pool misses"
+        );
+        let _ = m_q
+            .generate_batched_with_metrics(&prompts_b8, &gen_cfg)
+            .unwrap();
+        let b8 = m_q
+            .generate_batched_with_metrics(&prompts_b8, &gen_cfg)
+            .unwrap();
+        assert_eq!(b8.sequences.len(), 8);
+        assert_eq!(
+            b8.telemetry.steady_bind_group_misses, 0,
+            "{tag} SparseMoH+MoE B=8 must have 0 steady bind-group misses"
+        );
+        assert_eq!(
+            b8.telemetry.decode_storage_pool_misses, 0,
+            "{tag} SparseMoH+MoE B=8 must have 0 storage-pool misses"
+        );
+    }
+}
+
+#[test]
+#[ignore = "live Apple Silicon M4 Max kv_len=4096 SparseMoH Flash-Decode KV-bandwidth benchmark"]
+fn bench_metal_sparse_moh_long_context_kv_speedup() {
+    let _guard = METAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use coeus_metal::fused_q4::{
+        ComputeDevice, FlashAttentionDecodeOps, FlashDecodeConfig, HeadMaskedFlashDecodeConfig,
+        MetalFlashAttentionDecodeOps,
+    };
+    use coeus_metal::metal_device;
+    use eunomia::F16;
+    use std::time::Instant;
+
+    let dev = metal_device().unwrap();
+    let batch = 1usize;
+    let n_q = 16usize;
+    let n_kv = 8usize;
+    let d_head = 128usize;
+    let kv_len = 4096usize;
+    let scale = 1.0_f32 / (d_head as f32).sqrt();
+
+    let q_host: Vec<F16> = (0..batch * n_q * d_head)
+        .map(|i| F16::from_f32(((i % 17) as f32 - 8.0) * 0.05))
+        .collect();
+    let kv_host: Vec<F16> = (0..batch * n_kv * kv_len * d_head)
+        .map(|i| F16::from_f32(((i % 23) as f32 - 11.0) * 0.02))
+        .collect();
+    // 1 shared KV group (group 0) + 1 routed KV group (group 3) => 6/8 (75%) KV heads skipped!
+    let mut hw_host = vec![F16::from_f32(0.0); batch * n_q];
+    let n_rep = n_q / n_kv;
+    for r in 0..n_rep {
+        hw_host[r] = F16::from_f32(1.0);
+        hw_host[3 * n_rep + r] = F16::from_f32(1.0);
+    }
+    let q = dev.upload(&q_host).unwrap();
+    let k = dev.upload(&kv_host).unwrap();
+    let v = dev.upload(&kv_host).unwrap();
+    let hw = dev.upload(&hw_host).unwrap();
+    let out = dev.alloc_uninitialized::<F16>(batch * n_q * d_head).unwrap();
+
+    let base_cfg = FlashDecodeConfig {
+        batch,
+        n_q,
+        n_kv,
+        d_head,
+        kv_stride: kv_len,
+        kv_len,
+        scale,
+        window_size: None,
+        num_sink_tokens: 0,
+    };
+    let hm_full_cfg = HeadMaskedFlashDecodeConfig {
+        base: base_cfg,
+        num_shared_kv_heads: 1,
+        routed_window_size: None,
+        routed_sink_tokens: 0,
+    };
+    let hm_tiered_cfg = HeadMaskedFlashDecodeConfig {
+        base: base_cfg,
+        num_shared_kv_heads: 1,
+        routed_window_size: Some(128),
+        routed_sink_tokens: 4,
+    };
+    let ops = MetalFlashAttentionDecodeOps::default();
+    let iters = 200usize;
+    let dispatches_per_iter = 28usize; // 28-layer Qwen3-0.6B equivalent
+
+    // Warmup all three pipelines.
+    dev.with_batch(|d| {
+        ops.flash_decode_into(d, &q, &k, &v, &out, base_cfg)?;
+        ops.flash_decode_head_masked_into(d, &q, &k, &v, &hw, &out, hm_full_cfg)?;
+        ops.flash_decode_head_masked_into(d, &q, &k, &v, &hw, &out, hm_tiered_cfg)
+    })
+    .unwrap();
+
+    let t_dense = Instant::now();
+    for _ in 0..iters {
+        dev.with_batch(|d| {
+            for _ in 0..dispatches_per_iter {
+                ops.flash_decode_into(d, &q, &k, &v, &out, base_cfg)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    let dense_ms = t_dense.elapsed().as_secs_f64() * 1e3 / (iters as f64);
+
+    let t_sparse = Instant::now();
+    for _ in 0..iters {
+        dev.with_batch(|d| {
+            for _ in 0..dispatches_per_iter {
+                ops.flash_decode_head_masked_into(d, &q, &k, &v, &hw, &out, hm_full_cfg)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    let sparse_ms = t_sparse.elapsed().as_secs_f64() * 1e3 / (iters as f64);
+
+    let t_tiered = Instant::now();
+    for _ in 0..iters {
+        dev.with_batch(|d| {
+            for _ in 0..dispatches_per_iter {
+                ops.flash_decode_head_masked_into(d, &q, &k, &v, &hw, &out, hm_tiered_cfg)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    let tiered_ms = t_tiered.elapsed().as_secs_f64() * 1e3 / (iters as f64);
+
+    eprintln!(
+        "[KV_LEN=4096 28L FLASH-DECODE] dense={dense_ms:.3} ms | SparseMoH(2/8 KV)={sparse_ms:.3} ms ({:.2}x) | SparseMoH(2/8 KV + win=128)={tiered_ms:.3} ms ({:.2}x)",
+        dense_ms / sparse_ms.max(1e-9),
+        dense_ms / tiered_ms.max(1e-9),
+    );
 }

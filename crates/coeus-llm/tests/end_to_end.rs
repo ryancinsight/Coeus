@@ -3638,6 +3638,9 @@ fn looped_stage1_distill_and_stage2_grpo_cpu() {
         teacher_top_ids: None,
         teacher_top_logprobs: None,
         top_k: 0,
+        anchor_top_ids: None,
+        anchor_top_logprobs: None,
+        anchor_top_k: 0,
     };
     let mut trainer = LoopedDistillTrainer::new(
         &model,
@@ -4068,6 +4071,9 @@ fn looped_batch2_mod_non_shared_kv_mol_grads_and_chunked_mod_beyond_cap() {
         teacher_top_ids: None,
         teacher_top_logprobs: None,
         top_k: 0,
+        anchor_top_ids: None,
+        anchor_top_logprobs: None,
+        anchor_top_k: 0,
     };
     let t_logits =
         coeus_tensor::Tensor::zeros_on([seq.len(), base.vocab_size], &MoiraiBackend).unwrap();
@@ -4234,6 +4240,9 @@ fn looped_freeze_embeddings_chunked_kd_and_single_token_decode_parity() {
         teacher_top_ids: Some(top_ids),
         teacher_top_logprobs: Some(top_lps),
         top_k: k,
+        anchor_top_ids: None,
+        anchor_top_logprobs: None,
+        anchor_top_k: 0,
     };
     let t_tap =
         coeus_tensor::Tensor::ones_on([1, seq.len(), base.hidden_size], &MoiraiBackend).unwrap();
@@ -4389,6 +4398,9 @@ fn looped_multichunk_grad_parity_error_guards_untied_freeze_and_rezero_mol_decod
         teacher_top_ids: Some(top_ids),
         teacher_top_logprobs: Some(top_lps),
         top_k: k,
+        anchor_top_ids: None,
+        anchor_top_logprobs: None,
+        anchor_top_k: 0,
     };
     let dense_t =
         coeus_tensor::Tensor::zeros_on([seq.len(), base.vocab_size], &MoiraiBackend).unwrap();
@@ -4597,6 +4609,9 @@ fn looped_moh_and_moe_stability_distill_bias_update_and_decode_parity() {
         teacher_top_ids: None,
         teacher_top_logprobs: None,
         top_k: 0,
+        anchor_top_ids: None,
+        anchor_top_logprobs: None,
+        anchor_top_k: 0,
     };
 
     let (logits0, aux0) = model.forward_logits_and_aux(&seq, 1).unwrap();
@@ -5013,4 +5028,114 @@ fn grpo_moh_moe_propagates_router_aux_and_updates_load_balance_bias() {
             || moh_bias_after.iter().any(|&b| b.abs() > 1e-6),
         "expected GRPO step to update MoH/MoE load_balance_bias: moe={moe_bias_after:?} moh={moh_bias_after:?}"
     );
+}
+
+#[test]
+fn cycle16_sparse_anchor_kl_freeze_backbone_and_wave_eq_eval() {
+    use coeus_llm::continual::eval::{score_answer_probe, AnswerEvalSuite};
+    use coeus_llm::{
+        LoopedCausalLm, LoopedConfig, LoopedDistillSample, LoopedDistillTrainer, ModConfig,
+        MolConfig,
+    };
+    use coeus_nn::{MixtureOfHeadsConfig, MoeConfig, MoeUpcycleStrategy};
+
+    // 1. `physics_wave_equation` probe accepts explicit `(r, t)` derivative notation.
+    let suite = AnswerEvalSuite::atlas_default();
+    let wave = suite
+        .probes
+        .iter()
+        .find(|p| p.id == "physics_wave_equation")
+        .expect("physics_wave_equation probe present");
+    for ans in [
+        "∇²p - (1/c^2) d^2p(r, t)/dt^2 = 0",
+        "∇^2 p - (1/c_0^2) d²p(r,t)/dt² = 0",
+    ] {
+        let (ok, _, why) = score_answer_probe(wave, ans);
+        assert!(ok, "wave equation probe rejected '{ans}': {why:?}");
+    }
+
+    // 2. `freeze_backbone_preserving_routing` freezes dense/shared weights while
+    //    keeping MoH gate, MoE router + routed experts + routed_scale, and loop adapters trainable.
+    let base = CausalLmConfig::tiny_scratch(259);
+    let moh_cfg = MixtureOfHeadsConfig::kv_grouped(base.num_key_value_heads, 1, 1);
+    let moe_cfg = MoeConfig::with_shared_expert(4, 2, base.intermediate_size, 32);
+    let looped_cfg = LoopedConfig {
+        base: base.clone(),
+        prelude_layers: 1,
+        core_blocks: 1,
+        num_loops: 2,
+        coda_layers: 0,
+        shared_kv_across_loops: true,
+        use_prelude_injection: true,
+        log_length_scale_alpha: 0.0,
+        rope_table_cap: 128,
+        mol: MolConfig {
+            enabled: false,
+            target_avg_loops: 2.0,
+            budget_loss_weight: 0.0,
+            exit_threshold: 1.0,
+            min_loops: 1,
+        },
+        mod_cfg: ModConfig::default(),
+        moh: Some(moh_cfg),
+        moe: Some(moe_cfg),
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+    let mut model = LoopedCausalLm::<f32, MoiraiBackend>::new(looped_cfg, 4, 707).unwrap();
+    model.freeze_backbone_preserving_routing().unwrap();
+    assert!(model.embed_tokens.weight.grad.is_none());
+    assert!(model.core[0].self_attn.q_proj.weight.grad.is_none());
+    assert!(model.core[0].input_layernorm.weight.grad.is_none());
+    let moe = model.core[0].moe.as_ref().unwrap();
+    assert!(moe.shared_experts[0].gate_proj.weight.grad.is_none());
+    assert!(moe.router.gate.weight.grad.is_some());
+    assert!(moe.routed_experts[0].gate_proj.weight.grad.is_some());
+    assert!(moe.routed_scale.grad.is_some());
+    let moh = model.core[0].moh_gate.as_ref().unwrap();
+    assert!(moh.router.gate.weight.grad.is_some());
+    assert!(moh.routed_scale.grad.is_some());
+    assert!(model.loop_adapters[0][0].residual_scale.grad.is_some());
+
+    // 3. Sparse top-K anchor KL: finite loss/grad, and mismatched length returns Err.
+    let seq = vec![1, 5, 9, 13, 17, 21];
+    let k = 4usize;
+    let mut a_ids = Vec::with_capacity(seq.len() * k);
+    let mut a_lps = Vec::with_capacity(seq.len() * k);
+    for t in 0..seq.len() {
+        for j in 0..k {
+            a_ids.push(((t + j + 2) % base.vocab_size) as u32);
+            a_lps.push(-0.4_f32 - (j as f32) * 0.3);
+        }
+    }
+    let sample = LoopedDistillSample {
+        input_ids: seq.clone(),
+        target_ids: vec![5, 9, 13, 17, 21, 25],
+        assistant_mask: vec![false, true, true, true, true, true],
+        teacher_top_ids: None,
+        teacher_top_logprobs: None,
+        top_k: 0,
+        anchor_top_ids: Some(a_ids),
+        anchor_top_logprobs: Some(a_lps),
+        anchor_top_k: k,
+    };
+    let loss_cfg = HybridDistillationConfig {
+        ce_weight: 0.0,
+        kd_weight: 0.0,
+        anchor_kl_weight: 0.5,
+        ..HybridDistillationConfig::default()
+    };
+    let mut trainer =
+        LoopedDistillTrainer::new(&model, 1e-3, 0.0, 1.0, 1, 4, loss_cfg, 0.0).unwrap();
+    let m = trainer
+        .train_step(&mut model, &sample, None, None, None)
+        .unwrap();
+    assert!(m.total_loss.is_finite() && m.grad_norm.is_finite() && m.grad_norm > 0.0);
+
+    let bad_anchor = LoopedDistillSample {
+        anchor_top_ids: Some(vec![0u32; 2]),
+        ..sample
+    };
+    assert!(trainer
+        .train_step(&mut model, &bad_anchor, None, None, None)
+        .is_err());
 }

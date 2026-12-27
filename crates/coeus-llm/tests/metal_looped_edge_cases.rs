@@ -60,8 +60,13 @@ fn base_cfg(num_layers: usize) -> CausalLmConfig {
 /// 2. Non-shared KV + MoL `exit_threshold < 1.0` stays KV-synchronized with CPU parity.
 /// 3. `prelude_layers = 0`, `coda_layers = 0`, `use_prelude_injection = false` with non-zero
 ///    `prelude_gate` does NOT read uninitialized `prelude_ctx_buf`.
+use std::sync::Mutex;
+
+static METAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[test]
 fn metal_looped_per_row_mol_batched_non_shared_kv_and_empty_prelude_coda() {
+    let _guard = METAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !coeus_metal::metal_supports_f16().unwrap_or(false) {
         return;
     }
@@ -220,6 +225,7 @@ fn metal_looped_per_row_mol_batched_non_shared_kv_and_empty_prelude_coda() {
 ///    `B=8` batched decode with staggered EOS, and `keep_lm_head_f16 = false` vs `true`.
 #[test]
 fn metal_long_context_past_rope_cap_mixed_dense_moe_and_full_combo_b8() {
+    let _guard = METAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !coeus_metal::metal_supports_f16().unwrap_or(false) {
         return;
     }
@@ -340,6 +346,8 @@ fn metal_long_context_past_rope_cap_mixed_dense_moe_and_full_combo_b8() {
             score_kind: RouterScoreKind::Softmax,
             ..RouterConfig::new(4, 2)
         },
+        routed_window_size: None,
+        routed_sink_tokens: 0,
     };
     let moe_routed_only = MoeConfig {
         num_shared_experts: 0,
@@ -451,6 +459,7 @@ fn metal_long_context_past_rope_cap_mixed_dense_moe_and_full_combo_b8() {
 
 #[test]
 fn metal_cli_loop_distill_q4_q8_moh_moe_batched_smoke() {
+    let _guard = METAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !coeus_metal::metal_supports_f16().unwrap_or(false) {
         return;
     }
