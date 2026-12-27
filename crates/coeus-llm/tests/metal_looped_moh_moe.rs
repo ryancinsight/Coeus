@@ -1105,8 +1105,12 @@ fn bench_metal_sparse_moh_long_context_kv_speedup() {
     let k = dev.upload(&k_host).unwrap();
     let v = dev.upload(&v_host).unwrap();
     let hw = dev.upload(&hw_host).unwrap();
-    let out = dev.alloc_uninitialized::<F16>(batch * n_q * d_head).unwrap();
-    let out_dense = dev.alloc_uninitialized::<F16>(batch * n_q * d_head).unwrap();
+    let out = dev
+        .alloc_uninitialized::<F16>(batch * n_q * d_head)
+        .unwrap();
+    let out_dense = dev
+        .alloc_uninitialized::<F16>(batch * n_q * d_head)
+        .unwrap();
 
     let base_cfg = FlashDecodeConfig {
         batch,
@@ -1161,10 +1165,8 @@ fn bench_metal_sparse_moh_long_context_kv_speedup() {
             }
         }
     }
-    dev.with_batch(|d| {
-        ops.flash_decode_head_masked_into(d, &q, &k, &v, &hw, &out, hm_tiered_cfg)
-    })
-    .unwrap();
+    dev.with_batch(|d| ops.flash_decode_head_masked_into(d, &q, &k, &v, &hw, &out, hm_tiered_cfg))
+        .unwrap();
     dev.synchronize().unwrap();
 
     let t_dense = Instant::now();

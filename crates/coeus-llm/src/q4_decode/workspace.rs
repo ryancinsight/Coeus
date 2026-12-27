@@ -40,6 +40,19 @@ pub(crate) struct ExtraScratchSpec {
     pub(crate) extra_mlp_inters: Vec<usize>,
 }
 
+pub(crate) type MoeShapeScratch = (
+    usize,
+    usize,
+    MetalBuffer<u32>,
+    MetalBuffer<f32>,
+    MetalBuffer<F16>,
+);
+pub(crate) type MoeBufferTriple<'a> = (
+    &'a MetalBuffer<u32>,
+    &'a MetalBuffer<f32>,
+    &'a MetalBuffer<F16>,
+);
+
 pub(crate) struct Q4StepScratch {
     pub(crate) token_ids: MetalBuffer<u32>,
     pub(crate) h_buf: MetalBuffer<F16>,
@@ -63,8 +76,7 @@ pub(crate) struct Q4StepScratch {
     pub(crate) moh_weights_buf: Option<MetalBuffer<F16>>,
     pub(crate) moe_tmp_buf: Option<MetalBuffer<F16>>,
     /// Exact-sized `(top_k, inter, indices, weights, mlp_in)` buffers per SparseMoE shape.
-    pub(crate) moe_scratch_by_shape:
-        Vec<(usize, usize, MetalBuffer<u32>, MetalBuffer<f32>, MetalBuffer<F16>)>,
+    pub(crate) moe_scratch_by_shape: Vec<MoeShapeScratch>,
 }
 
 impl Q4StepScratch {
@@ -193,13 +205,7 @@ impl Q4StepScratch {
             None
         };
 
-        let mut moe_scratch_by_shape: Vec<(
-            usize,
-            usize,
-            MetalBuffer<u32>,
-            MetalBuffer<f32>,
-            MetalBuffer<F16>,
-        )> = Vec::new();
+        let mut moe_scratch_by_shape: Vec<MoeShapeScratch> = Vec::new();
         for &(top_k, r_inter) in &extra.moe_shapes {
             if top_k == 0
                 || r_inter == 0
@@ -311,7 +317,7 @@ impl Q4StepScratch {
         &self,
         top_k: usize,
         inter: usize,
-    ) -> Result<(&MetalBuffer<u32>, &MetalBuffer<f32>, &MetalBuffer<F16>), HephaestusError> {
+    ) -> Result<MoeBufferTriple<'_>, HephaestusError> {
         for (tk, ri, idx_b, w_b, mlp_b) in &self.moe_scratch_by_shape {
             if *tk == top_k && *ri == inter {
                 return Ok((idx_b, w_b, mlp_b));

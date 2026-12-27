@@ -21,7 +21,9 @@ pub(crate) struct GpuRouterWeights {
 impl GpuRouterWeights {
     pub(crate) fn upload(dev: &MetalDevice, raw: &HostRouterRaw) -> Result<Self, String> {
         let (has_pre_norm, pre_norm_f16) = match raw.pre_norm {
-            Some(ref nw) if !nw.is_empty() => (true, nw.iter().map(|&v| F16::from_f32(v)).collect()),
+            Some(ref nw) if !nw.is_empty() => {
+                (true, nw.iter().map(|&v| F16::from_f32(v)).collect())
+            }
             _ => (false, vec![F16::from_f32(1.0)]),
         };
         let gate_vec = if raw.gate_w.is_empty() {

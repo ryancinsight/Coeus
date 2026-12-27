@@ -188,8 +188,13 @@ impl MixtureOfHeadsConfig {
     /// routed_window_size, routed_sink_tokens)`.
     #[must_use]
     pub fn routed_tier(&self, n_heads: usize, n_kv_heads: usize) -> Option<(usize, usize, usize)> {
-        self.routed_window_size
-            .map(|w| (self.num_shared_kv_heads(n_heads, n_kv_heads), w, self.routed_sink_tokens))
+        self.routed_window_size.map(|w| {
+            (
+                self.num_shared_kv_heads(n_heads, n_kv_heads),
+                w,
+                self.routed_sink_tokens,
+            )
+        })
     }
 }
 

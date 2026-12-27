@@ -63,9 +63,9 @@ where
     let moh_summary = moh_cfg.as_ref().map_or_else(
         || "off".to_owned(),
         |c| {
-            let win = c
-                .routed_window_size
-                .map_or_else(String::new, |w| format!(", win={w}+sink{}", c.routed_sink_tokens));
+            let win = c.routed_window_size.map_or_else(String::new, |w| {
+                format!(", win={w}+sink{}", c.routed_sink_tokens)
+            });
             format!(
                 "shared={}+top{} ({}{win})",
                 c.num_shared_heads,

@@ -494,8 +494,8 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             let q_pos = if let Some(pos) = positions {
                 pos
             } else {
-                owned_pos = (position_offset..position_offset.saturating_add(seq_q))
-                    .collect::<Vec<_>>();
+                owned_pos =
+                    (position_offset..position_offset.saturating_add(seq_q)).collect::<Vec<_>>();
                 &owned_pos
             };
             explicit_head_tiered_attention(

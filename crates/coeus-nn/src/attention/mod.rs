@@ -25,8 +25,7 @@ pub use linear::{GatedDeltaNet, GatedLinearAttention, RecurrentState, LINEAR_ATT
 pub use mha::{multi_head_attention_cross, MhaProjectionParams, MultiHeadAttention};
 pub use moh::{
     sparse_shared_kv_single_token_decode, sparse_shared_kv_single_token_decode_tiered,
-    MixtureOfHeadsAttention, MixtureOfHeadsConfig,
-    MohHeadDecision, MohHeadGate, MohOutput,
+    MixtureOfHeadsAttention, MixtureOfHeadsConfig, MohHeadDecision, MohHeadGate, MohOutput,
 };
 pub use sdp::ScaledDotProductAttention;
 pub use sparse::{

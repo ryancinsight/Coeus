@@ -25,6 +25,7 @@ fn compute_row_lse(host_row: &[f32], inv_t: f64) -> f64 {
     max_u + sum_exp.ln()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_topk_row_shared(
     host_row: &[f32],
     inv_t: f64,

@@ -81,12 +81,11 @@ pub use attention::{
     log_length_attention_scale, multi_head_attention_cross, quest_upper_bound_dot,
     score_blocks_quest_host, score_blocks_quest_stacked_host, select_top_k_blocks,
     sparse_shared_kv_single_token_decode, sparse_shared_kv_single_token_decode_tiered,
-    AttentionMask, BlockSummary, CausalMask, GatedDeltaNet,
-    GatedLinearAttention, GroupedQueryAttention, KvBlock, KvCache, KvCachePolicy,
-    MhaProjectionParams, MixtureOfHeadsAttention, MixtureOfHeadsConfig, MohHeadDecision,
-    MohHeadGate, MohOutput, MultiHeadAttention, NullMask, RecurrentState,
-    ScaledDotProductAttention, SdpAttentionDispatch, SinkRopeMode, KV_BLOCK_SIZE,
-    LINEAR_ATTN_CHUNK_SIZE,
+    AttentionMask, BlockSummary, CausalMask, GatedDeltaNet, GatedLinearAttention,
+    GroupedQueryAttention, KvBlock, KvCache, KvCachePolicy, MhaProjectionParams,
+    MixtureOfHeadsAttention, MixtureOfHeadsConfig, MohHeadDecision, MohHeadGate, MohOutput,
+    MultiHeadAttention, NullMask, RecurrentState, ScaledDotProductAttention, SdpAttentionDispatch,
+    SinkRopeMode, KV_BLOCK_SIZE, LINEAR_ATTN_CHUNK_SIZE,
 };
 pub use bilinear::{bilinear, Bilinear};
 pub use conv::{
