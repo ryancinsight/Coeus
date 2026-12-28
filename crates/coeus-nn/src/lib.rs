@@ -78,6 +78,7 @@ pub use activation::{
     Tanhshrink, Threshold, ThresholdNode, ELU, GLU,
 };
 pub use attention::{
+    build_block_bidirectional_attention_mask, build_head_tiered_attention_mask,
     log_length_attention_scale, multi_head_attention_cross, quest_upper_bound_dot,
     score_blocks_quest_host, score_blocks_quest_stacked_host, select_top_k_blocks,
     sparse_shared_kv_single_token_decode, sparse_shared_kv_single_token_decode_tiered,

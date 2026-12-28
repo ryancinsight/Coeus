@@ -12,9 +12,10 @@ pub(crate) enum NarCliMode {
     None,
     Jacobi,
     BlockDiffusion,
+    DiffusionExact,
 }
 
-pub(crate) const LOOP_DISTILL_USAGE: &str = "loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--dtype f32|q4|q4-q8|q8] [--batch-size <1..=8>] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--init strided|average|middle] [--shared-kv | --no-shared-kv] [--no-mol] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--mod-decode-threshold 0.5] [--sparse-mol] [--sparse-mod] [--moh] [--moh-shared <n>] [--moh-top-k <k>] [--moh-per-head] [--moh-rezero] [--moh-routed-window <w>] [--moe] [--moe-experts <n>] [--moe-top-k <k>] [--moe-shared <n>] [--moe-inter <d>] [--moe-upcycle rezero|split|clustered] [--router-mlp-hidden <r>] [--router-oracle-weight <w>] [--router-warmup-steps <n>] [--router-warmup-lr <lr>] [--soft-to-sparse] [--retention-eval] [--replay <jsonl>] [--distill-steps 24] [--adapter-warmup-steps 0] [--freeze-backbone] [--ce-weight 0.5] [--kd-weight 0.5] [--anchor-kl 0.0] [--hidden-weight 0.5] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--nar-mode none|jacobi|block-diffusion] [--nar-block-size <2..=8>] [--nar-confidence <f32>] [--nar-mask-prob <f32>] [--nar-mask-token-id <id>] [--nar-refinement-steps <n>] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain|llama3]";
+pub(crate) const LOOP_DISTILL_USAGE: &str = "loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--dtype f32|q4|q4-q8|q8] [--batch-size <1..=8>] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--init strided|average|middle] [--shared-kv | --no-shared-kv] [--no-mol] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--mod-decode-threshold 0.5] [--sparse-mol] [--sparse-mod] [--moh] [--moh-shared <n>] [--moh-top-k <k>] [--moh-per-head] [--moh-rezero] [--moh-routed-window <w>] [--moe] [--moe-experts <n>] [--moe-top-k <k>] [--moe-shared <n>] [--moe-inter <d>] [--moe-upcycle rezero|split|clustered] [--router-mlp-hidden <r>] [--router-oracle-weight <w>] [--router-warmup-steps <n>] [--router-warmup-lr <lr>] [--soft-to-sparse] [--retention-eval] [--replay <jsonl>] [--distill-steps 24] [--adapter-warmup-steps 0] [--freeze-backbone] [--ce-weight 0.5] [--kd-weight 0.5] [--anchor-kl 0.0] [--hidden-weight 0.5] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--nar-mode none|jacobi|block-diffusion|diffusion-exact] [--nar-block-size <2..=8>] [--nar-confidence <f32>] [--nar-mask-prob <f32>] [--nar-mask-token-id <id>] [--nar-refinement-steps <n>] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain|llama3]";
 
 #[derive(Debug, Clone)]
 pub(crate) struct LoopDistillArgs {
@@ -506,9 +507,10 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
                     "none" => NarCliMode::None,
                     "jacobi" | "jacobi-exact" => NarCliMode::Jacobi,
                     "block-diffusion" | "diffusion" => NarCliMode::BlockDiffusion,
+                    "diffusion-exact" | "block-diffusion-exact" => NarCliMode::DiffusionExact,
                     other => {
                         return Err(format!(
-                            "unsupported --nar-mode '{other}' (expected 'none', 'jacobi', or 'block-diffusion')"
+                            "unsupported --nar-mode '{other}' (expected 'none', 'jacobi', 'block-diffusion', or 'diffusion-exact')"
                         ))
                     }
                 };

@@ -125,28 +125,35 @@ impl LoopedQ4FusedMetalLm {
         let mut candidates = Vec::new();
         let mut generated = Vec::with_capacity(cfg.max_new_tokens);
 
-        let resolve = |out: StepOutput,
-                       seen: &HashSet<usize>,
-                       lbuf: &mut Vec<f32>,
-                       rng: &mut SplitMix64,
-                       cands: &mut Vec<(usize, f32)>|
+        let resolve_ws = |ws: &mut crate::q4_decode::workspace::Q4Workspace,
+                          out_len: usize,
+                          seen: &HashSet<usize>,
+                          lbuf: &mut Vec<f32>,
+                          rng: &mut SplitMix64,
+                          cands: &mut Vec<(usize, f32)>|
          -> Result<usize, String> {
-            match out {
-                StepOutput::Argmax(ids) => Ok(ids[0] as usize),
-                StepOutput::Logits(f16s) => {
-                    if lbuf.len() != vocab {
-                        lbuf.resize(vocab, 0.0);
-                    }
-                    F16::widen_slice(&f16s[..vocab], lbuf);
-                    sample_next_token_f32(lbuf, seen, cfg, rng, cands)
+            if use_gpu_greedy {
+                if out_len < 1 {
+                    return Err("LoopedQ4 greedy decode returned empty argmax output".to_owned());
                 }
-                StepOutput::None => Err("unexpected empty step output".to_owned()),
+                Ok(ws.host_argmax_u32[0] as usize)
+            } else {
+                if out_len < vocab {
+                    return Err(format!(
+                        "LoopedQ4 decode logits length mismatch: expected >= {vocab}, got {out_len}"
+                    ));
+                }
+                if lbuf.len() != vocab {
+                    lbuf.resize(vocab, 0.0);
+                }
+                F16::widen_slice(&ws.host_logits_f16[..vocab], lbuf);
+                sample_next_token_f32(lbuf, seen, cfg, rng, cands)
             }
         };
 
         let prefill_start = Instant::now();
         let mut pos = 0usize;
-        let mut first_out = StepOutput::None;
+        let mut first_len = 0usize;
         while pos < prompt_u32.len() {
             let chunk = (prompt_u32.len() - pos).min(FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q);
             let is_last = pos + chunk == prompt_u32.len();
@@ -157,7 +164,7 @@ impl LoopedQ4FusedMetalLm {
             } else {
                 LogitMode::None
             };
-            let (out, _) = self.forward_chunk(
+            let (out_len, _) = self.forward_chunk_into(
                 ws,
                 &prompt_u32[pos..pos + chunk],
                 chunk,
@@ -169,12 +176,13 @@ impl LoopedQ4FusedMetalLm {
                 false,
             )?;
             if is_last {
-                first_out = out;
+                first_len = out_len;
             }
             pos += chunk;
         }
-        let mut next_tok = resolve(
-            first_out,
+        let mut next_tok = resolve_ws(
+            ws,
+            first_len,
             &seen_tokens,
             &mut logit_buf,
             &mut rng,
@@ -211,7 +219,7 @@ impl LoopedQ4FusedMetalLm {
                 break;
             }
             let tok_u32 = u32::try_from(next_tok).map_err(|_| "token id overflow".to_owned())?;
-            let (out, used_loops) = self.forward_chunk(
+            let (out_len, used_loops) = self.forward_chunk_into(
                 ws,
                 &[tok_u32],
                 1,
@@ -233,7 +241,14 @@ impl LoopedQ4FusedMetalLm {
             if decode_steps == 1 {
                 bg_after_step1 = snapshot_metal_stats().0;
             }
-            next_tok = resolve(out, &seen_tokens, &mut logit_buf, &mut rng, &mut candidates)?;
+            next_tok = resolve_ws(
+                ws,
+                out_len,
+                &seen_tokens,
+                &mut logit_buf,
+                &mut rng,
+                &mut candidates,
+            )?;
             if is_stop_token(&self.config.base, cfg, next_tok) {
                 break;
             }
@@ -369,41 +384,48 @@ impl LoopedQ4FusedMetalLm {
             .collect();
         let mut finished = vec![false; batch];
 
-        let resolve_batch = |out: StepOutput,
-                             seen: &[HashSet<usize>],
-                             lbuf: &mut Vec<f32>,
-                             rngs: &mut [SplitMix64],
-                             cands: &mut Vec<(usize, f32)>|
-         -> Result<Vec<usize>, String> {
-            match out {
-                StepOutput::Argmax(ids) => Ok(ids.into_iter().map(|v| v as usize).collect()),
-                StepOutput::Logits(f16s) => {
-                    if lbuf.len() != vocab {
-                        lbuf.resize(vocab, 0.0);
-                    }
-                    let mut picked = Vec::with_capacity(batch);
-                    for b in 0..batch {
-                        F16::widen_slice(&f16s[b * vocab..(b + 1) * vocab], lbuf);
-                        picked.push(sample_next_token_f32(
-                            lbuf,
-                            &seen[b],
-                            cfg,
-                            &mut rngs[b],
-                            cands,
-                        )?);
-                    }
-                    Ok(picked)
+        let mut next_toks = vec![0usize; batch];
+        let resolve_batch_ws = |ws: &crate::q4_decode::workspace::Q4Workspace,
+                                out_len: usize,
+                                dst: &mut [usize],
+                                seen: &[HashSet<usize>],
+                                lbuf: &mut Vec<f32>,
+                                rngs: &mut [SplitMix64],
+                                cands: &mut Vec<(usize, f32)>|
+         -> Result<(), String> {
+            if use_gpu_greedy {
+                if out_len < batch {
+                    return Err(format!(
+                        "LoopedQ4 batched argmax length mismatch: expected >= {batch}, got {out_len}"
+                    ));
                 }
-                StepOutput::None => {
-                    Err("unexpected empty step output in batched decode".to_owned())
+                for (dst_slot, &tok) in dst.iter_mut().zip(&ws.host_argmax_u32).take(batch) {
+                    *dst_slot = tok as usize;
+                }
+            } else {
+                let needed = batch
+                    .checked_mul(vocab)
+                    .ok_or_else(|| "batched logits length overflow".to_owned())?;
+                if out_len < needed {
+                    return Err(format!(
+                        "LoopedQ4 batched logits length mismatch: expected >= {needed}, got {out_len}"
+                    ));
+                }
+                if lbuf.len() != vocab {
+                    lbuf.resize(vocab, 0.0);
+                }
+                for b in 0..batch {
+                    F16::widen_slice(&ws.host_logits_f16[b * vocab..(b + 1) * vocab], lbuf);
+                    dst[b] = sample_next_token_f32(lbuf, &seen[b], cfg, &mut rngs[b], cands)?;
                 }
             }
+            Ok(())
         };
 
         let prefill_start = Instant::now();
         let mut pos = 0usize;
         let mut chunk_tokens = Vec::with_capacity(batch * FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q);
-        let mut first_out = StepOutput::None;
+        let mut first_len = 0usize;
         while pos < prompt_len {
             let chunk = (prompt_len - pos).min(FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q);
             let is_last = pos + chunk == prompt_len;
@@ -418,7 +440,7 @@ impl LoopedQ4FusedMetalLm {
             } else {
                 LogitMode::None
             };
-            let (res, _) = self.forward_chunk(
+            let (out_len, _) = self.forward_chunk_into(
                 ws,
                 &chunk_tokens,
                 chunk,
@@ -430,12 +452,19 @@ impl LoopedQ4FusedMetalLm {
                 false,
             )?;
             if is_last {
-                first_out = res;
+                first_len = out_len;
             }
             pos += chunk;
         }
-        let mut next_toks =
-            resolve_batch(first_out, &seen, &mut logit_buf, &mut rngs, &mut candidates)?;
+        resolve_batch_ws(
+            ws,
+            first_len,
+            &mut next_toks,
+            &seen,
+            &mut logit_buf,
+            &mut rngs,
+            &mut candidates,
+        )?;
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1e3;
 
         for b in 0..batch {
@@ -464,7 +493,7 @@ impl LoopedQ4FusedMetalLm {
                 step_toks[b] = u32::try_from(next_toks[b])
                     .map_err(|_| "token id overflow in batched decode".to_owned())?;
             }
-            let (out, used_loops) = self.forward_chunk(
+            let (out_len, used_loops) = self.forward_chunk_into(
                 ws,
                 &step_toks,
                 1,
@@ -483,7 +512,15 @@ impl LoopedQ4FusedMetalLm {
             if decode_steps == 1 {
                 bg_after_step1 = snapshot_metal_stats().0;
             }
-            next_toks = resolve_batch(out, &seen, &mut logit_buf, &mut rngs, &mut candidates)?;
+            resolve_batch_ws(
+                ws,
+                out_len,
+                &mut next_toks,
+                &seen,
+                &mut logit_buf,
+                &mut rngs,
+                &mut candidates,
+            )?;
             for b in 0..batch {
                 if !finished[b] {
                     if is_stop_token(&self.config.base, cfg, next_toks[b]) {

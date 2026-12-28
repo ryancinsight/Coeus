@@ -1,11 +1,11 @@
 use super::kernels::{
-    download_step_output, encode_moe_ffn_sparse_into, execute_layer_attention_into,
+    download_step_output_into, encode_moe_ffn_sparse_into, execute_layer_attention_into,
     execute_layer_fused_into, execute_lm_head_into, execute_quantized_swiglu_into, StepLayouts,
 };
 use super::looped::LoopedQ4FusedMetalLm;
 use super::looped_adapter::MetalLoopAdapter;
 use super::weights::{Q4Layer, QuantizedFfn};
-use super::workspace::{hephaestus_core_err, LogitMode, Q4StepScratch, Q4Workspace, StepOutput};
+use super::workspace::{hephaestus_core_err, LogitMode, Q4StepScratch, Q4Workspace};
 use super::QuantKernel;
 use coeus_metal::fused_q4::{
     AddOp, ComputeDevice, ElementwiseOps, EmbeddingOps, HephaestusError, MetalBuffer, MetalDevice,
@@ -17,7 +17,7 @@ use eunomia::F16;
 
 impl LoopedQ4FusedMetalLm {
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub(super) fn forward_chunk_mono<K: QuantKernel>(
+    pub(super) fn forward_chunk_mono_into<K: QuantKernel>(
         &self,
         ws: &mut Q4Workspace,
         tokens: &[u32],
@@ -28,7 +28,7 @@ impl LoopedQ4FusedMetalLm {
         mode: LogitMode,
         allow_mol_early_exit: bool,
         bidirectional_block: bool,
-    ) -> Result<(StepOutput, usize), String> {
+    ) -> Result<(usize, usize), String> {
         let batch = ws.batch;
         let m = batch * seq_len;
         if tokens.len() != m {
@@ -117,8 +117,9 @@ impl LoopedQ4FusedMetalLm {
             .write_buffer(&scratch.token_ids, tokens)
             .map_err(|e| e.to_string())?;
 
+        let use_dyn_rope = self.prepare_dyn_rope_tables_if_needed(ws, pos_offset, seq_len)?;
         let (cos_half, sin_half, rope_pos_offset) =
-            self.resolve_rope_tables(ws, pos_offset, seq_len)?;
+            self.resolve_rope_tables(ws, pos_offset, use_dyn_rope);
 
         let executed_loops = if use_sparse_mol_mod {
             self.run_sparse_mol_mod_single_batch::<K>(
@@ -166,8 +167,8 @@ impl LoopedQ4FusedMetalLm {
             )?
         };
 
-        let step_out = download_step_output(self.device, ws, seq_len, m, l.vocab, &mode)?;
-        Ok((step_out, executed_loops))
+        let out_len = download_step_output_into(self.device, ws, seq_len, m, l.vocab, &mode)?;
+        Ok((out_len, executed_loops))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -189,9 +190,7 @@ impl LoopedQ4FusedMetalLm {
             .as_ref()
             .ok_or_else(|| "LoopedQ4 scratch missing".to_owned())?;
         let num_loops = self.config.num_loops;
-        let shared_kv = self.config.shared_kv_across_loops;
-        let core_base = self.prelude.len();
-        let coda_base = if shared_kv {
+        let coda_base = if self.config.shared_kv_across_loops {
             self.prelude.len() + self.core.len()
         } else {
             self.prelude.len() + num_loops * self.core.len()
@@ -283,27 +282,18 @@ impl LoopedQ4FusedMetalLm {
                         )?;
                     }
                 }
-                // Build flat list of non-skipped core steps so consecutive identity blocks fuse.
-                let mut core_steps = Vec::with_capacity(num_loops * self.core.len());
-                for r in 0..num_loops {
-                    for (b, layer) in self.core.iter().enumerate() {
-                        let ad = &self.loop_adapters[r][b];
-                        let (c_idx, readonly) = if shared_kv {
-                            (core_base + b, r > 0)
-                        } else {
-                            (core_base + r * self.core.len() + b, false)
-                        };
-                        if ad.is_noop && readonly {
-                            continue;
-                        }
-                        core_steps.push((r, b, layer, c_idx, readonly, ad));
-                    }
-                }
-                for idx in 0..core_steps.len() {
-                    let (_, _, layer, c_idx, readonly, ad) = core_steps[idx];
+                // Reuse precomputed non-skipped core plan so consecutive identity blocks fuse
+                // with zero per-token heap allocations.
+                let plan = &self.dense_core_plan;
+                for idx in 0..plan.len() {
+                    let (r, b, c_idx, readonly) = plan[idx];
+                    let layer = &self.core[b];
+                    let ad = &self.loop_adapters[r][b];
                     let next_norm = if ad.is_identity {
-                        if let Some(&(_, _, nlayer, _, _, nad)) = core_steps.get(idx + 1) {
-                            nad.is_identity.then_some(&nlayer.in_norm)
+                        if let Some(&(nr, nb, _, _)) = plan.get(idx + 1) {
+                            self.loop_adapters[nr][nb]
+                                .is_identity
+                                .then_some(&self.core[nb].in_norm)
                         } else if let Some(cl) = self.coda.first() {
                             Some(&cl.in_norm)
                         } else {

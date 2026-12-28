@@ -186,44 +186,64 @@ impl Q4StepScratch {
         need_full_logits: bool,
         extra: ExtraScratchSpec,
     ) -> Result<Self, String> {
-        let m = batch * seq_len;
+        let m = batch.checked_mul(seq_len).ok_or_else(|| {
+            format!("Q4 scratch size overflow: batch={batch} * seq_len={seq_len}")
+        })?;
+        let md = m
+            .checked_mul(d)
+            .ok_or_else(|| format!("Q4 scratch size overflow: m={m} * d={d}"))?;
+        let mqkv = m
+            .checked_mul(qkv_dim)
+            .ok_or_else(|| format!("Q4 scratch size overflow: m={m} * qkv_dim={qkv_dim}"))?;
+        let mq = m
+            .checked_mul(q_dim)
+            .ok_or_else(|| format!("Q4 scratch size overflow: m={m} * q_dim={q_dim}"))?;
+        let mvocab = m
+            .checked_mul(vocab)
+            .ok_or_else(|| format!("Q4 scratch size overflow: m={m} * vocab={vocab}"))?;
         let token_ids = dev
             .alloc_zeroed::<u32>(m)
             .map_err(|e| format!("Q4 scratch alloc token_ids({m}): {e}"))?;
         let h_buf = dev
-            .alloc_uninitialized::<F16>(m * d)
+            .alloc_uninitialized::<F16>(md)
             .map_err(|e| format!("Q4 scratch alloc h_buf: {e}"))?;
         let normed_buf = dev
-            .alloc_uninitialized::<F16>(m * d)
+            .alloc_uninitialized::<F16>(md)
             .map_err(|e| format!("Q4 scratch alloc normed_buf: {e}"))?;
         let qkv_buf = dev
-            .alloc_uninitialized::<F16>(m * qkv_dim)
+            .alloc_uninitialized::<F16>(mqkv)
             .map_err(|e| format!("Q4 scratch alloc qkv_buf: {e}"))?;
         let q_rot_buf = dev
-            .alloc_uninitialized::<F16>(m * q_dim)
+            .alloc_uninitialized::<F16>(mq)
             .map_err(|e| format!("Q4 scratch alloc q_rot_buf: {e}"))?;
         let attn_raw_buf = dev
-            .alloc_uninitialized::<F16>(m * q_dim)
+            .alloc_uninitialized::<F16>(mq)
             .map_err(|e| format!("Q4 scratch alloc attn_raw_buf: {e}"))?;
         let attn_merged_buf = if seq_len > 1 {
             Some(
-                dev.alloc_uninitialized::<F16>(m * q_dim)
+                dev.alloc_uninitialized::<F16>(mq)
                     .map_err(|e| format!("Q4 scratch alloc attn_merged_buf: {e}"))?,
             )
         } else {
             None
         };
         let proj_buf = dev
-            .alloc_uninitialized::<F16>(m * d)
+            .alloc_uninitialized::<F16>(md)
             .map_err(|e| format!("Q4 scratch alloc proj_buf: {e}"))?;
+        let minter = m
+            .checked_mul(inter)
+            .ok_or_else(|| format!("Q4 scratch size overflow: m={m} * inter={inter}"))?;
         let mlp_buf = dev
-            .alloc_uninitialized::<F16>(m * inter)
+            .alloc_uninitialized::<F16>(minter)
             .map_err(|e| format!("Q4 scratch alloc mlp_buf: {e}"))?;
         let mut extra_mlp_bufs = Vec::new();
         for w in extra.extra_mlp_inters {
             if w != inter && !extra_mlp_bufs.iter().any(|&(ew, _)| ew == w) {
+                let mw = m
+                    .checked_mul(w)
+                    .ok_or_else(|| format!("Q4 scratch size overflow: m={m} * extra_inter={w}"))?;
                 let buf = dev
-                    .alloc_uninitialized::<F16>(m * w)
+                    .alloc_uninitialized::<F16>(mw)
                     .map_err(|e| format!("Q4 scratch alloc extra_mlp_buf({w}): {e}"))?;
                 extra_mlp_bufs.push((w, buf));
             }
@@ -231,7 +251,7 @@ impl Q4StepScratch {
         let (logits_buf, argmax_buf) = if need_full_logits {
             (
                 Some(
-                    dev.alloc_uninitialized::<F16>(m * vocab)
+                    dev.alloc_uninitialized::<F16>(mvocab)
                         .map_err(|e| format!("Q4 scratch alloc logits_buf: {e}"))?,
                 ),
                 Some(
@@ -244,7 +264,7 @@ impl Q4StepScratch {
         };
         let loop_prev_buf = if extra.need_loop_buffers {
             Some(
-                dev.alloc_uninitialized::<F16>(m * d)
+                dev.alloc_uninitialized::<F16>(md)
                     .map_err(|e| format!("Q4 scratch alloc loop_prev_buf: {e}"))?,
             )
         } else {
@@ -252,7 +272,7 @@ impl Q4StepScratch {
         };
         let prelude_ctx_buf = if extra.need_prelude_ctx {
             Some(
-                dev.alloc_uninitialized::<F16>(m * d)
+                dev.alloc_uninitialized::<F16>(md)
                     .map_err(|e| format!("Q4 scratch alloc prelude_ctx_buf: {e}"))?,
             )
         } else {
@@ -260,7 +280,7 @@ impl Q4StepScratch {
         };
         let mol_weighted_buf = if extra.need_mol_weighted {
             Some(
-                dev.alloc_uninitialized::<F16>(m * d)
+                dev.alloc_uninitialized::<F16>(md)
                     .map_err(|e| format!("Q4 scratch alloc mol_weighted_buf: {e}"))?,
             )
         } else {
@@ -275,16 +295,25 @@ impl Q4StepScratch {
             None
         };
         let lora_mid_buf = if extra.max_lora_rank > 0 {
+            let elems = m.checked_mul(extra.max_lora_rank).ok_or_else(|| {
+                format!(
+                    "Q4 scratch size overflow: m={m} * max_lora_rank={}",
+                    extra.max_lora_rank
+                )
+            })?;
             Some(
-                dev.alloc_uninitialized::<F16>(m * extra.max_lora_rank)
+                dev.alloc_uninitialized::<F16>(elems)
                     .map_err(|e| format!("Q4 scratch alloc lora_mid_buf: {e}"))?,
             )
         } else {
             None
         };
         let moh_weights_buf = if extra.need_moh_weights {
+            let elems = m
+                .checked_mul(n_q)
+                .ok_or_else(|| format!("Q4 scratch size overflow: m={m} * n_q={n_q}"))?;
             Some(
-                dev.alloc_uninitialized::<F16>(m * n_q)
+                dev.alloc_uninitialized::<F16>(elems)
                     .map_err(|e| format!("Q4 scratch alloc moh_weights_buf: {e}"))?,
             )
         } else {
@@ -292,7 +321,7 @@ impl Q4StepScratch {
         };
         let moe_tmp_buf = if extra.need_moe_tmp {
             Some(
-                dev.alloc_uninitialized::<F16>(m * d)
+                dev.alloc_uninitialized::<F16>(md)
                     .map_err(|e| format!("Q4 scratch alloc moe_tmp_buf: {e}"))?,
             )
         } else {
@@ -309,7 +338,12 @@ impl Q4StepScratch {
             {
                 continue;
             }
-            let idx_len = m * top_k;
+            let idx_len = m
+                .checked_mul(top_k)
+                .ok_or_else(|| format!("Q4 scratch size overflow: m={m} * top_k={top_k}"))?;
+            let mlp_elems = idx_len.checked_mul(r_inter).ok_or_else(|| {
+                format!("Q4 scratch size overflow: idx_len={idx_len} * r_inter={r_inter}")
+            })?;
             let idx_buf = dev
                 .alloc_uninitialized::<u32>(idx_len)
                 .map_err(|e| format!("Q4 scratch alloc moe_indices_buf({top_k}): {e}"))?;
@@ -317,7 +351,7 @@ impl Q4StepScratch {
                 .alloc_uninitialized::<f32>(idx_len)
                 .map_err(|e| format!("Q4 scratch alloc moe_weights_buf({top_k}): {e}"))?;
             let mlp_buf = dev
-                .alloc_uninitialized::<F16>(idx_len * r_inter)
+                .alloc_uninitialized::<F16>(mlp_elems)
                 .map_err(|e| format!("Q4 scratch alloc moe_mlp_buf({top_k}x{r_inter}): {e}"))?;
             moe_scratch_by_shape.push((top_k, r_inter, idx_buf, w_buf, mlp_buf));
         }
@@ -396,8 +430,11 @@ impl Q4StepScratch {
         vocab: usize,
     ) -> Result<(), String> {
         if self.logits_buf.is_none() {
+            let elems = m
+                .checked_mul(vocab)
+                .ok_or_else(|| format!("Q4 logits_buf size overflow: {m} * {vocab}"))?;
             self.logits_buf = Some(
-                dev.alloc_uninitialized::<F16>(m * vocab)
+                dev.alloc_uninitialized::<F16>(elems)
                     .map_err(|e| format!("Q4 scratch alloc logits_buf({m}x{vocab}): {e}"))?,
             );
         }
@@ -502,6 +539,12 @@ pub(crate) struct Q4Workspace {
     /// on-demand RoPE evaluation past `rope_table_cap` (1M-context capped RoPE).
     pub(crate) dyn_cos_half: MetalBuffer<F16>,
     pub(crate) dyn_sin_half: MetalBuffer<F16>,
+    /// Reusable host staging buffers avoiding per-step heap allocations in steady state.
+    pub(crate) host_logits_f16: Vec<F16>,
+    pub(crate) host_row_f32: Vec<f32>,
+    pub(crate) host_argmax_u32: Vec<u32>,
+    pub(crate) host_dyn_cos: Vec<F16>,
+    pub(crate) host_dyn_sin: Vec<F16>,
 }
 
 impl Drop for Q4Workspace {
@@ -533,7 +576,9 @@ impl Drop for Q4Workspace {
 pub(crate) fn next_kv_stride(required: usize, max_pos: usize) -> usize {
     let min_stride = 512usize.min(max_pos.max(required));
     let target = required.max(min_stride);
-    let pow2 = target.checked_next_power_of_two().unwrap_or(max_pos);
+    let pow2 = target
+        .checked_next_power_of_two()
+        .unwrap_or_else(|| max_pos.max(required));
     pow2.min(max_pos.max(required))
 }
 
@@ -547,10 +592,52 @@ pub(crate) fn ensure_workspace_generic<'a>(
     batch: usize,
     required_kv_len: usize,
 ) -> Result<&'a mut Q4Workspace, String> {
-    let needs_alloc = match slot.as_ref() {
-        Some(ws) => ws.batch != batch || ws.kv_stride < required_kv_len,
-        None => true,
-    };
+    let partial_kv_grow = slot
+        .as_ref()
+        .is_some_and(|ws| ws.batch == batch && ws.kv_stride < required_kv_len);
+    if partial_kv_grow {
+        let kv_stride = next_kv_stride(required_kv_len, max_kv_pos);
+        let n_kv = cfg.num_key_value_heads;
+        let d_head = cfg.head_dim;
+        let kv_elems = batch
+            .checked_mul(n_kv)
+            .and_then(|v| v.checked_mul(kv_stride))
+            .and_then(|v| v.checked_mul(d_head))
+            .ok_or_else(|| {
+                format!(
+                    "Q4 KV cache size overflow: batch={batch}, n_kv={n_kv}, stride={kv_stride}, d_head={d_head}"
+                )
+            })?;
+        // Allocate new KV buffers BEFORE evicting/replacing old ones (strong exception safety),
+        // keeping `scratch_by_seq`, `last_*_buf`, `dyn_*_buf`, and host scratch warm.
+        let mut new_k = Vec::with_capacity(num_kv_caches);
+        let mut new_v = Vec::with_capacity(num_kv_caches);
+        for _ in 0..num_kv_caches {
+            new_k.push(
+                device
+                    .alloc_uninitialized::<F16>(kv_elems)
+                    .map_err(|e| format!("Q4 KV cache K alloc({kv_elems}): {e}"))?,
+            );
+            new_v.push(
+                device
+                    .alloc_uninitialized::<F16>(kv_elems)
+                    .map_err(|e| format!("Q4 KV cache V alloc({kv_elems}): {e}"))?,
+            );
+        }
+        let ws = slot
+            .as_mut()
+            .ok_or_else(|| "Q4 workspace partial grow invariant violated".to_owned())?;
+        let mut victims = Vec::with_capacity(ws.k_caches.len() + ws.v_caches.len());
+        for b in ws.k_caches.iter().chain(ws.v_caches.iter()) {
+            victims.push(b.wgpu_buffer().raw());
+        }
+        device.evict_bind_group_cache_buffers(&victims);
+        ws.k_caches = new_k;
+        ws.v_caches = new_v;
+        ws.kv_stride = kv_stride;
+        return Ok(ws);
+    }
+    let needs_alloc = slot.as_ref().is_none_or(|ws| ws.batch != batch);
     if needs_alloc {
         *slot = None;
         let kv_stride = next_kv_stride(required_kv_len, max_kv_pos);
@@ -558,7 +645,21 @@ pub(crate) fn ensure_workspace_generic<'a>(
         let d_head = cfg.head_dim;
         let d = cfg.hidden_size;
         let vocab = cfg.vocab_size;
-        let kv_elems = batch * n_kv * kv_stride * d_head;
+        let kv_elems = batch
+            .checked_mul(n_kv)
+            .and_then(|v| v.checked_mul(kv_stride))
+            .and_then(|v| v.checked_mul(d_head))
+            .ok_or_else(|| {
+                format!(
+                    "Q4 KV cache size overflow: batch={batch}, n_kv={n_kv}, stride={kv_stride}, d_head={d_head}"
+                )
+            })?;
+        let last_normed_elems = batch
+            .checked_mul(d)
+            .ok_or_else(|| format!("Q4 last_normed overflow: batch={batch} * d={d}"))?;
+        let last_logits_elems = batch
+            .checked_mul(vocab)
+            .ok_or_else(|| format!("Q4 last_logits overflow: batch={batch} * vocab={vocab}"))?;
         let mut k_caches = Vec::with_capacity(num_kv_caches);
         let mut v_caches = Vec::with_capacity(num_kv_caches);
         for _ in 0..num_kv_caches {
@@ -574,10 +675,10 @@ pub(crate) fn ensure_workspace_generic<'a>(
             );
         }
         let last_normed_buf = device
-            .alloc_uninitialized::<F16>(batch * d)
+            .alloc_uninitialized::<F16>(last_normed_elems)
             .map_err(|e| format!("Q4 last_normed alloc: {e}"))?;
         let last_logits_buf = device
-            .alloc_uninitialized::<F16>(batch * vocab)
+            .alloc_uninitialized::<F16>(last_logits_elems)
             .map_err(|e| format!("Q4 last_logits alloc: {e}"))?;
         let last_argmax_buf = device
             .alloc_uninitialized::<u32>(batch)
@@ -601,6 +702,11 @@ pub(crate) fn ensure_workspace_generic<'a>(
             last_argmax_buf,
             dyn_cos_half,
             dyn_sin_half,
+            host_logits_f16: Vec::new(),
+            host_row_f32: Vec::new(),
+            host_argmax_u32: Vec::new(),
+            host_dyn_cos: Vec::new(),
+            host_dyn_sin: Vec::new(),
         });
     }
     slot.as_mut()

@@ -15,6 +15,108 @@ use coeus_llm::{
     LoopedDistillSample, LoopedDistillTrainer, ModConfig, MolConfig, Tokenizer,
 };
 
+/// Determine whether step `local` (of `remaining`) runs a block-bidirectional NAR step.
+///
+/// For even `corpus_len`, flips AR/NAR phase every epoch so every record receives
+/// both AR and NAR updates over `2 * corpus_len` steps.
+pub(crate) fn is_nar_distill_step(
+    local: usize,
+    remaining: usize,
+    corpus_len: usize,
+    nar_mask_prob: f32,
+) -> bool {
+    if nar_mask_prob <= 0.0 {
+        return false;
+    }
+    if remaining == 1 {
+        return true;
+    }
+    let n = corpus_len.max(1);
+    if n.is_multiple_of(2) {
+        let epoch = local / n;
+        (local + epoch) % 2 == 1
+    } else {
+        local % 2 == 1
+    }
+}
+
+/// Build an inference-matched block-diffusion training sample with clean slot-0
+/// anchors, 35% fully masked / 35% prefix-revealed / 30% i.i.d. random masks, and
+/// boundary loss cleanup when `blk_end - 1` is masked ahead of another block.
+pub(crate) fn build_block_diffusion_sample(
+    sample: &LoopedDistillSample,
+    global_step: usize,
+    block_k: usize,
+    nar_mask_prob: f32,
+    mask_id: usize,
+) -> (LoopedDistillSample, Option<(usize, usize)>) {
+    let k = block_k.max(2);
+    let mut masked = sample.clone();
+    let asst_start = (1..masked.input_ids.len())
+        .find(|&idx| masked.assistant_mask.get(idx - 1).copied().unwrap_or(false));
+    if let Some(start) = asst_start {
+        let mut h = (global_step as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(0xBF58_476D_1CE4_E5B9);
+        let mut next_u = || -> f32 {
+            h ^= h >> 30;
+            h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            ((h >> 40) as f32) / ((1_u64 << 24) as f32)
+        };
+        let mut blk_start = start;
+        while blk_start < masked.input_ids.len() {
+            let blk_end = (blk_start + k).min(masked.input_ids.len());
+            let blk_len = blk_end - blk_start;
+            let u = next_u();
+            if u < 0.35 {
+                // Step-0 fully masked block: [C, M, M, ..., M].
+                for idx in (blk_start + 1)..blk_end {
+                    if masked.assistant_mask.get(idx - 1).copied().unwrap_or(false) {
+                        masked.input_ids[idx] = mask_id;
+                    }
+                }
+            } else if u < 0.70 {
+                // Prefix-revealed refinement state: [C, ..., C, M, ..., M].
+                let max_r = blk_len.max(1);
+                let reveal = 1 + ((next_u() * (max_r as f32)) as usize).min(max_r - 1);
+                for idx in (blk_start + reveal)..blk_end {
+                    if masked.assistant_mask.get(idx - 1).copied().unwrap_or(false) {
+                        masked.input_ids[idx] = mask_id;
+                    }
+                }
+            } else {
+                // Out-of-order confidence locking state: i.i.d. uniform in [nar_mask_prob, 1.0].
+                let p_blk = nar_mask_prob + next_u() * (1.0 - nar_mask_prob);
+                for idx in (blk_start + 1)..blk_end {
+                    if masked.assistant_mask.get(idx - 1).copied().unwrap_or(false)
+                        && next_u() < p_blk
+                    {
+                        masked.input_ids[idx] = mask_id;
+                    }
+                }
+            }
+            // At inference `next_anchor` is predicted on the clean causal commit pass,
+            // never from a masked trailing slot `blk_end - 1`.
+            if blk_end < masked.input_ids.len()
+                && blk_end > blk_start
+                && masked.input_ids[blk_end - 1] == mask_id
+            {
+                if let Some(flag) = masked.assistant_mask.get_mut(blk_end - 1) {
+                    *flag = false;
+                }
+            }
+            blk_start = blk_end;
+        }
+        // Guarantee at least one active assistant target remains for loss computation.
+        if !masked.assistant_mask.iter().any(|&m| m) {
+            if let Some(first_active) = sample.assistant_mask.iter().position(|&m| m) {
+                masked.assistant_mask[first_active] = true;
+            }
+        }
+    }
+    (masked, asst_start.map(|s| (s, k)))
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn run_loop_distill_on<B>(
     args: &LoopDistillArgs,
@@ -519,41 +621,15 @@ where
             )?;
             for local in 0..remaining {
                 let (sample, taps_opt) = &prepared[global_step % prepared.len()];
-                let m = if args.nar_mask_prob > 0.0 && (local % 2 == 1 || remaining == 1) {
-                    let block_k = args.nar_block_size.max(2);
-                    let mut masked = sample.clone();
-                    let asst_start = (1..masked.input_ids.len())
-                        .find(|&idx| masked.assistant_mask.get(idx - 1).copied().unwrap_or(false));
-                    if let Some(start) = asst_start {
-                        let mut h = (global_step as u64)
-                            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                            .wrapping_add(0xBF58_476D_1CE4_E5B9);
-                        let mut next_u = || -> f32 {
-                            h ^= h >> 30;
-                            h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                            ((h >> 40) as f32) / ((1_u64 << 24) as f32)
-                        };
-                        let mut blk_start = start;
-                        while blk_start < masked.input_ids.len() {
-                            let blk_end = (blk_start + block_k).min(masked.input_ids.len());
-                            // 40% fully masked blocks matching step-0 `[anchor, MASK, ..., MASK]`,
-                            // 60% uniform in `[nar_mask_prob, 1.0]` covering partial unmasking.
-                            let p_blk = if next_u() < 0.4 {
-                                1.0_f32
-                            } else {
-                                args.nar_mask_prob + next_u() * (1.0 - args.nar_mask_prob)
-                            };
-                            // Slot 0 of each block stays clean (matches inference anchor `cur_tok`).
-                            for idx in (blk_start + 1)..blk_end {
-                                if masked.assistant_mask.get(idx - 1).copied().unwrap_or(false)
-                                    && next_u() < p_blk
-                                {
-                                    masked.input_ids[idx] = resolved_nar_mask_id;
-                                }
-                            }
-                            blk_start = blk_end;
-                        }
-                    }
+                let m = if is_nar_distill_step(local, remaining, prepared.len(), args.nar_mask_prob)
+                {
+                    let (masked, block_bidir) = build_block_diffusion_sample(
+                        sample,
+                        global_step,
+                        args.nar_block_size,
+                        args.nar_mask_prob,
+                        resolved_nar_mask_id,
+                    );
                     // Exact block-causal + intra-block bidirectional training; drop unmasked hidden taps.
                     trainer.train_step_with_block_bidirectional(
                         &mut model,
@@ -561,7 +637,7 @@ where
                         None,
                         None,
                         None,
-                        asst_start.map(|s| (s, block_k)),
+                        block_bidir,
                     )?
                 } else {
                     trainer.train_step(&mut model, sample, None, taps_opt.as_deref(), None)?
@@ -595,24 +671,43 @@ where
                 .to_quant_scheme()
                 .ok_or_else(|| "expected quantized dtype".to_owned())?;
             let post_label = if has_training { "Post-distill" } else { "Eval" };
-            let nar_cfg = match args.nar_mode {
+            let nar_spec = match args.nar_mode {
                 super::args::NarCliMode::None => None,
-                super::args::NarCliMode::Jacobi => Some(coeus_llm::BlockNarConfig {
-                    mode: coeus_llm::BlockNarMode::JacobiExact,
-                    block_size: args.nar_block_size,
-                    confidence_threshold: args.nar_confidence,
-                    ..coeus_llm::BlockNarConfig::default()
-                }),
-                super::args::NarCliMode::BlockDiffusion => Some(coeus_llm::BlockNarConfig {
-                    mode: coeus_llm::BlockNarMode::BlockDiffusion,
-                    block_size: args.nar_block_size,
-                    max_refinement_steps: args.nar_refinement_steps,
-                    confidence_threshold: args.nar_confidence,
-                    mask_token_id: args
-                        .nar_mask_token_id
-                        .or_else(|| model.nar_mask_embed.as_ref().map(|(id, _)| *id)),
-                    ..coeus_llm::BlockNarConfig::default()
-                }),
+                super::args::NarCliMode::Jacobi => Some((
+                    coeus_llm::BlockNarConfig {
+                        mode: coeus_llm::BlockNarMode::JacobiExact,
+                        block_size: args.nar_block_size,
+                        confidence_threshold: args.nar_confidence,
+                        ..coeus_llm::BlockNarConfig::default()
+                    },
+                    false,
+                )),
+                super::args::NarCliMode::BlockDiffusion => Some((
+                    coeus_llm::BlockNarConfig {
+                        mode: coeus_llm::BlockNarMode::BlockDiffusion,
+                        block_size: args.nar_block_size,
+                        max_refinement_steps: args.nar_refinement_steps,
+                        confidence_threshold: args.nar_confidence,
+                        mask_token_id: args
+                            .nar_mask_token_id
+                            .or_else(|| model.nar_mask_embed.as_ref().map(|(id, _)| *id)),
+                        ..coeus_llm::BlockNarConfig::default()
+                    },
+                    false,
+                )),
+                super::args::NarCliMode::DiffusionExact => Some((
+                    coeus_llm::BlockNarConfig {
+                        mode: coeus_llm::BlockNarMode::BlockDiffusion,
+                        block_size: args.nar_block_size,
+                        max_refinement_steps: args.nar_refinement_steps,
+                        confidence_threshold: args.nar_confidence,
+                        mask_token_id: args
+                            .nar_mask_token_id
+                            .or_else(|| model.nar_mask_embed.as_ref().map(|(id, _)| *id)),
+                        ..coeus_llm::BlockNarConfig::default()
+                    },
+                    true,
+                )),
             };
             run_looped_quant_eval_and_bench(
                 post_label,
@@ -626,7 +721,7 @@ where
                 resolved_template,
                 args.max_new_tokens,
                 args.scratch,
-                nar_cfg,
+                nar_spec,
             )?;
         }
         #[cfg(not(feature = "metal"))]

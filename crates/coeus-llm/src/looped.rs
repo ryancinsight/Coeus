@@ -33,6 +33,7 @@ use coeus_autograd::{
 };
 use coeus_core::{Float, FloatElement, MoiraiBackend, NumericElement};
 use coeus_nn::{
+    build_block_bidirectional_attention_mask, build_head_tiered_attention_mask,
     log_length_attention_scale, sigmoid, Embedding, KvCache, Linear, MixtureOfHeadsConfig, Module,
     ModuleError, MoeConfig, MoeUpcycleStrategy, RMSNorm, RotaryEmbedding, SdpAttentionDispatch,
 };
@@ -1915,6 +1916,7 @@ impl<
         readonly_cache: Option<&KvCache<T, B>>,
         attn_scale: f64,
         block_bidir: Option<(usize, usize)>,
+        prebuilt_mask: Option<&Var<T, B>>,
         backend: &B,
     ) -> Result<
         (
@@ -1992,7 +1994,7 @@ impl<
         if !mod_active {
             let (h_out, r_aux) = if let Some(ro_cache) = readonly_cache {
                 block
-                    .forward_with_shared_kv_bidir_and_aux(
+                    .forward_with_shared_kv_bidir_mask_and_aux(
                         h_in,
                         &self.rope,
                         position_offset,
@@ -2000,6 +2002,7 @@ impl<
                         ro_cache,
                         attn_scale,
                         block_bidir,
+                        prebuilt_mask,
                     )
                     .map_err(|e| e.to_string())?
             } else {
@@ -2009,7 +2012,7 @@ impl<
                         &self.rope,
                         position_offset,
                         cache_opt,
-                        None,
+                        prebuilt_mask,
                         attn_scale,
                         block_bidir,
                     )
@@ -2024,7 +2027,7 @@ impl<
         if cap == seq {
             let (h_out, r_aux) = if let Some(ro_cache) = readonly_cache {
                 block
-                    .forward_with_shared_kv_bidir_and_aux(
+                    .forward_with_shared_kv_bidir_mask_and_aux(
                         h_in,
                         &self.rope,
                         position_offset,
@@ -2032,6 +2035,7 @@ impl<
                         ro_cache,
                         attn_scale,
                         block_bidir,
+                        prebuilt_mask,
                     )
                     .map_err(|e| e.to_string())?
             } else {
@@ -2041,7 +2045,7 @@ impl<
                         &self.rope,
                         position_offset,
                         cache_opt,
-                        None,
+                        prebuilt_mask,
                         attn_scale,
                         block_bidir,
                     )
@@ -2129,7 +2133,7 @@ impl<
                     &self.rope,
                     position_offset,
                     cache_opt,
-                    None,
+                    prebuilt_mask,
                     attn_scale,
                     block_bidir,
                 )
@@ -2546,6 +2550,54 @@ impl<
             };
         let kv_len_est = position_offset.saturating_add(seq_len);
         let attn_scale = self.attn_scale_multiplier(kv_len_est);
+        // Build a single shared attention mask per forward pass when `caches.is_none()`
+        // and `seq_len > 1`, avoiding 28–56x redundant mask allocations + H2D uploads.
+        let shared_mask: Option<Var<T, B>> = if caches.is_none() && seq_len > 1 {
+            let q_positions: Vec<usize> = (position_offset..kv_len_est).collect();
+            let n_heads = self.config.base.num_attention_heads;
+            let n_kv = self.config.base.num_key_value_heads;
+            if let Some((num_shared_kv, r_win, r_sink)) = self
+                .config
+                .moh
+                .as_ref()
+                .and_then(|m| m.routed_tier(n_heads, n_kv))
+                .filter(|&(_, r_win, _)| r_win > 0)
+            {
+                Some(
+                    build_head_tiered_attention_mask(
+                        n_heads,
+                        n_kv,
+                        seq_len,
+                        &q_positions,
+                        0,
+                        0,
+                        num_shared_kv,
+                        r_win,
+                        r_sink,
+                        block_bidir,
+                        &backend,
+                    )
+                    .map_err(|e| e.to_string())?,
+                )
+            } else if let Some((prefix_len, block_size)) = block_bidir {
+                Some(
+                    build_block_bidirectional_attention_mask(
+                        &q_positions,
+                        seq_len,
+                        0,
+                        0,
+                        prefix_len,
+                        block_size,
+                        &backend,
+                    )
+                    .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let mut h = self.embed_input_ids(input_ids, batch_size)?;
         if let Some((mask_id, ref mask_var)) = self.nar_mask_embed {
@@ -2662,7 +2714,7 @@ impl<
                     &self.rope,
                     position_offset,
                     c_opt,
-                    None,
+                    shared_mask.as_ref(),
                     attn_scale,
                     block_bidir,
                 )
@@ -2724,6 +2776,7 @@ impl<
                             None,
                             attn_scale,
                             block_bidir,
+                            shared_mask.as_ref(),
                             &backend,
                         )?
                     } else {
@@ -2741,6 +2794,7 @@ impl<
                             ro_opt,
                             attn_scale,
                             block_bidir,
+                            shared_mask.as_ref(),
                             &backend,
                         )?
                     }
@@ -2756,6 +2810,7 @@ impl<
                         None,
                         attn_scale,
                         block_bidir,
+                        shared_mask.as_ref(),
                         &backend,
                     )?
                 };
@@ -2922,7 +2977,7 @@ impl<
                     &self.rope,
                     position_offset,
                     c_opt,
-                    None,
+                    shared_mask.as_ref(),
                     attn_scale,
                     block_bidir,
                 )
@@ -4112,6 +4167,12 @@ impl<
             .clip_grad_norm(<T as FloatElement>::from_f64(self.max_grad_norm))
             .map_err(|e| e.to_string())?;
         let grad_norm = <T as NumericElement>::to_f64(grad_norm_t);
+        if !total_loss_val.is_finite() || !grad_norm.is_finite() {
+            let _ = self.optimizer.zero_grad();
+            return Err(format!(
+                "non-finite training state before optimizer step (loss={total_loss_val}, grad_norm={grad_norm}); skipped weight update"
+            ));
+        }
 
         let mut model_slots: Vec<Option<&mut Var<T, B>>> =
             model.trainable_vars_mut().into_iter().map(Some).collect();
@@ -4244,5 +4305,138 @@ mod tests {
             z3 < z1 * 1.8,
             "router_z_loss must be depth-normalized (z1={z1}, z3={z3})"
         );
+    }
+
+    #[test]
+    fn shared_mask_block_bidir_moh_matches_unshared_reference() {
+        let mut base = CausalLmConfig::tiny_scratch(259);
+        base.hidden_size = 32;
+        base.intermediate_size = 64;
+        base.num_hidden_layers = 4;
+        base.num_attention_heads = 4;
+        base.num_key_value_heads = 2;
+        base.head_dim = 8;
+        base.tie_word_embeddings = true;
+        let mut moh = MixtureOfHeadsConfig::kv_grouped(2, 1, 1);
+        moh.routed_window_size = Some(3);
+        moh.routed_sink_tokens = 1;
+        let cfg = LoopedConfig {
+            base,
+            prelude_layers: 1,
+            core_blocks: 1,
+            num_loops: 2,
+            coda_layers: 1,
+            shared_kv_across_loops: true,
+            use_prelude_injection: false,
+            log_length_scale_alpha: 0.0,
+            rope_table_cap: 64,
+            mol: MolConfig {
+                enabled: false,
+                target_avg_loops: 1.0,
+                ..MolConfig::default()
+            },
+            mod_cfg: ModConfig::default(),
+            moh: Some(moh),
+            moe: None,
+            moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+        };
+        let model =
+            LoopedCausalLm::<f32, MoiraiBackend>::new(cfg, 0, 515).expect("build looped MoH model");
+        let ids = [1_usize, 3, 5, 7, 9, 11, 13, 15];
+        let aux_shared = model
+            .forward_with_block_bidirectional(&ids, 1, 0, Some((2, 3)))
+            .expect("shared mask forward");
+        let backend = MoiraiBackend;
+        let mut caches = model.allocate_kv_caches();
+        let (aux_unshared, _) = model
+            .forward_internal(&ids, 1, 0, Some(&mut caches), false, Some((2, 3)))
+            .expect("unshared mask forward");
+        let _ = backend;
+        let a = aux_shared.hidden.tensor.to_vec().expect("shared to_vec");
+        let b = aux_unshared
+            .hidden
+            .tensor
+            .to_vec()
+            .expect("unshared to_vec");
+        assert_eq!(a.len(), b.len());
+        let max_diff = a
+            .iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-5,
+            "shared mask diverged from unshared ref: max_diff={max_diff}"
+        );
+    }
+
+    #[test]
+    fn non_finite_teacher_logits_skip_optimizer_update() {
+        let mut base = CausalLmConfig::tiny_scratch(259);
+        base.hidden_size = 16;
+        base.intermediate_size = 32;
+        base.num_hidden_layers = 2;
+        base.num_attention_heads = 2;
+        base.num_key_value_heads = 2;
+        base.head_dim = 8;
+        base.tie_word_embeddings = true;
+        let cfg = LoopedConfig {
+            base,
+            prelude_layers: 1,
+            core_blocks: 1,
+            num_loops: 1,
+            coda_layers: 0,
+            shared_kv_across_loops: false,
+            use_prelude_injection: false,
+            log_length_scale_alpha: 0.0,
+            rope_table_cap: 32,
+            mol: MolConfig {
+                enabled: false,
+                target_avg_loops: 1.0,
+                ..MolConfig::default()
+            },
+            mod_cfg: ModConfig::default(),
+            moh: None,
+            moe: None,
+            moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+        };
+        let mut model =
+            LoopedCausalLm::<f32, MoiraiBackend>::new(cfg, 0, 777).expect("build model");
+        let before = model.norm.weight.tensor.to_vec().expect("before to_vec");
+        let loss_cfg = HybridDistillationConfig {
+            ce_weight: 0.0,
+            kd_weight: 1.0,
+            anchor_kl_weight: 0.0,
+            temperature: 1.0,
+            divergence: coeus_autograd::DivergenceKind::ForwardKl,
+            ..HybridDistillationConfig::default()
+        };
+        let mut trainer = LoopedDistillTrainer::new_with_projectors(
+            &model, 1e-2, 0.0, 1.0, 1, 4, loss_cfg, 0.0, None,
+        )
+        .expect("build trainer");
+        let sample = LoopedDistillSample {
+            input_ids: vec![1, 2, 3, 4],
+            target_ids: vec![2, 3, 4, 5],
+            assistant_mask: vec![true, true, true, true],
+            teacher_top_ids: None,
+            teacher_top_logprobs: None,
+            top_k: 0,
+            anchor_top_ids: None,
+            anchor_top_logprobs: None,
+            anchor_top_k: 0,
+        };
+        let bad_teacher = Tensor::from_slice_on([4, 259], &vec![f32::NAN; 4 * 259], &MoiraiBackend)
+            .expect("bad_teacher tensor");
+        let err = trainer
+            .train_step(&mut model, &sample, Some(&bad_teacher), None, None)
+            .expect_err("NaN loss must be rejected before optimizer step");
+        assert!(
+            err.contains("non-finite"),
+            "unexpected error message: {err}"
+        );
+        let after = model.norm.weight.tensor.to_vec().expect("after to_vec");
+        assert_eq!(before, after, "weights must not change on non-finite step");
+        assert_eq!(trainer.step_count, 0);
     }
 }

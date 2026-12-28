@@ -207,7 +207,26 @@ impl LoopedQ4FusedMetalLm {
             l.d,
             l.eps,
         )?;
-        match &layer.ffn {
+        Self::encode_compacted_ffn_into::<K>(dev, &layer.ffn, scratch, l, active_count)?;
+        MetalElementwiseOps::default().binary_update_inplace_into::<AddOp, 2>(
+            dev,
+            StridedView::new(&sd.compact_delta_buf, &l.md_2d),
+            StridedView::new(&scratch.proj_buf, &l.md_2d),
+        )?;
+        Ok(())
+    }
+
+    /// Execute compacted active-row FFN (dense SwiGLU or sparse MoE) for both
+    /// `seq_len == 1` (`l.m == l.batch`) and `seq_len > 1, batch == 1` (`l.m == l.seq_len`).
+    pub(super) fn encode_compacted_ffn_into<K: QuantKernel>(
+        dev: &MetalDevice,
+        ffn: &QuantizedFfn,
+        scratch: &Q4StepScratch,
+        l: &StepLayouts,
+        active_count: &MetalBuffer<u32>,
+    ) -> Result<(), HephaestusError> {
+        let max_rows = l.m;
+        match ffn {
             QuantizedFfn::Dense(swiglu) => {
                 let mlp_buf = scratch.mlp_buf_for(swiglu.inter)?;
                 MetalRowIndexedDecodeOps::default().quant_gate_up_swiglu_active_rows_into(
@@ -241,11 +260,6 @@ impl LoopedQ4FusedMetalLm {
                 Self::encode_compacted_moe_into::<K>(dev, moe, scratch, l, active_count)?;
             }
         }
-        MetalElementwiseOps::default().binary_update_inplace_into::<AddOp, 2>(
-            dev,
-            StridedView::new(&sd.compact_delta_buf, &l.md_2d),
-            StridedView::new(&scratch.proj_buf, &l.md_2d),
-        )?;
         Ok(())
     }
 
@@ -256,7 +270,7 @@ impl LoopedQ4FusedMetalLm {
         l: &StepLayouts,
         active_count: &MetalBuffer<u32>,
     ) -> Result<(), HephaestusError> {
-        let max_rows = l.batch;
+        let max_rows = l.m;
         let mut has_shared = false;
         for se in &moe.shared_experts {
             let mlp_buf = scratch.mlp_buf_for(se.inter)?;

@@ -7,6 +7,22 @@
 - `[patch]` `coeus-spatial` uses `gaia-cartesian` 0.6.1 and its Aequitas 0.14. The crate has not been published, so it stays at 0.1.0. `coeus_ops::spatial` re-exports it, so a caller that passes it a grid or a length needs those versions too.
 - `[minor]` `coeus-spatial`: errors are a `KernelError` instead of text. `arrival` and `seed_distance` take and return `Option` where they used two different large numbers for "none". `Measure`, `Operation` and `Samples` are `#[non_exhaustive]`. `coeus_ops::spatial::SpatialError::Invalid` holds a `KernelError`. `redistance_sample` returns the centre value unchanged where it has no neighbour to use, instead of 3.4e38.
 
+## [0.39.0] - 2026-12-28 - Cycle 23: Lossless `DiffusionExact`, Shared Masks, Zero-Alloc Decode & Perf Hardening
+
+### Added
+
+- `coeus-nn`: Exposed SemVer-safe `build_head_tiered_attention_mask` and `build_block_bidirectional_attention_mask` (`attention/gqa/dispatch.rs`, re-exported through `gqa`, `attention`, and crate root), threaded `prebuilt_mask` through `explicit_head_tiered_attention` and `forward_with_rope_shared_kv_batch_row_head_weights_tier_block_bidir_and_mask`, tightened 3D mask shape checks to `[1, seq_q, seq_k]`, and guarded `sdp_attention_dispatch` fast paths with `prebuilt_mask.is_none()`.
+- `coeus-llm`: Added `*_mask_and_aux` forwarding helpers (`model.rs`), per-forward shared attention mask caching in `LoopedCausalLm::forward_internal`, non-finite safety guard before `optimizer.step_external`, epoch-alternating `is_nar_distill_step` AR/NAR phase schedule, and inference-matched `build_block_diffusion_sample` (35% full / 35% prefix-revealed / 30% random with safe boundary loss cleanup).
+- `coeus-llm`: Added compacted multi-query Loop-1 `o_proj + FFN` (`execute_layer_attention_pre_o_into`, `encode_compacted_ffn_into`), reusable zero-alloc host staging scratch (`host_logits_f16`, `host_row_f32`, `host_argmax_u32`, `host_dyn_cos`, `host_dyn_sin`), `checked_mul` & `saturating_add` overflow guards, partial KV grow with strong exception safety, early `embed_f32`/`embed_f16` drops, per-matrix drop & preserved join-error propagation (`weights_pack.rs`), zero-alloc AR `forward_chunk_into` decode with bounds checks (`looped_gen.rs`), bounded-exp confidence, GPU-argmax fast-paths with `mask_id` fallback, dead final-commit elision, and lossless `DiffusionExact` (`--nar-mode diffusion-exact`).
+
+### Validation (Real `Qwen/Qwen3-0.6B`, Apple M4 Max, Non-Leaked v7 Corpus `max_jaccard=0.280`)
+
+- **`2+4×3+2` Full-4D `q4-q8` linear router (`B=8`)**: AR **`2,059.9 agg tok/s`** (`3.88 ms/step`, vs Cycle 22 `2,039.9`), `Jacobi K=8` `267.2 tok/s`, `steady_misses=+0, pool_misses=+0`.
+- **`0+28×2+0` Full-4D `q4-q8` (`mol_exit=0.58`, `distill=192`, `Jacobi K=8`, `mask=0.0`)**: AR **`6/6`** (`54.4 mean tok/s`, `avg_loops=1.34`), `Jacobi K=8` **`6/6`**, **`exact_parity=6/6`**, **`57.5 mean tok/s`** (peak **`66.2`**, **+9.7%** vs Cycle 21 `52.4`), `mean_tok/step=1.43`, `steady_misses=+0, pool_misses=+0`.
+- **`0+28×2+0` Full-4D `q4-q8` (`mol_exit=0.58`, `distill=192`, `BlockDiffusion K=4`, `ref_steps=4, conf=0.85`)**: AR `5/6`, NAR `4/6` at **`47.2 mean tok/s`** (**+16.3%** vs Cycle 22 `40.6`), `mean_tok/step=1.05`, `BindGroupCache` misses `-2,488` / evictions `-4,125`, `StoragePool` misses `-7,989` / evictions `-8,006`.
+- **`0+28×2+0` Full-4D `q4-q8` (`mol_exit=0.58`, `distill=288`, `BlockDiffusion K=4`, `ref_steps=4, conf=0.85`)**: AR **`6/6`** (`52.6 mean tok/s`; honest note: `MI` and `CEM43` hit the 160-token cap with repetition), unverified `BlockDiffusion K=4` `5/6` at `44.5 mean tok/s` (peak `49.4`, `mean_tok/step=1.03`; only miss was a `(a(a:` boundary typo on `dot`).
+- **`0+28×2+0` Full-4D `q4-q8` (`mol_exit=0.58`, `distill=288`, `DiffusionExact K=4`, `ref_steps=1`)**: **`exact_parity=6/6`**, **`52.3 mean tok/s`** (peak **`59.4`**, `mean_tok/step=1.16`, `mean_accept=44.9%`, `steady_misses=+0, pool_misses=+0`). Harness note: Bench 4 was launched from `/Users/ryanclanton/projects/atlas` whose root `rust-toolchain.toml` pins `1.97.0-x86_64-pc-windows-msvc`, causing the `rustc` subprocess to fail on `dot` (`5/6` reported) despite token-for-token parity with Bench 2B's passing AR output; compiling the emitted `pub fn dot` snippet under native `rustc 1.97.0` from `/tmp` passed.
+
 ## [0.38.0] - 2026-12-28 - Cycle 22: Dedicated Non-EOS `BlockDiffusion` Mask Embedding & Exact Block-Bidirectional Training
 
 ### Added
