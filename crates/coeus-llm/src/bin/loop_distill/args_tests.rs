@@ -92,11 +92,11 @@ fn parse_loop_distill_rejects_invalid_dtype_batch_moh_and_moe() {
         .contains("--device metal"));
     assert!(parse_loop_distill_args(&to_vec(&["--dtype", "f16"]))
         .expect_err("f16 must be rejected")
-        .contains("f32, q4, or q8"));
+        .contains("f32, q4, q4-q8, or q8"));
     assert!(
         parse_loop_distill_args(&to_vec(&["--device", "metal", "--batch-size", "4"]))
             .expect_err("batch-size > 1 with f32 must fail")
-            .contains("--dtype q4 or q8")
+            .contains("--dtype q4, q4-q8, or q8")
     );
     assert!(parse_loop_distill_args(&to_vec(&[
         "--device",
@@ -135,6 +135,24 @@ fn parse_loop_distill_rejects_invalid_dtype_batch_moh_and_moe() {
     assert!(build_moe_config(&bad_align, &scratch_cfg)
         .expect_err("non-multiple of 64 must fail for q4")
         .contains("multiple of 64"));
+}
+
+#[test]
+fn parse_loop_distill_accepts_q4_q8_mixed_scheme() {
+    let parsed = parse_loop_distill_args(&to_vec(&[
+        "--scratch",
+        "--device",
+        "metal",
+        "--dtype",
+        "q4-q8",
+        "--batch-size",
+        "8",
+    ]))
+    .expect("valid q4-q8 flags")
+    .expect("not help");
+    assert_eq!(parsed.dtype, DtypeKind::Q4Q8);
+    assert_eq!(parsed.device, DeviceKind::Metal);
+    assert_eq!(parsed.batch_size, 8);
 }
 
 #[test]

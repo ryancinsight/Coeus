@@ -8,9 +8,9 @@ use super::looped::LoopedQ4FusedMetalLm;
 use super::workspace::{hephaestus_core_err, LogitMode, Q4Workspace};
 use super::QuantKernel;
 use coeus_metal::fused_q4::{
-    ElementwiseOps, EmbeddingOps, MetalBuffer, MetalDevice, MetalElementwiseOps, MetalEmbeddingOps,
-    MetalRmsNormOps, MetalSparseDepthLoopOps, ModRouteConfig, MolHaltStepConfig, RmsNormOps,
-    SparseDepthLoopOps, StridedView,
+    AddOp, ComputeDevice, ElementwiseOps, EmbeddingOps, Layout, MetalBuffer, MetalDevice,
+    MetalElementwiseOps, MetalEmbeddingOps, MetalRmsNormOps, MetalSparseDepthLoopOps,
+    ModRouteConfig, MolHaltStepConfig, RmsNormOps, SparseDepthLoopOps, StridedView,
 };
 use eunomia::F16;
 
@@ -56,6 +56,61 @@ impl LoopedQ4FusedMetalLm {
             }
         }
         true
+    }
+
+    /// Zero the device-resident per-loop continuation counter before a timed decode window.
+    pub(super) fn reset_sparse_mol_loop_counts(&self, ws: &Q4Workspace) -> Result<(), String> {
+        if let Some(ref sd) = ws.scratch_by_seq[1]
+            .as_ref()
+            .and_then(|s| s.sparse_depth.as_ref())
+        {
+            let zeros = vec![0_u32; self.config.num_loops.max(1)];
+            self.device
+                .write_buffer(&sd.mol_loop_counts_buf, &zeros)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Read back exact end-of-sequence `(avg_loops, exit_histogram)` from the device
+    /// counter without any mid-step D2H sync during decoding.
+    pub(super) fn read_sparse_mol_loop_stats(
+        &self,
+        ws: &Q4Workspace,
+        decode_steps: usize,
+        batch: usize,
+    ) -> Result<Option<(f64, Vec<usize>)>, String> {
+        let num_loops = self.config.num_loops;
+        if decode_steps == 0
+            || batch == 0
+            || num_loops <= 1
+            || !self.can_run_sparse_mol_mod(1, true)
+            || !self.config.mol.enabled
+            || self.config.mol.exit_threshold >= 1.0
+        {
+            return Ok(None);
+        }
+        let Some(ref sd) = ws.scratch_by_seq[1]
+            .as_ref()
+            .and_then(|s| s.sparse_depth.as_ref())
+        else {
+            return Ok(None);
+        };
+        let mut counts = vec![0_u32; num_loops];
+        self.device
+            .download(&sd.mol_loop_counts_buf, &mut counts)
+            .map_err(|e| e.to_string())?;
+        let total_token_steps = decode_steps * batch;
+        let cont: Vec<usize> = counts[..num_loops - 1].iter().map(|&v| v as usize).collect();
+        let extra_loops: usize = cont.iter().sum();
+        let avg_loops = ((total_token_steps + extra_loops) as f64) / (total_token_steps as f64);
+        let mut hist = vec![0_usize; num_loops];
+        hist[0] = total_token_steps.saturating_sub(cont[0]);
+        for r in 1..(num_loops - 1) {
+            hist[r] = cont[r - 1].saturating_sub(cont[r]);
+        }
+        hist[num_loops - 1] = cont[num_loops - 2];
+        Ok(Some((avg_loops, hist)))
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -191,6 +246,15 @@ impl LoopedQ4FusedMetalLm {
                             norm_feature_weight: 0.0,
                         },
                     )?;
+                    let src_1d = Layout::try_new([1], [1], 0)
+                        .map_err(|e| hephaestus_core_err(&e.to_string()))?;
+                    let dst_1d = Layout::try_new([1], [1], 0)
+                        .map_err(|e| hephaestus_core_err(&e.to_string()))?;
+                    MetalElementwiseOps::default().binary_update_inplace_into::<AddOp, 1>(
+                        dev,
+                        StridedView::new(&sd.mol_loop_counts_buf, &dst_1d),
+                        StridedView::new(&sd.mol_active_count_buf, &src_1d),
+                    )?;
                 }
 
                 // Loops 1..num_loops: zero-D2H compacted active-row execution.
@@ -315,6 +379,17 @@ impl LoopedQ4FusedMetalLm {
                                 norm_feature_weight: 0.0,
                             },
                         )?;
+                        if r + 1 < num_loops {
+                            let src_1d = Layout::try_new([1], [1], 0)
+                                .map_err(|e| hephaestus_core_err(&e.to_string()))?;
+                            let dst_1d = Layout::try_new([1], [1], r)
+                                .map_err(|e| hephaestus_core_err(&e.to_string()))?;
+                            MetalElementwiseOps::default().binary_update_inplace_into::<AddOp, 1>(
+                                dev,
+                                StridedView::new(&sd.mol_loop_counts_buf, &dst_1d),
+                                StridedView::new(&sd.mol_active_count_buf, &src_1d),
+                            )?;
+                        }
                     }
                 }
 

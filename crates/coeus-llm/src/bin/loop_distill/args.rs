@@ -6,7 +6,7 @@ use coeus_llm::{ChatTemplate, LoopInitStrategy};
 use coeus_nn::MoeUpcycleStrategy;
 use std::path::PathBuf;
 
-pub(crate) const LOOP_DISTILL_USAGE: &str = "loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--dtype f32|q4|q8] [--batch-size <1..=8>] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--init strided|average|middle] [--shared-kv | --no-shared-kv] [--no-mol] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--mod-decode-threshold 0.5] [--sparse-mol] [--sparse-mod] [--moh] [--moh-shared <n>] [--moh-top-k <k>] [--moh-per-head] [--moh-rezero] [--moh-routed-window <w>] [--moe] [--moe-experts <n>] [--moe-top-k <k>] [--moe-shared <n>] [--moe-inter <d>] [--moe-upcycle rezero|split|clustered] [--router-mlp-hidden <r>] [--router-oracle-weight <w>] [--router-warmup-steps <n>] [--router-warmup-lr <lr>] [--soft-to-sparse] [--retention-eval] [--replay <jsonl>] [--distill-steps 24] [--adapter-warmup-steps 0] [--freeze-backbone] [--ce-weight 0.5] [--kd-weight 0.5] [--anchor-kl 0.0] [--hidden-weight 0.5] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain|llama3]";
+pub(crate) const LOOP_DISTILL_USAGE: &str = "loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--dtype f32|q4|q4-q8|q8] [--batch-size <1..=8>] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--init strided|average|middle] [--shared-kv | --no-shared-kv] [--no-mol] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--mod-decode-threshold 0.5] [--sparse-mol] [--sparse-mod] [--moh] [--moh-shared <n>] [--moh-top-k <k>] [--moh-per-head] [--moh-rezero] [--moh-routed-window <w>] [--moe] [--moe-experts <n>] [--moe-top-k <k>] [--moe-shared <n>] [--moe-inter <d>] [--moe-upcycle rezero|split|clustered] [--router-mlp-hidden <r>] [--router-oracle-weight <w>] [--router-warmup-steps <n>] [--router-warmup-lr <lr>] [--soft-to-sparse] [--retention-eval] [--replay <jsonl>] [--distill-steps 24] [--adapter-warmup-steps 0] [--freeze-backbone] [--ce-weight 0.5] [--kd-weight 0.5] [--anchor-kl 0.0] [--hidden-weight 0.5] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain|llama3]";
 
 #[derive(Debug, Clone)]
 pub(crate) struct LoopDistillArgs {
@@ -221,7 +221,9 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
             "--dtype" => {
                 let d = parse_dtype_value(take_flag_value(args, &mut i, flag, inline)?)?;
                 if matches!(d, DtypeKind::F16) {
-                    return Err("loop-distill supports --dtype f32, q4, or q8 (not f16)".to_owned());
+                    return Err(
+                        "loop-distill supports --dtype f32, q4, q4-q8, or q8 (not f16)".to_owned(),
+                    );
                 }
                 set_once(&mut dtype, d, flag)?;
             }
@@ -484,12 +486,12 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
     let eff_device = device.unwrap_or(DeviceKind::Cpu);
     let eff_dtype = dtype.unwrap_or(DtypeKind::F32);
     let eff_batch = batch_size.unwrap_or(1);
-    if matches!(eff_dtype, DtypeKind::Q4 | DtypeKind::Q8) && eff_device != DeviceKind::Metal {
-        return Err("--dtype q4/q8 in loop-distill requires --device metal".to_owned());
+    if eff_dtype.is_quant() && eff_device != DeviceKind::Metal {
+        return Err("--dtype q4/q4-q8/q8 in loop-distill requires --device metal".to_owned());
     }
-    if eff_batch > 1 && !matches!(eff_dtype, DtypeKind::Q4 | DtypeKind::Q8) {
+    if eff_batch > 1 && !eff_dtype.is_quant() {
         return Err(
-            "--batch-size > 1 in loop-distill requires --dtype q4 or q8 on --device metal"
+            "--batch-size > 1 in loop-distill requires --dtype q4, q4-q8, or q8 on --device metal"
                 .to_owned(),
         );
     }

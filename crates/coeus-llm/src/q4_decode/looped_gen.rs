@@ -201,6 +201,7 @@ impl LoopedQ4FusedMetalLm {
         let mut bg_after_step1 = bg_before;
         let mut decode_steps = 0usize;
         let mut total_decode_loops = 0usize;
+        self.reset_sparse_mol_loop_counts(ws)?;
         let decode_start = Instant::now();
 
         for _ in 1..cfg.max_new_tokens {
@@ -246,11 +247,15 @@ impl LoopedQ4FusedMetalLm {
         } else {
             0.0
         };
-        let avg_loops_per_token = if decode_steps > 0 {
+        let mut avg_loops_per_token = if decode_steps > 0 {
             (total_decode_loops as f64) / (decode_steps as f64)
         } else {
             0.0
         };
+        if let Some((avg, hist)) = self.read_sparse_mol_loop_stats(ws, decode_steps, 1)? {
+            avg_loops_per_token = avg;
+            loop_exit_histogram = hist;
+        }
         let telemetry = build_telemetry(
             &self.config.base,
             self.weight_stats,
@@ -436,6 +441,7 @@ impl LoopedQ4FusedMetalLm {
         let mut total_decode_tokens = 0usize;
         let mut total_decode_loops = 0usize;
         let mut step_toks = vec![0u32; batch];
+        self.reset_sparse_mol_loop_counts(ws)?;
         let decode_start = Instant::now();
 
         for _ in 1..cfg.max_new_tokens {
@@ -491,11 +497,14 @@ impl LoopedQ4FusedMetalLm {
         } else {
             0.0
         };
-        let avg_loops_per_step = if decode_steps > 0 {
+        let mut avg_loops_per_step = if decode_steps > 0 {
             (total_decode_loops as f64) / (decode_steps as f64)
         } else {
             0.0
         };
+        if let Some((avg, _)) = self.read_sparse_mol_loop_stats(ws, decode_steps, batch)? {
+            avg_loops_per_step = avg;
+        }
         let telemetry = build_telemetry(
             &self.config.base,
             self.weight_stats,

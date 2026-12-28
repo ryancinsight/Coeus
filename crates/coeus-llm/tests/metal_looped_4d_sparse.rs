@@ -406,6 +406,79 @@ fn metal_4d_sparse_mol_mod_zero_d2h_and_zero_steady_misses() {
 }
 
 #[test]
+fn metal_q4_mixed_q8_and_zero_d2h_exact_avg_loops() {
+    let _guard = METAL_4D_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !coeus_metal::metal_supports_f16().unwrap_or(false) {
+        return;
+    }
+    let mut cpu = build_4d_model(true, false, true, 0.0, 0.5, 953);
+    // Positively bias MoL gate 0 so tokens trigger early exit on loop 1.
+    let backend = MoiraiBackend;
+    if let Some(ref mut bias) = cpu.mol_halting_gates[0].bias {
+        bias.tensor = Tensor::full_on([1], 2.0_f32, &backend).unwrap();
+    }
+    let prompt: Vec<usize> = vec![4, 8, 12, 16, 20, 24, 28, 32];
+    let vocab = cpu.config.base.vocab_size;
+    let (ref_all, _) = cpu.forward_logits_and_aux(&prompt, 1).unwrap();
+    let ref_last = &ref_all.tensor.as_slice()[(prompt.len() - 1) * vocab..prompt.len() * vocab];
+
+    let qm = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
+        &cpu,
+        QuantScheme::Q4MixedQ8,
+        false,
+    )
+    .expect("build Q4MixedQ8 looped Metal model");
+    assert_eq!(qm.scheme(), QuantScheme::Q4MixedQ8);
+    assert_eq!(qm.scheme().label(), "Q4-Q8");
+    let bpw = qm.weight_stats().bits_per_linear_weight;
+    assert!(
+        bpw > 4.5 && bpw < 8.5,
+        "expected Q4MixedQ8 bpw strictly between 4.5 and 8.5, got {bpw:.3}"
+    );
+    let got_logits = qm.forward_last_logits_f32(&prompt).unwrap();
+    let cos = cosine_sim(ref_last, &got_logits);
+    assert!(
+        cos > 0.90,
+        "Q4MixedQ8 parity failed: cos={cos:.6} <= 0.90"
+    );
+
+    let gen_cfg = GenerationConfig {
+        max_new_tokens: 10,
+        temperature: 0.0,
+        repetition_penalty: 1.0,
+        stop_token_ids: vec![],
+        ..GenerationConfig::default()
+    };
+    let cpu_gen = cpu.generate_with_metrics(&prompt, &gen_cfg, 8).unwrap();
+    let b1 = qm.generate_with_metrics(&prompt, &gen_cfg).unwrap();
+    assert_eq!(b1.telemetry.steady_bind_group_misses, 0);
+    assert_eq!(b1.telemetry.decode_storage_pool_misses, 0);
+    assert_eq!(
+        b1.loop_exit_histogram.iter().sum::<usize>(),
+        b1.telemetry.decode_steps,
+        "zero-D2H exit histogram must sum to decode_steps"
+    );
+    assert!(
+        b1.avg_loops_per_token < 3.0,
+        "zero-D2H exact avg_loops should reflect early exit (<3.0), got {:.3} (cpu={:.3}, hist={:?})",
+        b1.avg_loops_per_token,
+        cpu_gen.avg_loops_per_token,
+        b1.loop_exit_histogram
+    );
+
+    // Batched path must also reset/read back exact counter with zero steady misses.
+    let prompts: Vec<&[usize]> = vec![prompt.as_slice(); 4];
+    let bat = qm.generate_batched_with_metrics(&prompts, &gen_cfg).unwrap();
+    assert_eq!(bat.telemetry.steady_bind_group_misses, 0);
+    assert_eq!(bat.telemetry.decode_storage_pool_misses, 0);
+    assert!(
+        bat.avg_loops_per_step < 3.0,
+        "batched zero-D2H exact avg_loops_per_step should reflect early exit (<3.0), got {:.3}",
+        bat.avg_loops_per_step
+    );
+}
+
+#[test]
 #[ignore]
 fn bench_metal_4d_sparse_mol_mod_throughput() {
     let _guard = METAL_4D_LOCK.lock().unwrap_or_else(|e| e.into_inner());

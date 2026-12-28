@@ -1,5 +1,4 @@
 use super::args::LoopDistillArgs;
-use crate::DtypeKind;
 use coeus_llm::CausalLmConfig;
 use coeus_nn::{MixtureOfHeadsConfig, MoeConfig, MoeUpcycleStrategy};
 
@@ -62,7 +61,7 @@ pub(crate) fn build_moe_config(
     let num_routed = args.moe_experts.unwrap_or(4);
     let top_k = args.moe_top_k.unwrap_or(1);
     let num_shared = args.moe_shared.unwrap_or(1);
-    let quant_align = matches!(args.dtype, DtypeKind::Q4 | DtypeKind::Q8);
+    let quant_align = args.dtype.is_quant();
 
     let default_half = if quant_align {
         let half = (base_cfg.intermediate_size / 2).max(QUANT_GROUP_SIZE);

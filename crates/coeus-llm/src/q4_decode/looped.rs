@@ -6,7 +6,7 @@ use super::weights::{
 use super::workspace::{
     ensure_workspace_generic, ExtraScratchSpec, LogitMode, Q4Workspace, StepOutput,
 };
-use super::{Q4Kernel, Q4WeightStats, Q8Kernel, QuantScheme};
+use super::{Q4Kernel, Q4MixedQ8Kernel, Q4WeightStats, Q8Kernel, QuantScheme};
 use crate::looped::{LoopedCausalLm, LoopedConfig};
 use coeus_core::{Float, FloatElement, MoiraiBackend, NumericElement};
 use coeus_metal::fused_q4::{ComputeDevice, MetalBuffer, MetalDevice};
@@ -320,6 +320,7 @@ impl LoopedQ4FusedMetalLm {
             need_mol_weighted: model.config.mol.enabled && model.config.num_loops > 1,
             need_mol_row_weights: false,
             need_sparse_mol_mod: false,
+            sparse_num_loops: model.config.num_loops.max(1),
             extra_mlp_inters,
         };
 
@@ -433,6 +434,16 @@ impl LoopedQ4FusedMetalLm {
                 allow_mol_early_exit,
             ),
             QuantScheme::Q8Group64 => self.forward_chunk_mono::<Q8Kernel>(
+                ws,
+                tokens,
+                seq_len,
+                pos_offset,
+                kv_write_offset,
+                kv_len_after,
+                mode,
+                allow_mol_early_exit,
+            ),
+            QuantScheme::Q4MixedQ8 => self.forward_chunk_mono::<Q4MixedQ8Kernel>(
                 ws,
                 tokens,
                 seq_len,

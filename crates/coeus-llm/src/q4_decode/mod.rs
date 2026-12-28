@@ -1,11 +1,11 @@
-//! Zero-allocation, monomorphized fused `Q4Group64` / `Q8Group64` Metal decode
+//! Zero-allocation, monomorphized fused `Q4Group64` / `Q8Group64` / `Q4MixedQ8` Metal decode
 //! engine consolidated across both standard [`Q4FusedMetalLm`] and recurrent-depth
 //! [`LoopedQ4FusedMetalLm`] (with Shared-KV, folded `LoopStepAdapter`s, MoL early
 //! exit, MoH head routing, and sparse top-K quantized MoE experts).
 //!
 //! All inner layer loops are statically monomorphized over the internal `QuantKernel`
-//! trait (`Q4Kernel` vs `Q8Kernel`), eliminating per-projection scheme branches inside
-//! the hot Metal command buffer (`dev.with_batch`).
+//! trait (`Q4Kernel`, `Q8Kernel`, or `Q4MixedQ8Kernel`), eliminating per-projection scheme
+//! branches inside the hot Metal command buffer (`dev.with_batch`).
 
 mod kernels;
 mod kernels_lm_head;
@@ -50,24 +50,45 @@ pub enum QuantScheme {
     Q4Group64,
     /// Affine 8-bit group-64 (`8.50` bits/weight, `1.88x` smaller than `F16`, near-`F16` fidelity).
     Q8Group64,
+    /// Mixed scheme: `Q4Group64` transformer blocks with `Q8Group64` `lm_head`.
+    Q4MixedQ8,
 }
 
 impl QuantScheme {
-    /// Short display label (`"Q4"` or `"Q8"`).
+    /// Short display label (`"Q4"`, `"Q8"`, or `"Q4-Q8"`).
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Q4Group64 => "Q4",
             Self::Q8Group64 => "Q8",
+            Self::Q4MixedQ8 => "Q4-Q8",
         }
     }
 
-    /// Required input-dimension group alignment (`64` for both schemes).
+    /// Required input-dimension group alignment (`64` for all schemes).
     #[must_use]
     pub const fn group_size(self) -> usize {
         match self {
-            Self::Q4Group64 => Q4_GROUP_SIZE,
+            Self::Q4Group64 | Self::Q4MixedQ8 => Q4_GROUP_SIZE,
             Self::Q8Group64 => Q8_GROUP_SIZE,
+        }
+    }
+
+    /// Quantization scheme used for transformer block linear weights.
+    #[must_use]
+    pub const fn block_scheme(self) -> Self {
+        match self {
+            Self::Q4Group64 | Self::Q4MixedQ8 => Self::Q4Group64,
+            Self::Q8Group64 => Self::Q8Group64,
+        }
+    }
+
+    /// Quantization scheme used for the output `lm_head` projection.
+    #[must_use]
+    pub const fn lm_head_scheme(self) -> Self {
+        match self {
+            Self::Q4Group64 => Self::Q4Group64,
+            Self::Q8Group64 | Self::Q4MixedQ8 => Self::Q8Group64,
         }
     }
 }
@@ -88,6 +109,20 @@ pub(crate) trait QuantKernel {
         n: usize,
         k: usize,
     ) -> Result<(), HephaestusError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn lm_head_matmul_into(
+        dev: &MetalDevice,
+        a: &MetalBuffer<F16>,
+        q: &MetalBuffer<u32>,
+        sb: &MetalBuffer<u32>,
+        out: &MetalBuffer<F16>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), HephaestusError> {
+        Self::matmul_into(dev, a, q, sb, out, m, n, k)
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn gate_up_swiglu_into(
@@ -398,6 +433,148 @@ impl QuantKernel for Q8Kernel {
         mask_output_heads: bool,
     ) -> Result<(), HephaestusError> {
         MetalQuantizedMatmulOps::default().q8_matmul_head_masked_into(
+            dev,
+            a,
+            q,
+            sb,
+            head_weights,
+            out,
+            m,
+            n,
+            k,
+            n_heads,
+            d_head,
+            mask_output_heads,
+        )
+    }
+}
+
+/// Zero-sized monomorphized mixed dispatcher (`Q4Group64` blocks + `Q8Group64` `lm_head`).
+pub(crate) struct Q4MixedQ8Kernel;
+
+impl QuantKernel for Q4MixedQ8Kernel {
+    const IS_Q8: bool = false;
+
+    fn matmul_into(
+        dev: &MetalDevice,
+        a: &MetalBuffer<F16>,
+        q: &MetalBuffer<u32>,
+        sb: &MetalBuffer<u32>,
+        out: &MetalBuffer<F16>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), HephaestusError> {
+        Q4Kernel::matmul_into(dev, a, q, sb, out, m, n, k)
+    }
+
+    fn lm_head_matmul_into(
+        dev: &MetalDevice,
+        a: &MetalBuffer<F16>,
+        q: &MetalBuffer<u32>,
+        sb: &MetalBuffer<u32>,
+        out: &MetalBuffer<F16>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), HephaestusError> {
+        Q8Kernel::matmul_into(dev, a, q, sb, out, m, n, k)
+    }
+
+    fn gate_up_swiglu_into(
+        dev: &MetalDevice,
+        a: &MetalBuffer<F16>,
+        gate_q: &MetalBuffer<u32>,
+        gate_sb: &MetalBuffer<u32>,
+        up_q: &MetalBuffer<u32>,
+        up_sb: &MetalBuffer<u32>,
+        out: &MetalBuffer<F16>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), HephaestusError> {
+        Q4Kernel::gate_up_swiglu_into(dev, a, gate_q, gate_sb, up_q, up_sb, out, m, n, k)
+    }
+
+    fn moe_gate_up_swiglu_indexed_into(
+        dev: &MetalDevice,
+        a: &MetalBuffer<F16>,
+        expert_indices: &MetalBuffer<u32>,
+        gate_q: &MetalBuffer<u32>,
+        gate_sb: &MetalBuffer<u32>,
+        up_q: &MetalBuffer<u32>,
+        up_sb: &MetalBuffer<u32>,
+        out: &MetalBuffer<F16>,
+        m: usize,
+        num_experts: usize,
+        top_k: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), HephaestusError> {
+        Q4Kernel::moe_gate_up_swiglu_indexed_into(
+            dev,
+            a,
+            expert_indices,
+            gate_q,
+            gate_sb,
+            up_q,
+            up_sb,
+            out,
+            m,
+            num_experts,
+            top_k,
+            n,
+            k,
+        )
+    }
+
+    fn moe_down_reduce_indexed_into(
+        dev: &MetalDevice,
+        mlp_in: &MetalBuffer<F16>,
+        expert_indices: &MetalBuffer<u32>,
+        expert_weights: &MetalBuffer<f32>,
+        down_q: &MetalBuffer<u32>,
+        down_sb: &MetalBuffer<u32>,
+        out: &MetalBuffer<F16>,
+        m: usize,
+        num_experts: usize,
+        top_k: usize,
+        n: usize,
+        k: usize,
+        accumulate: bool,
+    ) -> Result<(), HephaestusError> {
+        Q4Kernel::moe_down_reduce_indexed_into(
+            dev,
+            mlp_in,
+            expert_indices,
+            expert_weights,
+            down_q,
+            down_sb,
+            out,
+            m,
+            num_experts,
+            top_k,
+            n,
+            k,
+            accumulate,
+        )
+    }
+
+    fn matmul_head_masked_into(
+        dev: &MetalDevice,
+        a: &MetalBuffer<F16>,
+        q: &MetalBuffer<u32>,
+        sb: &MetalBuffer<u32>,
+        head_weights: &MetalBuffer<F16>,
+        out: &MetalBuffer<F16>,
+        m: usize,
+        n: usize,
+        k: usize,
+        n_heads: usize,
+        d_head: usize,
+        mask_output_heads: bool,
+    ) -> Result<(), HephaestusError> {
+        Q4Kernel::matmul_head_masked_into(
             dev,
             a,
             q,

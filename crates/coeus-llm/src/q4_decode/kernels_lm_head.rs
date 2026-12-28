@@ -37,7 +37,7 @@ pub(crate) fn execute_lm_head_into<K: QuantKernel>(
             };
             match lm_head {
                 LmHeadStorage::Quantized(qm) => {
-                    K::matmul_into(
+                    K::lm_head_matmul_into(
                         dev,
                         head_in,
                         &qm.q,
@@ -86,7 +86,7 @@ pub(crate) fn execute_lm_head_into<K: QuantKernel>(
                 .ok_or_else(|| hephaestus_core_err("missing argmax_buf for AllTokensGreedy"))?;
             match lm_head {
                 LmHeadStorage::Quantized(qm) => {
-                    K::matmul_into(
+                    K::lm_head_matmul_into(
                         dev,
                         &scratch.normed_buf,
                         &qm.q,
