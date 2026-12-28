@@ -3,7 +3,7 @@
 //! `MetalDevice::with_batch` submission without mid-step host readbacks
 //! (note: Hephaestus splits batches transparently if `INDIRECT_SLOTS = 4096` is exceeded).
 
-use super::kernels::{execute_lm_head_into, StepLayouts};
+use super::kernels::{execute_layer_fused_into, execute_lm_head_into, StepLayouts};
 use super::looped::LoopedQ4FusedMetalLm;
 use super::workspace::{hephaestus_core_err, LogitMode, Q4Workspace};
 use super::QuantKernel;
@@ -163,24 +163,70 @@ impl LoopedQ4FusedMetalLm {
                     &scratch.token_ids,
                     &scratch.h_buf,
                 )?;
+                let mut normed_ready = false;
                 for (i, layer) in self.prelude.iter().enumerate() {
-                    Self::run_block_in_batch::<K>(
-                        dev,
-                        &self.config.base,
-                        layer,
-                        cos_half,
-                        sin_half,
-                        &ws.k_caches[i],
-                        &ws.v_caches[i],
-                        scratch,
-                        l,
-                        rope_pos_offset,
-                        kv_stride,
-                        kv_write_offset,
-                        kv_len_after,
-                        false,
-                        None,
-                    )?;
+                    let next_norm = if i + 1 < self.prelude.len() {
+                        Some(&self.prelude[i + 1].in_norm)
+                    } else if let Some(cl) = self.core.first() {
+                        self.loop_adapters[0][0]
+                            .is_identity
+                            .then_some(&cl.in_norm)
+                    } else if let Some(cl) = self.coda.first() {
+                        Some(&cl.in_norm)
+                    } else {
+                        None
+                    };
+                    if let Some(nn) = next_norm {
+                        if !normed_ready {
+                            MetalRmsNormOps::default().rms_norm_into(
+                                dev,
+                                &scratch.h_buf,
+                                &layer.in_norm,
+                                &scratch.normed_buf,
+                                l.m,
+                                l.d,
+                                l.eps,
+                            )?;
+                            normed_ready = true;
+                        }
+                        execute_layer_fused_into::<K>(
+                            dev,
+                            &self.config.base,
+                            layer,
+                            nn,
+                            cos_half,
+                            sin_half,
+                            &ws.k_caches[i],
+                            &ws.v_caches[i],
+                            scratch,
+                            l,
+                            rope_pos_offset,
+                            kv_stride,
+                            kv_write_offset,
+                            kv_len_after,
+                            false,
+                        )?;
+                    } else {
+                        Self::run_block_in_batch_normed::<K>(
+                            dev,
+                            &self.config.base,
+                            layer,
+                            cos_half,
+                            sin_half,
+                            &ws.k_caches[i],
+                            &ws.v_caches[i],
+                            scratch,
+                            l,
+                            rope_pos_offset,
+                            kv_stride,
+                            kv_write_offset,
+                            kv_len_after,
+                            false,
+                            None,
+                            normed_ready,
+                        )?;
+                        normed_ready = false;
+                    }
                 }
                 if self.config.use_prelude_injection {
                     if let Some(ref pctx) = scratch.prelude_ctx_buf {
@@ -194,23 +240,65 @@ impl LoopedQ4FusedMetalLm {
 
                 // Loop 0: full-batch core pass so Shared-KV holds 100% of tokens with zero holes.
                 for (b, layer) in self.core.iter().enumerate() {
-                    Self::run_block_in_batch::<K>(
-                        dev,
-                        &self.config.base,
-                        layer,
-                        cos_half,
-                        sin_half,
-                        &ws.k_caches[core_base + b],
-                        &ws.v_caches[core_base + b],
-                        scratch,
-                        l,
-                        rope_pos_offset,
-                        kv_stride,
-                        kv_write_offset,
-                        kv_len_after,
-                        false,
-                        Some(&self.loop_adapters[0][b]),
-                    )?;
+                    let ad = &self.loop_adapters[0][b];
+                    let next_norm = if ad.is_identity && b + 1 < self.core.len() {
+                        self.loop_adapters[0][b + 1]
+                            .is_identity
+                            .then_some(&self.core[b + 1].in_norm)
+                    } else {
+                        None
+                    };
+                    if let Some(nn) = next_norm {
+                        if !normed_ready {
+                            MetalRmsNormOps::default().rms_norm_into(
+                                dev,
+                                &scratch.h_buf,
+                                &layer.in_norm,
+                                &scratch.normed_buf,
+                                l.m,
+                                l.d,
+                                l.eps,
+                            )?;
+                            normed_ready = true;
+                        }
+                        execute_layer_fused_into::<K>(
+                            dev,
+                            &self.config.base,
+                            layer,
+                            nn,
+                            cos_half,
+                            sin_half,
+                            &ws.k_caches[core_base + b],
+                            &ws.v_caches[core_base + b],
+                            scratch,
+                            l,
+                            rope_pos_offset,
+                            kv_stride,
+                            kv_write_offset,
+                            kv_len_after,
+                            false,
+                        )?;
+                    } else {
+                        Self::run_block_in_batch_normed::<K>(
+                            dev,
+                            &self.config.base,
+                            layer,
+                            cos_half,
+                            sin_half,
+                            &ws.k_caches[core_base + b],
+                            &ws.v_caches[core_base + b],
+                            scratch,
+                            l,
+                            rope_pos_offset,
+                            kv_stride,
+                            kv_write_offset,
+                            kv_len_after,
+                            false,
+                            Some(ad),
+                            normed_ready,
+                        )?;
+                        normed_ready = false;
+                    }
                 }
                 if use_mol {
                     let mol_weighted = scratch
@@ -405,11 +493,30 @@ impl LoopedQ4FusedMetalLm {
                     )?;
                 }
 
+                let mut coda_normed_ready = false;
                 for (i, layer) in self.coda.iter().enumerate() {
-                    Self::run_block_in_batch::<K>(
+                    let next_norm = if i + 1 < self.coda.len() {
+                        &self.coda[i + 1].in_norm
+                    } else {
+                        &self.final_norm
+                    };
+                    if !coda_normed_ready {
+                        MetalRmsNormOps::default().rms_norm_into(
+                            dev,
+                            &scratch.h_buf,
+                            &layer.in_norm,
+                            &scratch.normed_buf,
+                            l.m,
+                            l.d,
+                            l.eps,
+                        )?;
+                        coda_normed_ready = true;
+                    }
+                    execute_layer_fused_into::<K>(
                         dev,
                         &self.config.base,
                         layer,
+                        next_norm,
                         cos_half,
                         sin_half,
                         &ws.k_caches[coda_base + i],
@@ -421,18 +528,19 @@ impl LoopedQ4FusedMetalLm {
                         kv_write_offset,
                         kv_len_after,
                         false,
-                        None,
                     )?;
                 }
-                MetalRmsNormOps::default().rms_norm_into(
-                    dev,
-                    &scratch.h_buf,
-                    &self.final_norm,
-                    &scratch.normed_buf,
-                    l.m,
-                    l.d,
-                    l.eps,
-                )?;
+                if !coda_normed_ready {
+                    MetalRmsNormOps::default().rms_norm_into(
+                        dev,
+                        &scratch.h_buf,
+                        &self.final_norm,
+                        &scratch.normed_buf,
+                        l.m,
+                        l.d,
+                        l.eps,
+                    )?;
+                }
                 execute_lm_head_into::<K>(
                     dev,
                     &self.embed_tokens,

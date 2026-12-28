@@ -60,7 +60,7 @@ impl LoopedQ4FusedMetalLm {
         } else {
             None
         };
-        if let Some((_, mbuf)) = moh_buf {
+        if let Some((_, mbuf)) = moh_buf.filter(|(moh, _)| moh.prefer_head_masked_proj(max_rows)) {
             MetalRowIndexedDecodeOps::default().quant_matmul_head_masked_active_rows_into(
                 dev,
                 &scratch.normed_buf,
@@ -150,8 +150,8 @@ impl LoopedQ4FusedMetalLm {
             hm_cfg,
             head_masked,
         )?;
-        if let Some((_, mbuf)) = moh_buf {
-            if l.d_head.is_multiple_of(64) {
+        if let Some((moh, mbuf)) = moh_buf {
+            if l.d_head.is_multiple_of(64) && moh.prefer_head_masked_proj(max_rows) {
                 MetalRowIndexedDecodeOps::default().quant_matmul_head_masked_active_rows_into(
                     dev,
                     &scratch.attn_raw_buf,
