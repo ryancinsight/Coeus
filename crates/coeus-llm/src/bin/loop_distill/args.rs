@@ -6,7 +6,15 @@ use coeus_llm::{ChatTemplate, LoopInitStrategy};
 use coeus_nn::MoeUpcycleStrategy;
 use std::path::PathBuf;
 
-pub(crate) const LOOP_DISTILL_USAGE: &str = "loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--dtype f32|q4|q4-q8|q8] [--batch-size <1..=8>] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--init strided|average|middle] [--shared-kv | --no-shared-kv] [--no-mol] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--mod-decode-threshold 0.5] [--sparse-mol] [--sparse-mod] [--moh] [--moh-shared <n>] [--moh-top-k <k>] [--moh-per-head] [--moh-rezero] [--moh-routed-window <w>] [--moe] [--moe-experts <n>] [--moe-top-k <k>] [--moe-shared <n>] [--moe-inter <d>] [--moe-upcycle rezero|split|clustered] [--router-mlp-hidden <r>] [--router-oracle-weight <w>] [--router-warmup-steps <n>] [--router-warmup-lr <lr>] [--soft-to-sparse] [--retention-eval] [--replay <jsonl>] [--distill-steps 24] [--adapter-warmup-steps 0] [--freeze-backbone] [--ce-weight 0.5] [--kd-weight 0.5] [--anchor-kl 0.0] [--hidden-weight 0.5] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain|llama3]";
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum NarCliMode {
+    #[default]
+    None,
+    Jacobi,
+    BlockDiffusion,
+}
+
+pub(crate) const LOOP_DISTILL_USAGE: &str = "loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--dtype f32|q4|q4-q8|q8] [--batch-size <1..=8>] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--init strided|average|middle] [--shared-kv | --no-shared-kv] [--no-mol] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--mod-decode-threshold 0.5] [--sparse-mol] [--sparse-mod] [--moh] [--moh-shared <n>] [--moh-top-k <k>] [--moh-per-head] [--moh-rezero] [--moh-routed-window <w>] [--moe] [--moe-experts <n>] [--moe-top-k <k>] [--moe-shared <n>] [--moe-inter <d>] [--moe-upcycle rezero|split|clustered] [--router-mlp-hidden <r>] [--router-oracle-weight <w>] [--router-warmup-steps <n>] [--router-warmup-lr <lr>] [--soft-to-sparse] [--retention-eval] [--replay <jsonl>] [--distill-steps 24] [--adapter-warmup-steps 0] [--freeze-backbone] [--ce-weight 0.5] [--kd-weight 0.5] [--anchor-kl 0.0] [--hidden-weight 0.5] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--nar-mode none|jacobi|block-diffusion] [--nar-block-size <2..=8>] [--nar-confidence <f32>] [--nar-mask-prob <f32>] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain|llama3]";
 
 #[derive(Debug, Clone)]
 pub(crate) struct LoopDistillArgs {
@@ -62,6 +70,10 @@ pub(crate) struct LoopDistillArgs {
     pub(crate) prompt: String,
     pub(crate) max_new_tokens: Option<usize>,
     pub(crate) template: Option<ChatTemplate>,
+    pub(crate) nar_mode: NarCliMode,
+    pub(crate) nar_block_size: usize,
+    pub(crate) nar_confidence: f32,
+    pub(crate) nar_mask_prob: f32,
 }
 
 fn parse_loop_init_value(val: &str) -> Result<LoopInitStrategy, String> {
@@ -153,6 +165,10 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
     let mut prompt = None;
     let mut max_new_tokens = None;
     let mut template = None;
+    let mut nar_mode = None;
+    let mut nar_block_size = None;
+    let mut nar_confidence = None;
+    let mut nar_mask_prob = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -476,6 +492,34 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
                     flag,
                 )?;
             }
+            "--nar-mode" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                let mode = match raw {
+                    "none" => NarCliMode::None,
+                    "jacobi" | "jacobi-exact" => NarCliMode::Jacobi,
+                    "block-diffusion" | "diffusion" => NarCliMode::BlockDiffusion,
+                    other => {
+                        return Err(format!(
+                            "unsupported --nar-mode '{other}' (expected 'none', 'jacobi', or 'block-diffusion')"
+                        ))
+                    }
+                };
+                set_once(&mut nar_mode, mode, flag)?;
+            }
+            "--nar-block-size" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut nar_block_size, parse_usize_flag(raw, flag)?, flag)?;
+            }
+            "--nar-confidence" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                let val = parse_f64_with(raw, flag, "in [0.0, 1.0]", |v| (0.0..=1.0).contains(&v))?;
+                set_once(&mut nar_confidence, val as f32, flag)?;
+            }
+            "--nar-mask-prob" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                let val = parse_f64_with(raw, flag, "in [0.0, 1.0]", |v| (0.0..=1.0).contains(&v))?;
+                set_once(&mut nar_mask_prob, val as f32, flag)?;
+            }
             other => return Err(format!("unknown loop-distill flag '{other}'")),
         }
     }
@@ -528,6 +572,25 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
                 "--moe-top-k ({top_k}) cannot exceed --moe-experts ({n_exp})"
             ));
         }
+    }
+
+    let eff_nar_block_size = nar_block_size.unwrap_or(8);
+    if !(2..=8).contains(&eff_nar_block_size) {
+        return Err(format!(
+            "--nar-block-size ({eff_nar_block_size}) must be in 2..=8"
+        ));
+    }
+    let eff_nar_conf = nar_confidence.unwrap_or(0.85);
+    if !eff_nar_conf.is_finite() || !(0.0..=1.0).contains(&eff_nar_conf) {
+        return Err(format!(
+            "--nar-confidence ({eff_nar_conf}) must be in [0.0, 1.0]"
+        ));
+    }
+    let eff_nar_mask = nar_mask_prob.unwrap_or(0.0);
+    if !eff_nar_mask.is_finite() || !(0.0..1.0).contains(&eff_nar_mask) {
+        return Err(format!(
+            "--nar-mask-prob ({eff_nar_mask}) must be in [0.0, 1.0)"
+        ));
     }
 
     Ok(Some(LoopDistillArgs {
@@ -586,5 +649,9 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
         }),
         max_new_tokens,
         template,
+        nar_mode: nar_mode.unwrap_or(NarCliMode::None),
+        nar_block_size: eff_nar_block_size,
+        nar_confidence: eff_nar_conf,
+        nar_mask_prob: eff_nar_mask,
     }))
 }

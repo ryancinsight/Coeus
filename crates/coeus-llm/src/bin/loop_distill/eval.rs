@@ -2,9 +2,9 @@ use crate::{prepare_generate_inputs, write_line};
 use coeus_llm::continual::AnswerEvalSuite;
 use coeus_llm::distill::{GrpoPrompt, GrpoVerifierKind};
 use coeus_llm::pipeline::LoadedTokenizer;
-use coeus_llm::{ChatRole, ChatTemplate, ChatTurn, LoopedCausalLm, Tokenizer};
 #[cfg(feature = "metal")]
-use coeus_llm::{GenerationConfig, LoopedQ4FusedMetalLm, QuantScheme};
+use coeus_llm::{BlockNarConfig, GenerationConfig, LoopedQ4FusedMetalLm, QuantScheme};
+use coeus_llm::{ChatRole, ChatTemplate, ChatTurn, LoopedCausalLm, Tokenizer};
 
 pub(crate) fn loop_distill_domain_corpus() -> Vec<Vec<ChatTurn>> {
     // Non-leaked multi-domain curriculum: NONE of these 10 prompts overlap with
@@ -209,6 +209,7 @@ pub(crate) fn run_looped_quant_eval_and_bench<B>(
     template: ChatTemplate,
     max_new_tokens_override: Option<usize>,
     scratch: bool,
+    nar_cfg: Option<BlockNarConfig>,
 ) -> Result<(), String>
 where
     B: coeus_nn::SdpAttentionDispatch<f32>
@@ -323,6 +324,115 @@ where
             sum_loops / n
         ))
         .map_err(|e| e.to_string())?;
+    }
+
+    if let Some(nc) = nar_cfg {
+        let nar = q_model.generate_block_nar_with_metrics(prompt_ids, gen_cfg, &nc)?;
+        let nar_txt = tokenizer.decode(&nar.generation.tokens);
+        let nar_tele = crate::format_quant_telemetry(dtype_label, &nar.telemetry);
+        let mode_lbl = match nc.mode {
+            coeus_llm::BlockNarMode::JacobiExact => "jacobi",
+            coeus_llm::BlockNarMode::BlockDiffusion => "block-diffusion",
+        };
+        write_line(&format!(
+            "{label} NAR ({mode_lbl}, K={}, {dtype_label}, B=1): tok/s={:.1} prefill_ms={:.1} decode_ms={:.1} tokens={} steps={} tok/step={:.2} accept={:.1}% avg_loops={:.2} | {nar_tele}\n  output: {:?}",
+            nc.block_size,
+            nar.generation.tok_per_sec,
+            nar.generation.prefill_ms,
+            nar.generation.decode_ms,
+            nar.generation.tokens.len(),
+            nar.block_steps,
+            nar.mean_tokens_per_step,
+            nar.acceptance_rate * 100.0,
+            nar.avg_loops_per_step,
+            nar_txt
+        ))
+        .map_err(|e| e.to_string())?;
+        if eval_answers {
+            let suite = AnswerEvalSuite::atlas_default();
+            let mut nar_passed = 0usize;
+            let mut sum_tps = 0.0_f64;
+            let mut sum_tok_step = 0.0_f64;
+            let mut sum_accept = 0.0_f64;
+            let mut exact_parity = 0usize;
+            write_line(&format!(
+                "--- {label} eval-answers NAR ({mode_lbl}, K={}, {dtype_label}) ---",
+                nc.block_size
+            ))
+            .map_err(|e| e.to_string())?;
+            for probe in &suite.probes {
+                let cap = if scratch {
+                    16
+                } else {
+                    max_new_tokens_override.unwrap_or(probe.max_new_tokens)
+                };
+                let (p_ids, g_cfg) =
+                    prepare_generate_inputs(tokenizer, &probe.prompt, cap, 0.0, 1.0, template);
+                let ar_ref = if nc.mode == coeus_llm::BlockNarMode::JacobiExact {
+                    Some(q_model.generate_with_metrics(&p_ids, &g_cfg)?)
+                } else {
+                    None
+                };
+                let g = q_model.generate_block_nar_with_metrics(&p_ids, &g_cfg, &nc)?;
+                if let Some(ref ar) = ar_ref {
+                    if ar.generation.tokens == g.generation.tokens {
+                        exact_parity += 1;
+                    }
+                }
+                let txt = tokenizer.decode(&g.generation.tokens);
+                let (passed, _final_ans, failures) =
+                    coeus_llm::continual::eval::score_answer_probe(probe, &txt);
+                if passed {
+                    nar_passed += 1;
+                }
+                sum_tps += g.generation.tok_per_sec;
+                sum_tok_step += g.mean_tokens_per_step;
+                sum_accept += g.acceptance_rate;
+                let status = if passed { "PASS" } else { "FAIL" };
+                let detail = if passed {
+                    String::new()
+                } else {
+                    format!(" | why: {}", failures.join("; "))
+                };
+                let parity_tag = ar_ref
+                    .as_ref()
+                    .map(|ar| {
+                        if ar.generation.tokens == g.generation.tokens {
+                            " | parity=EXACT"
+                        } else {
+                            " | parity=DIFF"
+                        }
+                    })
+                    .unwrap_or("");
+                write_line(&format!(
+                    "  [{status}] {} ({:?}) | {:.1} tok/s | tokens={} steps={} tok/step={:.2} accept={:.1}%{parity_tag}{detail}\n    output: {:?}",
+                    probe.id,
+                    probe.domain,
+                    g.generation.tok_per_sec,
+                    g.generation.tokens.len(),
+                    g.block_steps,
+                    g.mean_tokens_per_step,
+                    g.acceptance_rate * 100.0,
+                    txt
+                ))
+                .map_err(|e| e.to_string())?;
+            }
+            let n = suite.probes.len().max(1) as f64;
+            let parity_summary = if nc.mode == coeus_llm::BlockNarMode::JacobiExact {
+                format!(" exact_parity={exact_parity}/{}", suite.probes.len())
+            } else {
+                String::new()
+            };
+            write_line(&format!(
+                "{label} eval-answers NAR ({mode_lbl}, K={}, {dtype_label}): {nar_passed}/{} | mean_tok/s={:.1} mean_tok/step={:.2} mean_accept={:.1}%{parity_summary}",
+                nc.block_size,
+                suite.probes.len(),
+                sum_tps / n,
+                sum_tok_step / n,
+                (sum_accept / n) * 100.0,
+            ))
+            .map_err(|e| e.to_string())?;
+        }
     }
 
     Ok(())

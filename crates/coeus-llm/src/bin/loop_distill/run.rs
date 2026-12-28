@@ -211,6 +211,7 @@ where
                 resolved_template,
                 args.max_new_tokens,
                 args.scratch,
+                None,
             )?;
         }
     }
@@ -482,7 +483,32 @@ where
             )?;
             for local in 0..remaining {
                 let (sample, taps_opt) = &prepared[global_step % prepared.len()];
-                let m = trainer.train_step(&mut model, sample, None, taps_opt.as_deref(), None)?;
+                let m = if args.nar_mask_prob > 0.0 && local % 4 == 3 {
+                    let mask_id = model
+                        .config
+                        .base
+                        .eos_token_ids
+                        .first()
+                        .copied()
+                        .unwrap_or(0);
+                    let mut masked = sample.clone();
+                    let mut h = (global_step as u64)
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        .wrapping_add(0xBF58_476D_1CE4_E5B9);
+                    for (idx, tok) in masked.input_ids.iter_mut().enumerate() {
+                        if idx > 0 && masked.assistant_mask.get(idx).copied().unwrap_or(false) {
+                            h ^= h >> 30;
+                            h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                            let u = ((h >> 40) as f32) / ((1_u64 << 24) as f32);
+                            if u < args.nar_mask_prob {
+                                *tok = mask_id;
+                            }
+                        }
+                    }
+                    trainer.train_step(&mut model, &masked, None, taps_opt.as_deref(), None)?
+                } else {
+                    trainer.train_step(&mut model, sample, None, taps_opt.as_deref(), None)?
+                };
                 global_step += 1;
                 if local == 0 || local + 1 == remaining || global_step.is_multiple_of(4) {
                     write_line(&format!(
@@ -512,6 +538,21 @@ where
                 .to_quant_scheme()
                 .ok_or_else(|| "expected quantized dtype".to_owned())?;
             let post_label = if has_training { "Post-distill" } else { "Eval" };
+            let nar_cfg = match args.nar_mode {
+                super::args::NarCliMode::None => None,
+                super::args::NarCliMode::Jacobi => Some(coeus_llm::BlockNarConfig {
+                    mode: coeus_llm::BlockNarMode::JacobiExact,
+                    block_size: args.nar_block_size,
+                    confidence_threshold: args.nar_confidence,
+                    ..coeus_llm::BlockNarConfig::default()
+                }),
+                super::args::NarCliMode::BlockDiffusion => Some(coeus_llm::BlockNarConfig {
+                    mode: coeus_llm::BlockNarMode::BlockDiffusion,
+                    block_size: args.nar_block_size,
+                    confidence_threshold: args.nar_confidence,
+                    ..coeus_llm::BlockNarConfig::default()
+                }),
+            };
             run_looped_quant_eval_and_bench(
                 post_label,
                 &model,
@@ -524,6 +565,7 @@ where
                 resolved_template,
                 args.max_new_tokens,
                 args.scratch,
+                nar_cfg,
             )?;
         }
         #[cfg(not(feature = "metal"))]
