@@ -436,6 +436,7 @@ pub fn verify_rust_snippet(code: &str, label: &str) -> Result<String, String> {
         safe_label
     ));
     std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("temp dir error: {e}"))?;
+    let tmp_dir = std::fs::canonicalize(&tmp_dir).unwrap_or(tmp_dir);
     let _cleanup = TempDirGuard(tmp_dir.clone());
     let src_path = tmp_dir.join("snippet.rs");
     let out_path = tmp_dir.join("libsnippet.rmeta");
@@ -583,6 +584,7 @@ pub fn verify_rust_snippet_with_harness(
         safe_label
     ));
     std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("temp dir error: {e}"))?;
+    let tmp_dir = std::fs::canonicalize(&tmp_dir).unwrap_or(tmp_dir);
     let _cleanup = TempDirGuard(tmp_dir.clone());
     let src_path = tmp_dir.join("harness.rs");
     let bin_path = tmp_dir.join("harness_bin");
@@ -671,6 +673,7 @@ pub fn verify_rust_snippet_with_harness(
     }
 
     let mut run_cmd = Command::new(&bin_path);
+    run_cmd.current_dir(&tmp_dir);
     run_cmd.env_clear();
     let mut run_child = run_cmd
         .stdout(Stdio::null())

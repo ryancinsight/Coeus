@@ -476,8 +476,12 @@ fn parse_loop_distill_unlikelihood_flags_and_validation() {
     assert!((parsed.unlikelihood_weight - 0.25).abs() < 1e-12);
     assert_eq!(parsed.unlikelihood_window, 16);
 
-    assert!(parse_loop_distill_args(&to_vec(&["--scratch", "--unlikelihood-weight", "-0.1"])).is_err());
-    assert!(parse_loop_distill_args(&to_vec(&["--scratch", "--unlikelihood-window", "0"])).is_err());
+    assert!(
+        parse_loop_distill_args(&to_vec(&["--scratch", "--unlikelihood-weight", "-0.1"])).is_err()
+    );
+    assert!(
+        parse_loop_distill_args(&to_vec(&["--scratch", "--unlikelihood-window", "0"])).is_err()
+    );
 }
 
 #[test]

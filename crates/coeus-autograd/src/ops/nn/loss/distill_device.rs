@@ -53,7 +53,7 @@ fn pack_f32_pair(threshold: f64, value: f64) -> u64 {
 /// `false`, `ThresholdOp` maps `NaN` inputs to `value`. Callers that must preserve
 /// `NaN` from an upstream tensor should carry a separate zero-sync `0.0 * x` check.
 #[inline]
-fn threshold_op<T: Float, B: coeus_ops::BackendOps<T> + Default>(
+pub(in crate::ops::nn::loss) fn threshold_op<T: Float, B: coeus_ops::BackendOps<T> + Default>(
     x: &Tensor<T, B>,
     threshold: f64,
     value: f64,

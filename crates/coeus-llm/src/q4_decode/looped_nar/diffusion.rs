@@ -214,6 +214,12 @@ impl LoopedQ4FusedMetalLm {
             stats.total_rows_verified += cur_k;
             stats.total_loops_sum += used_loops * cur_k;
 
+            if cur_k > u16::BITS as usize {
+                return Err(format!(
+                    "BlockDiffusion cur_k ({cur_k}) exceeds locked_before_mask width ({})",
+                    u16::BITS
+                ));
+            }
             let mut locked_before_mask = 0_u16;
             for (s, &is_l) in locked[..cur_k].iter().enumerate() {
                 if is_l {
@@ -260,12 +266,12 @@ impl LoopedQ4FusedMetalLm {
                             continue;
                         }
                         let pred = ws.host_argmax_u32[s - 1] as usize;
-                        let adj_forbid =
-                            if s > 1 && (locked_before_mask & (1_u16 << (s - 1))) == 0 {
-                                Some(block_ids[s - 1] as usize)
-                            } else {
-                                None
-                            };
+                        let adj_forbid = if s > 1 && (locked_before_mask & (1_u16 << (s - 1))) == 0
+                        {
+                            Some(block_ids[s - 1] as usize)
+                        } else {
+                            None
+                        };
                         block_ids[s] = if pred == mask_id || adj_forbid == Some(pred) {
                             F16::widen_slice(
                                 &ws.host_logits_f16[(s - 1) * vocab..s * vocab],
@@ -622,12 +628,30 @@ mod tests {
         let locked = [true, true, false, false];
         let block_ids = [10_u32, 42, 0, 0];
         // Slot 2 predicting 42 collides with slot 1 locked in this same pass.
-        assert!(is_parallel_adj_dup(2, 42, locked_before, &locked, &block_ids));
+        assert!(is_parallel_adj_dup(
+            2,
+            42,
+            locked_before,
+            &locked,
+            &block_ids
+        ));
         // Slot 2 predicting 7 does not collide.
-        assert!(!is_parallel_adj_dup(2, 7, locked_before, &locked, &block_ids));
+        assert!(!is_parallel_adj_dup(
+            2,
+            7,
+            locked_before,
+            &locked,
+            &block_ids
+        ));
         // If slot 1 was ALREADY locked before this pass, conditional repeat is allowed.
         assert!(!is_parallel_adj_dup(2, 42, 0b0011_u16, &locked, &block_ids));
         // Slot 1 never collides with anchor slot 0.
-        assert!(!is_parallel_adj_dup(1, 10, locked_before, &locked, &block_ids));
+        assert!(!is_parallel_adj_dup(
+            1,
+            10,
+            locked_before,
+            &locked,
+            &block_ids
+        ));
     }
 }

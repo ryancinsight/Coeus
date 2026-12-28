@@ -50,9 +50,9 @@ pub use nn::{
     dropout, fold1d, fold2d, huber_loss, kl_divergence, l1_loss, layernorm, log_softmax,
     margin_ranking_loss, masked_cross_entropy_loss, masked_softmax, max_pool1d, max_pool2d,
     max_pool3d, multi_label_margin_loss, multi_margin, nll_loss, pairwise_distance, poisson_nll,
-    rmsnorm, sdp_attention, smooth_l1_loss, soft_margin, softmax, softmin,
-    token_unlikelihood_loss, token_unlikelihood_loss_device, unfold1d, unfold2d,
-    AttentionMask, BatchNormArgs, CausalMask, DivergenceKind, NullMask,
+    rmsnorm, sdp_attention, smooth_l1_loss, soft_margin, softmax, softmin, token_unlikelihood_loss,
+    token_unlikelihood_loss_device, unfold1d, unfold2d, AttentionMask, BatchNormArgs, CausalMask,
+    DivergenceKind, NullMask,
 };
 
 pub use embedding::{embedding, embedding_device, embedding_with_padding_idx};

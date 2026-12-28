@@ -130,7 +130,8 @@ pub(crate) fn build_block_diffusion_sample(
         }
         // Leak-free fallback: guarantee at least one active assistant target remains.
         if !masked.assistant_mask.iter().any(|&m| m) {
-            if start + 1 < masked.input_ids.len() {
+            if start + 1 < masked.input_ids.len() && sample.assistant_mask.get(start) == Some(&true)
+            {
                 masked.input_ids[start + 1] = mask_id;
                 if let Some(flag) = masked.assistant_mask.get_mut(start) {
                     *flag = true;

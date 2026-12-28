@@ -3971,7 +3971,9 @@ impl<
                     seen.clear();
                     let mut negs = Vec::new();
                     for &tok in &sample.input_ids[start..=pos] {
-                        if tok >= vocab || tok == target || nar_mask_id == Some(tok) {
+                        let is_eos = model.config.base.eos_token_id == Some(tok)
+                            || model.config.base.eos_token_ids.contains(&tok);
+                        if tok >= vocab || tok == target || nar_mask_id == Some(tok) || is_eos {
                             continue;
                         }
                         if seen.insert(tok) {
@@ -4109,8 +4111,7 @@ impl<
 
                     if self.loss_cfg.anchor_kl_weight > 0.0 && total_anchor_active > 0 {
                         let anchor_chunk_mask = &anchor_mask[c0..c1];
-                        let chunk_anchor_active =
-                            anchor_chunk_mask.iter().filter(|&&m| m).count();
+                        let chunk_anchor_active = anchor_chunk_mask.iter().filter(|&&m| m).count();
                         if chunk_anchor_active > 0 {
                             let anc_opt = if let Some(a_logits) = anchor_logits {
                                 let a_chunk = a_logits.slice(&[(c0, c1), (0, vocab)]);
@@ -4153,8 +4154,9 @@ impl<
                                 None
                             };
                             if let Some(anc) = anc_opt {
-                                let anc_frac = <f64 as FloatElement>::from_count(chunk_anchor_active)
-                                    / anchor_active_f64;
+                                let anc_frac =
+                                    <f64 as FloatElement>::from_count(chunk_anchor_active)
+                                        / anchor_active_f64;
                                 let w = scalar_var(
                                     self.loss_cfg.anchor_kl_weight * anc_frac,
                                     &backend,

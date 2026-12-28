@@ -6,13 +6,15 @@
 //! `l_r = -(1 / |C_r|) * sum_{c in C_r} log(1 - eta * p_{r, c})`,  `eta = 1 - eps`
 //! `L_UL = (1 / M) * sum_r l_r`
 //!
-//! where `M` is the number of rows with `|C_r| > 0`, and `eps = 1e-3` for `f16`
-//! or `1e-4` for `f32`/`f64`. Both CPU and zero-sync device-resident GPU paths are
-//! supported with exact zero-sum logit gradients.
+//! where `M` is the number of rows with `|C_r| > 0`, and `eps` is chosen by
+//! mantissa precision (`1e-4` for `f32`/`f64`, `1e-2` for `f16`/`bf16` so
+//! `1 - eps < 1` strictly with comfortable rounding margin). Both CPU and
+//! zero-sync device-resident GPU paths are supported with exact zero-sum logit
+//! gradients.
 
 use super::distill::distill_device::{
     checked_mv_u32, ensure_compact_contiguous_device, gather_active_rows, tensor_from_buf,
-    DeferredScaleGradNode, DeferredScaleScatterGradNode,
+    threshold_op, DeferredScaleGradNode, DeferredScaleScatterGradNode,
 };
 use crate::var::Var;
 use coeus_core::{Float, FloatElement, NumericElement, Storage};
@@ -20,11 +22,12 @@ use coeus_tensor::Tensor;
 use std::collections::HashSet;
 
 #[inline]
-fn ul_eps<T: Float>() -> f64 {
-    if <T as NumericElement>::to_f64(T::MAX) < 1e5 {
-        1e-3_f64
-    } else {
+fn ul_eps<T: Float + FloatElement>() -> f64 {
+    let one = <T as NumericElement>::to_f64(T::ONE);
+    if <T as NumericElement>::to_f64(<T as FloatElement>::from_f64(1.0 - 1e-4)) < one {
         1e-4_f64
+    } else {
+        1e-2_f64
     }
 }
 
@@ -95,10 +98,12 @@ fn prepare_unlikelihood_meta<T: Float + FloatElement>(
             }
         }
         if !dedup.is_empty() {
-            active_rows.push(u32::try_from(r).map_err(|_| coeus_core::BackendError::Storage {
-                operation: "token_unlikelihood_loss",
-                reason: format!("row index {r} overflows u32"),
-            })?);
+            active_rows.push(
+                u32::try_from(r).map_err(|_| coeus_core::BackendError::Storage {
+                    operation: "token_unlikelihood_loss",
+                    reason: format!("row index {r} overflows u32"),
+                })?,
+            );
             per_row_negs.push((r, dedup));
         }
     }
@@ -114,11 +119,13 @@ fn prepare_unlikelihood_meta<T: Float + FloatElement>(
     let mut neg_inv_k = Vec::new();
     if mv > 0 {
         for (local_r, (_orig_r, negs)) in per_row_negs.iter().enumerate() {
-            let inv_k = <T as FloatElement>::from_f64(1.0 / <f64 as FloatElement>::from_count(negs.len()));
-            let row_u32 = u32::try_from(local_r).map_err(|_| coeus_core::BackendError::Storage {
-                operation: "token_unlikelihood_loss",
-                reason: format!("active row index {local_r} overflows u32"),
-            })?;
+            let inv_k =
+                <T as FloatElement>::from_f64(1.0 / <f64 as FloatElement>::from_count(negs.len()));
+            let row_u32 =
+                u32::try_from(local_r).map_err(|_| coeus_core::BackendError::Storage {
+                    operation: "token_unlikelihood_loss",
+                    reason: format!("active row index {local_r} overflows u32"),
+                })?;
             let row_base = local_r * v;
             for &c in negs {
                 flat_neg_indices.push(u32::try_from(row_base + c).map_err(|_| {
@@ -269,17 +276,25 @@ where
     let eta_t = Tensor::full_on([1], <T as FloatElement>::from_f64(eta), backend)?;
     let one_t = Tensor::full_on([1], T::ONE, backend)?;
     let eta_p = coeus_ops::mul(&p_neg, &eta_t, backend)?;
-    let one_minus = coeus_ops::sub(&one_t, &eta_p, backend)?;
+    let one_minus_raw = coeus_ops::sub(&one_t, &eta_p, backend)?;
+    // Clamp away from <= 0 under low-precision rounding (e.g. f16/bf16 p ≈ 1 + 1 ULP)
+    // while preserving upstream NaNs via zero-sync `0.0 * one_minus_raw`.
+    let one_minus_clamped = threshold_op(&one_minus_raw, eps, eps, backend)?;
+    let nan_prop = coeus_ops::mul(&one_minus_raw, &Tensor::zeros_on([1], backend)?, backend)?;
+    let one_minus = coeus_ops::add(&one_minus_clamped, &nan_prop, backend)?;
+    drop(one_minus_raw);
+    drop(one_minus_clamped);
+    drop(nan_prop);
     drop(p_neg);
     drop(one_t);
 
     let mut loss_elem = coeus_ops::log(&one_minus, backend)?;
     let neg_inv_m = Tensor::full_on([1], <T as FloatElement>::from_f64(-inv_m_f64), backend)?;
     coeus_ops::mul_assign(&mut loss_elem, &inv_k_t, backend)?;
-    let loss_sum = coeus_ops::sum_axis(&loss_elem, 0, backend)?.reshape([1]);
+    // Scale before reduction to avoid low-precision (f16) sum overflow for large M.
+    coeus_ops::mul_assign(&mut loss_elem, &neg_inv_m, backend)?;
+    let loss_tensor = coeus_ops::sum_axis(&loss_elem, 0, backend)?.reshape([1]);
     drop(loss_elem);
-    let loss_tensor = coeus_ops::mul(&loss_sum, &neg_inv_m, backend)?;
-    drop(loss_sum);
     drop(neg_inv_m);
 
     if !requires_grad {
@@ -401,27 +416,41 @@ where
         let mut s_r = 0.0_f64;
         for &c in negs {
             let ep = eta * probs[c];
-            let one_minus = (1.0 - ep).max(eps);
+            let raw_om = 1.0 - ep;
+            let one_minus = if raw_om.is_nan() {
+                raw_om
+            } else {
+                raw_om.max(eps)
+            };
             row_loss -= one_minus.ln() * inv_k;
             s_r += (ep / one_minus) * inv_k;
         }
         total_loss += row_loss;
 
         if requires_grad {
-            for (c, &p) in probs.iter().enumerate() {
-                grad_data[base + c] = <T as FloatElement>::from_f64(-s_r * p * inv_m);
-            }
+            // Accumulate in f64 before casting once to T to avoid cancellation double-rounding.
+            let mut row_grad: Vec<f64> = probs.iter().map(|&p| -s_r * p * inv_m).collect();
             for &c in negs {
                 let ep = eta * probs[c];
-                let one_minus = (1.0 - ep).max(eps);
-                let prev = <T as NumericElement>::to_f64(grad_data[base + c]);
-                let add = (ep / one_minus) * inv_k * inv_m;
-                grad_data[base + c] = <T as FloatElement>::from_f64(prev + add);
+                let raw_om = 1.0 - ep;
+                let one_minus = if raw_om.is_nan() {
+                    raw_om
+                } else {
+                    raw_om.max(eps)
+                };
+                row_grad[c] += (ep / one_minus) * inv_k * inv_m;
+            }
+            for (c, g) in row_grad.into_iter().enumerate() {
+                grad_data[base + c] = <T as FloatElement>::from_f64(g);
             }
         }
     }
 
-    let loss_tensor = Tensor::full_on([1], <T as FloatElement>::from_f64(total_loss * inv_m), backend)?;
+    let loss_tensor = Tensor::full_on(
+        [1],
+        <T as FloatElement>::from_f64(total_loss * inv_m),
+        backend,
+    )?;
     if !requires_grad {
         return Var::new(loss_tensor, false);
     }
@@ -593,5 +622,16 @@ mod tests {
         )
         .expect("rank1 var");
         assert!(token_unlikelihood_loss(&r1, &[], &[0, 0, 0, 0, 0]).is_err());
+
+        // Precision-aware eps must keep eta = 1 - eps strictly below 1.0 for Bf16 and F16.
+        let eps_bf16 = ul_eps::<eunomia::Bf16>();
+        assert!(
+            <eunomia::Bf16 as NumericElement>::to_f64(eunomia::Bf16::from_f64(1.0 - eps_bf16))
+                < 1.0
+        );
+        let eps_f16 = ul_eps::<eunomia::F16>();
+        assert!(
+            <eunomia::F16 as NumericElement>::to_f64(eunomia::F16::from_f64(1.0 - eps_f16)) < 1.0
+        );
     }
 }
