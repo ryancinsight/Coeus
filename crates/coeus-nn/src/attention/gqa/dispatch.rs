@@ -161,7 +161,15 @@ where
         let is_shared = kv_head < num_shared_kv_heads;
         let h_base = h * seq_q * seq_k;
         for (qi, &q_pos) in q_positions.iter().enumerate() {
-            let end_pos = block_bidir_end_pos(q_pos, block_bidir);
+            // Clamp to the actual cache span so partial trailing blocks match
+            // Hephaestus `flash_decode_multi_query_head_masked_bidirectional_into`
+            // (which uses `end_pos = kv_len`).
+            let max_end_pos = if seq_k > sink_len {
+                seq_k.saturating_add(evicted)
+            } else {
+                seq_k
+            };
+            let end_pos = block_bidir_end_pos(q_pos, block_bidir).min(max_end_pos);
             let sink_end = routed_sink_tokens.min(end_pos);
             let win_start = end_pos.saturating_sub(routed_window_size).max(sink_end);
             let row_base = h_base + qi * seq_k;

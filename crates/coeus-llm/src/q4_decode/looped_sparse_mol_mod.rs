@@ -448,9 +448,9 @@ impl LoopedQ4FusedMetalLm {
                                     ad.residual_scale,
                                 )?;
                         } else {
-                            // Multi-query block (`batch == 1, seq_len = K`): compute causal Shared-KV
-                            // block delta without mutating `scratch.h_buf`, then scatter-add ONLY the
-                            // active (MoL & MoD) rows back into `scratch.h_buf` (zero-D2H, exact AR parity).
+                            // Multi-query block (`batch == 1, seq_len = K`): compute Shared-KV
+                            // block delta (causal or intra-block bidirectional) without mutating
+                            // `scratch.h_buf`, then scatter-add active (MoL & MoD) rows (zero-D2H).
                             MetalRmsNormOps::default().rms_norm_into(
                                 dev,
                                 &scratch.h_buf,

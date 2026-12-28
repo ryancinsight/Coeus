@@ -234,7 +234,7 @@ fn block_diffusion_terminates_cleanly_and_matches_cpu_ref() {
         block_size: 4,
         max_refinement_steps: 4,
         confidence_threshold: 0.5,
-        mask_token_id: Some(0),
+        mask_token_id: Some(254),
         ngram_max: 2,
     };
     let gen_cfg = greedy_cfg(14);
@@ -464,6 +464,11 @@ fn block_diffusion_full_4d_sparse_zero_d2h_and_zero_steady_misses() {
         "expected 1..=12 tokens, got {}",
         out.generation.tokens.len()
     );
+    let expected_mask_id = qm
+        .config
+        .base
+        .resolve_nar_mask_token_id(&gen_cfg.stop_token_ids);
+    assert!(!out.generation.tokens.contains(&expected_mask_id));
     assert!(out.avg_loops_per_step >= 1.0 && out.avg_loops_per_step <= 3.01);
     assert_eq!(out.telemetry.steady_bind_group_misses, 0);
     assert_eq!(out.telemetry.decode_storage_pool_misses, 0);

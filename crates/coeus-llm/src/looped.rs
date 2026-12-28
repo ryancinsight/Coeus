@@ -3615,7 +3615,8 @@ impl<
                 || p.name.contains("lora_")
                 || p.name.contains("gate")
                 || p.name.contains("router")
-                || p.name.contains("embed_tokens");
+                || p.name.contains("embed_tokens")
+                || p.name.contains("nar_mask_embed");
             if skip_wd {
                 no_decay.push((idx, p));
             } else {

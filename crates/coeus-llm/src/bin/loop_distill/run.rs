@@ -464,7 +464,30 @@ where
                 .base
                 .resolve_nar_mask_token_id(&gen_cfg.stop_token_ids)
         });
+        if let Some(explicit_id) = args.nar_mask_token_id {
+            if explicit_id >= model.config.base.vocab_size {
+                return Err(format!(
+                    "--nar-mask-token-id ({explicit_id}) must be < vocab_size ({})",
+                    model.config.base.vocab_size
+                ));
+            }
+            if model.config.base.bos_token_id == Some(explicit_id)
+                || gen_cfg.stop_token_ids.contains(&explicit_id)
+                || model.config.base.eos_token_ids.contains(&explicit_id)
+                || model.config.base.eos_token_id == Some(explicit_id)
+            {
+                return Err(format!(
+                    "--nar-mask-token-id ({explicit_id}) cannot be a BOS/stop/EOS token"
+                ));
+            }
+        }
         let remaining = args.distill_steps.saturating_sub(warmup);
+        if args.nar_mask_prob > 0.0 && args.distill_steps > 0 && remaining == 0 {
+            return Err(format!(
+                "--nar-mask-prob ({}) requires remaining distill steps after adapter warmup (distill_steps={}, warmup={warmup})",
+                args.nar_mask_prob, args.distill_steps
+            ));
+        }
         if remaining > 0 {
             if !args.freeze_backbone && !args.scratch {
                 model.freeze_embeddings()?;
@@ -473,24 +496,6 @@ where
                 model.freeze_sparse_incompatible_adapters()?;
             }
             if args.nar_mask_prob > 0.0 {
-                if resolved_nar_mask_id >= model.config.base.vocab_size {
-                    return Err(format!(
-                        "--nar-mask-token-id ({resolved_nar_mask_id}) must be < vocab_size ({})",
-                        model.config.base.vocab_size
-                    ));
-                }
-                if gen_cfg.stop_token_ids.contains(&resolved_nar_mask_id)
-                    || model
-                        .config
-                        .base
-                        .eos_token_ids
-                        .contains(&resolved_nar_mask_id)
-                    || model.config.base.eos_token_id == Some(resolved_nar_mask_id)
-                {
-                    return Err(format!(
-                        "--nar-mask-token-id ({resolved_nar_mask_id}) cannot be a stop/EOS token"
-                    ));
-                }
                 model.enable_nar_mask_embedding(resolved_nar_mask_id)?;
                 write_line(&format!(
                     "Enabled trainable nar_mask_embed for dedicated non-EOS mask_id={resolved_nar_mask_id}"

@@ -233,7 +233,7 @@ impl LoopedQ4FusedMetalLm {
             device,
             quantized_layers,
             lm_head_quant,
-            cfg.tie_word_embeddings,
+            cfg.tie_word_embeddings && model.nar_mask_embed.is_none(),
             lm_head_src,
             base_non_linear,
         )?;

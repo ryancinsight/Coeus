@@ -58,6 +58,54 @@ fn block_bidir_mask_allows_intra_block_and_blocks_future_blocks() {
     assert!(hvals[rh + 2 * 8 + 1].is_infinite());
     assert_eq!(hvals[rh + 2 * 8 + 4], 0.0);
     assert!(hvals[rh + 2 * 8 + 5].is_infinite());
+
+    // Partial trailing block clamps `end_pos` to `max_end_pos = seq_k + evicted`.
+    // prefix=2, block_size=3, seq_k=6, evicted=0 -> q=5 clamps end_pos 8 -> 6, win=[3..6).
+    let partial_q: Vec<usize> = (0..6).collect();
+    let pm = build_head_tiered_causal_mask_var::<f32, MoiraiBackend>(
+        4,
+        2,
+        6,
+        &partial_q,
+        0,
+        0,
+        1,
+        3,
+        0,
+        Some((2, 3)),
+        &backend,
+    )
+    .unwrap();
+    let pvals = pm.tensor.to_vec().unwrap();
+    let prh = 2 * 6 * 6;
+    assert_eq!(pvals[prh + 5 * 6 + 3], 0.0);
+    assert_eq!(pvals[prh + 5 * 6 + 4], 0.0);
+    assert_eq!(pvals[prh + 5 * 6 + 5], 0.0);
+    assert!(pvals[prh + 5 * 6 + 2].is_infinite());
+
+    // block_size=0 degrades safely to 1 (causal) and evicted>0 + sink_len>0 maps key positions.
+    assert_eq!(block_bidir_end_pos(3, Some((2, 0))), 4);
+    let em = build_head_tiered_causal_mask_var::<f32, MoiraiBackend>(
+        4,
+        2,
+        4,
+        &[10],
+        1,
+        7,
+        1,
+        2,
+        1,
+        Some((8, 3)),
+        &backend,
+    )
+    .unwrap();
+    let evals = em.tensor.to_vec().unwrap();
+    // max_end_pos = 4 + 7 = 11, block [8..11) -> end_pos=11; sink=0, keys=[0, 8, 9, 10].
+    let erh = 2 * 4;
+    assert_eq!(evals[erh], 0.0); // sink key 0
+    assert!(evals[erh + 1].is_infinite()); // key 8 < win_start=9
+    assert_eq!(evals[erh + 2], 0.0); // key 9
+    assert_eq!(evals[erh + 3], 0.0); // key 10
 }
 
 #[test]

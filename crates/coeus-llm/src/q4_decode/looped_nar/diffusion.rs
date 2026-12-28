@@ -11,19 +11,29 @@ use crate::q4_decode::Q4_MAX_BATCH_SIZE;
 use coeus_metal::fused_q4::FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q;
 use eunomia::F16;
 
-fn row_argmax_f32(logits: &[f32], suppress_id: Option<usize>) -> usize {
+pub(super) fn row_argmax_f32(logits: &[f32], suppress_id: Option<usize>) -> usize {
     let mut max_v = f32::NEG_INFINITY;
     let mut best_idx = 0usize;
+    let mut found = false;
+    let mut first_unsuppressed: Option<usize> = None;
     for (i, &v) in logits.iter().enumerate() {
         if suppress_id == Some(i) {
             continue;
         }
-        if v > max_v {
+        if first_unsuppressed.is_none() {
+            first_unsuppressed = Some(i);
+        }
+        if !v.is_nan() && (!found || v > max_v) {
             max_v = v;
             best_idx = i;
+            found = true;
         }
     }
-    best_idx
+    if found {
+        best_idx
+    } else {
+        first_unsuppressed.unwrap_or(0)
+    }
 }
 
 pub(super) fn row_argmax_and_confidence_f32(
@@ -32,17 +42,23 @@ pub(super) fn row_argmax_and_confidence_f32(
 ) -> (usize, f32) {
     let mut max_v = f32::NEG_INFINITY;
     let mut best_idx = 0usize;
+    let mut found = false;
+    let mut first_unsuppressed: Option<usize> = None;
     for (i, &v) in logits.iter().enumerate() {
         if suppress_id == Some(i) {
             continue;
         }
-        if v > max_v {
+        if first_unsuppressed.is_none() {
+            first_unsuppressed = Some(i);
+        }
+        if !v.is_nan() && (!found || v > max_v) {
             max_v = v;
             best_idx = i;
+            found = true;
         }
     }
-    if !max_v.is_finite() {
-        return (best_idx, 0.0);
+    if !found || !max_v.is_finite() {
+        return (first_unsuppressed.unwrap_or(0), 0.0);
     }
     let mut sum_exp = 0.0_f64;
     for (i, &v) in logits.iter().enumerate() {
@@ -154,9 +170,12 @@ impl LoopedQ4FusedMetalLm {
                     "BlockNarConfig mask_token_id ({id}) must be < vocab_size ({vocab})"
                 ));
             }
-            Some(id) if is_stop_token(&self.config.base, cfg, id) => {
+            Some(id)
+                if is_stop_token(&self.config.base, cfg, id)
+                    || self.config.base.bos_token_id == Some(id) =>
+            {
                 return Err(format!(
-                    "BlockNarConfig mask_token_id ({id}) cannot be a stop/EOS token"
+                    "BlockNarConfig mask_token_id ({id}) cannot be a BOS/stop/EOS token"
                 ));
             }
             Some(id) => id,
@@ -249,7 +268,8 @@ impl LoopedQ4FusedMetalLm {
                 }
             }
 
-            // Commit finalized block's clean causal KV and sample next block anchor.
+            // Commit finalized block's clean causal KV and sample next block anchor
+            // with `mask_id` suppressed on host.
             let (commit_out, used_loops) = self.forward_chunk(
                 ws,
                 &block_ids[..cur_k],
@@ -257,13 +277,15 @@ impl LoopedQ4FusedMetalLm {
                 pos,
                 pos,
                 pos + cur_k,
-                LogitMode::LastTokenOnly { greedy: true },
+                LogitMode::LastTokenOnly { greedy: false },
                 true,
                 false,
             )?;
-            let StepOutput::Argmax(next_ids) = commit_out else {
-                return Err("BlockDiffusion commit pass returned no argmax".to_owned());
+            let StepOutput::Logits(anchor_f16) = commit_out else {
+                return Err("BlockDiffusion commit pass returned no logits".to_owned());
             };
+            F16::widen_slice(&anchor_f16[..vocab], &mut row_f32);
+            let next_anchor = row_argmax_f32(&row_f32, Some(mask_id));
             stats.block_steps += 1;
             stats.total_rows_verified += cur_k;
             stats.total_loops_sum += used_loops * cur_k;
@@ -294,7 +316,6 @@ impl LoopedQ4FusedMetalLm {
             if hit_stop {
                 break;
             }
-            let next_anchor = next_ids[0] as usize;
             if is_stop_token(&self.config.base, cfg, next_anchor) {
                 break;
             }
