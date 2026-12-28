@@ -50,7 +50,7 @@ pub enum QuantScheme {
     Q4Group64,
     /// Affine 8-bit group-64 (`8.50` bits/weight, `1.88x` smaller than `F16`, near-`F16` fidelity).
     Q8Group64,
-    /// Mixed `Q4_K_M`-style scheme: MSE-clipped `Q4Group64` for `qkv`/`q_only`/`gate`/`up`,
+    /// Mixed `Q4_K_M`-style scheme: `Q4Group64` for `qkv`/`q_only`/`gate`/`up`,
     /// with `Q8Group64` for residual-writing `o_proj`/`down_proj` and `lm_head`.
     Q4MixedQ8,
 }

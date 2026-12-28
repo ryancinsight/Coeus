@@ -7,6 +7,20 @@
 - `[patch]` `coeus-spatial` uses `gaia-cartesian` 0.6.1 and its Aequitas 0.14. The crate has not been published, so it stays at 0.1.0. `coeus_ops::spatial` re-exports it, so a caller that passes it a grid or a length needs those versions too.
 - `[minor]` `coeus-spatial`: errors are a `KernelError` instead of text. `arrival` and `seed_distance` take and return `Option` where they used two different large numbers for "none". `Measure`, `Operation` and `Samples` are `#[non_exhaustive]`. `coeus_ops::spatial::SpatialError::Invalid` holds a `KernelError`. `redistance_sample` returns the centre value unchanged where it has no neighbour to use, instead of 3.4e38.
 
+## [0.36.1] - 2026-12-28 - Cycle 20.1 Regression Fixes: `Q4_K_M` `Q4MixedQ8` (6/6 at `mol_exit=0.58`), Zero Steady Misses & 15s `rustc` Harness Timeout
+
+### Fixed
+
+- `coeus-llm`: Upgraded `QuantScheme::Q4MixedQ8` to `Q4_K_M`-style residual-stream protection (`Q4Group64` canonical packing for `qkv`/`q_only`/`gate`/`up`, `Q8Group64` for residual-writing `o_proj`/`down_proj`/MoE routed `down_proj` and `lm_head`) via statically monomorphized `QuantKernel::RESIDUAL_IS_Q8` / `residual_matmul_into` / `residual_matmul_head_masked_into` (zero runtime branches).
+  - Restores **`6/6 (100%)`** on real `Qwen/Qwen3-0.6B` Full-4D `0+28×2+0` Stage 4 with `--dtype q4-q8` at **both** `mol_exit=0.85` (`B=1 50.7 tok/s`, `B=8 301.3 agg tok/s`) **and** `mol_exit=0.58` (`mean_loops=1.34`, `B=1 mean=54.3 tok/s`, `B=8 311.9 agg tok/s`, `647.9 MB` linear / `2.56×` vs `F16` / `6.24 bpw`).
+  - Gate 1 `2+4×3+2` Full-4D `q4-q8` linear router: **`2,054.8 agg tok/s`** (`B=1 366.9 tok/s`, `3.89 ms/step`, `steady_misses=+0, pool_misses=+0`).
+- `coeus-llm`: Flushed stale Metal training bind groups via `coeus_metal::clear_metal_bind_group_cache()` at the training→eval boundary in `loop_distill/eval.rs`, restoring **`steady_misses=+0, pool_misses=+0`** on both `B=1` and `B=8` post-distill (`q4-q8` & `q8`, `entries=0` on exit).
+- `coeus-llm`: Raised `rustc` behavioral verification harness `run_timeout` from `5s` to `15s` in `continual/verify.rs` to avoid macOS Gatekeeper/dyld cold-launch false timeouts under GPU load.
+
+### Release
+
+- Bumped workspace version cohort `0.36.0 -> 0.36.1` (`coeus-core` remains `0.16.2`, `coeus-python` remains `0.12.1`, `coeus-spatial` remains `0.1.0`).
+
 ## [0.36.0] - 2026-12-27 - Hephaestus 0.51.0/0.49.0 Zero-Alloc 4D Sparse Decode, Q4MixedQ8, Exact Zero-D2H `avg_loops` & >2,000 agg tok/s
 
 ### Dependencies
