@@ -70,8 +70,11 @@ pub(crate) struct LoopDistillArgs {
     pub(crate) prompt: String,
     pub(crate) max_new_tokens: Option<usize>,
     pub(crate) template: Option<ChatTemplate>,
+    #[cfg_attr(not(feature = "metal"), allow(dead_code))]
     pub(crate) nar_mode: NarCliMode,
+    #[cfg_attr(not(feature = "metal"), allow(dead_code))]
     pub(crate) nar_block_size: usize,
+    #[cfg_attr(not(feature = "metal"), allow(dead_code))]
     pub(crate) nar_confidence: f32,
     pub(crate) nar_mask_prob: f32,
 }
