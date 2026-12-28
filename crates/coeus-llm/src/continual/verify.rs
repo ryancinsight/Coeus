@@ -443,6 +443,7 @@ pub fn verify_rust_snippet(code: &str, label: &str) -> Result<String, String> {
     std::fs::write(&src_path, code).map_err(|e| format!("snippet write error: {e}"))?;
 
     let mut cmd = Command::new("rustc");
+    cmd.current_dir(&tmp_dir);
     cmd.env_clear();
     for var in ["PATH", "HOME", "TMPDIR", "RUSTUP_HOME", "CARGO_HOME"] {
         if let Some(val) = std::env::var_os(var) {
@@ -590,6 +591,7 @@ pub fn verify_rust_snippet_with_harness(
     std::fs::write(&src_path, combined).map_err(|e| format!("harness write error: {e}"))?;
 
     let mut cmd = Command::new("rustc");
+    cmd.current_dir(&tmp_dir);
     cmd.env_clear();
     for var in ["PATH", "HOME", "TMPDIR", "RUSTUP_HOME", "CARGO_HOME"] {
         if let Some(val) = std::env::var_os(var) {
