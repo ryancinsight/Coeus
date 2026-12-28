@@ -22,10 +22,19 @@ impl LoopedQ4FusedMetalLm {
         let mut jacobi_carry: Vec<usize> = Vec::with_capacity(block_k);
         let mut block_toks: Vec<u32> = Vec::with_capacity(block_k);
         while generated.len() < cfg.max_new_tokens && pos < self.max_supported_pos() {
-            // Keep seq_len constant at `block_k` (except right at `max_supported_pos`)
+            // When log-length attention scaling activates past `rope_table_cap`,
+            // `forward_chunk` applies `log_length_attention_scale(pos + cur_k)` to all
+            // rows; drop to `cur_k = 1` to preserve exact token-for-token AR parity.
+            let log_scale_active = self.config.log_length_scale_alpha > 0.0
+                && pos.saturating_add(block_k) > self.config.rope_table_cap;
+            // Otherwise keep seq_len constant at `block_k` (except right at `max_supported_pos`)
             // so cold runs avoid allocating a new `scratch_by_seq[rem]` + bind groups
             // on the final tail step. Emission guards below enforce exact AR parity.
-            let cur_k = block_k.min(self.max_supported_pos().saturating_sub(pos));
+            let cur_k = if log_scale_active {
+                1
+            } else {
+                block_k.min(self.max_supported_pos().saturating_sub(pos))
+            };
             if cur_k == 0 {
                 break;
             }

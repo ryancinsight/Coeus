@@ -265,6 +265,44 @@ where
         if block_ids.is_empty() {
             return Err("block_ids must be non-empty".to_owned());
         }
+        if self.config.moh.is_some()
+            || self.config.moe.is_some()
+            || self.config.mol.enabled
+            || self.config.mod_cfg.enabled
+            || self.config.use_prelude_injection
+            || self.config.base.attention_bias
+        {
+            return Err(
+                "forward_logits_block_bidirectional supports dense looped models without MoH/MoE/MoL/MoD/prelude_injection/attention_bias"
+                    .to_owned(),
+            );
+        }
+        for row in &self.loop_adapters {
+            for ad in row {
+                let has_gate = match ad.prelude_gate {
+                    Some(ref g) => tensor_f32(&g.tensor)?
+                        .first()
+                        .is_some_and(|&v| v.abs() >= 1e-7),
+                    None => false,
+                };
+                let has_lora = match ad.loop_lora {
+                    Some((_, ref b)) => tensor_f32(&b.tensor)?.iter().any(|&v| v.abs() >= 1e-7),
+                    None => false,
+                };
+                let has_scale = match ad.norm_bias_scale {
+                    Some(ref s) => tensor_f32(&s.tensor)?
+                        .iter()
+                        .any(|&v| (v - 1.0).abs() >= 1e-6),
+                    None => false,
+                };
+                if has_gate || has_lora || has_scale {
+                    return Err(
+                        "forward_logits_block_bidirectional does not support non-identity prelude_gate, loop_lora, or norm_bias_scale adapters"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
         let cfg = &self.config.base;
         let d = cfg.hidden_size;
         let vocab = cfg.vocab_size;

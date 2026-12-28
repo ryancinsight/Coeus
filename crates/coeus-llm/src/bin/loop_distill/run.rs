@@ -483,7 +483,9 @@ where
             )?;
             for local in 0..remaining {
                 let (sample, taps_opt) = &prepared[global_step % prepared.len()];
-                let m = if args.nar_mask_prob > 0.0 && local % 4 == 3 {
+                let m = if args.nar_mask_prob > 0.0
+                    && (local % 4 == 3 || (remaining < 4 && local + 1 == remaining))
+                {
                     let mask_id = model
                         .config
                         .base
@@ -496,7 +498,9 @@ where
                         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
                         .wrapping_add(0xBF58_476D_1CE4_E5B9);
                     for (idx, tok) in masked.input_ids.iter_mut().enumerate() {
-                        if idx > 0 && masked.assistant_mask.get(idx).copied().unwrap_or(false) {
+                        // `assistant_mask` is shifted to align with `target_ids` (i.e. `tokens[1..]`),
+                        // so `assistant_mask[idx - 1]` flags whether `input_ids[idx]` is an assistant token.
+                        if idx > 0 && masked.assistant_mask.get(idx - 1).copied().unwrap_or(false) {
                             h ^= h >> 30;
                             h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
                             let u = ((h >> 40) as f32) / ((1_u64 << 24) as f32);
@@ -505,7 +509,8 @@ where
                             }
                         }
                     }
-                    trainer.train_step(&mut model, &masked, None, taps_opt.as_deref(), None)?
+                    // Drop unmasked hidden taps on corrupted denoising inputs.
+                    trainer.train_step(&mut model, &masked, None, None, None)?
                 } else {
                     trainer.train_step(&mut model, sample, None, taps_opt.as_deref(), None)?
                 };

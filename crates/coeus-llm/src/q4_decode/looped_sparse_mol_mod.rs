@@ -730,7 +730,7 @@ mod tests {
         .expect("convert looped test model to Q8 Metal");
         assert!(
             qm.can_run_sparse_mol_mod(1, 1, true, false),
-            "hephaestus-wgpu 0.49.0 scales active heads by hw; non-unit MoH + MLP router must use zero-D2H path"
+            "hephaestus-wgpu 0.50.0 scales active heads by hw; non-unit MoH + MLP router must use zero-D2H path"
         );
     }
 

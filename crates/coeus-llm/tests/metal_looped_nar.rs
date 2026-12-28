@@ -248,4 +248,66 @@ fn block_diffusion_terminates_cleanly_and_matches_cpu_ref() {
     assert!(out.block_steps > 0);
     assert_eq!(out.telemetry.steady_bind_group_misses, 0);
     assert_eq!(out.telemetry.decode_storage_pool_misses, 0);
+
+    // Reject out-of-range mask_token_id instead of silently clamping.
+    let bad_mask_cfg = BlockNarConfig {
+        mask_token_id: Some(256),
+        ..nar_cfg
+    };
+    assert!(qm
+        .generate_block_nar_with_metrics(&prefix, &gen_cfg, &bad_mask_cfg)
+        .is_err());
+
+    // Reject oversized prefix + block before growing workspace.
+    let big_prefix = vec![1usize; 126];
+    assert!(qm
+        .forward_block_bidirectional_logits_f32(&big_prefix, &block)
+        .is_err());
+}
+
+#[test]
+fn jacobi_exact_preserves_ar_parity_across_log_length_scale_cap() {
+    if !coeus_metal::metal_supports_f16().unwrap_or(false) {
+        return;
+    }
+    let _guard = METAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prompt: Vec<usize> = vec![1, 5, 9, 13, 17, 5, 9, 13];
+    let gen_cfg = greedy_cfg(16);
+    let cfg = LoopedConfig {
+        base: base_tiny_config(256),
+        prelude_layers: 1,
+        core_blocks: 2,
+        num_loops: 2,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: false,
+        log_length_scale_alpha: 0.25,
+        rope_table_cap: 12,
+        mol: MolConfig {
+            enabled: false,
+            target_avg_loops: 1.5,
+            ..MolConfig::default()
+        },
+        mod_cfg: ModConfig::default(),
+        moh: None,
+        moe: None,
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+    let cpu = LoopedCausalLm::<f32, MoiraiBackend>::new(cfg, 0, 751).expect("cpu");
+    let qm = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
+        &cpu,
+        QuantScheme::Q4MixedQ8,
+        false,
+    )
+    .expect("q4-q8");
+    let ar = qm.generate_with_metrics(&prompt, &gen_cfg).expect("ar");
+    let nar_cfg = BlockNarConfig {
+        mode: BlockNarMode::JacobiExact,
+        block_size: 4,
+        ..BlockNarConfig::default()
+    };
+    let nar = qm
+        .generate_block_nar_with_metrics(&prompt, &gen_cfg, &nar_cfg)
+        .expect("nar log-scale");
+    assert_eq!(nar.generation.tokens, ar.generation.tokens);
 }

@@ -79,7 +79,7 @@ pub struct LoopedQ4BlockNarOutput {
     pub mean_tokens_per_step: f64,
     /// Draft acceptance fraction (`total_accepted_tokens / total_draft_tokens`).
     pub acceptance_rate: f64,
-    /// Mean recurrent loops executed per block step.
+    /// Mean recurrent loops executed per verified token row.
     pub avg_loops_per_step: f64,
     /// Packing, allocation, bind-group cache, and bandwidth telemetry.
     pub telemetry: Q4DecodeTelemetry,
@@ -132,7 +132,7 @@ impl LoopedQ4FusedMetalLm {
         Ok(())
     }
 
-    fn read_sparse_mol_loop_mean_across_seqs(
+    fn read_sparse_mol_extra_loops_across_seqs(
         &self,
         ws: &super::workspace::Q4Workspace,
     ) -> Result<Option<f64>, String> {
@@ -166,8 +166,10 @@ impl LoopedQ4FusedMetalLm {
     /// ([`BlockNarMode::JacobiExact`] or [`BlockNarMode::BlockDiffusion`]).
     ///
     /// Note: [`BlockNarMode::JacobiExact`] requires greedy decoding
-    /// (`temperature <= 1e-6` and `repetition_penalty == 1.0`). Non-greedy
+    /// (`temperature <= 1e-6` and `repetition_penalty == 1.0`); non-greedy
     /// configs fall back cleanly to [`Self::generate_with_metrics`].
+    /// [`BlockNarMode::BlockDiffusion`] always uses greedy argmax + confidence
+    /// locking regardless of sampling fields in `cfg`.
     ///
     /// # Errors
     ///
@@ -348,13 +350,12 @@ impl LoopedQ4FusedMetalLm {
         } else {
             0.0
         };
-        if let Some(extra) = self.read_sparse_mol_loop_mean_across_seqs(ws)? {
-            if stats.total_rows_verified > 0
-                && self.config.mol.enabled
-                && nar_cfg.mode == BlockNarMode::JacobiExact
-            {
-                avg_loops_per_step = ((stats.total_rows_verified as f64) + extra)
-                    / (stats.total_rows_verified as f64);
+        if nar_cfg.mode == BlockNarMode::JacobiExact {
+            if let Some(extra) = self.read_sparse_mol_extra_loops_across_seqs(ws)? {
+                if stats.total_rows_verified > 0 && self.config.mol.enabled {
+                    avg_loops_per_step = ((stats.total_rows_verified as f64) + extra)
+                        / (stats.total_rows_verified as f64);
+                }
             }
         }
 

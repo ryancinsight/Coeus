@@ -366,10 +366,9 @@ impl Q4StepScratch {
         d: usize,
         num_loops: usize,
     ) -> Result<(), String> {
-        let needs_alloc = self
-            .sparse_depth
-            .as_ref()
-            .is_none_or(|sd| sd.mol_remain_buf.len() < rows);
+        let needs_alloc = self.sparse_depth.as_ref().is_none_or(|sd| {
+            sd.mol_remain_buf.len() != rows || sd.mol_loop_counts_buf.len() < num_loops.max(1)
+        });
         if needs_alloc {
             self.sparse_depth = Some(SparseDepthScratch::allocate(dev, rows, d, num_loops)?);
         }

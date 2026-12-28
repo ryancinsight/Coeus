@@ -62,6 +62,14 @@ impl LoopedQ4FusedMetalLm {
             validate_prompt_u32(&self.config.base, self.max_supported_pos(), prefix_ids)?
         };
         let total = prefix_u32.len().saturating_add(block_u32.len());
+        if total > self.max_supported_pos() {
+            return Err(format!(
+                "prefix ({}) + block ({}) exceeds max_supported_pos ({})",
+                prefix_u32.len(),
+                block_u32.len(),
+                self.max_supported_pos()
+            ));
+        }
         let mut ws_guard = self
             .workspace
             .lock()
@@ -116,11 +124,22 @@ impl LoopedQ4FusedMetalLm {
         stats: &mut NarLoopCounters,
     ) -> Result<(), String> {
         let vocab = self.config.base.vocab_size;
-        let mask_id = nar_cfg
-            .mask_token_id
-            .or_else(|| self.config.base.eos_token_ids.first().copied())
-            .unwrap_or(0)
-            .min(vocab.saturating_sub(1));
+        let mask_id = match nar_cfg.mask_token_id {
+            Some(id) if id >= vocab => {
+                return Err(format!(
+                    "BlockNarConfig mask_token_id ({id}) must be < vocab_size ({vocab})"
+                ));
+            }
+            Some(id) => id,
+            None => self
+                .config
+                .base
+                .eos_token_ids
+                .first()
+                .copied()
+                .unwrap_or(0)
+                .min(vocab.saturating_sub(1)),
+        };
         let mut f32_logits = vec![0.0_f32; block_k * vocab];
         let mut block_ids = vec![0_u32; block_k];
         let mut locked = vec![false; block_k];

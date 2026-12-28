@@ -517,7 +517,7 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
             }
             "--nar-mask-prob" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
-                let val = parse_f64_with(raw, flag, "in [0.0, 1.0]", |v| (0.0..=1.0).contains(&v))?;
+                let val = parse_f64_with(raw, flag, "in [0.0, 1.0)", |v| (0.0..1.0).contains(&v))?;
                 set_once(&mut nar_mask_prob, val as f32, flag)?;
             }
             other => return Err(format!("unknown loop-distill flag '{other}'")),
