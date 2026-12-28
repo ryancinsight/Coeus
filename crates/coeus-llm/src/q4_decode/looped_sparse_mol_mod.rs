@@ -3,7 +3,10 @@
 //! `MetalDevice::with_batch` submission without mid-step host readbacks
 //! (note: Hephaestus splits batches transparently if `INDIRECT_SLOTS = 4096` is exceeded).
 
-use super::kernels::{execute_layer_fused_into, execute_lm_head_into, StepLayouts};
+use super::kernels::{
+    encode_moe_ffn_sparse_into, execute_layer_attention_into, execute_layer_fused_into,
+    execute_lm_head_into, execute_quantized_swiglu_into, StepLayouts,
+};
 use super::looped::LoopedQ4FusedMetalLm;
 use super::workspace::{hephaestus_core_err, LogitMode, Q4Workspace};
 use super::QuantKernel;
@@ -17,10 +20,13 @@ use eunomia::F16;
 impl LoopedQ4FusedMetalLm {
     pub(super) fn can_run_sparse_mol_mod(
         &self,
+        batch: usize,
         seq_len: usize,
         allow_mol_early_exit: bool,
+        bidirectional_block: bool,
     ) -> bool {
-        if seq_len != 1
+        let shape_ok = seq_len == 1 || (batch == 1 && !bidirectional_block);
+        if !shape_ok
             || !allow_mol_early_exit
             || !self.config.shared_kv_across_loops
             || self.config.num_loops <= 1
@@ -84,7 +90,7 @@ impl LoopedQ4FusedMetalLm {
         if decode_steps == 0
             || batch == 0
             || num_loops <= 1
-            || !self.can_run_sparse_mol_mod(1, true)
+            || !self.can_run_sparse_mol_mod(batch, 1, true, false)
             || !self.config.mol.enabled
             || self.config.mol.exit_threshold >= 1.0
         {
@@ -129,6 +135,7 @@ impl LoopedQ4FusedMetalLm {
         kv_write_offset: usize,
         kv_len_after: usize,
         mode: &LogitMode,
+        bidirectional_block: bool,
     ) -> Result<usize, String> {
         let scratch = ws.scratch_by_seq[seq_len]
             .as_ref()
@@ -141,7 +148,7 @@ impl LoopedQ4FusedMetalLm {
         let num_loops = self.config.num_loops;
         let core_base = self.prelude.len();
         let coda_base = self.prelude.len() + self.core.len();
-        let batch = l.batch;
+        let m_rows = l.m;
 
         let use_mol = self.config.mol.enabled && self.config.mol.exit_threshold < 1.0;
         let use_mod = self.config.mod_cfg.enabled && self.config.mod_cfg.sparse_decode;
@@ -156,7 +163,7 @@ impl LoopedQ4FusedMetalLm {
                     &sd.mol_active_mask_buf,
                     &sd.mol_active_rows_buf,
                     &sd.mol_active_count_buf,
-                    batch,
+                    m_rows,
                 )?;
                 MetalEmbeddingOps::default().gather_into_unchecked(
                     dev,
@@ -208,6 +215,7 @@ impl LoopedQ4FusedMetalLm {
                             kv_write_offset,
                             kv_len_after,
                             false,
+                            bidirectional_block,
                         )?;
                     } else {
                         Self::run_block_in_batch_normed::<K>(
@@ -227,6 +235,7 @@ impl LoopedQ4FusedMetalLm {
                             false,
                             None,
                             normed_ready,
+                            bidirectional_block,
                         )?;
                         normed_ready = false;
                     }
@@ -280,6 +289,7 @@ impl LoopedQ4FusedMetalLm {
                             kv_write_offset,
                             kv_len_after,
                             false,
+                            bidirectional_block,
                         )?;
                     } else {
                         Self::run_block_in_batch_normed::<K>(
@@ -299,6 +309,7 @@ impl LoopedQ4FusedMetalLm {
                             false,
                             Some(ad),
                             normed_ready,
+                            bidirectional_block,
                         )?;
                         normed_ready = false;
                     }
@@ -325,7 +336,7 @@ impl LoopedQ4FusedMetalLm {
                         &sd.mol_active_rows_buf,
                         &sd.mol_active_count_buf,
                         MolHaltStepConfig {
-                            rows: batch,
+                            rows: m_rows,
                             hidden: l.d,
                             is_last_loop: false,
                             hard_exit: true,
@@ -371,10 +382,10 @@ impl LoopedQ4FusedMetalLm {
                                 &sd.mod_selected_weights_buf,
                                 &sd.mod_active_count_buf,
                                 ModRouteConfig {
-                                    batch,
-                                    seq_len: 1,
+                                    batch: l.batch,
+                                    seq_len: l.seq_len,
                                     hidden: l.d,
-                                    capacity: 1,
+                                    capacity: m_rows,
                                     threshold: self.config.mod_cfg.decode_threshold as f32,
                                     use_threshold: true,
                                     has_parent_active: use_mol,
@@ -396,44 +407,136 @@ impl LoopedQ4FusedMetalLm {
                             )
                         };
 
-                        MetalSparseDepthLoopOps::default().gather_rows_into(
-                            dev,
-                            &scratch.h_buf,
-                            row_ids,
-                            active_count,
-                            &sd.compact_h_buf,
-                            batch,
-                            l.d,
-                        )?;
+                        if seq_len == 1 {
+                            MetalSparseDepthLoopOps::default().gather_rows_into(
+                                dev,
+                                &scratch.h_buf,
+                                row_ids,
+                                active_count,
+                                &sd.compact_h_buf,
+                                m_rows,
+                                l.d,
+                            )?;
 
-                        Self::run_compacted_core_block::<K>(
-                            dev,
-                            &self.config.base,
-                            layer,
-                            cos_half,
-                            sin_half,
-                            &ws.k_caches[core_base + b],
-                            &ws.v_caches[core_base + b],
-                            scratch,
-                            l,
-                            rope_pos_offset,
-                            kv_stride,
-                            kv_len_after,
-                            row_ids,
-                            active_count,
-                        )?;
+                            Self::run_compacted_core_block::<K>(
+                                dev,
+                                &self.config.base,
+                                layer,
+                                cos_half,
+                                sin_half,
+                                &ws.k_caches[core_base + b],
+                                &ws.v_caches[core_base + b],
+                                scratch,
+                                l,
+                                rope_pos_offset,
+                                kv_stride,
+                                kv_len_after,
+                                row_ids,
+                                active_count,
+                            )?;
 
-                        MetalSparseDepthLoopOps::default().scatter_add_weighted_scaled_rows_into(
-                            dev,
-                            &sd.compact_delta_buf,
-                            row_ids,
-                            row_weights,
-                            active_count,
-                            &scratch.h_buf,
-                            batch,
-                            l.d,
-                            ad.residual_scale,
-                        )?;
+                            MetalSparseDepthLoopOps::default()
+                                .scatter_add_weighted_scaled_rows_into(
+                                    dev,
+                                    &sd.compact_delta_buf,
+                                    row_ids,
+                                    row_weights,
+                                    active_count,
+                                    &scratch.h_buf,
+                                    m_rows,
+                                    l.d,
+                                    ad.residual_scale,
+                                )?;
+                        } else {
+                            // Multi-query block (`batch == 1, seq_len = K`): compute causal Shared-KV
+                            // block delta without mutating `scratch.h_buf`, then scatter-add ONLY the
+                            // active (MoL & MoD) rows back into `scratch.h_buf` (zero-D2H, exact AR parity).
+                            MetalRmsNormOps::default().rms_norm_into(
+                                dev,
+                                &scratch.h_buf,
+                                &layer.in_norm,
+                                &scratch.normed_buf,
+                                m_rows,
+                                l.d,
+                                l.eps,
+                            )?;
+                            execute_layer_attention_into::<K>(
+                                dev,
+                                &self.config.base,
+                                layer,
+                                cos_half,
+                                sin_half,
+                                &ws.k_caches[core_base + b],
+                                &ws.v_caches[core_base + b],
+                                scratch,
+                                l,
+                                rope_pos_offset,
+                                kv_stride,
+                                kv_write_offset,
+                                kv_len_after,
+                                true,
+                                false,
+                            )?;
+                            MetalElementwiseOps::default().copy_strided_into::<2>(
+                                dev,
+                                StridedView::new(&scratch.proj_buf, &l.md_2d),
+                                StridedView::new(&sd.compact_delta_buf, &l.md_2d),
+                            )?;
+                            MetalRmsNormOps::default().rms_norm_residual_into(
+                                dev,
+                                &scratch.h_buf,
+                                &scratch.proj_buf,
+                                &layer.post_norm,
+                                &sd.compact_h_buf,
+                                &scratch.normed_buf,
+                                m_rows,
+                                l.d,
+                                l.eps,
+                            )?;
+                            match &layer.ffn {
+                                super::weights::QuantizedFfn::Dense(swiglu) => {
+                                    let mlp_buf = scratch.mlp_buf_for(swiglu.inter)?;
+                                    execute_quantized_swiglu_into::<K>(
+                                        dev,
+                                        swiglu,
+                                        &scratch.normed_buf,
+                                        mlp_buf,
+                                        &scratch.proj_buf,
+                                        m_rows,
+                                        l.d,
+                                    )?;
+                                }
+                                super::weights::QuantizedFfn::Moe(moe) => {
+                                    encode_moe_ffn_sparse_into::<K>(dev, moe, scratch, l)?;
+                                }
+                            }
+                            MetalElementwiseOps::default().binary_update_inplace_into::<AddOp, 2>(
+                                dev,
+                                StridedView::new(&sd.compact_delta_buf, &l.md_2d),
+                                StridedView::new(&scratch.proj_buf, &l.md_2d),
+                            )?;
+                            MetalSparseDepthLoopOps::default().gather_rows_into(
+                                dev,
+                                &sd.compact_delta_buf,
+                                row_ids,
+                                active_count,
+                                &sd.compact_h_buf,
+                                m_rows,
+                                l.d,
+                            )?;
+                            MetalSparseDepthLoopOps::default()
+                                .scatter_add_weighted_scaled_rows_into(
+                                    dev,
+                                    &sd.compact_h_buf,
+                                    row_ids,
+                                    row_weights,
+                                    active_count,
+                                    &scratch.h_buf,
+                                    m_rows,
+                                    l.d,
+                                    ad.residual_scale,
+                                )?;
+                        }
                     }
                     if use_mol {
                         let mol_weighted = scratch
@@ -458,7 +561,7 @@ impl LoopedQ4FusedMetalLm {
                             &sd.mol_active_rows_buf,
                             &sd.mol_active_count_buf,
                             MolHaltStepConfig {
-                                rows: batch,
+                                rows: m_rows,
                                 hidden: l.d,
                                 is_last_loop: r + 1 == num_loops,
                                 hard_exit: true,
@@ -531,6 +634,7 @@ impl LoopedQ4FusedMetalLm {
                         kv_write_offset,
                         kv_len_after,
                         false,
+                        bidirectional_block,
                     )?;
                 }
                 if !coda_normed_ready {
@@ -625,7 +729,7 @@ mod tests {
         )
         .expect("convert looped test model to Q8 Metal");
         assert!(
-            qm.can_run_sparse_mol_mod(1, true),
+            qm.can_run_sparse_mol_mod(1, 1, true, false),
             "hephaestus-wgpu 0.49.0 scales active heads by hw; non-unit MoH + MLP router must use zero-D2H path"
         );
     }
@@ -705,7 +809,7 @@ mod tests {
         )
         .expect("convert post-distill model to Q8 Metal");
         assert!(
-            qm.can_run_sparse_mol_mod(1, true),
+            qm.can_run_sparse_mol_mod(1, 1, true, false),
             "post-distill model with frozen prelude_gate/norm_bias_scale and lora_rank=0 must stay on zero-D2H path"
         );
         let has_non_unit_rs = qm

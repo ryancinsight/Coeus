@@ -15,6 +15,7 @@ pub(crate) enum LogitMode {
     None,
     LastTokenOnly { greedy: bool },
     AllTokensGreedy,
+    AllTokensLogits,
 }
 
 pub(crate) enum StepOutput {

@@ -27,6 +27,7 @@ impl LoopedQ4FusedMetalLm {
         kv_len_after: usize,
         mode: LogitMode,
         allow_mol_early_exit: bool,
+        bidirectional_block: bool,
     ) -> Result<(StepOutput, usize), String> {
         let batch = ws.batch;
         let m = batch * seq_len;
@@ -56,10 +57,14 @@ impl LoopedQ4FusedMetalLm {
         );
         let l = StepLayouts::new(&self.config.base, batch, seq_len, scale_mult, &mode)?;
         let kv_stride = ws.kv_stride;
-        let need_full_logits = matches!(mode, LogitMode::AllTokensGreedy);
+        let need_full_logits = matches!(
+            mode,
+            LogitMode::AllTokensGreedy | LogitMode::AllTokensLogits
+        );
         let use_mol_hard = self.config.mol.enabled
             && allow_mol_early_exit
-            && seq_len == 1
+            && !bidirectional_block
+            && (seq_len == 1 || batch == 1)
             && self.config.mol.exit_threshold < 1.0
             && self.config.num_loops > 1
             && self.config.shared_kv_across_loops;
@@ -67,8 +72,10 @@ impl LoopedQ4FusedMetalLm {
             && !use_mol_hard
             && self.config.num_loops > 1
             && (!allow_mol_early_exit
+                || bidirectional_block
                 || (!self.config.shared_kv_across_loops && self.config.mol.exit_threshold < 1.0));
-        let use_sparse_mol_mod = self.can_run_sparse_mol_mod(seq_len, allow_mol_early_exit);
+        let use_sparse_mol_mod =
+            self.can_run_sparse_mol_mod(batch, seq_len, allow_mol_early_exit, bidirectional_block);
         let need_mol_host = !use_sparse_mol_mod && (use_mol_hard || use_mol_soft);
 
         let scratch = match ws.scratch_by_seq[seq_len] {
@@ -77,7 +84,7 @@ impl LoopedQ4FusedMetalLm {
                     s.ensure_full_logits(self.device, m, l.vocab)?;
                 }
                 if use_sparse_mol_mod {
-                    s.ensure_sparse_depth(self.device, batch, l.d, self.config.num_loops.max(1))?;
+                    s.ensure_sparse_depth(self.device, m, l.d, self.config.num_loops.max(1))?;
                 }
                 if need_mol_host && self.extra_scratch_base.need_mol_weighted {
                     s.ensure_mol_row_weights(self.device, m)?;
@@ -125,6 +132,7 @@ impl LoopedQ4FusedMetalLm {
                 kv_write_offset,
                 kv_len_after,
                 &mode,
+                bidirectional_block,
             )?
         } else if !need_mol_host {
             self.run_dense_single_batch::<K>(
@@ -138,6 +146,7 @@ impl LoopedQ4FusedMetalLm {
                 kv_write_offset,
                 kv_len_after,
                 &mode,
+                bidirectional_block,
             )?
         } else {
             self.run_general_pipeline::<K>(
@@ -153,6 +162,7 @@ impl LoopedQ4FusedMetalLm {
                 &mode,
                 use_mol_hard,
                 use_mol_soft,
+                bidirectional_block,
             )?
         };
 
@@ -173,6 +183,7 @@ impl LoopedQ4FusedMetalLm {
         kv_write_offset: usize,
         kv_len_after: usize,
         mode: &LogitMode,
+        bidirectional_block: bool,
     ) -> Result<usize, String> {
         let scratch = ws.scratch_by_seq[seq_len]
             .as_ref()
@@ -238,6 +249,7 @@ impl LoopedQ4FusedMetalLm {
                             kv_write_offset,
                             kv_len_after,
                             false,
+                            bidirectional_block,
                         )?;
                     } else {
                         Self::run_block_in_batch_normed::<K>(
@@ -257,6 +269,7 @@ impl LoopedQ4FusedMetalLm {
                             false,
                             None,
                             normed_ready,
+                            bidirectional_block,
                         )?;
                         normed_ready = false;
                     }
@@ -328,6 +341,7 @@ impl LoopedQ4FusedMetalLm {
                             kv_write_offset,
                             kv_len_after,
                             readonly,
+                            bidirectional_block,
                         )?;
                     } else {
                         Self::run_block_in_batch_normed::<K>(
@@ -347,6 +361,7 @@ impl LoopedQ4FusedMetalLm {
                             readonly,
                             Some(ad),
                             normed_ready,
+                            bidirectional_block,
                         )?;
                         normed_ready = false;
                     }
@@ -385,6 +400,7 @@ impl LoopedQ4FusedMetalLm {
                         kv_write_offset,
                         kv_len_after,
                         false,
+                        bidirectional_block,
                     )?;
                 }
                 if !normed_ready {
@@ -431,6 +447,7 @@ impl LoopedQ4FusedMetalLm {
         kv_len_after: usize,
         shared_kv_readonly: bool,
         adapter: Option<&MetalLoopAdapter>,
+        bidirectional_block: bool,
     ) -> Result<(), HephaestusError> {
         Self::run_block_in_batch_normed::<K>(
             dev,
@@ -449,6 +466,7 @@ impl LoopedQ4FusedMetalLm {
             shared_kv_readonly,
             adapter,
             false,
+            bidirectional_block,
         )
     }
 
@@ -470,6 +488,7 @@ impl LoopedQ4FusedMetalLm {
         shared_kv_readonly: bool,
         adapter: Option<&MetalLoopAdapter>,
         normed_ready: bool,
+        bidirectional_block: bool,
     ) -> Result<(), HephaestusError> {
         if let Some(ad) = adapter {
             if !ad.is_identity {
@@ -510,6 +529,7 @@ impl LoopedQ4FusedMetalLm {
             kv_write_offset,
             kv_len_after,
             shared_kv_readonly,
+            bidirectional_block,
         )?;
         MetalRmsNormOps::default().rms_norm_residual_into(
             dev,

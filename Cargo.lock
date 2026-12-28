@@ -1037,9 +1037,9 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hephaestus-core"
-version = "0.51.0"
+version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a7063ba9daa81f4f2edd1adaedba934ef40c6981b5b672dbb0f41455586840c"
+checksum = "be9f9b54796e05eb08326b20d7b8242e0010a16fb9b12634a69bac4036f12988"
 dependencies = [
  "aequitas 0.12.0",
  "eunomia",
@@ -1050,9 +1050,9 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-cuda"
-version = "0.49.0"
+version = "0.50.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3268cf575538d0087af7464a4267dff3de8194cb4eb36a69c4251ce6fa62e26b"
+checksum = "63327e87d70d0a5e85b3dab5396c49468ad798eaaaaa42c65ec4a5a24ed2a326"
 dependencies = [
  "aequitas 0.12.0",
  "eunomia",
@@ -1068,9 +1068,9 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-metal"
-version = "0.49.0"
+version = "0.50.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4102a8102d4d531b0c3f026fb0f112f105755217355e04da95cc145c0422ce7a"
+checksum = "621fb30bafe6c955dfe4b597a44c8299266ddf8e34d94d7446a12de0f664de5b"
 dependencies = [
  "aequitas 0.12.0",
  "eunomia",
@@ -1083,9 +1083,9 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-rocm"
-version = "0.49.0"
+version = "0.50.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f81dd5fe1b6cba9cca6c956f506a68743dbdb8449b881b8352eae68ae04c8d84"
+checksum = "0d63ea55e497e2e333fd6a71b0afd41472245c0154fed9d1cbaa2551f276e461"
 dependencies = [
  "aequitas 0.12.0",
  "cubecl-hip-sys",
@@ -1099,9 +1099,9 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-wgpu"
-version = "0.49.0"
+version = "0.50.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aab1425ddb96776caebc6bb2a6abdfbdadd9378ef2a8e6493091b87eb04772f6"
+checksum = "cb55f5253e5b007da1fdc773dc67a65329ef23e89ebbc3c7af9961d25b288fec"
 dependencies = [
  "aequitas 0.12.0",
  "eunomia",

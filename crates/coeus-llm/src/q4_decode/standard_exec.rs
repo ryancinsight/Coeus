@@ -100,7 +100,10 @@ impl Q4FusedMetalLm {
         }
         let l = StepLayouts::new(&self.config, batch, seq_len, 1.0, &mode)?;
         let kv_stride = ws.kv_stride;
-        let need_full_logits = matches!(mode, LogitMode::AllTokensGreedy);
+        let need_full_logits = matches!(
+            mode,
+            LogitMode::AllTokensGreedy | LogitMode::AllTokensLogits
+        );
         let mut extra_mlp_inters = Vec::new();
         let mut moe_shapes = Vec::new();
         for ly in &self.layers {
@@ -200,6 +203,7 @@ impl Q4FusedMetalLm {
                         kv_stride,
                         kv_write_offset,
                         kv_len_after,
+                        false,
                         false,
                     )?;
                 }

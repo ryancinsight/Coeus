@@ -162,6 +162,7 @@ pub(crate) fn execute_layer_attention_into<K: QuantKernel>(
     kv_write_offset: usize,
     kv_len_after: usize,
     shared_kv_readonly: bool,
+    bidirectional_block: bool,
 ) -> Result<(), HephaestusError> {
     let moh_buf = if let Some(ref moh) = layer.moh {
         let mbuf = scratch
@@ -327,6 +328,27 @@ pub(crate) fn execute_layer_attention_into<K: QuantKernel>(
                 &scratch.attn_raw_buf,
                 hm_cfg,
             )?;
+        } else if bidirectional_block {
+            MetalFlashAttentionDecodeOps::default()
+                .flash_decode_multi_query_head_masked_bidirectional_into(
+                    dev,
+                    &scratch.q_rot_buf,
+                    k_cache,
+                    v_cache,
+                    mbuf,
+                    &scratch.attn_raw_buf,
+                    hm_cfg,
+                    l.seq_len,
+                )?;
+            if let (Some((ref src_l, ref dst_l)), Some(ref merged)) =
+                (&l.attn_transpose, &scratch.attn_merged_buf)
+            {
+                MetalElementwiseOps::default().copy_strided_into::<4>(
+                    dev,
+                    StridedView::new(&scratch.attn_raw_buf, src_l),
+                    StridedView::new(merged, dst_l),
+                )?;
+            }
         } else {
             MetalFlashAttentionDecodeOps::default().flash_decode_multi_query_head_masked_into(
                 dev,
@@ -357,6 +379,25 @@ pub(crate) fn execute_layer_attention_into<K: QuantKernel>(
             &scratch.attn_raw_buf,
             fd_cfg,
         )?;
+    } else if bidirectional_block {
+        MetalFlashAttentionDecodeOps::default().flash_decode_multi_query_bidirectional_into(
+            dev,
+            &scratch.q_rot_buf,
+            k_cache,
+            v_cache,
+            &scratch.attn_raw_buf,
+            fd_cfg,
+            l.seq_len,
+        )?;
+        if let (Some((ref src_l, ref dst_l)), Some(ref merged)) =
+            (&l.attn_transpose, &scratch.attn_merged_buf)
+        {
+            MetalElementwiseOps::default().copy_strided_into::<4>(
+                dev,
+                StridedView::new(&scratch.attn_raw_buf, src_l),
+                StridedView::new(merged, dst_l),
+            )?;
+        }
     } else {
         MetalFlashAttentionDecodeOps::default().flash_decode_multi_query_into(
             dev,
@@ -470,6 +511,7 @@ pub(crate) fn execute_layer_fused_into<K: QuantKernel>(
     kv_write_offset: usize,
     kv_len_after: usize,
     shared_kv_readonly: bool,
+    bidirectional_block: bool,
 ) -> Result<(), HephaestusError> {
     execute_layer_attention_into::<K>(
         dev,
@@ -486,6 +528,7 @@ pub(crate) fn execute_layer_fused_into<K: QuantKernel>(
         kv_write_offset,
         kv_len_after,
         shared_kv_readonly,
+        bidirectional_block,
     )?;
     MetalRmsNormOps::default().rms_norm_residual_into(
         dev,
