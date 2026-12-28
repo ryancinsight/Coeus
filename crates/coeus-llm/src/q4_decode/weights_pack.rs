@@ -10,13 +10,14 @@ use coeus_metal::fused_q4::{ComputeDevice, MetalDevice};
 fn quantize_swiglu_host(
     raw: HostSwiGluRaw,
     d: usize,
-    scheme: QuantScheme,
+    in_scheme: QuantScheme,
+    out_scheme: QuantScheme,
 ) -> Result<HostSwiGluQuantized, String> {
     Ok(HostSwiGluQuantized {
         inter: raw.inter,
-        gate: quantize_matrix(&raw.gate, raw.inter, d, scheme)?,
-        up: quantize_matrix(&raw.up, raw.inter, d, scheme)?,
-        down: quantize_matrix(&raw.down, d, raw.inter, scheme)?,
+        gate: quantize_matrix(&raw.gate, raw.inter, d, in_scheme)?,
+        up: quantize_matrix(&raw.up, raw.inter, d, in_scheme)?,
+        down: quantize_matrix(&raw.down, d, raw.inter, out_scheme)?,
     })
 }
 
@@ -25,16 +26,19 @@ fn quantize_layer_host(
     qkv_dim: usize,
     q_dim: usize,
     d: usize,
-    scheme: QuantScheme,
+    in_scheme: QuantScheme,
+    out_scheme: QuantScheme,
 ) -> Result<HostLayerQuantized, String> {
-    let qkv = quantize_matrix(&raw.qkv, qkv_dim, d, scheme)?;
+    let qkv = quantize_matrix(&raw.qkv, qkv_dim, d, in_scheme)?;
     let q_only = match raw.q_only {
-        Some(q) => Some(quantize_matrix(&q, q_dim, d, scheme)?),
+        Some(q) => Some(quantize_matrix(&q, q_dim, d, in_scheme)?),
         None => None,
     };
-    let o = quantize_matrix(&raw.o, d, q_dim, scheme)?;
+    let o = quantize_matrix(&raw.o, d, q_dim, out_scheme)?;
     let ffn = match raw.ffn {
-        HostFfnRaw::Dense(s) => HostFfnQuantized::Dense(quantize_swiglu_host(s, d, scheme)?),
+        HostFfnRaw::Dense(s) => {
+            HostFfnQuantized::Dense(quantize_swiglu_host(s, d, in_scheme, out_scheme)?)
+        }
         HostFfnRaw::Moe {
             router,
             routed_scale,
@@ -45,11 +49,11 @@ fn quantize_layer_host(
             routed_scale,
             shared_experts: shared_experts
                 .into_iter()
-                .map(|e| quantize_swiglu_host(e, d, scheme))
+                .map(|e| quantize_swiglu_host(e, d, in_scheme, out_scheme))
                 .collect::<Result<Vec<_>, _>>()?,
             routed_experts: routed_experts
                 .into_iter()
-                .map(|e| quantize_swiglu_host(e, d, scheme))
+                .map(|e| quantize_swiglu_host(e, d, in_scheme, out_scheme))
                 .collect::<Result<Vec<_>, _>>()?,
         },
     };
@@ -89,6 +93,7 @@ pub(crate) fn quantize_all_parallel(
     let mut lm_head_res: Result<Option<PackedWeights>, String> = Ok(None);
 
     let block_scheme = scheme.block_scheme();
+    let residual_scheme = scheme.residual_proj_scheme();
     let lm_head_scheme = scheme.lm_head_scheme();
     std::thread::scope(|s| {
         let lm_handle =
@@ -106,7 +111,14 @@ pub(crate) fn quantize_all_parallel(
             handles.push(s.spawn(move || {
                 for (slot, dst) in raw_chunk.iter_mut().zip(out_chunk.iter_mut()) {
                     if let Some(raw) = slot.take() {
-                        *dst = quantize_layer_host(raw, qkv_dim, q_dim, d, block_scheme);
+                        *dst = quantize_layer_host(
+                            raw,
+                            qkv_dim,
+                            q_dim,
+                            d,
+                            block_scheme,
+                            residual_scheme,
+                        );
                     }
                 }
             }));

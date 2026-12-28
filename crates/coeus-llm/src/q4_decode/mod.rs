@@ -50,7 +50,8 @@ pub enum QuantScheme {
     Q4Group64,
     /// Affine 8-bit group-64 (`8.50` bits/weight, `1.88x` smaller than `F16`, near-`F16` fidelity).
     Q8Group64,
-    /// Mixed scheme: `Q4Group64` transformer blocks with `Q8Group64` `lm_head`.
+    /// Mixed `Q4_K_M`-style scheme: MSE-clipped `Q4Group64` for `qkv`/`q_only`/`gate`/`up`,
+    /// with `Q8Group64` for residual-writing `o_proj`/`down_proj` and `lm_head`.
     Q4MixedQ8,
 }
 
@@ -74,12 +75,23 @@ impl QuantScheme {
         }
     }
 
-    /// Quantization scheme used for transformer block linear weights.
+    /// Quantization scheme used for non-residual transformer block projections
+    /// (`qkv`, `q_only`, `gate`, `up`).
     #[must_use]
     pub const fn block_scheme(self) -> Self {
         match self {
             Self::Q4Group64 | Self::Q4MixedQ8 => Self::Q4Group64,
             Self::Q8Group64 => Self::Q8Group64,
+        }
+    }
+
+    /// Quantization scheme used for residual-stream-writing projections
+    /// (`o_proj`, `down_proj`, and MoE routed `down_proj`).
+    #[must_use]
+    pub const fn residual_proj_scheme(self) -> Self {
+        match self {
+            Self::Q4Group64 => Self::Q4Group64,
+            Self::Q8Group64 | Self::Q4MixedQ8 => Self::Q8Group64,
         }
     }
 
@@ -97,6 +109,7 @@ impl QuantScheme {
 /// branching inside hot Metal decode loops.
 pub(crate) trait QuantKernel {
     const IS_Q8: bool;
+    const RESIDUAL_IS_Q8: bool = Self::IS_Q8;
 
     #[allow(clippy::too_many_arguments)]
     fn matmul_into(
@@ -109,6 +122,51 @@ pub(crate) trait QuantKernel {
         n: usize,
         k: usize,
     ) -> Result<(), HephaestusError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn residual_matmul_into(
+        dev: &MetalDevice,
+        a: &MetalBuffer<F16>,
+        q: &MetalBuffer<u32>,
+        sb: &MetalBuffer<u32>,
+        out: &MetalBuffer<F16>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), HephaestusError> {
+        Self::matmul_into(dev, a, q, sb, out, m, n, k)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn residual_matmul_head_masked_into(
+        dev: &MetalDevice,
+        a: &MetalBuffer<F16>,
+        q: &MetalBuffer<u32>,
+        sb: &MetalBuffer<u32>,
+        head_weights: &MetalBuffer<F16>,
+        out: &MetalBuffer<F16>,
+        m: usize,
+        n: usize,
+        k: usize,
+        n_heads: usize,
+        d_head: usize,
+        mask_output_heads: bool,
+    ) -> Result<(), HephaestusError> {
+        Self::matmul_head_masked_into(
+            dev,
+            a,
+            q,
+            sb,
+            head_weights,
+            out,
+            m,
+            n,
+            k,
+            n_heads,
+            d_head,
+            mask_output_heads,
+        )
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn lm_head_matmul_into(
@@ -449,11 +507,14 @@ impl QuantKernel for Q8Kernel {
     }
 }
 
-/// Zero-sized monomorphized mixed dispatcher (`Q4Group64` blocks + `Q8Group64` `lm_head`).
+/// Zero-sized monomorphized `Q4_K_M`-style mixed dispatcher:
+/// `Q4Group64` for `qkv`/`q_only`/`gate`/`up`, `Q8Group64` for residual-writing
+/// `o_proj`/`down_proj` and `lm_head`.
 pub(crate) struct Q4MixedQ8Kernel;
 
 impl QuantKernel for Q4MixedQ8Kernel {
     const IS_Q8: bool = false;
+    const RESIDUAL_IS_Q8: bool = true;
 
     fn matmul_into(
         dev: &MetalDevice,
@@ -466,6 +527,49 @@ impl QuantKernel for Q4MixedQ8Kernel {
         k: usize,
     ) -> Result<(), HephaestusError> {
         Q4Kernel::matmul_into(dev, a, q, sb, out, m, n, k)
+    }
+
+    fn residual_matmul_into(
+        dev: &MetalDevice,
+        a: &MetalBuffer<F16>,
+        q: &MetalBuffer<u32>,
+        sb: &MetalBuffer<u32>,
+        out: &MetalBuffer<F16>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), HephaestusError> {
+        Q8Kernel::matmul_into(dev, a, q, sb, out, m, n, k)
+    }
+
+    fn residual_matmul_head_masked_into(
+        dev: &MetalDevice,
+        a: &MetalBuffer<F16>,
+        q: &MetalBuffer<u32>,
+        sb: &MetalBuffer<u32>,
+        head_weights: &MetalBuffer<F16>,
+        out: &MetalBuffer<F16>,
+        m: usize,
+        n: usize,
+        k: usize,
+        n_heads: usize,
+        d_head: usize,
+        mask_output_heads: bool,
+    ) -> Result<(), HephaestusError> {
+        Q8Kernel::matmul_head_masked_into(
+            dev,
+            a,
+            q,
+            sb,
+            head_weights,
+            out,
+            m,
+            n,
+            k,
+            n_heads,
+            d_head,
+            mask_output_heads,
+        )
     }
 
     fn lm_head_matmul_into(
@@ -543,7 +647,7 @@ impl QuantKernel for Q4MixedQ8Kernel {
         k: usize,
         accumulate: bool,
     ) -> Result<(), HephaestusError> {
-        Q4Kernel::moe_down_reduce_indexed_into(
+        Q8Kernel::moe_down_reduce_indexed_into(
             dev,
             mlp_in,
             expert_indices,

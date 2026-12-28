@@ -385,7 +385,7 @@ pub(crate) fn execute_layer_attention_into<K: QuantKernel>(
 
     if let Some((moh, mbuf)) = moh_buf {
         if l.d_head.is_multiple_of(64) && moh.prefer_head_masked_proj(l.m) {
-            return K::matmul_head_masked_into(
+            return K::residual_matmul_head_masked_into(
                 dev,
                 attn_for_o,
                 &layer.o.q,
@@ -401,7 +401,7 @@ pub(crate) fn execute_layer_attention_into<K: QuantKernel>(
             );
         }
     }
-    K::matmul_into(
+    K::residual_matmul_into(
         dev,
         attn_for_o,
         &layer.o.q,
@@ -436,7 +436,7 @@ pub(crate) fn execute_quantized_swiglu_into<K: QuantKernel>(
         swiglu.inter,
         d,
     )?;
-    K::matmul_into(
+    K::residual_matmul_into(
         dev,
         mlp_buf,
         &swiglu.down.q,
