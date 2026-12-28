@@ -175,3 +175,28 @@ fn exact_zero_at_a_boundary_seeds_both_signs() {
         assert_eq!(phi, [0., 1., 2., 2., 2.].map(|v| sign * v));
     }
 }
+
+#[test]
+fn an_axis_without_a_neighbour_is_none() {
+    use coeus_spatial::{arrival, seed_distance, KernelError};
+
+    let spacing = [2.0, 1.0, 0.5];
+    assert_eq!(arrival([None; 3], spacing, 1.0), None);
+    // One neighbour: its time plus the spacing over the speed.
+    let one = arrival([Some(3.0), None, None], spacing, 4.0).expect("one axis");
+    assert!((one - 3.5).abs() < 1e-12);
+    // A later neighbour does not take part.
+    assert_eq!(
+        arrival([Some(3.0), Some(9.0), None], spacing, 4.0),
+        Some(one)
+    );
+    // Times above f32::MAX are ordinary times.
+    assert_eq!(arrival([Some(1e39), None, None], spacing, 1.0), Some(1e39));
+
+    assert_eq!(seed_distance([None; 3]), None);
+    let two = seed_distance([Some(3.0), None, Some(4.0)]).expect("two axes");
+    assert!((two - 2.4).abs() < 1e-12);
+
+    let refused = Grid3::new([1, 0, 1], spacing).expect_err("empty axis");
+    assert_eq!(refused, KernelError::Grid);
+}

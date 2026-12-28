@@ -61,6 +61,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aequitas"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b1f905f1296a52f2b896dfaa7ad84fdc0149812f6f8e598cc61b743d03cf7f4"
+dependencies = [
+ "eunomia",
+ "typenum",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -414,7 +424,7 @@ dependencies = [
 name = "coeus-accelerator"
 version = "0.35.0"
 dependencies = [
- "aequitas",
+ "aequitas 0.12.0",
  "coeus-core",
  "coeus-ops",
  "coeus-tensor",
@@ -430,7 +440,7 @@ dependencies = [
 name = "coeus-autograd"
 version = "0.35.0"
 dependencies = [
- "aequitas",
+ "aequitas 0.12.0",
  "apollo-fft",
  "coeus-core",
  "coeus-cpu",
@@ -585,7 +595,7 @@ dependencies = [
 name = "coeus-ops"
 version = "0.35.0"
 dependencies = [
- "aequitas",
+ "aequitas 0.12.0",
  "coeus-core",
  "coeus-cpu",
  "coeus-sparse",
@@ -665,9 +675,10 @@ dependencies = [
 name = "coeus-spatial"
 version = "0.1.0"
 dependencies = [
- "aequitas",
+ "aequitas 0.14.2",
  "gaia-cartesian",
  "moirai-runtime",
+ "thiserror",
 ]
 
 [[package]]
@@ -921,11 +932,11 @@ dependencies = [
 
 [[package]]
 name = "gaia-cartesian"
-version = "0.5.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71315644d78977154cb0b36070c675e01d8a0ca3adf9f57fafd741704eadee48"
+checksum = "d82c1866a031dfce1cddb6bb55311d4dbf61b3c1da383c7d7b8dbc7d628ffd17"
 dependencies = [
- "aequitas",
+ "aequitas 0.14.2",
  "eunomia",
 ]
 
@@ -1030,7 +1041,7 @@ version = "0.50.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "abe57a3f09ecb13dc40edf578aa91541f619da5ddf8cb08294a3371b5cd2e34c"
 dependencies = [
- "aequitas",
+ "aequitas 0.12.0",
  "eunomia",
  "leto",
  "themis-topology",
@@ -1043,7 +1054,7 @@ version = "0.48.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e60d2b359780ca13fb044ace167c286e1595d82c0fa92eac95c87e9f8f50b9e"
 dependencies = [
- "aequitas",
+ "aequitas 0.12.0",
  "eunomia",
  "hephaestus-core",
  "leto",
@@ -1061,7 +1072,7 @@ version = "0.48.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dd339311093952f71c60a1322b94e65e8932cd854925f44e4609d1e31c6d619"
 dependencies = [
- "aequitas",
+ "aequitas 0.12.0",
  "eunomia",
  "hephaestus-core",
  "hephaestus-wgpu",
@@ -1076,7 +1087,7 @@ version = "0.48.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c91c0902567d76514c0fff6b54a37023a1faf1debf16a60f3a2bb2f0da7045cf"
 dependencies = [
- "aequitas",
+ "aequitas 0.12.0",
  "cubecl-hip-sys",
  "eunomia",
  "hephaestus-core",
@@ -1092,7 +1103,7 @@ version = "0.48.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d73d681d999a7920caeece714dfa3b7d24874d21476b49fad283cfe06fb98f6e"
 dependencies = [
- "aequitas",
+ "aequitas 0.12.0",
  "eunomia",
  "hephaestus-core",
  "leto",
@@ -1228,7 +1239,7 @@ version = "0.55.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3329c2a9bcb9a9e50552ef5cf117f809bae0b4e9e5593c240dc8155258f54009"
 dependencies = [
- "aequitas",
+ "aequitas 0.12.0",
  "eunomia",
  "mnemosyne-memory",
  "serde",
@@ -1241,7 +1252,7 @@ version = "0.56.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ba4cba08be209439ae78688ef63da19c9050dc7aa158e1063e35a5fbffda32a"
 dependencies = [
- "aequitas",
+ "aequitas 0.12.0",
  "eunomia",
  "hermes-simd",
  "leto",

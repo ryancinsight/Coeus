@@ -5,10 +5,11 @@ use coeus_tensor::Tensor;
 
 /// Distinguish invalid image data or geometry from a backend storage error.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum SpatialError<E> {
     /// Invalid geometry, sample, or array dimensions.
     #[error("invalid spatial input: {0}")]
-    Invalid(&'static str),
+    Invalid(KernelError),
     /// Tensor materialisation or output allocation failed.
     #[error("spatial tensor storage: {0}")]
     Storage(E),
@@ -25,11 +26,11 @@ pub fn distance_map_on<B: ComputeBackend>(
     backend: &B,
 ) -> Result<Tensor<f32, B>, SpatialError<B::Error>> {
     if mask.shape() != grid.dims().as_slice() {
-        return Err(SpatialError::Invalid("shape does not match physical grid"));
+        return Err(SpatialError::Invalid(KernelError::Length));
     }
     let values = mask.host_cow_on(backend).map_err(SpatialError::Storage)?;
     if values.iter().any(|v| !v.is_finite()) {
-        return Err(SpatialError::Invalid("nonfinite sample"));
+        return Err(SpatialError::Invalid(KernelError::NotFinite));
     }
     let sites = values.iter().map(|&v| v > 0.).collect::<Vec<_>>();
     drop(values);
@@ -47,9 +48,7 @@ pub fn morphology_on<B: ComputeBackend, const D: usize>(
     backend: &B,
 ) -> Result<Tensor<f32, B>, SpatialError<B::Error>> {
     if image.shape() != plan.shape().as_slice() {
-        return Err(SpatialError::Invalid(
-            "shape does not match morphology plan",
-        ));
+        return Err(SpatialError::Invalid(KernelError::Length));
     }
     let input = image.host_cow_on(backend).map_err(SpatialError::Storage)?;
     let output = plan

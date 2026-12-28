@@ -1,21 +1,22 @@
 //! Subvoxel crossing, Eikonal and upwind primitives for Cartesian fronts.
 //! Derived from the RITK kernels at d1e2064, in storage order `[z, y, x]`.
-use crate::Grid3;
+use crate::{Grid3, KernelError};
 
-/// Sentinel for unreached / not-yet-computed voxels (ITK `m_LargeValue`).
-const LARGE_VALUE: f64 = f32::MAX as f64;
-
-/// Shared local Eikonal update. Missing neighbours have value LARGE_VALUE.
+/// Shared local Eikonal update: the arrival time at a sample from the nearest
+/// neighbour on each axis, in storage order. `None` is an axis without one.
+///
+/// Returns `None` if no axis gives an arrival time.
+#[must_use]
 #[inline]
-pub fn arrival(values: [f64; 3], sp: [f64; 3], speed: f64) -> f64 {
-    let mut nodes = [0, 1, 2].map(|i| (values[i], i));
+pub fn arrival(values: [Option<f64>; 3], sp: [f64; 3], speed: f64) -> Option<f64> {
+    let mut nodes = [0, 1, 2].map(|i| (values[i].unwrap_or(f64::INFINITY), i));
     nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let mut cc = -(1.0 / speed).powi(2);
     let (mut aa, mut bb) = (0.0f64, 0.0f64);
-    let mut solution = LARGE_VALUE;
+    let mut solution = None;
     for &(value, axis) in &nodes {
-        if solution >= value && value < LARGE_VALUE {
+        if value < f64::INFINITY && solution.is_none_or(|time| time >= value) {
             let sf = (1.0 / sp[axis]).powi(2);
             aa += sf;
             bb += value * sf;
@@ -24,7 +25,7 @@ pub fn arrival(values: [f64; 3], sp: [f64; 3], speed: f64) -> f64 {
             if discrim < 0.0 {
                 break;
             }
-            solution = (discrim.sqrt() + bb) / aa;
+            solution = Some((discrim.sqrt() + bb) / aa);
         } else {
             break;
         }
@@ -32,13 +33,18 @@ pub fn arrival(values: [f64; 3], sp: [f64; 3], speed: f64) -> f64 {
     solution
 }
 
-/// Combine the nearest subvoxel intercept on each axis in ITK's order.
+/// Combine the nearest subvoxel intercept on each axis in ITK's order. `None` is an
+/// axis that the surface does not cross.
+///
+/// Returns `None` if it crosses none.
+#[must_use]
 #[inline]
-pub fn seed_distance(mut node: [f64; 3]) -> Option<f64> {
+pub fn seed_distance(cuts: [Option<f64>; 3]) -> Option<f64> {
+    let mut node = cuts.map(|cut| cut.unwrap_or(f64::INFINITY));
     node.sort_by(f64::total_cmp);
     let mut dsum = 0.0;
     for nd in node {
-        if nd >= f64::MAX {
+        if nd == f64::INFINITY {
             break;
         }
         dsum += 1.0 / (nd * nd);
@@ -67,9 +73,9 @@ pub fn redistance_sample(
         return centre;
     }
     let seed = initial_limit.is_some();
-    let mut cuts = [f64::MAX; 3];
+    let mut cuts = [None; 3];
     let mut adjacent = false;
-    let mut nodes = [(f64::MAX, 0); 3];
+    let mut nodes = [None; 3];
     for (axis, &[lo, hi]) in neighbours.iter().enumerate() {
         let near = match (lo, hi) {
             (Some(a), Some(b)) if centre < 0.0 => a.max(b),
@@ -82,7 +88,7 @@ pub fn redistance_sample(
                 return centre;
             }
             adjacent = true;
-            cuts[axis] = centre / (centre - near) * spacing[axis];
+            cuts[axis] = Some(centre / (centre - near) * spacing[axis]);
         } else if seed && lo != hi {
             // Include the tangential slope for oblique planes. Ignoring an
             // uncut axis overestimates distance and shifts a tilted front.
@@ -92,16 +98,16 @@ pub fn redistance_sample(
             } else {
                 1.0
             };
-            cuts[axis] = (centre / span).abs() * width * spacing[axis];
+            cuts[axis] = Some((centre / span).abs() * width * spacing[axis]);
         }
-        nodes[axis] = (near.abs(), axis);
+        nodes[axis] = Some(near.abs());
     }
     let magnitude = if adjacent {
         seed_distance(cuts).unwrap_or(centre.abs())
     } else if let Some(limit) = initial_limit {
         limit
     } else {
-        arrival(nodes.map(|x| x.0), spacing, 1.0)
+        arrival(nodes, spacing, 1.0).unwrap_or(f64::INFINITY)
     };
     if magnitude > 0.0 && magnitude.is_finite() {
         magnitude.copysign(centre)
@@ -170,11 +176,11 @@ pub fn maintain_distance(
     phi: &mut [f64],
     next: &mut [f64],
     grid: Grid3,
-) -> Result<(), &'static str> {
+) -> Result<(), KernelError> {
     grid.check(phi.len())?;
     grid.check(next.len())?;
     if !phi.iter().all(|x| x.is_finite()) {
-        return Err("non-finite level-set sample");
+        return Err(KernelError::NotFinite);
     }
 
     let [nz, ny, nx] = grid.dims;
@@ -258,14 +264,16 @@ pub fn upwind_band(
     sites: &[usize],
     speeds: &[f64],
     out: &mut [f64],
-) -> Result<(), &'static str> {
+) -> Result<(), KernelError> {
     grid.check(field.len())?;
     if sites.len() != out.len()
         || sites.len() != speeds.len()
         || sites.iter().any(|&i| i >= field.len())
-        || speeds.iter().any(|v| !v.is_finite())
     {
-        return Err("invalid active band, output length or speed");
+        return Err(KernelError::Length);
+    }
+    if speeds.iter().any(|v| !v.is_finite()) {
+        return Err(KernelError::NotFinite);
     }
     let [_, ny, nx] = grid.dims;
     let stencil = |i: usize| neighbours(field, grid, [i / (nx * ny), i / nx % ny, i % nx], i);
@@ -277,7 +285,7 @@ pub fn upwind_band(
                 .flatten()
                 .any(|v| !v.is_finite())
         {
-            return Err("non-finite active stencil");
+            return Err(KernelError::NotFinite);
         }
     }
     for ((&i, &speed), value) in sites.iter().zip(speeds).zip(out) {
