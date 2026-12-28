@@ -254,7 +254,7 @@ pub(crate) fn quantize_q4_group64_mse_f32(
     let mut q_weights = vec![0_u32; rows * groups_per_row * words_per_group];
     let mut scales_biases = vec![0_u32; rows * groups_per_row];
 
-    const SYM_ALPHAS: [f32; 8] = [1.00, 0.96, 0.92, 0.88, 0.84, 0.80, 0.76, 0.72];
+    const SYM_ALPHAS: [f32; 7] = [0.96, 0.92, 0.88, 0.84, 0.80, 0.76, 0.72];
     const ONE_SIDED_ALPHAS: [f32; 3] = [0.92, 0.84, 0.76];
 
     for r in 0..rows {
@@ -263,11 +263,11 @@ pub(crate) fn quantize_q4_group64_mse_f32(
             let group = &row_src[g * Q4_GROUP_SIZE..(g + 1) * Q4_GROUP_SIZE];
             let mut min_v = f32::INFINITY;
             let mut max_v = f32::NEG_INFINITY;
-            for &v in group {
+            for (c, &v) in group.iter().enumerate() {
                 if !v.is_finite() {
                     return Err(format!(
                         "Q4 MSE quantize encountered non-finite weight {v} at ({r}, {})",
-                        g * Q4_GROUP_SIZE
+                        g * Q4_GROUP_SIZE + c
                     ));
                 }
                 if v < min_v {
@@ -280,27 +280,52 @@ pub(crate) fn quantize_q4_group64_mse_f32(
 
             let sb_idx = r * groups_per_row + g;
             let q_base = sb_idx * words_per_group;
-            let span = max_v - min_v;
-            if span <= 1e-12 {
-                let bias_h = F16::from_f32(min_v);
+
+            // Validate unclipped F16 bias & scale first so we match `hephaestus_core::quantize_q4_group64_f32`
+            // and never silently encode `±inf` or silently clip out-of-range weights.
+            let base_bias_h = F16::from_f32(min_v);
+            let base_bias_f = base_bias_h.to_f32();
+            if !base_bias_f.is_finite() {
+                return Err(format!(
+                    "Q4 MSE quantize F16 bias overflow at ({r}, {}): min={min_v}",
+                    g * Q4_GROUP_SIZE
+                ));
+            }
+            let base_span = (max_v - base_bias_f).max(0.0);
+            let base_scale_h = F16::from_f32(base_span / 15.0);
+            let base_scale_f = base_scale_h.to_f32();
+            if !base_scale_f.is_finite() {
+                return Err(format!(
+                    "Q4 MSE quantize F16 scale overflow at ({r}, {}): min={min_v}, max={max_v}",
+                    g * Q4_GROUP_SIZE
+                ));
+            }
+
+            if base_span <= 1e-12 || base_scale_f == 0.0 {
                 let scale_h = F16::from_f32(0.0);
                 scales_biases[sb_idx] =
-                    u32::from(scale_h.to_bits()) | (u32::from(bias_h.to_bits()) << 16);
+                    u32::from(scale_h.to_bits()) | (u32::from(base_bias_h.to_bits()) << 16);
                 continue;
             }
 
-            let mid = 0.5 * (min_v + max_v);
-            let half = 0.5 * span;
+            let mid_f64 = 0.5_f64 * ((min_v as f64) + (max_v as f64));
+            let half_f64 = 0.5_f64 * ((max_v as f64) - (min_v as f64));
+            let span_f64 = (max_v as f64) - (min_v as f64);
+
             let mut best_err = f64::INFINITY;
-            let mut best_scale_h = F16::from_f32(span / 15.0);
-            let mut best_bias_h = F16::from_f32(min_v);
+            let mut best_scale_h = base_scale_h;
+            let mut best_bias_h = base_bias_h;
+            let mut found_valid = false;
 
             let mut consider = |lo: f32, hi: f32| {
                 let bias_h = F16::from_f32(lo);
-                let scale_h = F16::from_f32((hi - lo) / 15.0);
                 let bias_f = bias_h.to_f32();
+                if !bias_f.is_finite() {
+                    return;
+                }
+                let scale_h = F16::from_f32(((hi - bias_f).max(0.0)) / 15.0);
                 let scale_f = scale_h.to_f32();
-                if !scale_f.is_finite() || scale_f <= 0.0 || !bias_f.is_finite() {
+                if !scale_f.is_finite() || scale_f <= 0.0 {
                     return;
                 }
                 let inv_scale = 1.0_f32 / scale_f;
@@ -315,26 +340,40 @@ pub(crate) fn quantize_q4_group64_mse_f32(
                     best_err = err;
                     best_scale_h = scale_h;
                     best_bias_h = bias_h;
+                    found_valid = true;
                 }
             };
 
+            // Evaluate exact unclipped reference candidate first for strict parity.
+            consider(min_v, max_v);
             for &alpha in &SYM_ALPHAS {
-                consider(mid - alpha * half, mid + alpha * half);
+                let a = alpha as f64;
+                consider(
+                    (mid_f64 - a * half_f64) as f32,
+                    (mid_f64 + a * half_f64) as f32,
+                );
             }
             for &alpha in &ONE_SIDED_ALPHAS {
-                consider(min_v, min_v + alpha * span);
-                consider(max_v - alpha * span, max_v);
+                let a = alpha as f64;
+                consider(min_v, (min_v as f64 + a * span_f64) as f32);
+                consider((max_v as f64 - a * span_f64) as f32, max_v);
+            }
+
+            if !found_valid
+                || !best_scale_h.to_f32().is_finite()
+                || !best_bias_h.to_f32().is_finite()
+            {
+                return Err(format!(
+                    "Q4 MSE quantize failed to produce finite F16 scale/bias at ({r}, {})",
+                    g * Q4_GROUP_SIZE
+                ));
             }
 
             scales_biases[sb_idx] =
                 u32::from(best_scale_h.to_bits()) | (u32::from(best_bias_h.to_bits()) << 16);
             let bias_f = best_bias_h.to_f32();
             let scale_f = best_scale_h.to_f32();
-            let inv_scale = if scale_f > 0.0 && scale_f.is_finite() {
-                1.0_f32 / scale_f
-            } else {
-                0.0
-            };
+            let inv_scale = 1.0_f32 / scale_f;
             for w in 0..words_per_group {
                 let mut packed = 0_u32;
                 let base = w * Q4_WEIGHTS_PER_U32;
@@ -595,27 +634,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use coeus_metal::fused_q4::quantize_q4_group64_f32;
+    use coeus_metal::fused_q4::{dequantize_q4_group64_f32, quantize_q4_group64_f32};
 
-    fn dequant_q4_group64(q_weights: &[u32], scales_biases: &[u32], cols: usize) -> Vec<f32> {
-        let groups_per_row = cols / Q4_GROUP_SIZE;
-        let words_per_group = Q4_GROUP_SIZE / Q4_WEIGHTS_PER_U32;
-        let rows = scales_biases.len() / groups_per_row;
-        let mut out = Vec::with_capacity(rows * cols);
-        for sb_idx in 0..scales_biases.len() {
-            let packed_sb = scales_biases[sb_idx];
-            let scale = F16::from_bits((packed_sb & 0xFFFF) as u16).to_f32();
-            let bias = F16::from_bits((packed_sb >> 16) as u16).to_f32();
-            let q_base = sb_idx * words_per_group;
-            for w in 0..words_per_group {
-                let word = q_weights[q_base + w];
-                for nib in 0..Q4_WEIGHTS_PER_U32 {
-                    let q = ((word >> (nib * 4)) & 0xF) as f32;
-                    out.push(bias + scale * q);
-                }
-            }
-        }
-        out
+    fn dequant_canonical(
+        q_weights: Vec<u32>,
+        scales_biases: Vec<u32>,
+        rows: usize,
+        cols: usize,
+    ) -> Vec<f32> {
+        dequantize_q4_group64_f32(&q_weights, &scales_biases, rows, cols)
+            .expect("canonical dequantize")
     }
 
     fn l2_err(a: &[f32], b: &[f32]) -> f64 {
@@ -629,14 +657,19 @@ mod tests {
     }
 
     #[test]
-    fn mse_q4_matches_wire_format_on_uniform_ramp() {
-        let src: Vec<f32> = (0..128).map(|i| (i as f32 - 64.0) * 0.05).collect();
-        let ref_p = quantize_q4_group64_f32(&src, 2, 64).expect("ref quantize");
-        let mse_p = quantize_q4_group64_mse_f32(&src, 2, 64).expect("mse quantize");
-        let ref_deq = dequant_q4_group64(&ref_p.q_weights, &ref_p.scales_biases, 64);
-        let mse_deq = dequant_q4_group64(&mse_p.q_weights, &mse_p.scales_biases, 64);
+    fn mse_q4_matches_canonical_decoder_multi_group() {
+        // 3 rows x 128 cols (2 groups per row) exercises multi-group stride indexing.
+        let rows = 3;
+        let cols = 128;
+        let src: Vec<f32> = (0..(rows * cols))
+            .map(|i| ((i as f32) - 192.0) * 0.015)
+            .collect();
+        let ref_p = quantize_q4_group64_f32(&src, rows, cols).expect("ref quantize");
+        let mse_p = quantize_q4_group64_mse_f32(&src, rows, cols).expect("mse quantize");
         assert_eq!(mse_p.q_weights.len(), ref_p.q_weights.len());
         assert_eq!(mse_p.scales_biases.len(), ref_p.scales_biases.len());
+        let ref_deq = dequant_canonical(ref_p.q_weights, ref_p.scales_biases, rows, cols);
+        let mse_deq = dequant_canonical(mse_p.q_weights, mse_p.scales_biases, rows, cols);
         assert!(
             l2_err(&src, &mse_deq) <= l2_err(&src, &ref_deq) + 1e-6,
             "MSE Q4 must not exceed naive min/max L2 error"
@@ -644,44 +677,93 @@ mod tests {
     }
 
     #[test]
-    fn mse_q4_beats_minmax_on_outlier_group() {
-        let mut src: Vec<f32> = (0..64).map(|i| ((i as f32) - 31.5) * 0.01).collect();
-        // Single 10x positive outlier pulls naive max way out.
-        src[63] = 3.2;
-        let ref_p = quantize_q4_group64_f32(&src, 1, 64).expect("ref quantize");
-        let mse_p = quantize_q4_group64_mse_f32(&src, 1, 64).expect("mse quantize");
+    fn mse_q4_beats_minmax_on_outlier_and_negative_groups() {
+        let mut pos_outlier: Vec<f32> = (0..64).map(|i| ((i as f32) - 31.5) * 0.01).collect();
+        pos_outlier[63] = 3.2;
+        let ref_p = quantize_q4_group64_f32(&pos_outlier, 1, 64).expect("ref");
+        let mse_p = quantize_q4_group64_mse_f32(&pos_outlier, 1, 64).expect("mse");
         let ref_err = l2_err(
-            &src,
-            &dequant_q4_group64(&ref_p.q_weights, &ref_p.scales_biases, 64),
+            &pos_outlier,
+            &dequant_canonical(ref_p.q_weights, ref_p.scales_biases, 1, 64),
         );
         let mse_err = l2_err(
-            &src,
-            &dequant_q4_group64(&mse_p.q_weights, &mse_p.scales_biases, 64),
+            &pos_outlier,
+            &dequant_canonical(mse_p.q_weights, mse_p.scales_biases, 1, 64),
+        );
+        assert!(mse_err < ref_err, "positive outlier: {mse_err} < {ref_err}");
+
+        let mut neg_only: Vec<f32> = (0..64).map(|i| -1.0 - (i as f32) * 0.01).collect();
+        neg_only[0] = -4.0;
+        let ref_n = quantize_q4_group64_f32(&neg_only, 1, 64).expect("ref neg");
+        let mse_n = quantize_q4_group64_mse_f32(&neg_only, 1, 64).expect("mse neg");
+        let ref_n_err = l2_err(
+            &neg_only,
+            &dequant_canonical(ref_n.q_weights, ref_n.scales_biases, 1, 64),
+        );
+        let mse_n_err = l2_err(
+            &neg_only,
+            &dequant_canonical(mse_n.q_weights, mse_n.scales_biases, 1, 64),
         );
         assert!(
-            mse_err < ref_err,
-            "expected MSE Q4 ({mse_err}) < min/max Q4 ({ref_err}) on outlier group"
+            mse_n_err < ref_n_err,
+            "negative outlier: {mse_n_err} < {ref_n_err}"
         );
     }
 
     #[test]
-    fn mse_q4_handles_constant_and_zero_groups() {
+    fn mse_q4_handles_constant_zero_subnormal_and_empty_shapes() {
         let zeros = vec![0.0_f32; 64];
         let consts = vec![1.25_f32; 64];
+        let subnorm: Vec<f32> = (0..64).map(|i| (i as f32) * 1e-9).collect();
         let zp = quantize_q4_group64_mse_f32(&zeros, 1, 64).expect("zeros");
         let cp = quantize_q4_group64_mse_f32(&consts, 1, 64).expect("consts");
+        let sp = quantize_q4_group64_mse_f32(&subnorm, 1, 64).expect("subnorm");
         assert_eq!(
             l2_err(
                 &zeros,
-                &dequant_q4_group64(&zp.q_weights, &zp.scales_biases, 64)
+                &dequant_canonical(zp.q_weights, zp.scales_biases, 1, 64)
             ),
             0.0
         );
         assert!(
             l2_err(
                 &consts,
-                &dequant_q4_group64(&cp.q_weights, &cp.scales_biases, 64)
+                &dequant_canonical(cp.q_weights, cp.scales_biases, 1, 64)
             ) < 1e-5
         );
+        assert!(dequant_canonical(sp.q_weights, sp.scales_biases, 1, 64)
+            .iter()
+            .all(|v| v.is_finite()));
+
+        let empty_r = quantize_q4_group64_mse_f32(&[], 0, 64).expect("rows=0");
+        assert!(empty_r.q_weights.is_empty() && empty_r.scales_biases.is_empty());
+        let empty_c = quantize_q4_group64_mse_f32(&[], 2, 0).expect("cols=0");
+        assert!(empty_c.q_weights.is_empty() && empty_c.scales_biases.is_empty());
+    }
+
+    #[test]
+    fn mse_q4_rejects_invalid_shapes_nonfinite_and_f16_overflow() {
+        assert!(quantize_q4_group64_mse_f32(&[0.0; 32], 1, 32).is_err());
+        assert!(quantize_q4_group64_mse_f32(&[0.0; 63], 1, 64).is_err());
+        let mut with_nan = vec![0.0_f32; 64];
+        with_nan[17] = f32::NAN;
+        let nan_err = quantize_q4_group64_mse_f32(&with_nan, 1, 64)
+            .err()
+            .expect("nan must fail");
+        assert!(
+            nan_err.contains("(0, 17)"),
+            "expected exact column in error: {nan_err}"
+        );
+        let mut with_inf = vec![0.0_f32; 64];
+        with_inf[3] = f32::INFINITY;
+        assert!(quantize_q4_group64_mse_f32(&with_inf, 1, 64).is_err());
+        // Constant and non-constant F16 overflow must error rather than encode ±inf.
+        assert!(quantize_q4_group64_mse_f32(&vec![1e5_f32; 64], 1, 64).is_err());
+        let mut wide = vec![-1e6_f32; 64];
+        wide[63] = 1e6_f32;
+        assert!(quantize_q4_group64_mse_f32(&wide, 1, 64).is_err());
+        let mut big_offset = vec![-100_000.0_f32; 64];
+        big_offset[63] = -99_999.0_f32;
+        assert!(quantize_q4_group64_mse_f32(&big_offset, 1, 64).is_err());
     }
 }

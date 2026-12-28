@@ -223,7 +223,7 @@ where
         QuantScheme::Q4MixedQ8 => "q4-q8",
         QuantScheme::Q8Group64 => "q8",
     };
-    let _ = coeus_metal::clear_metal_bind_group_cache();
+    coeus_metal::clear_metal_bind_group_cache().map_err(|e| e.to_string())?;
     let q_model = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(model, scheme, false)?;
     let ws = q_model.weight_stats();
     write_line(&format!(
