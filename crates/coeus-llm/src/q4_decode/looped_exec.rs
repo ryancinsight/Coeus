@@ -5,9 +5,7 @@ use super::kernels::{
 use super::looped::LoopedQ4FusedMetalLm;
 use super::looped_adapter::MetalLoopAdapter;
 use super::weights::{Q4Layer, QuantizedFfn};
-use super::workspace::{
-    hephaestus_core_err, ExtraScratchSpec, LogitMode, Q4StepScratch, Q4Workspace, StepOutput,
-};
+use super::workspace::{hephaestus_core_err, LogitMode, Q4StepScratch, Q4Workspace, StepOutput};
 use super::QuantKernel;
 use coeus_metal::fused_q4::{
     AddOp, ComputeDevice, ElementwiseOps, EmbeddingOps, HephaestusError, MetalBuffer, MetalDevice,
@@ -73,45 +71,6 @@ impl LoopedQ4FusedMetalLm {
         let use_sparse_mol_mod = self.can_run_sparse_mol_mod(seq_len, allow_mol_early_exit);
         let need_mol_host = !use_sparse_mol_mod && (use_mol_hard || use_mol_soft);
 
-        let mut extra_mlp_inters = Vec::new();
-        let mut moe_shapes = Vec::new();
-        for ly in self
-            .prelude
-            .iter()
-            .chain(self.core.iter())
-            .chain(self.coda.iter())
-        {
-            ly.ffn
-                .collect_distinct_inters(self.max_inter, &mut extra_mlp_inters);
-            if let QuantizedFfn::Moe(ref m) = ly.ffn {
-                let shape = (m.max_routed_top_k(), m.max_routed_inter());
-                if shape.0 > 0 && shape.1 > 0 && !moe_shapes.contains(&shape) {
-                    moe_shapes.push(shape);
-                }
-            }
-        }
-        let extra = ExtraScratchSpec {
-            need_loop_buffers: true,
-            need_prelude_ctx: self.config.use_prelude_injection,
-            max_lora_rank: self.max_lora_rank,
-            need_moh_weights: self
-                .prelude
-                .iter()
-                .chain(self.core.iter())
-                .chain(self.coda.iter())
-                .any(|ly| ly.moh.is_some()),
-            need_moe_tmp: self
-                .prelude
-                .iter()
-                .chain(self.core.iter())
-                .chain(self.coda.iter())
-                .any(|ly| matches!(&ly.ffn, QuantizedFfn::Moe(m) if m.shared_experts.len() > 1)),
-            moe_shapes,
-            need_mol_weighted: self.config.mol.enabled && self.config.num_loops > 1,
-            need_sparse_mol_mod: use_sparse_mol_mod,
-            extra_mlp_inters,
-        };
-
         let scratch = match ws.scratch_by_seq[seq_len] {
             Some(ref mut s) => {
                 if need_full_logits {
@@ -120,9 +79,15 @@ impl LoopedQ4FusedMetalLm {
                 if use_sparse_mol_mod {
                     s.ensure_sparse_depth(self.device, batch, l.d)?;
                 }
+                if need_mol_host && self.extra_scratch_base.need_mol_weighted {
+                    s.ensure_mol_row_weights(self.device, m)?;
+                }
                 s
             }
             ref mut slot => {
+                let mut extra = self.extra_scratch_base.clone();
+                extra.need_mol_row_weights = need_mol_host && extra.need_mol_weighted;
+                extra.need_sparse_mol_mod = use_sparse_mol_mod;
                 *slot = Some(Q4StepScratch::allocate(
                     self.device,
                     batch,

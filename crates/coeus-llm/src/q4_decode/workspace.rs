@@ -35,6 +35,7 @@ pub(crate) struct ExtraScratchSpec {
     /// Distinct `(top_k, routed_inter)` shapes required by indexed GPU SparseMoE layers.
     pub(crate) moe_shapes: Vec<(usize, usize)>,
     pub(crate) need_mol_weighted: bool,
+    pub(crate) need_mol_row_weights: bool,
     pub(crate) need_sparse_mol_mod: bool,
     /// Distinct FFN intermediate widths other than the primary `mlp_buf` width
     /// (e.g., when routed MoE experts have a different width than shared experts).
@@ -245,19 +246,21 @@ impl Q4StepScratch {
         } else {
             None
         };
-        let (mol_weighted_buf, mol_row_weights_buf) = if extra.need_mol_weighted {
-            (
-                Some(
-                    dev.alloc_uninitialized::<F16>(m * d)
-                        .map_err(|e| format!("Q4 scratch alloc mol_weighted_buf: {e}"))?,
-                ),
-                Some(
-                    dev.alloc_uninitialized::<F16>(m)
-                        .map_err(|e| format!("Q4 scratch alloc mol_row_weights_buf: {e}"))?,
-                ),
+        let mol_weighted_buf = if extra.need_mol_weighted {
+            Some(
+                dev.alloc_uninitialized::<F16>(m * d)
+                    .map_err(|e| format!("Q4 scratch alloc mol_weighted_buf: {e}"))?,
             )
         } else {
-            (None, None)
+            None
+        };
+        let mol_row_weights_buf = if extra.need_mol_row_weights {
+            Some(
+                dev.alloc_uninitialized::<F16>(m)
+                    .map_err(|e| format!("Q4 scratch alloc mol_row_weights_buf: {e}"))?,
+            )
+        } else {
+            None
         };
         let lora_mid_buf = if extra.max_lora_rank > 0 {
             Some(
@@ -347,6 +350,20 @@ impl Q4StepScratch {
     ) -> Result<(), String> {
         if self.sparse_depth.is_none() {
             self.sparse_depth = Some(SparseDepthScratch::allocate(dev, batch, d)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_mol_row_weights(
+        &mut self,
+        dev: &MetalDevice,
+        m: usize,
+    ) -> Result<(), String> {
+        if self.mol_row_weights_buf.is_none() {
+            self.mol_row_weights_buf = Some(
+                dev.alloc_uninitialized::<F16>(m)
+                    .map_err(|e| format!("Q4 scratch alloc mol_row_weights_buf: {e}"))?,
+            );
         }
         Ok(())
     }

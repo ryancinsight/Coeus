@@ -205,21 +205,16 @@ pub(crate) fn execute_layer_attention_into<K: QuantKernel>(
                 l.d,
             )?;
         }
-        if cfg.qk_norm {
-            MetalRmsNormOps::default().rms_norm_into(
-                dev,
-                &scratch.q_rot_buf,
-                &layer.q_norm,
-                &scratch.q_rot_buf,
-                l.m * l.n_q,
-                l.d_head,
-                l.eps,
-            )?;
-        }
         if l.seq_len == 1 {
-            MetalRotaryEmbeddingOps::default().rope_into(
+            let q_norm_w = if cfg.qk_norm {
+                &layer.q_norm
+            } else {
+                &layer.in_norm
+            };
+            MetalRotaryEmbeddingOps::default().q_norm_rope_into(
                 dev,
                 &scratch.q_rot_buf,
+                q_norm_w,
                 cos_half,
                 sin_half,
                 &scratch.q_rot_buf,
@@ -228,8 +223,21 @@ pub(crate) fn execute_layer_attention_into<K: QuantKernel>(
                 1,
                 l.d_head,
                 pos_offset,
+                l.eps,
+                cfg.qk_norm,
             )?;
         } else {
+            if cfg.qk_norm {
+                MetalRmsNormOps::default().rms_norm_into(
+                    dev,
+                    &scratch.q_rot_buf,
+                    &layer.q_norm,
+                    &scratch.q_rot_buf,
+                    l.m * l.n_q,
+                    l.d_head,
+                    l.eps,
+                )?;
+            }
             let (Some((ref src_l, ref dst_l)), Some(ref tmp)) =
                 (&l.q_to_heads_first, &scratch.attn_merged_buf)
             else {

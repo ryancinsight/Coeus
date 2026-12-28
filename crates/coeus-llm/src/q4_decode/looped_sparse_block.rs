@@ -10,8 +10,7 @@ use super::QuantKernel;
 use coeus_metal::fused_q4::{
     AddOp, ElementwiseOps, FlashDecodeConfig, HeadMaskedFlashDecodeConfig, HephaestusError,
     MetalBuffer, MetalDevice, MetalElementwiseOps, MetalRmsNormOps, MetalRotaryEmbeddingOps,
-    MetalRowIndexedDecodeOps, MulOp, RmsNormOps, RotaryEmbeddingOps, RowIndexedDecodeOps,
-    StridedView,
+    MetalRowIndexedDecodeOps, RmsNormOps, RotaryEmbeddingOps, RowIndexedDecodeOps, StridedView,
 };
 use eunomia::F16;
 
@@ -32,7 +31,6 @@ impl LoopedQ4FusedMetalLm {
         kv_len_after: usize,
         row_ids: &MetalBuffer<u32>,
         active_count: &MetalBuffer<u32>,
-        residual_scale: f32,
     ) -> Result<(), HephaestusError> {
         let sd = scratch
             .sparse_depth
@@ -93,20 +91,15 @@ impl LoopedQ4FusedMetalLm {
                 K::IS_Q8,
             )?;
         }
-        if cfg.qk_norm {
-            MetalRmsNormOps::default().rms_norm_into(
-                dev,
-                &scratch.q_rot_buf,
-                &layer.q_norm,
-                &scratch.q_rot_buf,
-                max_rows * l.n_q,
-                l.d_head,
-                l.eps,
-            )?;
-        }
-        MetalRotaryEmbeddingOps::default().rope_into(
+        let q_norm_buf = if cfg.qk_norm {
+            &layer.q_norm
+        } else {
+            &sd.dummy_norm_buf
+        };
+        MetalRotaryEmbeddingOps::default().q_norm_rope_into(
             dev,
             &scratch.q_rot_buf,
+            q_norm_buf,
             cos_half,
             sin_half,
             &scratch.q_rot_buf,
@@ -115,6 +108,8 @@ impl LoopedQ4FusedMetalLm {
             1,
             l.d_head,
             pos_offset,
+            l.eps,
+            cfg.qk_norm,
         )?;
         let (hw_buf, num_shared_kv, r_win, r_sink, head_masked) = match moh_buf {
             Some((moh, mbuf)) => (
@@ -251,19 +246,6 @@ impl LoopedQ4FusedMetalLm {
             StridedView::new(&sd.compact_delta_buf, &l.md_2d),
             StridedView::new(&scratch.proj_buf, &l.md_2d),
         )?;
-        if (residual_scale - 1.0).abs() >= 1e-6 {
-            MetalElementwiseOps::default().scalar_into::<MulOp, 2>(
-                dev,
-                StridedView::new(&sd.compact_delta_buf, &l.md_2d),
-                F16::from_f32(residual_scale),
-                StridedView::new(&scratch.proj_buf, &l.md_2d),
-            )?;
-            MetalElementwiseOps::default().copy_strided_into::<2>(
-                dev,
-                StridedView::new(&scratch.proj_buf, &l.md_2d),
-                StridedView::new(&sd.compact_delta_buf, &l.md_2d),
-            )?;
-        }
         Ok(())
     }
 

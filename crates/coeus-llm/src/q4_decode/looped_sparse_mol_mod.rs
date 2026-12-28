@@ -8,9 +8,9 @@ use super::looped::LoopedQ4FusedMetalLm;
 use super::workspace::{hephaestus_core_err, LogitMode, Q4Workspace};
 use super::QuantKernel;
 use coeus_metal::fused_q4::{
-    ComputeDevice, ElementwiseOps, EmbeddingOps, MetalBuffer, MetalElementwiseOps,
-    MetalEmbeddingOps, MetalRmsNormOps, MetalSparseDepthLoopOps, ModRouteConfig, MolHaltStepConfig,
-    RmsNormOps, SparseDepthLoopOps, StridedView,
+    ElementwiseOps, EmbeddingOps, MetalBuffer, MetalDevice, MetalElementwiseOps, MetalEmbeddingOps,
+    MetalRmsNormOps, MetalSparseDepthLoopOps, ModRouteConfig, MolHaltStepConfig, RmsNormOps,
+    SparseDepthLoopOps, StridedView,
 };
 use eunomia::F16;
 
@@ -85,32 +85,21 @@ impl LoopedQ4FusedMetalLm {
         let coda_base = self.prelude.len() + self.core.len();
         let batch = l.batch;
 
-        let init_remain = vec![1.0_f32; batch];
-        let init_cum = vec![0.0_f32; batch];
-        let init_mask = vec![1_u32; batch];
-        let init_rows: Vec<u32> = (0..batch as u32).collect();
-        let init_count = [batch as u32, 1, 1, 0];
-        self.device
-            .write_buffer(&sd.mol_remain_buf, &init_remain)
-            .map_err(|e| e.to_string())?;
-        self.device
-            .write_buffer(&sd.mol_cum_halt_buf, &init_cum)
-            .map_err(|e| e.to_string())?;
-        self.device
-            .write_buffer(&sd.mol_active_mask_buf, &init_mask)
-            .map_err(|e| e.to_string())?;
-        self.device
-            .write_buffer(&sd.mol_active_rows_buf, &init_rows)
-            .map_err(|e| e.to_string())?;
-        self.device
-            .write_buffer(&sd.mol_active_count_buf, &init_count)
-            .map_err(|e| e.to_string())?;
-
         let use_mol = self.config.mol.enabled && self.config.mol.exit_threshold < 1.0;
         let use_mod = self.config.mod_cfg.enabled && self.config.mod_cfg.sparse_decode;
 
         self.device
             .with_batch(|dev| {
+                <MetalSparseDepthLoopOps as SparseDepthLoopOps<MetalDevice, F16>>::init_mol_state_into(
+                    &MetalSparseDepthLoopOps::default(),
+                    dev,
+                    &sd.mol_remain_buf,
+                    &sd.mol_cum_halt_buf,
+                    &sd.mol_active_mask_buf,
+                    &sd.mol_active_rows_buf,
+                    &sd.mol_active_count_buf,
+                    batch,
+                )?;
                 MetalEmbeddingOps::default().gather_into_unchecked(
                     dev,
                     &self.embed_tokens,
@@ -277,10 +266,9 @@ impl LoopedQ4FusedMetalLm {
                             kv_len_after,
                             row_ids,
                             active_count,
-                            ad.residual_scale,
                         )?;
 
-                        MetalSparseDepthLoopOps::default().scatter_add_weighted_rows_into(
+                        MetalSparseDepthLoopOps::default().scatter_add_weighted_scaled_rows_into(
                             dev,
                             &sd.compact_delta_buf,
                             row_ids,
@@ -289,6 +277,7 @@ impl LoopedQ4FusedMetalLm {
                             &scratch.h_buf,
                             batch,
                             l.d,
+                            ad.residual_scale,
                         )?;
                     }
                     if use_mol {
