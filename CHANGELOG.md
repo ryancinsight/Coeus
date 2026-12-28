@@ -7,6 +7,28 @@
 - `[patch]` `coeus-spatial` uses `gaia-cartesian` 0.6.1 and its Aequitas 0.14. The crate has not been published, so it stays at 0.1.0. `coeus_ops::spatial` re-exports it, so a caller that passes it a grid or a length needs those versions too.
 - `[minor]` `coeus-spatial`: errors are a `KernelError` instead of text. `arrival` and `seed_distance` take and return `Option` where they used two different large numbers for "none". `Measure`, `Operation` and `Samples` are `#[non_exhaustive]`. `coeus_ops::spatial::SpatialError::Invalid` holds a `KernelError`. `redistance_sample` returns the centre value unchanged where it has no neighbour to use, instead of 3.4e38.
 
+## [0.37.0] - 2026-12-28 - Cycle 21: Looped Block-Parallel Non-Autoregressive Decoding (`JacobiExact` & `BlockDiffusion`)
+
+### Added
+
+- `coeus-llm`: Added `q4_decode/looped_nar/{mod,jacobi,diffusion}.rs` implementing block-parallel NAR decoding on `LoopedQ4FusedMetalLm`:
+  - `BlockNarMode::JacobiExact` (`K = 2..=8`): lossless hybrid n-gram + Jacobi carry-over parallel block verification with constant-shape decode and automatic `cur_k = 1` parity fallback when `log_length_scale_alpha > 0.0` crosses `rope_table_cap`.
+  - `BlockNarMode::BlockDiffusion`: bidirectional intra-block masked iterative refinement with confidence-gated per-token locking powered by Hephaestus `0.52.0` (`flash_decode_multi_query_*_bidirectional_into`) followed by a clean causal KV commit pass.
+- `coeus-llm`: Added `looped_nar_cpu.rs` CPU reference `LoopedCausalLm::forward_logits_block_bidirectional` (supporting `shared_kv_across_loops`, rejecting unsupported MoH/MoE/MoL/MoD/adapter configs) and `tests/metal_looped_nar.rs` parity test suite.
+- `coeus-llm`: Added `--nar-mode <none|jacobi|block-diffusion>`, `--nar-block-size`, `--nar-confidence`, and `--nar-mask-prob` to `loop-distill` with side-by-side AR vs NAR evaluation, `exact_parity` reporting, and denoising masking steps.
+- `coeus-llm`: Added zero-D2H `batch == 1, seq_len > 1` Full-4D sparse (`MoL+MoD+MoH+MoE`) block support in `looped_sparse_mol_mod.rs` and fixed `SparseDepthScratch` allocation in `workspace.rs` to size by `m = batch * seq_len`.
+
+### Dependencies
+
+- Upgraded workspace dependencies to `hephaestus-core 0.52.0` and `hephaestus-{wgpu,metal,cuda,rocm} 0.50.0` (Hephaestus PR #663).
+- Bumped workspace version cohort `0.36.1 -> 0.37.0` (`coeus-core` remains `0.16.2`, `coeus-python` remains `0.12.1`, `coeus-spatial` remains `0.1.0`).
+
+### Validation (Real `Qwen/Qwen3-0.6B`, Apple M4 Max, Non-Leaked v7 Corpus `max_jaccard=0.280`)
+
+- `0+28×2+0` Full-4D `q4-q8` (`mol_exit=0.58`, `JacobiExact K=8`): **`6/6 (100%)`**, **`exact_parity=6/6`**, `mean_tok/step=1.43` (peak `1.67`), peak `B=1` **`61.5 tok/s`** (**+15.4%** vs AR `53.3 tok/s` on `ultrasound_acoustic_impedance`), AR `B=8` **`324.5 agg tok/s`**, `steady_misses=+0, pool_misses=+0`.
+- `2+4×3+2` Full-4D `q4-q8` linear router: AR `B=8` **`2,033.8 agg tok/s`** (`K=8` run) / **`2,005.0 agg tok/s`** (`K=4` run), `steady_misses=+0, pool_misses=+0`.
+- `0+28×2+0` Full-4D `q4-q8` (`mol_exit=0.58`, `BlockDiffusion K=4`, `mask=0.35`, `conf=0.85`): AR `5/6` (`B=8 321.8 agg tok/s`), `BlockDiffusion` `39.5 mean tok/s`, `0/6` (dropped `</think>` with `mask_id=eos_token_id` on causal-only training), `steady_misses=+0, pool_misses=+0`.
+
 ## [0.36.1] - 2026-12-28 - Cycle 20.1 Regression Fixes: `Q4_K_M` `Q4MixedQ8` (6/6 at `mol_exit=0.58`), Zero Steady Misses & 15s `rustc` Harness Timeout
 
 ### Fixed

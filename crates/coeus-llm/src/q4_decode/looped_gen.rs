@@ -53,6 +53,7 @@ impl LoopedQ4FusedMetalLm {
                 pos + chunk,
                 mode,
                 false,
+                false,
             )?;
             if is_last {
                 final_out = out;
@@ -165,6 +166,7 @@ impl LoopedQ4FusedMetalLm {
                 pos + chunk,
                 mode,
                 false,
+                false,
             )?;
             if is_last {
                 first_out = out;
@@ -220,6 +222,7 @@ impl LoopedQ4FusedMetalLm {
                     greedy: use_gpu_greedy,
                 },
                 true,
+                false,
             )?;
             pos += 1;
             decode_steps += 1;
@@ -415,8 +418,17 @@ impl LoopedQ4FusedMetalLm {
             } else {
                 LogitMode::None
             };
-            let (res, _) =
-                self.forward_chunk(ws, &chunk_tokens, chunk, pos, pos, pos + chunk, mode, false)?;
+            let (res, _) = self.forward_chunk(
+                ws,
+                &chunk_tokens,
+                chunk,
+                pos,
+                pos,
+                pos + chunk,
+                mode,
+                false,
+                false,
+            )?;
             if is_last {
                 first_out = res;
             }
@@ -463,6 +475,7 @@ impl LoopedQ4FusedMetalLm {
                     greedy: use_gpu_greedy,
                 },
                 true,
+                false,
             )?;
             pos += 1;
             decode_steps += 1;

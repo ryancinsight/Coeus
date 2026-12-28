@@ -25,6 +25,7 @@ impl LoopedQ4FusedMetalLm {
         mode: &LogitMode,
         use_mol_hard: bool,
         use_mol_soft: bool,
+        bidirectional_block: bool,
     ) -> Result<usize, String> {
         let scratch = ws.scratch_by_seq[seq_len]
             .as_ref()
@@ -97,6 +98,7 @@ impl LoopedQ4FusedMetalLm {
                                 kv_len_after,
                                 false,
                                 None,
+                                bidirectional_block,
                             )?;
                         }
                         if self.config.use_prelude_injection {
@@ -145,6 +147,7 @@ impl LoopedQ4FusedMetalLm {
                             kv_len_after,
                             readonly,
                             Some(ad),
+                            bidirectional_block,
                         )?;
                     }
 
@@ -282,6 +285,7 @@ impl LoopedQ4FusedMetalLm {
                         kv_len_after,
                         false,
                         None,
+                        bidirectional_block,
                     )?;
                 }
                 MetalRmsNormOps::default().rms_norm_into(

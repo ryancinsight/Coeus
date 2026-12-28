@@ -421,6 +421,7 @@ impl LoopedQ4FusedMetalLm {
         kv_len_after: usize,
         mode: LogitMode,
         allow_mol_early_exit: bool,
+        bidirectional_block: bool,
     ) -> Result<(StepOutput, usize), String> {
         match self.scheme {
             QuantScheme::Q4Group64 => self.forward_chunk_mono::<Q4Kernel>(
@@ -432,6 +433,7 @@ impl LoopedQ4FusedMetalLm {
                 kv_len_after,
                 mode,
                 allow_mol_early_exit,
+                bidirectional_block,
             ),
             QuantScheme::Q8Group64 => self.forward_chunk_mono::<Q8Kernel>(
                 ws,
@@ -442,6 +444,7 @@ impl LoopedQ4FusedMetalLm {
                 kv_len_after,
                 mode,
                 allow_mol_early_exit,
+                bidirectional_block,
             ),
             QuantScheme::Q4MixedQ8 => self.forward_chunk_mono::<Q4MixedQ8Kernel>(
                 ws,
@@ -452,6 +455,7 @@ impl LoopedQ4FusedMetalLm {
                 kv_len_after,
                 mode,
                 allow_mol_early_exit,
+                bidirectional_block,
             ),
         }
     }

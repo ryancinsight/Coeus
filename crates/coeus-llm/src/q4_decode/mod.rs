@@ -15,6 +15,7 @@ mod looped_adapter;
 mod looped_exec;
 mod looped_gen;
 mod looped_general;
+mod looped_nar;
 mod looped_sparse_block;
 mod looped_sparse_mol_mod;
 mod standard;
@@ -28,6 +29,7 @@ mod workspace;
 
 pub use looped::LoopedQ4FusedMetalLm;
 pub use looped_adapter::{LoopedQ4BatchedOutput, LoopedQ4GenerationOutput};
+pub use looped_nar::{BlockNarConfig, BlockNarMode, LoopedQ4BlockNarOutput};
 pub use standard::Q4FusedMetalLm;
 pub use standard_batch::evaluate_answer_suite_q4;
 

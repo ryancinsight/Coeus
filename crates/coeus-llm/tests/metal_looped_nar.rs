@@ -1,0 +1,313 @@
+#![cfg(feature = "metal")]
+//! End-to-end Metal tests for Cycle 21 Looped Block-Parallel NAR decoding:
+//! 1. `BlockNarMode::JacobiExact` matches greedy autoregressive `generate_with_metrics`
+//!    **100% token-for-token** on BOTH dense looped (`2+4×3+2`, `q4-q8`) and Full-4D
+//!    sparse looped (`MoL+MoD+MoH+MoE`, `q4-q8`, `mol_exit=0.65`, `mod_decode_threshold=0.45`)
+//!    with `steady_misses=+0, pool_misses=+0`.
+//! 2. `BlockNarMode::BlockDiffusion` matches CPU reference bidirectional logits
+//!    (`LoopedCausalLm::forward_logits_block_bidirectional`), terminates cleanly across
+//!    multiple blocks, and reports `steady_misses=+0, pool_misses=+0` after warmup.
+
+use coeus_core::MoiraiBackend;
+use coeus_llm::{
+    BlockNarConfig, BlockNarMode, CausalLmConfig, GenerationConfig, LoopedCausalLm, LoopedConfig,
+    LoopedQ4FusedMetalLm, ModConfig, MolConfig, QuantScheme,
+};
+use coeus_nn::{MixtureOfHeadsConfig, MoeConfig, MoeUpcycleStrategy};
+
+use std::sync::Mutex;
+
+static METAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn base_tiny_config(vocab: usize) -> CausalLmConfig {
+    let mut cfg = CausalLmConfig::tiny_scratch(vocab);
+    cfg.hidden_size = 64;
+    cfg.intermediate_size = 128;
+    cfg.num_attention_heads = 4;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 16;
+    cfg.num_hidden_layers = 4;
+    cfg.max_position_embeddings = 128;
+    cfg.bos_token_id = Some(0);
+    cfg.eos_token_id = Some(vocab - 1);
+    cfg.eos_token_ids = vec![vocab - 1];
+    cfg.pad_token_id = Some(vocab - 2);
+    cfg.tie_word_embeddings = true;
+    cfg
+}
+
+fn greedy_cfg(max_new_tokens: usize) -> GenerationConfig {
+    GenerationConfig {
+        max_new_tokens,
+        temperature: 0.0,
+        top_p: 1.0,
+        repetition_penalty: 1.0,
+        stop_token_ids: vec![],
+        ..GenerationConfig::default()
+    }
+}
+
+#[test]
+fn jacobi_exact_matches_ar_token_for_token_dense_and_4d_sparse() {
+    if !coeus_metal::metal_supports_f16().unwrap_or(false) {
+        return;
+    }
+    let _guard = METAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prompt: Vec<usize> = vec![1, 5, 9, 13, 17, 5, 9, 13];
+    let gen_cfg = greedy_cfg(20);
+
+    // 1. Dense looped (2+2x3+2 style scaled down: 1+2x3+1), Q4MixedQ8.
+    let dense_cfg = LoopedConfig {
+        base: base_tiny_config(256),
+        prelude_layers: 1,
+        core_blocks: 2,
+        num_loops: 3,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: false,
+        log_length_scale_alpha: 0.0,
+        rope_table_cap: 128,
+        mol: MolConfig {
+            enabled: false,
+            target_avg_loops: 1.5,
+            ..MolConfig::default()
+        },
+        mod_cfg: ModConfig::default(),
+        moh: None,
+        moe: None,
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+    let dense_cpu = LoopedCausalLm::<f32, MoiraiBackend>::new(dense_cfg, 0, 701).expect("dense");
+    let dense_qm = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
+        &dense_cpu,
+        QuantScheme::Q4MixedQ8,
+        false,
+    )
+    .expect("dense q4-q8");
+    let ar_dense = dense_qm
+        .generate_with_metrics(&prompt, &gen_cfg)
+        .expect("ar dense");
+    for block_size in [4usize, 8usize] {
+        let nar_cfg = BlockNarConfig {
+            mode: BlockNarMode::JacobiExact,
+            block_size,
+            ..BlockNarConfig::default()
+        };
+        let _ = dense_qm
+            .generate_block_nar_with_metrics(&prompt, &gen_cfg, &nar_cfg)
+            .expect("warmup dense nar");
+        let nar_dense = dense_qm
+            .generate_block_nar_with_metrics(&prompt, &gen_cfg, &nar_cfg)
+            .expect("dense nar");
+        assert_eq!(
+            nar_dense.generation.tokens, ar_dense.generation.tokens,
+            "JacobiExact (K={block_size}) diverged from AR on dense looped model"
+        );
+        assert_eq!(nar_dense.telemetry.steady_bind_group_misses, 0);
+        assert_eq!(nar_dense.telemetry.decode_storage_pool_misses, 0);
+    }
+
+    // 2. Full-4D sparse looped (MoL + MoD + MoH + MoE), Q4MixedQ8, early exit `0.65`.
+    let mut moh = MixtureOfHeadsConfig::kv_grouped(2, 1, 1);
+    moh.routed_window_size = Some(64);
+    let mut moe = MoeConfig::with_shared_expert(4, 2, 128, 64);
+    moe.routed_scale_init = 0.0;
+    let sparse_cfg = LoopedConfig {
+        base: base_tiny_config(256),
+        prelude_layers: 1,
+        core_blocks: 2,
+        num_loops: 3,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: false,
+        log_length_scale_alpha: 0.0,
+        rope_table_cap: 128,
+        mol: MolConfig {
+            enabled: true,
+            target_avg_loops: 1.5,
+            budget_loss_weight: 0.05,
+            exit_threshold: 0.65,
+            min_loops: 1,
+            sparse_decode: true,
+        },
+        mod_cfg: ModConfig {
+            enabled: true,
+            capacity_ratio: 0.75,
+            decode_threshold: 0.45,
+            aux_loss_weight: 0.01,
+            sparse_decode: true,
+            ..ModConfig::default()
+        },
+        moh: Some(moh),
+        moe: Some(moe),
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+    let sparse_cpu = LoopedCausalLm::<f32, MoiraiBackend>::new(sparse_cfg, 0, 709).expect("sparse");
+    let sparse_qm = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
+        &sparse_cpu,
+        QuantScheme::Q4MixedQ8,
+        false,
+    )
+    .expect("sparse q4-q8");
+    let ar_sparse = sparse_qm
+        .generate_with_metrics(&prompt, &gen_cfg)
+        .expect("ar sparse");
+    let nar_cfg = BlockNarConfig {
+        mode: BlockNarMode::JacobiExact,
+        block_size: 4,
+        ..BlockNarConfig::default()
+    };
+    let _ = sparse_qm
+        .generate_block_nar_with_metrics(&prompt, &gen_cfg, &nar_cfg)
+        .expect("warmup sparse nar");
+    let nar_sparse = sparse_qm
+        .generate_block_nar_with_metrics(&prompt, &gen_cfg, &nar_cfg)
+        .expect("sparse nar");
+    assert_eq!(
+        nar_sparse.generation.tokens, ar_sparse.generation.tokens,
+        "JacobiExact diverged from AR on Full-4D sparse looped model"
+    );
+    assert_eq!(nar_sparse.telemetry.steady_bind_group_misses, 0);
+    assert_eq!(nar_sparse.telemetry.decode_storage_pool_misses, 0);
+}
+
+#[test]
+fn block_diffusion_terminates_cleanly_and_matches_cpu_ref() {
+    if !coeus_metal::metal_supports_f16().unwrap_or(false) {
+        return;
+    }
+    let _guard = METAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prefix = vec![2usize, 7, 11, 19];
+    let block = vec![23usize, 29, 31, 37];
+    let cfg = LoopedConfig {
+        base: base_tiny_config(256),
+        prelude_layers: 1,
+        core_blocks: 2,
+        num_loops: 2,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: false,
+        log_length_scale_alpha: 0.0,
+        rope_table_cap: 128,
+        mol: MolConfig {
+            enabled: false,
+            target_avg_loops: 1.5,
+            ..MolConfig::default()
+        },
+        mod_cfg: ModConfig::default(),
+        moh: None,
+        moe: None,
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+    let cpu = LoopedCausalLm::<f32, MoiraiBackend>::new(cfg, 0, 733).expect("cpu");
+    let ref_bi = cpu
+        .forward_logits_block_bidirectional(&prefix, &block)
+        .expect("cpu ref bi");
+    assert_eq!(ref_bi.len(), block.len() * 256);
+    assert!(ref_bi.iter().all(|v| v.is_finite()));
+
+    let qm = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
+        &cpu,
+        QuantScheme::Q8Group64,
+        false,
+    )
+    .expect("q8");
+    let got_bi = qm
+        .forward_block_bidirectional_logits_f32(&prefix, &block)
+        .expect("metal ref bi");
+    assert_eq!(got_bi.len(), ref_bi.len());
+    let mut dot = 0.0_f64;
+    let mut na = 0.0_f64;
+    let mut nb = 0.0_f64;
+    for (&a, &b) in ref_bi.iter().zip(got_bi.iter()) {
+        dot += (a as f64) * (b as f64);
+        na += (a as f64) * (a as f64);
+        nb += (b as f64) * (b as f64);
+    }
+    let cos = dot / (na.sqrt() * nb.sqrt());
+    assert!(
+        cos > 0.998,
+        "Metal bidirectional block logits must match CPU ref (cos={cos:.6})"
+    );
+    let nar_cfg = BlockNarConfig {
+        mode: BlockNarMode::BlockDiffusion,
+        block_size: 4,
+        max_refinement_steps: 4,
+        confidence_threshold: 0.5,
+        mask_token_id: Some(0),
+        ngram_max: 2,
+    };
+    let gen_cfg = greedy_cfg(14);
+    let _ = qm
+        .generate_block_nar_with_metrics(&prefix, &gen_cfg, &nar_cfg)
+        .expect("warmup diff");
+    let out = qm
+        .generate_block_nar_with_metrics(&prefix, &gen_cfg, &nar_cfg)
+        .expect("diff");
+    assert_eq!(out.generation.tokens.len(), 14);
+    assert!(out.block_steps > 0);
+    assert_eq!(out.telemetry.steady_bind_group_misses, 0);
+    assert_eq!(out.telemetry.decode_storage_pool_misses, 0);
+
+    // Reject out-of-range mask_token_id instead of silently clamping.
+    let bad_mask_cfg = BlockNarConfig {
+        mask_token_id: Some(256),
+        ..nar_cfg
+    };
+    assert!(qm
+        .generate_block_nar_with_metrics(&prefix, &gen_cfg, &bad_mask_cfg)
+        .is_err());
+
+    // Reject oversized prefix + block before growing workspace.
+    let big_prefix = vec![1usize; 126];
+    assert!(qm
+        .forward_block_bidirectional_logits_f32(&big_prefix, &block)
+        .is_err());
+}
+
+#[test]
+fn jacobi_exact_preserves_ar_parity_across_log_length_scale_cap() {
+    if !coeus_metal::metal_supports_f16().unwrap_or(false) {
+        return;
+    }
+    let _guard = METAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prompt: Vec<usize> = vec![1, 5, 9, 13, 17, 5, 9, 13];
+    let gen_cfg = greedy_cfg(16);
+    let cfg = LoopedConfig {
+        base: base_tiny_config(256),
+        prelude_layers: 1,
+        core_blocks: 2,
+        num_loops: 2,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: false,
+        log_length_scale_alpha: 0.25,
+        rope_table_cap: 12,
+        mol: MolConfig {
+            enabled: false,
+            target_avg_loops: 1.5,
+            ..MolConfig::default()
+        },
+        mod_cfg: ModConfig::default(),
+        moh: None,
+        moe: None,
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+    let cpu = LoopedCausalLm::<f32, MoiraiBackend>::new(cfg, 0, 751).expect("cpu");
+    let qm = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
+        &cpu,
+        QuantScheme::Q4MixedQ8,
+        false,
+    )
+    .expect("q4-q8");
+    let ar = qm.generate_with_metrics(&prompt, &gen_cfg).expect("ar");
+    let nar_cfg = BlockNarConfig {
+        mode: BlockNarMode::JacobiExact,
+        block_size: 4,
+        ..BlockNarConfig::default()
+    };
+    let nar = qm
+        .generate_block_nar_with_metrics(&prompt, &gen_cfg, &nar_cfg)
+        .expect("nar log-scale");
+    assert_eq!(nar.generation.tokens, ar.generation.tokens);
+}
