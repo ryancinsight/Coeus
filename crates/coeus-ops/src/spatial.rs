@@ -5,6 +5,7 @@ use coeus_tensor::Tensor;
 
 /// Distinguish invalid image data or geometry from a backend storage error.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum SpatialError<E> {
     /// Invalid geometry, sample, or array dimensions.
     #[error("invalid spatial input: {0}")]
