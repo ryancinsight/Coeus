@@ -648,6 +648,9 @@ pub struct LoopedCausalLm<
     pub lm_head: Option<Linear<T, B>>,
     /// Capped/DCA Rotary Positional Embedding shared across all blocks.
     pub rope: RotaryEmbedding<T, B>,
+    /// Optional trainable `[1, hidden_size]` embedding for a dedicated NAR mask token ID
+    /// (left unfrozen by [`Self::freeze_embeddings`] and baked into Metal `embed_tokens` on export).
+    pub nar_mask_embed: Option<(usize, Var<T, B>)>,
     /// Parameter count of the source teacher model (when converted via [`Self::from_causal_lm`]).
     teacher_param_count: Option<usize>,
     /// Layer count of the source teacher model (when converted via [`Self::from_causal_lm`]).
@@ -1090,6 +1093,7 @@ impl<
             norm,
             lm_head,
             rope,
+            nar_mask_embed: None,
             teacher_param_count: None,
             teacher_layer_count: None,
         })
@@ -1218,6 +1222,7 @@ impl<
             norm,
             lm_head,
             rope,
+            nar_mask_embed: None,
             teacher_param_count: Some(teacher_param_count),
             teacher_layer_count: Some(teacher_layers),
         })
@@ -1334,6 +1339,9 @@ impl<
         let mut n = self.embed_tokens.weight.tensor.numel() + self.norm.weight.tensor.numel();
         if let Some(ref h) = self.lm_head {
             n += h.weight.tensor.numel() + h.bias.as_ref().map_or(0, |b| b.tensor.numel());
+        }
+        if let Some((_, ref me)) = self.nar_mask_embed {
+            n += me.tensor.numel();
         }
         for blk in self
             .prelude
@@ -1670,6 +1678,48 @@ impl<
         project_lm_head_shared(&self.embed_tokens, self.lm_head.as_ref(), hidden)
     }
 
+    /// Enable a trainable `[1, hidden_size]` mask-token embedding for `BlockDiffusion`
+    /// NAR training & serving, initialized to the mean of pretrained token embeddings
+    /// (sampled over the first `min(vocab, 4096)` rows) so it starts cleanly inside
+    /// the model's embedding manifold with zero EOS/stop-token bias.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `mask_id >= vocab_size` or tensor creation fails.
+    pub fn enable_nar_mask_embedding(&mut self, mask_id: usize) -> Result<(), String> {
+        let vocab = self.config.base.vocab_size;
+        let d = self.config.base.hidden_size;
+        if mask_id >= vocab {
+            return Err(format!(
+                "nar mask_id ({mask_id}) must be < vocab_size ({vocab})"
+            ));
+        }
+        let sample_rows = vocab.clamp(1, 4096);
+        let embed_slice = self
+            .embed_tokens
+            .weight
+            .tensor
+            .slice(&[(0, sample_rows), (0, d)]);
+        let flat = embed_slice.to_vec().map_err(|e| e.to_string())?;
+        let mut mean_f64 = vec![0.0_f64; d];
+        for r in 0..sample_rows {
+            let row = &flat[r * d..(r + 1) * d];
+            for (c, &v) in row.iter().enumerate() {
+                mean_f64[c] += <T as NumericElement>::to_f64(v);
+            }
+        }
+        let inv = 1.0_f64 / <f64 as FloatElement>::from_count(sample_rows);
+        let init_vals: Vec<T> = mean_f64
+            .into_iter()
+            .map(|v| <T as FloatElement>::from_f64(v * inv))
+            .collect();
+        let backend = B::default();
+        let t = Tensor::from_slice_on([1, d], &init_vals, &backend).map_err(|e| e.to_string())?;
+        let var = Var::new(t, true).map_err(|e| e.to_string())?;
+        self.nar_mask_embed = Some((mask_id, var));
+        Ok(())
+    }
+
     /// Collect all trainable named parameters (filtering `requires_grad`).
     #[must_use]
     pub fn trainable_named_parameters(&self) -> Vec<Parameter<T, B>> {
@@ -1679,6 +1729,14 @@ impl<
                 self.embed_tokens.weight.clone(),
                 "model.embed_tokens.weight".to_owned(),
             ));
+        }
+        if let Some((_, ref me)) = self.nar_mask_embed {
+            if me.grad.is_some() {
+                out.push(Parameter::new(
+                    me.clone(),
+                    "model.nar_mask_embed".to_owned(),
+                ));
+            }
         }
         for (i, blk) in self.prelude.iter().enumerate() {
             for p in blk.trainable_named_parameters(i) {
@@ -1746,6 +1804,11 @@ impl<
         let mut out: Vec<&mut Var<T, B>> = Vec::new();
         if self.embed_tokens.weight.grad.is_some() {
             out.push(&mut self.embed_tokens.weight);
+        }
+        if let Some((_, ref mut me)) = self.nar_mask_embed {
+            if me.grad.is_some() {
+                out.push(me);
+            }
         }
         for blk in &mut self.prelude {
             let mut slot = Vec::new();
@@ -1851,6 +1914,7 @@ impl<
         cache_opt: Option<&mut KvCache<T, B>>,
         readonly_cache: Option<&KvCache<T, B>>,
         attn_scale: f64,
+        block_bidir: Option<(usize, usize)>,
         backend: &B,
     ) -> Result<
         (
@@ -1928,24 +1992,26 @@ impl<
         if !mod_active {
             let (h_out, r_aux) = if let Some(ro_cache) = readonly_cache {
                 block
-                    .forward_with_shared_kv_and_aux(
+                    .forward_with_shared_kv_bidir_and_aux(
                         h_in,
                         &self.rope,
                         position_offset,
                         None,
                         ro_cache,
                         attn_scale,
+                        block_bidir,
                     )
                     .map_err(|e| e.to_string())?
             } else {
                 block
-                    .forward_with_mask_scale_and_aux(
+                    .forward_with_mask_scale_bidir_and_aux(
                         h_in,
                         &self.rope,
                         position_offset,
                         cache_opt,
                         None,
                         attn_scale,
+                        block_bidir,
                     )
                     .map_err(|e| e.to_string())?
             };
@@ -1958,24 +2024,26 @@ impl<
         if cap == seq {
             let (h_out, r_aux) = if let Some(ro_cache) = readonly_cache {
                 block
-                    .forward_with_shared_kv_and_aux(
+                    .forward_with_shared_kv_bidir_and_aux(
                         h_in,
                         &self.rope,
                         position_offset,
                         None,
                         ro_cache,
                         attn_scale,
+                        block_bidir,
                     )
                     .map_err(|e| e.to_string())?
             } else {
                 block
-                    .forward_with_mask_scale_and_aux(
+                    .forward_with_mask_scale_bidir_and_aux(
                         h_in,
                         &self.rope,
                         position_offset,
                         cache_opt,
                         None,
                         attn_scale,
+                        block_bidir,
                     )
                     .map_err(|e| e.to_string())?
             };
@@ -2056,13 +2124,14 @@ impl<
         let total = batch * seq;
         if readonly_cache.is_none() || loop_idx == 0 {
             let (attn_delta, moh_dec) = block
-                .forward_attn_delta_with_scale_and_aux(
+                .forward_attn_delta_with_scale_bidir_and_aux(
                     h_in,
                     &self.rope,
                     position_offset,
                     cache_opt,
                     None,
                     attn_scale,
+                    block_bidir,
                 )
                 .map_err(|e| e.to_string())?;
             let h_mid = coeus_autograd::add(h_in, &attn_delta).map_err(|e| e.to_string())?;
@@ -2199,7 +2268,7 @@ impl<
                 let abs_pos: Vec<usize> =
                     selected[0].iter().map(|&i| position_offset + i).collect();
                 let (attn_sub, moh_dec) = block
-                    .forward_attn_shared_kv_delta_batch_row_and_aux(
+                    .forward_attn_shared_kv_delta_batch_row_bidir_and_aux(
                         &h_sub,
                         &self.rope,
                         position_offset,
@@ -2207,6 +2276,7 @@ impl<
                         ro_cache,
                         Some(0),
                         attn_scale,
+                        block_bidir,
                     )
                     .map_err(|e| e.to_string())?;
                 let h_mid_sub =
@@ -2232,7 +2302,7 @@ impl<
                     let abs_pos: Vec<usize> =
                         row_sel.iter().map(|&i| position_offset + i).collect();
                     let (row_attn, moh_dec) = block
-                        .forward_attn_shared_kv_delta_batch_row_and_aux(
+                        .forward_attn_shared_kv_delta_batch_row_bidir_and_aux(
                             &row_h,
                             &self.rope,
                             position_offset,
@@ -2240,6 +2310,7 @@ impl<
                             ro_cache,
                             Some(b),
                             attn_scale,
+                            block_bidir,
                         )
                         .map_err(|e| e.to_string())?;
                     let row_mid =
@@ -2287,7 +2358,7 @@ impl<
                 let abs_pos: Vec<usize> =
                     selected[0].iter().map(|&i| position_offset + i).collect();
                 let (attn_sub, moh_dec) = block
-                    .forward_attn_shared_kv_delta_batch_row_and_aux(
+                    .forward_attn_shared_kv_delta_batch_row_bidir_and_aux(
                         &h_sub,
                         &self.rope,
                         position_offset,
@@ -2295,6 +2366,7 @@ impl<
                         ro_cache,
                         Some(0),
                         attn_scale,
+                        block_bidir,
                     )
                     .map_err(|e| e.to_string())?;
                 let h_mid_sub =
@@ -2354,7 +2426,7 @@ impl<
                     let abs_pos: Vec<usize> =
                         row_sel.iter().map(|&i| position_offset + i).collect();
                     let (row_attn, moh_dec) = block
-                        .forward_attn_shared_kv_delta_batch_row_and_aux(
+                        .forward_attn_shared_kv_delta_batch_row_bidir_and_aux(
                             &row_h,
                             &self.rope,
                             position_offset,
@@ -2362,6 +2434,7 @@ impl<
                             ro_cache,
                             Some(b),
                             attn_scale,
+                            block_bidir,
                         )
                         .map_err(|e| e.to_string())?;
                     let row_mid =
@@ -2408,8 +2481,32 @@ impl<
         position_offset: usize,
         caches: Option<&mut [KvCache<T, B>]>,
     ) -> Result<LoopedAuxOutput<T, B>, String> {
-        self.forward_internal(input_ids, batch_size, position_offset, caches, false)
+        self.forward_internal(input_ids, batch_size, position_offset, caches, false, None)
             .map(|(out, _)| out)
+    }
+
+    /// Forward pass with optional block-causal / intra-block bidirectional attention
+    /// masking `Some((prefix_len, block_size))` for block-diffusion training.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on invalid input or backend failure.
+    pub fn forward_with_block_bidirectional(
+        &self,
+        input_ids: &[usize],
+        batch_size: usize,
+        position_offset: usize,
+        block_bidir: Option<(usize, usize)>,
+    ) -> Result<LoopedAuxOutput<T, B>, String> {
+        self.forward_internal(
+            input_ids,
+            batch_size,
+            position_offset,
+            None,
+            false,
+            block_bidir,
+        )
+        .map(|(out, _)| out)
     }
 
     #[allow(clippy::too_many_lines, clippy::type_complexity)]
@@ -2420,6 +2517,7 @@ impl<
         position_offset: usize,
         mut caches: Option<&mut [KvCache<T, B>]>,
         decode_early_exit: bool,
+        block_bidir: Option<(usize, usize)>,
     ) -> Result<(LoopedAuxOutput<T, B>, usize), String> {
         let backend = B::default();
         let seq_len = input_ids.len() / batch_size.max(1);
@@ -2450,6 +2548,35 @@ impl<
         let attn_scale = self.attn_scale_multiplier(kv_len_est);
 
         let mut h = self.embed_input_ids(input_ids, batch_size)?;
+        if let Some((mask_id, ref mask_var)) = self.nar_mask_embed {
+            if input_ids.contains(&mask_id) {
+                let d = self.config.base.hidden_size;
+                let total_toks = batch_size * seq_len;
+                let mut keep_vals = vec![T::ONE; total_toks];
+                let mut m_vals = vec![T::ZERO; total_toks];
+                for (i, &tid) in input_ids.iter().enumerate() {
+                    if tid == mask_id {
+                        keep_vals[i] = T::ZERO;
+                        m_vals[i] = T::ONE;
+                    }
+                }
+                let keep_t = Tensor::from_slice_on([batch_size, seq_len, 1], &keep_vals, &backend)
+                    .map_err(|e| e.to_string())?;
+                let m_t = Tensor::from_slice_on([total_toks, 1], &m_vals, &backend)
+                    .map_err(|e| e.to_string())?;
+                let masked_2d = coeus_autograd::matmul(
+                    &Var::new(m_t, false).map_err(|e| e.to_string())?,
+                    mask_var,
+                )
+                .map_err(|e| e.to_string())?;
+                let masked_3d = coeus_autograd::reshape(&masked_2d, [batch_size, seq_len, d])
+                    .map_err(|e| e.to_string())?;
+                let h_kept =
+                    coeus_autograd::mul(&h, &Var::new(keep_t, false).map_err(|e| e.to_string())?)
+                        .map_err(|e| e.to_string())?;
+                h = coeus_autograd::add(&h_kept, &masked_3d).map_err(|e| e.to_string())?;
+            }
+        }
         let mut taps: Vec<Var<T, B>> = Vec::new();
         let mut mod_aux_acc: Option<Var<T, B>> = None;
         let mut mod_aux_count = 0usize;
@@ -2530,13 +2657,14 @@ impl<
         for (i, blk) in self.prelude.iter().enumerate() {
             let c_opt = caches.as_deref_mut().map(|cs| &mut cs[i]);
             let (h_next, r_aux) = blk
-                .forward_with_mask_scale_and_aux(
+                .forward_with_mask_scale_bidir_and_aux(
                     &h,
                     &self.rope,
                     position_offset,
                     c_opt,
                     None,
                     attn_scale,
+                    block_bidir,
                 )
                 .map_err(|e| e.to_string())?;
             h = h_next;
@@ -2595,6 +2723,7 @@ impl<
                             c_opt,
                             None,
                             attn_scale,
+                            block_bidir,
                             &backend,
                         )?
                     } else {
@@ -2611,6 +2740,7 @@ impl<
                             None,
                             ro_opt,
                             attn_scale,
+                            block_bidir,
                             &backend,
                         )?
                     }
@@ -2625,6 +2755,7 @@ impl<
                         c_opt,
                         None,
                         attn_scale,
+                        block_bidir,
                         &backend,
                     )?
                 };
@@ -2786,13 +2917,14 @@ impl<
         for (i, blk) in self.coda.iter().enumerate() {
             let c_opt = caches.as_deref_mut().map(|cs| &mut cs[coda_cache_base + i]);
             let (h_next, r_aux) = blk
-                .forward_with_mask_scale_and_aux(
+                .forward_with_mask_scale_bidir_and_aux(
                     &h,
                     &self.rope,
                     position_offset,
                     c_opt,
                     None,
                     attn_scale,
+                    block_bidir,
                 )
                 .map_err(|e| e.to_string())?;
             h = h_next;
@@ -3139,7 +3271,8 @@ impl<
         while pos_offset < ids.len() {
             let end = (pos_offset + chunk_size).min(ids.len());
             let chunk = &ids[pos_offset..end];
-            let (out, _) = self.forward_internal(chunk, 1, pos_offset, Some(caches), false)?;
+            let (out, _) =
+                self.forward_internal(chunk, 1, pos_offset, Some(caches), false, None)?;
             let clen = chunk.len();
             let slots = <f64 as FloatElement>::from_count(
                 clen.saturating_mul(self.core.len())
@@ -3482,7 +3615,8 @@ impl<
                 || p.name.contains("lora_")
                 || p.name.contains("gate")
                 || p.name.contains("router")
-                || p.name.contains("embed_tokens");
+                || p.name.contains("embed_tokens")
+                || p.name.contains("nar_mask_embed");
             if skip_wd {
                 no_decay.push((idx, p));
             } else {
@@ -3561,6 +3695,32 @@ impl<
         teacher_logits: Option<&Tensor<T, B>>,
         teacher_hidden_taps: Option<&[Tensor<T, B>]>,
         anchor_logits: Option<&Tensor<T, B>>,
+    ) -> Result<LoopedDistillStepMetrics, String> {
+        self.train_step_with_block_bidirectional(
+            model,
+            sample,
+            teacher_logits,
+            teacher_hidden_taps,
+            anchor_logits,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::train_step`] supporting optional block-causal / intra-block
+    /// bidirectional attention masking `Some((prefix_len, block_size))` for
+    /// block-diffusion denoising steps.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on forward, loss, backward, clipping, or optimizer step failure.
+    pub fn train_step_with_block_bidirectional(
+        &mut self,
+        model: &mut LoopedCausalLm<T, B>,
+        sample: &LoopedDistillSample,
+        teacher_logits: Option<&Tensor<T, B>>,
+        teacher_hidden_taps: Option<&[Tensor<T, B>]>,
+        anchor_logits: Option<&Tensor<T, B>>,
+        block_bidir: Option<(usize, usize)>,
     ) -> Result<LoopedDistillStepMetrics, String> {
         let seq = sample.input_ids.len();
         if seq == 0 || sample.target_ids.len() != seq || sample.assistant_mask.len() != seq {
@@ -3686,7 +3846,8 @@ impl<
             moh_slot_loads,
             moe_slot_loads,
         ) = run_in_batch(&backend, || {
-            let aux = model.forward_with_hidden_taps_and_aux(&sample.input_ids, 1, 0, None)?;
+            let aux =
+                model.forward_with_block_bidirectional(&sample.input_ids, 1, 0, block_bidir)?;
             let d_model = aux.hidden.tensor.shape()[2];
             // Keep `[chunk_toks, vocab] <= 8.4M` elems (`<= 32,768` WGs, `< 34 MiB`)
             // so WebGPU/Metal 1D dispatch limits (`65,535` WGs) are never exceeded.

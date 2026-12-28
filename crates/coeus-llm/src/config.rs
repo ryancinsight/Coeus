@@ -359,6 +359,32 @@ impl CausalLmConfig {
         }
     }
 
+    /// Resolve a dedicated, non-reserved mask token ID for `BlockDiffusion` NAR
+    /// decoding/training so masked slots never collide with EOS, BOS, or stop tokens.
+    ///
+    /// Preference order:
+    /// 1. `pad_token_id` when present, `< vocab_size`, and not in `{bos, eos, eos_token_ids, extra_stops}`.
+    /// 2. Highest unused token index in `(0..vocab_size).rev()` not in those reserved sets
+    ///    (on `Qwen/Qwen3-0.6B`, where `pad == eos == 151643`, this picks `151935`).
+    #[must_use]
+    pub fn resolve_nar_mask_token_id(&self, extra_stops: &[usize]) -> usize {
+        let is_reserved = |id: usize| {
+            self.bos_token_id == Some(id)
+                || self.eos_token_id == Some(id)
+                || self.eos_token_ids.contains(&id)
+                || extra_stops.contains(&id)
+        };
+        if let Some(pid) = self.pad_token_id {
+            if pid < self.vocab_size && !is_reserved(pid) {
+                return pid;
+            }
+        }
+        (0..self.vocab_size)
+            .rev()
+            .find(|&id| !is_reserved(id))
+            .unwrap_or(0)
+    }
+
     /// Validate structural invariants of the configuration.
     ///
     /// # Errors
@@ -620,5 +646,29 @@ fn parse_rope_scaling(value: Option<&serde_json::Value>) -> Result<RopeScaling, 
         other => Err(ConfigError::Invalid(format!(
             "unsupported rope_scaling type '{other}'"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_nar_mask_token_id_avoids_eos_and_picks_unused_slot() {
+        let mut qwen = CausalLmConfig::tiny_scratch(151_936);
+        qwen.bos_token_id = None;
+        qwen.eos_token_id = Some(151_645);
+        qwen.eos_token_ids = vec![151_645, 151_643];
+        qwen.pad_token_id = Some(151_643);
+        assert_eq!(qwen.resolve_nar_mask_token_id(&[]), 151_935);
+        assert_eq!(qwen.resolve_nar_mask_token_id(&[151_935]), 151_934);
+
+        let mut tiny = CausalLmConfig::tiny_scratch(256);
+        tiny.bos_token_id = Some(0);
+        tiny.eos_token_id = Some(255);
+        tiny.eos_token_ids = vec![255];
+        tiny.pad_token_id = Some(254);
+        assert_eq!(tiny.resolve_nar_mask_token_id(&[]), 254);
+        assert_eq!(tiny.resolve_nar_mask_token_id(&[254]), 253);
     }
 }

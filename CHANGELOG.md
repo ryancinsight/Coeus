@@ -7,6 +7,25 @@
 - `[patch]` `coeus-spatial` uses `gaia-cartesian` 0.6.1 and its Aequitas 0.14. The crate has not been published, so it stays at 0.1.0. `coeus_ops::spatial` re-exports it, so a caller that passes it a grid or a length needs those versions too.
 - `[minor]` `coeus-spatial`: errors are a `KernelError` instead of text. `arrival` and `seed_distance` take and return `Option` where they used two different large numbers for "none". `Measure`, `Operation` and `Samples` are `#[non_exhaustive]`. `coeus_ops::spatial::SpatialError::Invalid` holds a `KernelError`. `redistance_sample` returns the centre value unchanged where it has no neighbour to use, instead of 3.4e38.
 
+## [0.38.0] - 2026-12-28 - Cycle 22: Dedicated Non-EOS `BlockDiffusion` Mask Embedding & Exact Block-Bidirectional Training
+
+### Added
+
+- `coeus-nn`: Added `block_bidir_end_pos` and `build_block_bidirectional_mask_var` in `attention/gqa/dispatch.rs`, extended `build_head_tiered_causal_mask_var` & `explicit_head_tiered_attention` with `block_bidir: Option<(usize, usize)>` (clamping `end_pos` to `max_end_pos` on partial trailing blocks to match Hephaestus `0.52.0`), and added SemVer-safe `*_block_bidir` APIs across `gqa/layer/{forward,general,shared_kv}.rs`.
+- `coeus-llm`: Added `CausalLmConfig::resolve_nar_mask_token_id` (picks `151935` on `Qwen/Qwen3-0.6B` where `pad == eos == 151643`), trainable `[1, hidden_size]` `LoopedCausalLm::nar_mask_embed` (`enable_nar_mask_embedding`, left unfrozen by `freeze_embeddings()`, excluded from AdamW weight decay, baked strictly into Metal `embed_tokens` after `lm_head` packing with `F16Separate` guard when `keep_lm_head_f16 = true`), `forward_with_block_bidirectional`, and `LoopedDistillTrainer::train_step_with_block_bidirectional`.
+- `coeus-llm`: Unlocked zero-D2H Full-4D (`MoL+MoD+MoH+MoE`) early exit for `bidirectional_block` in `looped_sparse_mol_mod.rs`, optimized `BlockDiffusion` logit widening/argmax (`mask_id` suppressed on drafts and anchors via host `row_argmax_f32` with NaN/`-inf` safety), and added `--nar-mask-token-id` & `--nar-refinement-steps` + 50/50 exact block-bidirectional denoising with clean slot-0 anchors in `loop-distill`.
+
+### Validation (Real `Qwen/Qwen3-0.6B`, Apple M4 Max, Non-Leaked v7 Corpus `max_jaccard=0.280`)
+
+- **`0+28×2+0` Full-4D `q4-q8` (`mol_exit=0.58`, `BlockDiffusion K=4`, `mask_id=151935`, trainable `nar_mask_embed`, 50/50 exact block-bidir)**:
+  - **`ref_steps=4, conf=0.85`**: `</think>` **`6/6`** (up from `0/6`), `eval-answers` **`5/6`** (up from **`0/6`**, matching AR `5/6` verbatim!), `mean_tok/s=40.6`, `avg_loops=1.55`, `steady_misses=+0, pool_misses=+0`.
+  - **`ref_steps=2, conf=0.75`**: `</think>` **`6/6`**, `eval-answers` `2/6`, **`mean_tok/s=54.2`** (**+37.2%** vs Cycle 21 `39.5`, matching AR `54.4`), `mean_tok/step=1.31` (peak `1.35`), `avg_loops=1.59`, `steady_misses=+0, pool_misses=+0`.
+- **`2+4×3+2` Full-4D `q4-q8` linear router**: AR `B=8` **`2,039.9 agg tok/s`** (`3.92 ms/step`), `steady_misses=+0, pool_misses=+0`.
+
+### Release
+
+- Bumped workspace version cohort `0.37.0 -> 0.38.0` (`coeus-core` remains `0.16.2`, `coeus-python` remains `0.12.1`, `coeus-spatial` remains `0.1.0`).
+
 ## [0.37.0] - 2026-12-28 - Cycle 21: Looped Block-Parallel Non-Autoregressive Decoding (`JacobiExact` & `BlockDiffusion`)
 
 ### Added

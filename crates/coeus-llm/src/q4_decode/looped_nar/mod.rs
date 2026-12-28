@@ -45,7 +45,7 @@ pub struct BlockNarConfig {
     /// Softmax probability threshold to lock an unlocked token (`BlockDiffusion` only).
     pub confidence_threshold: f32,
     /// Optional mask token ID used to initialize unlocked slots (`BlockDiffusion` only;
-    /// defaults to `eos_token_id` when `None`).
+    /// defaults to [`crate::config::CausalLmConfig::resolve_nar_mask_token_id`] when `None`).
     pub mask_token_id: Option<usize>,
     /// Maximum prompt/history n-gram length used by `JacobiExact` drafting.
     pub ngram_max: usize,
@@ -231,14 +231,43 @@ impl LoopedQ4FusedMetalLm {
             .map_err(|_| "LoopedQ4 workspace mutex poisoned".to_owned())?;
         let ws = self.ensure_workspace(&mut ws_guard, 1, max_total)?;
 
+        let resolved_mask_id = if nar_cfg.mode == BlockNarMode::BlockDiffusion {
+            let vocab = self.config.base.vocab_size;
+            Some(match nar_cfg.mask_token_id {
+                Some(id) if id >= vocab => {
+                    return Err(format!(
+                        "BlockNarConfig mask_token_id ({id}) must be < vocab_size ({vocab})"
+                    ));
+                }
+                Some(id)
+                    if is_stop_token(&self.config.base, cfg, id)
+                        || self.config.base.bos_token_id == Some(id) =>
+                {
+                    return Err(format!(
+                        "BlockNarConfig mask_token_id ({id}) cannot be a BOS/stop/EOS token"
+                    ));
+                }
+                Some(id) => id,
+                None => self
+                    .config
+                    .base
+                    .resolve_nar_mask_token_id(&cfg.stop_token_ids),
+            })
+        } else {
+            None
+        };
+
         let prefill_start = Instant::now();
         let mut pos = 0usize;
         let mut first_out = StepOutput::None;
+        let prefill_greedy = resolved_mask_id.is_none();
         while pos < prompt_u32.len() {
             let chunk = (prompt_u32.len() - pos).min(FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q);
             let is_last = pos + chunk == prompt_u32.len();
             let mode = if is_last {
-                LogitMode::LastTokenOnly { greedy: true }
+                LogitMode::LastTokenOnly {
+                    greedy: prefill_greedy,
+                }
             } else {
                 LogitMode::None
             };
@@ -258,10 +287,15 @@ impl LoopedQ4FusedMetalLm {
             }
             pos += chunk;
         }
-        let StepOutput::Argmax(first_ids) = first_out else {
-            return Err("Block-NAR prefill returned no argmax".to_owned());
+        let cur_tok = match (first_out, resolved_mask_id) {
+            (StepOutput::Argmax(first_ids), None) => first_ids[0] as usize,
+            (StepOutput::Logits(f16_logits), Some(mask_id)) => {
+                let mut row_f32 = vec![0.0_f32; self.config.base.vocab_size];
+                eunomia::F16::widen_slice(&f16_logits[..self.config.base.vocab_size], &mut row_f32);
+                diffusion::row_argmax_f32(&row_f32, Some(mask_id))
+            }
+            _ => return Err("Block-NAR prefill returned unexpected output".to_owned()),
         };
-        let cur_tok = first_ids[0] as usize;
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1e3;
 
         if is_stop_token(&self.config.base, cfg, cur_tok) {
@@ -350,7 +384,10 @@ impl LoopedQ4FusedMetalLm {
         } else {
             0.0
         };
-        if nar_cfg.mode == BlockNarMode::JacobiExact {
+        if matches!(
+            nar_cfg.mode,
+            BlockNarMode::JacobiExact | BlockNarMode::BlockDiffusion
+        ) {
             if let Some(extra) = self.read_sparse_mol_extra_loops_across_seqs(ws)? {
                 if stats.total_rows_verified > 0 && self.config.mol.enabled {
                     avg_loops_per_step = ((stats.total_rows_verified as f64) + extra)

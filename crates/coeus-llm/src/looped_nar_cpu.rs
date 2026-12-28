@@ -310,10 +310,20 @@ where
         let block_len = block_ids.len();
         let seq = prefix_len + block_len;
         let embed_w = tensor_f32(&self.embed_tokens.weight.tensor)?;
+        let nar_mask_override = match self.nar_mask_embed {
+            Some((mid, ref var)) => Some((mid, tensor_f32(&var.tensor)?)),
+            None => None,
+        };
         let mut h = vec![0.0_f32; seq * d];
         for (pos, &tid) in prefix_ids.iter().chain(block_ids.iter()).enumerate() {
             if tid >= vocab {
                 return Err(format!("token id {tid} out of range (vocab={vocab})"));
+            }
+            if let Some((mid, ref mvec)) = nar_mask_override {
+                if tid == mid {
+                    h[pos * d..(pos + 1) * d].copy_from_slice(mvec);
+                    continue;
+                }
             }
             h[pos * d..(pos + 1) * d].copy_from_slice(&embed_w[tid * d..(tid + 1) * d]);
         }

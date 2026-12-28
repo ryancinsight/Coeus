@@ -234,7 +234,7 @@ fn block_diffusion_terminates_cleanly_and_matches_cpu_ref() {
         block_size: 4,
         max_refinement_steps: 4,
         confidence_threshold: 0.5,
-        mask_token_id: Some(0),
+        mask_token_id: Some(254),
         ngram_max: 2,
     };
     let gen_cfg = greedy_cfg(14);
@@ -310,4 +310,260 @@ fn jacobi_exact_preserves_ar_parity_across_log_length_scale_cap() {
         .generate_block_nar_with_metrics(&prompt, &gen_cfg, &nar_cfg)
         .expect("nar log-scale");
     assert_eq!(nar.generation.tokens, ar.generation.tokens);
+}
+
+#[test]
+fn block_diffusion_bakes_nar_mask_embed_suppresses_mask_and_rejects_stop_mask() {
+    if !coeus_metal::metal_supports_f16().unwrap_or(false) {
+        return;
+    }
+    let _guard = METAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = LoopedConfig {
+        base: base_tiny_config(256),
+        prelude_layers: 1,
+        core_blocks: 2,
+        num_loops: 2,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: false,
+        log_length_scale_alpha: 0.0,
+        rope_table_cap: 128,
+        mol: MolConfig {
+            enabled: false,
+            target_avg_loops: 1.5,
+            ..MolConfig::default()
+        },
+        mod_cfg: ModConfig::default(),
+        moh: None,
+        moe: None,
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+    let mut cpu = LoopedCausalLm::<f32, MoiraiBackend>::new(cfg, 0, 811).expect("cpu");
+    let mask_id = cpu.config.base.resolve_nar_mask_token_id(&[]);
+    assert_eq!(mask_id, 254);
+    cpu.enable_nar_mask_embedding(mask_id)
+        .expect("enable nar_mask_embed");
+    let prefix = vec![2usize, 7, 11, 19];
+    let block = vec![23usize, mask_id, 31, mask_id];
+    let ref_bi = cpu
+        .forward_logits_block_bidirectional(&prefix, &block)
+        .expect("cpu ref bi w/ mask");
+    let qm = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
+        &cpu,
+        QuantScheme::Q8Group64,
+        false,
+    )
+    .expect("q8 baked mask");
+    let got_bi = qm
+        .forward_block_bidirectional_logits_f32(&prefix, &block)
+        .expect("metal bi w/ baked mask");
+    let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for (&a, &b) in ref_bi.iter().zip(got_bi.iter()) {
+        dot += (a as f64) * (b as f64);
+        na += (a as f64) * (a as f64);
+        nb += (b as f64) * (b as f64);
+    }
+    let cos = dot / (na.sqrt() * nb.sqrt());
+    assert!(
+        cos > 0.998,
+        "baked nar_mask_embed parity mismatch (cos={cos:.6})"
+    );
+
+    // Reject EOS/stop token as mask_token_id.
+    let gen_cfg = greedy_cfg(12);
+    let stop_mask_cfg = BlockNarConfig {
+        mode: BlockNarMode::BlockDiffusion,
+        block_size: 4,
+        mask_token_id: Some(255),
+        ..BlockNarConfig::default()
+    };
+    assert!(qm
+        .generate_block_nar_with_metrics(&prefix, &gen_cfg, &stop_mask_cfg)
+        .is_err());
+
+    // Never emit `mask_id` during generation.
+    let ok_cfg = BlockNarConfig {
+        mode: BlockNarMode::BlockDiffusion,
+        block_size: 4,
+        max_refinement_steps: 2,
+        confidence_threshold: 0.75,
+        mask_token_id: Some(mask_id),
+        ngram_max: 2,
+    };
+    let out = qm
+        .generate_block_nar_with_metrics(&prefix, &gen_cfg, &ok_cfg)
+        .expect("diff w/ baked mask");
+    assert!(!out.generation.tokens.contains(&mask_id));
+}
+
+#[test]
+fn block_diffusion_full_4d_sparse_zero_d2h_and_zero_steady_misses() {
+    if !coeus_metal::metal_supports_f16().unwrap_or(false) {
+        return;
+    }
+    let _guard = METAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut moh = MixtureOfHeadsConfig::kv_grouped(2, 1, 1);
+    moh.routed_window_size = Some(64);
+    let mut moe = MoeConfig::with_shared_expert(4, 2, 128, 64);
+    moe.routed_scale_init = 0.0;
+    let sparse_cfg = LoopedConfig {
+        base: base_tiny_config(256),
+        prelude_layers: 1,
+        core_blocks: 2,
+        num_loops: 3,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: false,
+        log_length_scale_alpha: 0.0,
+        rope_table_cap: 128,
+        mol: MolConfig {
+            enabled: true,
+            target_avg_loops: 1.5,
+            budget_loss_weight: 0.05,
+            exit_threshold: 0.65,
+            min_loops: 1,
+            sparse_decode: true,
+        },
+        mod_cfg: ModConfig {
+            enabled: true,
+            capacity_ratio: 0.75,
+            decode_threshold: 0.45,
+            aux_loss_weight: 0.01,
+            sparse_decode: true,
+            ..ModConfig::default()
+        },
+        moh: Some(moh),
+        moe: Some(moe),
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+    let cpu = LoopedCausalLm::<f32, MoiraiBackend>::new(sparse_cfg, 0, 823).expect("sparse");
+    let qm = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
+        &cpu,
+        QuantScheme::Q4MixedQ8,
+        false,
+    )
+    .expect("sparse q4-q8");
+    let prompt = vec![1usize, 5, 9, 13];
+    let gen_cfg = greedy_cfg(12);
+    let nar_cfg = BlockNarConfig {
+        mode: BlockNarMode::BlockDiffusion,
+        block_size: 4,
+        max_refinement_steps: 2,
+        confidence_threshold: 0.75,
+        mask_token_id: None,
+        ngram_max: 2,
+    };
+    let _ = qm
+        .generate_block_nar_with_metrics(&prompt, &gen_cfg, &nar_cfg)
+        .expect("warmup sparse diff");
+    let out = qm
+        .generate_block_nar_with_metrics(&prompt, &gen_cfg, &nar_cfg)
+        .expect("sparse diff");
+    assert!(
+        !out.generation.tokens.is_empty() && out.generation.tokens.len() <= 12,
+        "expected 1..=12 tokens, got {}",
+        out.generation.tokens.len()
+    );
+    let expected_mask_id = qm
+        .config
+        .base
+        .resolve_nar_mask_token_id(&gen_cfg.stop_token_ids);
+    assert!(!out.generation.tokens.contains(&expected_mask_id));
+    assert!(out.avg_loops_per_step >= 1.0 && out.avg_loops_per_step <= 3.01);
+    assert_eq!(out.telemetry.steady_bind_group_misses, 0);
+    assert_eq!(out.telemetry.decode_storage_pool_misses, 0);
+}
+
+#[test]
+fn block_bidirectional_training_updates_nar_mask_embed_with_frozen_embeddings() {
+    use coeus_llm::distill::HybridDistillationConfig;
+    use coeus_llm::looped::{LoopedDistillSample, LoopedDistillTrainer};
+
+    let cfg = LoopedConfig {
+        base: base_tiny_config(256),
+        prelude_layers: 1,
+        core_blocks: 1,
+        num_loops: 2,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: false,
+        log_length_scale_alpha: 0.0,
+        rope_table_cap: 128,
+        mol: MolConfig {
+            enabled: false,
+            target_avg_loops: 1.5,
+            ..MolConfig::default()
+        },
+        mod_cfg: ModConfig::default(),
+        moh: None,
+        moe: None,
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+    let mut model = LoopedCausalLm::<f32, MoiraiBackend>::new(cfg, 0, 829).expect("model");
+    model.freeze_embeddings().expect("freeze_embeddings");
+    let mask_id = model.config.base.resolve_nar_mask_token_id(&[]);
+    model
+        .enable_nar_mask_embedding(mask_id)
+        .expect("enable nar_mask_embed");
+    let emb_before = model.embed_tokens.weight.tensor.to_vec().expect("emb");
+    let mask_before = model
+        .nar_mask_embed
+        .as_ref()
+        .expect("mask")
+        .1
+        .tensor
+        .to_vec()
+        .expect("mask_vec");
+
+    let mut trainer = LoopedDistillTrainer::new(
+        &model,
+        1e-2,
+        0.0,
+        1.0,
+        1,
+        4,
+        HybridDistillationConfig::default(),
+        0.0,
+    )
+    .expect("trainer");
+    let sample = LoopedDistillSample {
+        input_ids: vec![1, 2, 3, mask_id, mask_id, 6, mask_id, 8],
+        target_ids: vec![2, 3, 4, 5, 6, 7, 8, 9],
+        assistant_mask: vec![false, false, true, true, true, true, true, true],
+        teacher_top_ids: None,
+        teacher_top_logprobs: None,
+        top_k: 0,
+        anchor_top_ids: None,
+        anchor_top_logprobs: None,
+        anchor_top_k: 0,
+    };
+    for _ in 0..2 {
+        let m = trainer
+            .train_step_with_block_bidirectional(
+                &mut model,
+                &sample,
+                None,
+                None,
+                None,
+                Some((3, 4)),
+            )
+            .expect("bidir train step");
+        assert!(m.total_loss.is_finite());
+    }
+    let emb_after = model.embed_tokens.weight.tensor.to_vec().expect("emb2");
+    let mask_after = model
+        .nar_mask_embed
+        .as_ref()
+        .expect("mask2")
+        .1
+        .tensor
+        .to_vec()
+        .expect("mask_vec2");
+    assert_eq!(emb_before, emb_after, "embed_tokens must remain frozen");
+    let delta: f32 = mask_before
+        .iter()
+        .zip(&mask_after)
+        .map(|(&a, &b)| (a - b).abs())
+        .sum();
+    assert!(delta > 1e-6, "nar_mask_embed must update (delta={delta})");
 }

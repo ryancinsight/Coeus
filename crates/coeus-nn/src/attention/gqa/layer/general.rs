@@ -217,6 +217,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             attn_scale_multiplier,
             head_weights,
             None,
+            None,
             B::sdp_attention_dispatch,
         )
     }
@@ -245,6 +246,43 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         B: SdpAttentionDispatch<T> + coeus_ops::RotateHalfOps<T> + coeus_ops::CatOps<T>,
         B::Error: From<coeus_core::BackendError>,
     {
+        self.forward_with_rope_cache_mask_scale_head_weights_tier_and_block_bidir(
+            x,
+            rope,
+            position_offset,
+            kv_cache,
+            prebuilt_mask,
+            attn_scale_multiplier,
+            head_weights,
+            routed_tier,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::forward_with_rope_cache_mask_scale_head_weights_and_tier`]
+    /// supporting optional block-causal / intra-block bidirectional masking
+    /// `Some((prefix_len, block_size))` for block-diffusion training.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on invalid rank, shape/offset mismatch, or backend failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_rope_cache_mask_scale_head_weights_tier_and_block_bidir(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        kv_cache: Option<&mut KvCache<T, B>>,
+        prebuilt_mask: Option<&Var<T, B>>,
+        attn_scale_multiplier: f64,
+        head_weights: Option<&Var<T, B>>,
+        routed_tier: Option<(usize, usize, usize)>,
+        block_bidir: Option<(usize, usize)>,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>>
+    where
+        B: SdpAttentionDispatch<T> + coeus_ops::RotateHalfOps<T> + coeus_ops::CatOps<T>,
+        B::Error: From<coeus_core::BackendError>,
+    {
         self.forward_gqa_with_dispatch_scale_and_head_weights(
             x,
             rope,
@@ -254,6 +292,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             attn_scale_multiplier,
             head_weights,
             routed_tier,
+            block_bidir,
             B::sdp_attention_dispatch,
         )
     }
@@ -284,6 +323,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             kv_cache,
             prebuilt_mask,
             attn_scale_multiplier,
+            None,
             None,
             None,
             B::sdp_attention_dispatch,
