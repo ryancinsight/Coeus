@@ -11,13 +11,17 @@ use crate::q4_decode::Q4_MAX_BATCH_SIZE;
 use coeus_metal::fused_q4::{ComputeDevice, FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q};
 use eunomia::F16;
 
-pub(super) fn row_argmax_f32(logits: &[f32], suppress_id: Option<usize>) -> usize {
+pub(super) fn row_argmax_f32_excluding2(
+    logits: &[f32],
+    forbid1: Option<usize>,
+    forbid2: Option<usize>,
+) -> usize {
     let mut max_v = f32::NEG_INFINITY;
     let mut best_idx = 0usize;
     let mut found = false;
     let mut first_unsuppressed: Option<usize> = None;
     for (i, &v) in logits.iter().enumerate() {
-        if suppress_id == Some(i) {
+        if forbid1 == Some(i) || forbid2 == Some(i) {
             continue;
         }
         if first_unsuppressed.is_none() {
@@ -34,6 +38,24 @@ pub(super) fn row_argmax_f32(logits: &[f32], suppress_id: Option<usize>) -> usiz
     } else {
         first_unsuppressed.unwrap_or(0)
     }
+}
+
+#[inline]
+pub(super) fn is_parallel_adj_dup(
+    slot: usize,
+    tok: usize,
+    locked_before_mask: u16,
+    locked: &[bool],
+    block_ids: &[u32],
+) -> bool {
+    slot > 1
+        && (locked_before_mask & (1_u16 << (slot - 1))) == 0
+        && locked[slot - 1]
+        && tok == block_ids[slot - 1] as usize
+}
+
+pub(super) fn row_argmax_f32(logits: &[f32], suppress_id: Option<usize>) -> usize {
+    row_argmax_f32_excluding2(logits, suppress_id, None)
 }
 
 pub(super) fn row_argmax_and_confidence_f32(
@@ -192,10 +214,33 @@ impl LoopedQ4FusedMetalLm {
             stats.total_rows_verified += cur_k;
             stats.total_loops_sum += used_loops * cur_k;
 
+            let mut locked_before_mask = 0_u16;
+            for (s, &is_l) in locked[..cur_k].iter().enumerate() {
+                if is_l {
+                    locked_before_mask |= 1_u16 << s;
+                }
+            }
+
             if finalize_now {
-                let any_mask =
-                    (1..cur_k).any(|s| !locked[s] && ws.host_argmax_u32[s - 1] as usize == mask_id);
-                if any_mask {
+                let mut needs_fallback = false;
+                let mut prev_tok = block_ids[0] as usize;
+                for s in 1..cur_k {
+                    if locked[s] {
+                        prev_tok = block_ids[s] as usize;
+                        continue;
+                    }
+                    let pred = ws.host_argmax_u32[s - 1] as usize;
+                    if pred == mask_id
+                        || (s > 1
+                            && (locked_before_mask & (1_u16 << (s - 1))) == 0
+                            && pred == prev_tok)
+                    {
+                        needs_fallback = true;
+                        break;
+                    }
+                    prev_tok = pred;
+                }
+                if needs_fallback {
                     let needed = cur_k * vocab;
                     if ws.host_logits_f16.len() < needed {
                         ws.host_logits_f16.resize(needed, F16::from_f32(0.0));
@@ -215,12 +260,22 @@ impl LoopedQ4FusedMetalLm {
                             continue;
                         }
                         let pred = ws.host_argmax_u32[s - 1] as usize;
-                        block_ids[s] = if pred == mask_id {
+                        let adj_forbid =
+                            if s > 1 && (locked_before_mask & (1_u16 << (s - 1))) == 0 {
+                                Some(block_ids[s - 1] as usize)
+                            } else {
+                                None
+                            };
+                        block_ids[s] = if pred == mask_id || adj_forbid == Some(pred) {
                             F16::widen_slice(
                                 &ws.host_logits_f16[(s - 1) * vocab..s * vocab],
                                 &mut ws.host_row_f32[..vocab],
                             );
-                            row_argmax_f32(&ws.host_row_f32[..vocab], Some(mask_id)) as u32
+                            row_argmax_f32_excluding2(
+                                &ws.host_row_f32[..vocab],
+                                Some(mask_id),
+                                adj_forbid,
+                            ) as u32
                         } else {
                             pred as u32
                         };
@@ -243,6 +298,9 @@ impl LoopedQ4FusedMetalLm {
             let mut best_slot = 0usize;
             let mut best_conf = -1.0_f32;
             let mut best_tok = 0usize;
+            let mut best_non_dup_slot = 0usize;
+            let mut best_non_dup_conf = -1.0_f32;
+            let mut best_non_dup_tok = 0usize;
             let mut newly_locked = 0usize;
             for s in 1..cur_k {
                 if locked[s] {
@@ -254,10 +312,16 @@ impl LoopedQ4FusedMetalLm {
                 );
                 let (tok, conf) =
                     row_argmax_and_confidence_f32(&ws.host_row_f32[..vocab], Some(mask_id));
-                if conf >= nar_cfg.confidence_threshold {
+                let is_dup = is_parallel_adj_dup(s, tok, locked_before_mask, locked, block_ids);
+                if conf >= nar_cfg.confidence_threshold && !is_dup {
                     block_ids[s] = tok as u32;
                     locked[s] = true;
                     newly_locked += 1;
+                }
+                if !is_dup && conf > best_non_dup_conf {
+                    best_non_dup_conf = conf;
+                    best_non_dup_slot = s;
+                    best_non_dup_tok = tok;
                 }
                 if conf > best_conf {
                     best_conf = conf;
@@ -265,9 +329,14 @@ impl LoopedQ4FusedMetalLm {
                     best_tok = tok;
                 }
             }
-            if newly_locked == 0 && best_slot > 0 {
-                block_ids[best_slot] = best_tok as u32;
-                locked[best_slot] = true;
+            if newly_locked == 0 {
+                if best_non_dup_slot > 0 {
+                    block_ids[best_non_dup_slot] = best_non_dup_tok as u32;
+                    locked[best_non_dup_slot] = true;
+                } else if best_slot > 0 {
+                    block_ids[best_slot] = best_tok as u32;
+                    locked[best_slot] = true;
+                }
             }
         }
         Ok(())
@@ -541,5 +610,24 @@ mod tests {
         let (idx_nan, conf_nan) = row_argmax_and_confidence_f32(&only_nan, Some(0));
         assert_eq!(idx_nan, 1);
         assert_eq!(conf_nan, 0.0);
+    }
+
+    #[test]
+    fn excluding2_and_parallel_adj_dup_guard_work() {
+        let logits = [1.0_f32, 9.0, 5.0, 3.0, f32::NAN];
+        assert_eq!(row_argmax_f32_excluding2(&logits, Some(1), Some(2)), 3);
+        assert_eq!(row_argmax_f32_excluding2(&logits, Some(1), None), 2);
+        // Only slot 0 locked at pass start (`mask = 0b0001`).
+        let locked_before = 0b0001_u16;
+        let locked = [true, true, false, false];
+        let block_ids = [10_u32, 42, 0, 0];
+        // Slot 2 predicting 42 collides with slot 1 locked in this same pass.
+        assert!(is_parallel_adj_dup(2, 42, locked_before, &locked, &block_ids));
+        // Slot 2 predicting 7 does not collide.
+        assert!(!is_parallel_adj_dup(2, 7, locked_before, &locked, &block_ids));
+        // If slot 1 was ALREADY locked before this pass, conditional repeat is allowed.
+        assert!(!is_parallel_adj_dup(2, 42, 0b0011_u16, &locked, &block_ids));
+        // Slot 1 never collides with anchor slot 0.
+        assert!(!is_parallel_adj_dup(1, 10, locked_before, &locked, &block_ids));
     }
 }
