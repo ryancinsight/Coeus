@@ -13,11 +13,23 @@ fn quantize_swiglu_host(
     in_scheme: QuantScheme,
     out_scheme: QuantScheme,
 ) -> Result<HostSwiGluQuantized, String> {
+    let HostSwiGluRaw {
+        inter,
+        gate: gate_raw,
+        up: up_raw,
+        down: down_raw,
+    } = raw;
+    let gate = quantize_matrix(&gate_raw, inter, d, in_scheme)?;
+    drop(gate_raw);
+    let up = quantize_matrix(&up_raw, inter, d, in_scheme)?;
+    drop(up_raw);
+    let down = quantize_matrix(&down_raw, d, inter, out_scheme)?;
+    drop(down_raw);
     Ok(HostSwiGluQuantized {
-        inter: raw.inter,
-        gate: quantize_matrix(&raw.gate, raw.inter, d, in_scheme)?,
-        up: quantize_matrix(&raw.up, raw.inter, d, in_scheme)?,
-        down: quantize_matrix(&raw.down, d, raw.inter, out_scheme)?,
+        inter,
+        gate,
+        up,
+        down,
     })
 }
 
@@ -29,13 +41,30 @@ fn quantize_layer_host(
     in_scheme: QuantScheme,
     out_scheme: QuantScheme,
 ) -> Result<HostLayerQuantized, String> {
-    let qkv = quantize_matrix(&raw.qkv, qkv_dim, d, in_scheme)?;
-    let q_only = match raw.q_only {
-        Some(q) => Some(quantize_matrix(&q, q_dim, d, in_scheme)?),
+    let HostLayerRaw {
+        in_norm,
+        post_norm,
+        q_norm,
+        k_norm,
+        qkv: qkv_raw,
+        q_only: q_only_raw,
+        o: o_raw,
+        moh,
+        ffn: ffn_raw,
+    } = raw;
+    let qkv = quantize_matrix(&qkv_raw, qkv_dim, d, in_scheme)?;
+    drop(qkv_raw);
+    let q_only = match q_only_raw {
+        Some(q) => {
+            let packed = quantize_matrix(&q, q_dim, d, in_scheme)?;
+            drop(q);
+            Some(packed)
+        }
         None => None,
     };
-    let o = quantize_matrix(&raw.o, d, q_dim, out_scheme)?;
-    let ffn = match raw.ffn {
+    let o = quantize_matrix(&o_raw, d, q_dim, out_scheme)?;
+    drop(o_raw);
+    let ffn = match ffn_raw {
         HostFfnRaw::Dense(s) => {
             HostFfnQuantized::Dense(quantize_swiglu_host(s, d, in_scheme, out_scheme)?)
         }
@@ -58,14 +87,14 @@ fn quantize_layer_host(
         },
     };
     Ok(HostLayerQuantized {
-        in_norm: to_f16_vec(&raw.in_norm),
-        post_norm: to_f16_vec(&raw.post_norm),
-        q_norm: to_f16_vec(&raw.q_norm),
-        k_norm: to_f16_vec(&raw.k_norm),
+        in_norm: to_f16_vec(&in_norm),
+        post_norm: to_f16_vec(&post_norm),
+        q_norm: to_f16_vec(&q_norm),
+        k_norm: to_f16_vec(&k_norm),
         qkv,
         q_only,
         o,
-        moh: raw.moh,
+        moh,
         ffn,
     })
 }
@@ -123,14 +152,20 @@ pub(crate) fn quantize_all_parallel(
                 }
             }));
         }
+        let mut join_err: Option<String> = None;
         for h in handles {
-            let _ = h.join();
+            if h.join().is_err() && join_err.is_none() {
+                join_err = Some("layer quantization thread panicked".to_owned());
+            }
         }
         if let Some(lh) = lm_handle {
             lm_head_res = lh
                 .join()
                 .unwrap_or_else(|_| Err("lm_head quantization thread panicked".to_owned()))
                 .map(Some);
+        }
+        if let Some(err) = join_err {
+            lm_head_res = Err(err);
         }
     });
 

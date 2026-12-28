@@ -8,7 +8,7 @@ use crate::q4_decode::workspace::{
     is_stop_token, snapshot_metal_stats, validate_prompt_u32, LogitMode, StepOutput,
 };
 use crate::q4_decode::Q4_MAX_BATCH_SIZE;
-use coeus_metal::fused_q4::FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q;
+use coeus_metal::fused_q4::{ComputeDevice, FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q};
 use eunomia::F16;
 
 pub(super) fn row_argmax_f32(logits: &[f32], suppress_id: Option<usize>) -> usize {
@@ -60,9 +60,12 @@ pub(super) fn row_argmax_and_confidence_f32(
     if !found || !max_v.is_finite() {
         return (first_unsuppressed.unwrap_or(0), 0.0);
     }
+    // `exp(-24.0) ≈ 3.77e-11`, so across 151,936 tokens omitted mass is `< 5.7e-6`
+    // while skipping >99.5% of `exp()` calls with 5–6 digit exact `f32` confidence.
+    let cutoff = max_v - 24.0;
     let mut sum_exp = 0.0_f64;
     for (i, &v) in logits.iter().enumerate() {
-        if suppress_id == Some(i) {
+        if suppress_id == Some(i) || v.is_nan() || v < cutoff {
             continue;
         }
         sum_exp += ((v - max_v) as f64).exp();
@@ -151,6 +154,126 @@ impl LoopedQ4FusedMetalLm {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn refine_block_diffusion_slots(
+        &self,
+        ws: &mut crate::q4_decode::workspace::Q4Workspace,
+        nar_cfg: &BlockNarConfig,
+        cur_k: usize,
+        pos: usize,
+        mask_id: usize,
+        block_ids: &mut [u32],
+        locked: &mut [bool],
+        stats: &mut NarLoopCounters,
+    ) -> Result<(), String> {
+        let vocab = self.config.base.vocab_size;
+        let mut ref_steps = 0usize;
+        while ref_steps < nar_cfg.max_refinement_steps && locked[..cur_k].iter().any(|&l| !l) {
+            let remaining_unlocked = locked[1..cur_k].iter().filter(|&&l| !l).count();
+            let finalize_now =
+                ref_steps + 1 >= nar_cfg.max_refinement_steps || remaining_unlocked == 1;
+            let mode = if finalize_now {
+                LogitMode::AllTokensGreedy
+            } else {
+                LogitMode::AllTokensLogits
+            };
+            let (_out_len, used_loops) = self.forward_chunk_into(
+                ws,
+                &block_ids[..cur_k],
+                cur_k,
+                pos,
+                pos,
+                pos + cur_k,
+                mode,
+                true,
+                true,
+            )?;
+            ref_steps += 1;
+            stats.block_steps += 1;
+            stats.total_rows_verified += cur_k;
+            stats.total_loops_sum += used_loops * cur_k;
+
+            if finalize_now {
+                let any_mask = (1..cur_k)
+                    .any(|s| !locked[s] && ws.host_argmax_u32[s - 1] as usize == mask_id);
+                if any_mask {
+                    let needed = cur_k * vocab;
+                    if ws.host_logits_f16.len() < needed {
+                        ws.host_logits_f16.resize(needed, F16::from_f32(0.0));
+                    }
+                    let lbuf = ws.scratch_by_seq[cur_k]
+                        .as_ref()
+                        .and_then(|s| s.logits_buf.as_ref())
+                        .ok_or_else(|| "missing logits_buf for mask_id fallback".to_owned())?;
+                    self.device
+                        .download(lbuf, &mut ws.host_logits_f16[..needed])
+                        .map_err(|e| e.to_string())?;
+                    if ws.host_row_f32.len() < vocab {
+                        ws.host_row_f32.resize(vocab, 0.0);
+                    }
+                    for s in 1..cur_k {
+                        if locked[s] {
+                            continue;
+                        }
+                        let pred = ws.host_argmax_u32[s - 1] as usize;
+                        block_ids[s] = if pred == mask_id {
+                            F16::widen_slice(
+                                &ws.host_logits_f16[(s - 1) * vocab..s * vocab],
+                                &mut ws.host_row_f32[..vocab],
+                            );
+                            row_argmax_f32(&ws.host_row_f32[..vocab], Some(mask_id)) as u32
+                        } else {
+                            pred as u32
+                        };
+                        locked[s] = true;
+                    }
+                } else {
+                    for s in 1..cur_k {
+                        if !locked[s] {
+                            block_ids[s] = ws.host_argmax_u32[s - 1];
+                            locked[s] = true;
+                        }
+                    }
+                }
+                break;
+            }
+
+            if ws.host_row_f32.len() < vocab {
+                ws.host_row_f32.resize(vocab, 0.0);
+            }
+            let mut best_slot = 0usize;
+            let mut best_conf = -1.0_f32;
+            let mut best_tok = 0usize;
+            let mut newly_locked = 0usize;
+            for s in 1..cur_k {
+                if locked[s] {
+                    continue;
+                }
+                F16::widen_slice(
+                    &ws.host_logits_f16[(s - 1) * vocab..s * vocab],
+                    &mut ws.host_row_f32[..vocab],
+                );
+                let (tok, conf) =
+                    row_argmax_and_confidence_f32(&ws.host_row_f32[..vocab], Some(mask_id));
+                if conf >= nar_cfg.confidence_threshold {
+                    block_ids[s] = tok as u32;
+                    locked[s] = true;
+                    newly_locked += 1;
+                }
+                if conf > best_conf {
+                    best_conf = conf;
+                    best_slot = s;
+                    best_tok = tok;
+                }
+            }
+            if newly_locked == 0 && best_slot > 0 {
+                block_ids[best_slot] = best_tok as u32;
+                locked[best_slot] = true;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_block_diffusion_loop(
         &self,
         ws: &mut crate::q4_decode::workspace::Q4Workspace,
@@ -159,32 +282,13 @@ impl LoopedQ4FusedMetalLm {
         block_k: usize,
         mut pos: usize,
         mut cur_tok: usize,
+        mask_id: usize,
         generated: &mut Vec<usize>,
         history: &mut Vec<usize>,
         stats: &mut NarLoopCounters,
     ) -> Result<(), String> {
         let vocab = self.config.base.vocab_size;
-        let mask_id = match nar_cfg.mask_token_id {
-            Some(id) if id >= vocab => {
-                return Err(format!(
-                    "BlockNarConfig mask_token_id ({id}) must be < vocab_size ({vocab})"
-                ));
-            }
-            Some(id)
-                if is_stop_token(&self.config.base, cfg, id)
-                    || self.config.base.bos_token_id == Some(id) =>
-            {
-                return Err(format!(
-                    "BlockNarConfig mask_token_id ({id}) cannot be a BOS/stop/EOS token"
-                ));
-            }
-            Some(id) => id,
-            None => self
-                .config
-                .base
-                .resolve_nar_mask_token_id(&cfg.stop_token_ids),
-        };
-        let mut row_f32 = vec![0.0_f32; vocab];
+        let mask_u32 = u32::try_from(mask_id).map_err(|_| "mask_token_id overflow".to_owned())?;
         let mut block_ids = vec![0_u32; block_k];
         let mut locked = vec![false; block_k];
         let mut completed_blocks = 0usize;
@@ -196,96 +300,77 @@ impl LoopedQ4FusedMetalLm {
             if cur_k == 0 {
                 break;
             }
-            block_ids[0] = cur_tok as u32;
+            block_ids[0] = u32::try_from(cur_tok).map_err(|_| "token id overflow".to_owned())?;
             locked[0] = true;
             for slot in 1..cur_k {
-                block_ids[slot] = mask_id as u32;
+                block_ids[slot] = mask_u32;
                 locked[slot] = false;
             }
 
-            let mut ref_steps = 0usize;
-            while ref_steps < nar_cfg.max_refinement_steps && locked[..cur_k].iter().any(|&l| !l) {
-                let (out, used_loops) = self.forward_chunk(
-                    ws,
-                    &block_ids[..cur_k],
-                    cur_k,
-                    pos,
-                    pos,
-                    pos + cur_k,
-                    LogitMode::AllTokensLogits,
-                    true,
-                    true,
-                )?;
-                let StepOutput::Logits(f16_logits) = out else {
-                    return Err("BlockDiffusion forward_chunk returned no logits".to_owned());
-                };
-                ref_steps += 1;
-                stats.block_steps += 1;
-                stats.total_rows_verified += cur_k;
-                stats.total_loops_sum += used_loops * cur_k;
+            self.refine_block_diffusion_slots(
+                ws,
+                nar_cfg,
+                cur_k,
+                pos,
+                mask_id,
+                &mut block_ids,
+                &mut locked,
+                stats,
+            )?;
 
-                let remaining_unlocked = locked[1..cur_k].iter().filter(|&&l| !l).count();
-                let finalize_now =
-                    ref_steps >= nar_cfg.max_refinement_steps || remaining_unlocked == 1;
-                if finalize_now {
-                    for s in 1..cur_k {
-                        if locked[s] {
-                            continue;
-                        }
-                        let row_f16 = &f16_logits[(s - 1) * vocab..s * vocab];
-                        F16::widen_slice(row_f16, &mut row_f32);
-                        block_ids[s] = row_argmax_f32(&row_f32, Some(mask_id)) as u32;
-                        locked[s] = true;
-                    }
-                    break;
+            // Elide dead final causal commit when block already terminates via stop token or cap.
+            let ends_now = generated.len().saturating_add(cur_k - 1) >= cfg.max_new_tokens
+                || block_ids[1..cur_k]
+                    .iter()
+                    .any(|&t| is_stop_token(&self.config.base, cfg, t as usize));
+            if ends_now {
+                completed_blocks += 1;
+                if completed_blocks == 1 {
+                    stats.bg_after_step1 = snapshot_metal_stats().0;
                 }
-
-                let mut best_slot = 0usize;
-                let mut best_conf = -1.0_f32;
-                let mut best_tok = 0usize;
-                let mut newly_locked = 0usize;
-                for s in 1..cur_k {
-                    if locked[s] {
-                        continue;
+                for &tok_u32 in &block_ids[1..cur_k] {
+                    let tok = tok_u32 as usize;
+                    if is_stop_token(&self.config.base, cfg, tok) {
+                        break;
                     }
-                    let row_f16 = &f16_logits[(s - 1) * vocab..s * vocab];
-                    F16::widen_slice(row_f16, &mut row_f32);
-                    let (tok, conf) = row_argmax_and_confidence_f32(&row_f32, Some(mask_id));
-                    if conf >= nar_cfg.confidence_threshold {
-                        block_ids[s] = tok as u32;
-                        locked[s] = true;
-                        newly_locked += 1;
-                    }
-                    if conf > best_conf {
-                        best_conf = conf;
-                        best_slot = s;
-                        best_tok = tok;
+                    generated.push(tok);
+                    history.push(tok);
+                    stats.total_accepted_tokens += 1;
+                    if generated.len() >= cfg.max_new_tokens {
+                        break;
                     }
                 }
-                if newly_locked == 0 && best_slot > 0 {
-                    block_ids[best_slot] = best_tok as u32;
-                    locked[best_slot] = true;
-                }
+                stats.total_draft_tokens += cur_k - 1;
+                break;
             }
 
-            // Commit finalized block's clean causal KV and sample next block anchor
-            // with `mask_id` suppressed on host.
-            let (commit_out, used_loops) = self.forward_chunk(
+            // Commit finalized block's clean causal KV and sample next block anchor via
+            // 4-byte GPU argmax (falling back to logits only if predicted token == mask_id).
+            let (_out_len, used_loops) = self.forward_chunk_into(
                 ws,
                 &block_ids[..cur_k],
                 cur_k,
                 pos,
                 pos,
                 pos + cur_k,
-                LogitMode::LastTokenOnly { greedy: false },
+                LogitMode::LastTokenOnly { greedy: true },
                 true,
                 false,
             )?;
-            let StepOutput::Logits(anchor_f16) = commit_out else {
-                return Err("BlockDiffusion commit pass returned no logits".to_owned());
-            };
-            F16::widen_slice(&anchor_f16[..vocab], &mut row_f32);
-            let next_anchor = row_argmax_f32(&row_f32, Some(mask_id));
+            let mut next_anchor = ws.host_argmax_u32[0] as usize;
+            if next_anchor == mask_id {
+                if ws.host_logits_f16.len() < vocab {
+                    ws.host_logits_f16.resize(vocab, F16::from_f32(0.0));
+                }
+                self.device
+                    .download(&ws.last_logits_buf, &mut ws.host_logits_f16[..vocab])
+                    .map_err(|e| e.to_string())?;
+                if ws.host_row_f32.len() < vocab {
+                    ws.host_row_f32.resize(vocab, 0.0);
+                }
+                F16::widen_slice(&ws.host_logits_f16[..vocab], &mut ws.host_row_f32[..vocab]);
+                next_anchor = row_argmax_f32(&ws.host_row_f32[..vocab], Some(mask_id));
+            }
             stats.block_steps += 1;
             stats.total_rows_verified += cur_k;
             stats.total_loops_sum += used_loops * cur_k;
@@ -296,26 +381,14 @@ impl LoopedQ4FusedMetalLm {
                 stats.bg_after_step1 = snapshot_metal_stats().0;
             }
 
-            let mut hit_stop = false;
             for &tok_u32 in &block_ids[1..cur_k] {
                 let tok = tok_u32 as usize;
-                if is_stop_token(&self.config.base, cfg, tok) {
-                    hit_stop = true;
-                    break;
-                }
                 generated.push(tok);
                 history.push(tok);
                 stats.total_accepted_tokens += 1;
-                if generated.len() >= cfg.max_new_tokens {
-                    hit_stop = true;
-                    break;
-                }
             }
             stats.total_draft_tokens += cur_k - 1;
             pos += cur_k;
-            if hit_stop {
-                break;
-            }
             if is_stop_token(&self.config.base, cfg, next_anchor) {
                 break;
             }
@@ -324,5 +397,149 @@ impl LoopedQ4FusedMetalLm {
             cur_tok = next_anchor;
         }
         Ok(())
+    }
+
+    /// Lossless verified `BlockDiffusion` (`DiffusionExact`): drafts `K - 1` tokens with
+    /// bidirectional masked refinement and verifies causally in a single pass, guaranteeing
+    /// **100% token-for-token parity** with greedy autoregressive decoding.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_block_diffusion_verified_loop(
+        &self,
+        ws: &mut crate::q4_decode::workspace::Q4Workspace,
+        cfg: &GenerationConfig,
+        nar_cfg: &BlockNarConfig,
+        block_k: usize,
+        mut pos: usize,
+        mut cur_tok: usize,
+        mask_id: usize,
+        generated: &mut Vec<usize>,
+        history: &mut Vec<usize>,
+        stats: &mut NarLoopCounters,
+    ) -> Result<(), String> {
+        let mask_u32 = u32::try_from(mask_id).map_err(|_| "mask_token_id overflow".to_owned())?;
+        let mut block_ids = vec![0_u32; block_k];
+        let mut locked = vec![false; block_k];
+        let mut completed_blocks = 0usize;
+
+        while generated.len() < cfg.max_new_tokens && pos < self.max_supported_pos() {
+            let log_scale_active = self.config.log_length_scale_alpha > 0.0
+                && pos.saturating_add(block_k) > self.config.rope_table_cap;
+            let cur_k = if log_scale_active {
+                1
+            } else {
+                block_k.min(self.max_supported_pos().saturating_sub(pos))
+            };
+            if cur_k == 0 {
+                break;
+            }
+            let max_draft = cur_k - 1;
+            block_ids[0] = u32::try_from(cur_tok).map_err(|_| "token id overflow".to_owned())?;
+            locked[0] = true;
+            if max_draft > 0 {
+                for slot in 1..cur_k {
+                    block_ids[slot] = mask_u32;
+                    locked[slot] = false;
+                }
+                self.refine_block_diffusion_slots(
+                    ws,
+                    nar_cfg,
+                    cur_k,
+                    pos,
+                    mask_id,
+                    &mut block_ids,
+                    &mut locked,
+                    stats,
+                )?;
+            }
+
+            // Causal verify pass over `[cur_tok, d_1, ..., d_{cur_k - 1}]` with 16-byte argmax D2H.
+            let (_out_len, used_loops) = self.forward_chunk_into(
+                ws,
+                &block_ids[..cur_k],
+                cur_k,
+                pos,
+                pos,
+                pos + cur_k,
+                LogitMode::AllTokensGreedy,
+                true,
+                false,
+            )?;
+            let preds = &ws.host_argmax_u32[..cur_k];
+            stats.block_steps += 1;
+            stats.total_draft_tokens += max_draft;
+            stats.total_rows_verified += cur_k;
+            stats.total_loops_sum += used_loops * cur_k;
+            completed_blocks += 1;
+            if completed_blocks == 1 {
+                stats.bg_after_step1 = snapshot_metal_stats().0;
+            }
+
+            let mut accepted = 0usize;
+            let mut hit_stop = false;
+            while accepted < max_draft {
+                let pred = preds[accepted] as usize;
+                if pred != block_ids[accepted + 1] as usize {
+                    break;
+                }
+                if is_stop_token(&self.config.base, cfg, pred) {
+                    hit_stop = true;
+                    break;
+                }
+                generated.push(pred);
+                history.push(pred);
+                accepted += 1;
+                if generated.len() >= cfg.max_new_tokens {
+                    hit_stop = true;
+                    break;
+                }
+            }
+            stats.total_accepted_tokens += accepted;
+            pos += accepted + 1;
+            if hit_stop {
+                break;
+            }
+            let bonus = preds[accepted] as usize;
+            if is_stop_token(&self.config.base, cfg, bonus) {
+                break;
+            }
+            generated.push(bonus);
+            history.push(bonus);
+            cur_tok = bonus;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_exp_confidence_matches_exact_f64_softmax_and_handles_edge_values() {
+        let logits = vec![-100.0_f32, -20.0, 2.0, 3.5, 1.0, f32::NAN, 3.1, -50.0, 10.0];
+        let (tok, conf) = row_argmax_and_confidence_f32(&logits, Some(8));
+        assert_eq!(tok, 3);
+        let max_v = 3.5_f64;
+        let sum_exp: f64 = logits
+            .iter()
+            .enumerate()
+            .filter(|&(i, v)| i != 8 && !v.is_nan())
+            .map(|(_, &v)| ((v as f64) - max_v).exp())
+            .sum();
+        let exact = (1.0 / sum_exp) as f32;
+        assert!(
+            (conf - exact).abs() < 1e-5,
+            "bounded exp confidence {conf} diverged from exact {exact}"
+        );
+
+        let all_bad = vec![f32::NEG_INFINITY, f32::NAN, f32::INFINITY];
+        let (idx_bad, conf_bad) = row_argmax_and_confidence_f32(&all_bad, Some(0));
+        assert_eq!(idx_bad, 1);
+        assert_eq!(conf_bad, 0.0);
+
+        let only_nan = vec![f32::NAN, f32::NAN];
+        let (idx_nan, conf_nan) = row_argmax_and_confidence_f32(&only_nan, Some(0));
+        assert_eq!(idx_nan, 1);
+        assert_eq!(conf_nan, 0.0);
     }
 }

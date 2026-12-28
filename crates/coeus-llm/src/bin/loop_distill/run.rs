@@ -669,24 +669,43 @@ where
                 .to_quant_scheme()
                 .ok_or_else(|| "expected quantized dtype".to_owned())?;
             let post_label = if has_training { "Post-distill" } else { "Eval" };
-            let nar_cfg = match args.nar_mode {
+            let nar_spec = match args.nar_mode {
                 super::args::NarCliMode::None => None,
-                super::args::NarCliMode::Jacobi => Some(coeus_llm::BlockNarConfig {
-                    mode: coeus_llm::BlockNarMode::JacobiExact,
-                    block_size: args.nar_block_size,
-                    confidence_threshold: args.nar_confidence,
-                    ..coeus_llm::BlockNarConfig::default()
-                }),
-                super::args::NarCliMode::BlockDiffusion => Some(coeus_llm::BlockNarConfig {
-                    mode: coeus_llm::BlockNarMode::BlockDiffusion,
-                    block_size: args.nar_block_size,
-                    max_refinement_steps: args.nar_refinement_steps,
-                    confidence_threshold: args.nar_confidence,
-                    mask_token_id: args
-                        .nar_mask_token_id
-                        .or_else(|| model.nar_mask_embed.as_ref().map(|(id, _)| *id)),
-                    ..coeus_llm::BlockNarConfig::default()
-                }),
+                super::args::NarCliMode::Jacobi => Some((
+                    coeus_llm::BlockNarConfig {
+                        mode: coeus_llm::BlockNarMode::JacobiExact,
+                        block_size: args.nar_block_size,
+                        confidence_threshold: args.nar_confidence,
+                        ..coeus_llm::BlockNarConfig::default()
+                    },
+                    false,
+                )),
+                super::args::NarCliMode::BlockDiffusion => Some((
+                    coeus_llm::BlockNarConfig {
+                        mode: coeus_llm::BlockNarMode::BlockDiffusion,
+                        block_size: args.nar_block_size,
+                        max_refinement_steps: args.nar_refinement_steps,
+                        confidence_threshold: args.nar_confidence,
+                        mask_token_id: args
+                            .nar_mask_token_id
+                            .or_else(|| model.nar_mask_embed.as_ref().map(|(id, _)| *id)),
+                        ..coeus_llm::BlockNarConfig::default()
+                    },
+                    false,
+                )),
+                super::args::NarCliMode::DiffusionExact => Some((
+                    coeus_llm::BlockNarConfig {
+                        mode: coeus_llm::BlockNarMode::BlockDiffusion,
+                        block_size: args.nar_block_size,
+                        max_refinement_steps: args.nar_refinement_steps,
+                        confidence_threshold: args.nar_confidence,
+                        mask_token_id: args
+                            .nar_mask_token_id
+                            .or_else(|| model.nar_mask_embed.as_ref().map(|(id, _)| *id)),
+                        ..coeus_llm::BlockNarConfig::default()
+                    },
+                    true,
+                )),
             };
             run_looped_quant_eval_and_bench(
                 post_label,
@@ -700,7 +719,7 @@ where
                 resolved_template,
                 args.max_new_tokens,
                 args.scratch,
-                nar_cfg,
+                nar_spec,
             )?;
         }
         #[cfg(not(feature = "metal"))]

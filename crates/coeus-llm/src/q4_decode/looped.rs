@@ -49,6 +49,9 @@ pub struct LoopedQ4FusedMetalLm {
     pub(super) weight_stats: Q4WeightStats,
     pub(super) max_inter: usize,
     pub(super) extra_scratch_base: ExtraScratchSpec,
+    /// Precomputed `(loop_idx, block_idx, kv_cache_idx, readonly)` schedule for
+    /// `run_dense_single_batch` (eliminating per-token `Vec` allocations).
+    pub(super) dense_core_plan: Vec<(usize, usize, usize, bool)>,
     pub(super) workspace: Mutex<Option<Q4Workspace>>,
 }
 
@@ -217,7 +220,6 @@ impl LoopedQ4FusedMetalLm {
             }
         }
         let final_norm_f16 = to_f16_vec(&final_norm_f32);
-
         let embed_tokens = device.upload(&embed_f16).map_err(|e| e.to_string())?;
         let final_norm = device.upload(&final_norm_f16).map_err(|e| e.to_string())?;
         let cos_half = device.upload(&cos_half_f16).map_err(|e| e.to_string())?;
@@ -228,15 +230,35 @@ impl LoopedQ4FusedMetalLm {
             + cos_half_f16.len()
             + sin_half_f16.len())
             * 2) as u64;
-
-        let (mut all_layers, lm_head, mut weight_stats) = upload_quantized_layers(
-            device,
-            quantized_layers,
-            lm_head_quant,
-            cfg.tie_word_embeddings && model.nar_mask_embed.is_none(),
-            lm_head_src,
-            base_non_linear,
-        )?;
+        drop(embed_f16);
+        drop(final_norm_f16);
+        drop(cos_half_f16);
+        drop(sin_half_f16);
+        drop(final_norm_f32);
+        let tie_f16 = cfg.tie_word_embeddings && model.nar_mask_embed.is_none();
+        let need_f16_separate = keep_lm_head_f16 && !tie_f16;
+        let (mut all_layers, lm_head, mut weight_stats) = if need_f16_separate {
+            let src = separate_lm_head_f32.as_deref().unwrap_or(&embed_f32);
+            upload_quantized_layers(
+                device,
+                quantized_layers,
+                lm_head_quant,
+                false,
+                src,
+                base_non_linear,
+            )?
+        } else {
+            drop(separate_lm_head_f32);
+            drop(embed_f32);
+            upload_quantized_layers(
+                device,
+                quantized_layers,
+                lm_head_quant,
+                tie_f16,
+                &[],
+                base_non_linear,
+            )?
+        };
         let coda = all_layers.split_off(n_pre + n_core);
         let core = all_layers.split_off(n_pre);
         let prelude = all_layers;
@@ -334,6 +356,24 @@ impl LoopedQ4FusedMetalLm {
             extra_mlp_inters,
         };
 
+        let mut dense_core_plan = Vec::with_capacity(model.config.num_loops * core.len());
+        let shared_kv = model.config.shared_kv_across_loops;
+        let core_base = prelude.len();
+        for r in 0..model.config.num_loops {
+            for b in 0..core.len() {
+                let ad = &loop_adapters[r][b];
+                let (c_idx, readonly) = if shared_kv {
+                    (core_base + b, r > 0)
+                } else {
+                    (core_base + r * core.len() + b, false)
+                };
+                if ad.is_noop && readonly {
+                    continue;
+                }
+                dense_core_plan.push((r, b, c_idx, readonly));
+            }
+        }
+
         Ok(Self {
             config: model.config.clone(),
             scheme,
@@ -357,6 +397,7 @@ impl LoopedQ4FusedMetalLm {
             weight_stats,
             max_inter,
             extra_scratch_base,
+            dense_core_plan,
             workspace: Mutex::new(None),
         })
     }
@@ -365,42 +406,57 @@ impl LoopedQ4FusedMetalLm {
         self.config.base.max_position_embeddings
     }
 
-    /// Resolve `(cos_half, sin_half, effective_rope_pos_offset)` for `[pos_offset..pos_offset + seq_len]`.
-    ///
-    /// Uses the precomputed capped GPU table with zero overhead when
-    /// `pos_offset + seq_len <= self.rope_rows`, and falls back to exact `f64`
-    /// on-demand trig evaluation into the tiny preallocated `Q4Workspace` staging
-    /// tables when decoding past `rope_table_cap` (supporting full 1M-context
-    /// capped RoPE without allocating gigabytes of trig tables).
-    pub(super) fn resolve_rope_tables<'a>(
-        &'a self,
-        ws: &'a Q4Workspace,
+    /// Populate `ws.dyn_cos_half` / `ws.dyn_sin_half` (reusing `ws.host_dyn_cos` /
+    /// `ws.host_dyn_sin`) when decoding past `rope_table_cap` (supporting full 1M-context
+    /// capped RoPE with zero per-step heap allocations).
+    pub(super) fn prepare_dyn_rope_tables_if_needed(
+        &self,
+        ws: &mut Q4Workspace,
         pos_offset: usize,
         seq_len: usize,
-    ) -> Result<(&'a MetalBuffer<F16>, &'a MetalBuffer<F16>, usize), String> {
+    ) -> Result<bool, String> {
         if pos_offset + seq_len <= self.rope_rows {
-            return Ok((&self.cos_half, &self.sin_half, pos_offset));
+            return Ok(false);
         }
         let half_dim = self.rope_inv_freqs.len();
         let total = coeus_metal::fused_q4::FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q * half_dim;
-        let mut cos_vals = vec![F16::from_f32(0.0); total];
-        let mut sin_vals = vec![F16::from_f32(0.0); total];
+        if ws.host_dyn_cos.len() < total {
+            ws.host_dyn_cos.resize(total, F16::from_f32(0.0));
+        }
+        if ws.host_dyn_sin.len() < total {
+            ws.host_dyn_sin.resize(total, F16::from_f32(0.0));
+        }
+        ws.host_dyn_cos[..total].fill(F16::from_f32(0.0));
+        ws.host_dyn_sin[..total].fill(F16::from_f32(0.0));
         for row in 0..seq_len {
             let eff_pos = ((pos_offset + row) as f64) * self.rope_pos_scale;
             let base = row * half_dim;
             for (i, &freq) in self.rope_inv_freqs.iter().enumerate() {
                 let angle = eff_pos * freq;
-                cos_vals[base + i] = F16::from_f32((angle.cos() * self.rope_mscale) as f32);
-                sin_vals[base + i] = F16::from_f32((angle.sin() * self.rope_mscale) as f32);
+                ws.host_dyn_cos[base + i] = F16::from_f32((angle.cos() * self.rope_mscale) as f32);
+                ws.host_dyn_sin[base + i] = F16::from_f32((angle.sin() * self.rope_mscale) as f32);
             }
         }
         self.device
-            .write_buffer(&ws.dyn_cos_half, &cos_vals)
+            .write_buffer(&ws.dyn_cos_half, &ws.host_dyn_cos[..total])
             .map_err(|e| e.to_string())?;
         self.device
-            .write_buffer(&ws.dyn_sin_half, &sin_vals)
+            .write_buffer(&ws.dyn_sin_half, &ws.host_dyn_sin[..total])
             .map_err(|e| e.to_string())?;
-        Ok((&ws.dyn_cos_half, &ws.dyn_sin_half, 0))
+        Ok(true)
+    }
+
+    pub(super) fn resolve_rope_tables<'a>(
+        &'a self,
+        ws: &'a Q4Workspace,
+        pos_offset: usize,
+        use_dyn: bool,
+    ) -> (&'a MetalBuffer<F16>, &'a MetalBuffer<F16>, usize) {
+        if use_dyn {
+            (&ws.dyn_cos_half, &ws.dyn_sin_half, 0)
+        } else {
+            (&self.cos_half, &self.sin_half, pos_offset)
+        }
     }
 
     pub(super) fn ensure_workspace<'a>(
@@ -421,6 +477,56 @@ impl LoopedQ4FusedMetalLm {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_chunk_into(
+        &self,
+        ws: &mut Q4Workspace,
+        tokens: &[u32],
+        seq_len: usize,
+        pos_offset: usize,
+        kv_write_offset: usize,
+        kv_len_after: usize,
+        mode: LogitMode,
+        allow_mol_early_exit: bool,
+        bidirectional_block: bool,
+    ) -> Result<(usize, usize), String> {
+        match self.scheme {
+            QuantScheme::Q4Group64 => self.forward_chunk_mono_into::<Q4Kernel>(
+                ws,
+                tokens,
+                seq_len,
+                pos_offset,
+                kv_write_offset,
+                kv_len_after,
+                mode,
+                allow_mol_early_exit,
+                bidirectional_block,
+            ),
+            QuantScheme::Q8Group64 => self.forward_chunk_mono_into::<Q8Kernel>(
+                ws,
+                tokens,
+                seq_len,
+                pos_offset,
+                kv_write_offset,
+                kv_len_after,
+                mode,
+                allow_mol_early_exit,
+                bidirectional_block,
+            ),
+            QuantScheme::Q4MixedQ8 => self.forward_chunk_mono_into::<Q4MixedQ8Kernel>(
+                ws,
+                tokens,
+                seq_len,
+                pos_offset,
+                kv_write_offset,
+                kv_len_after,
+                mode,
+                allow_mol_early_exit,
+                bidirectional_block,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_chunk(
         &self,
         ws: &mut Q4Workspace,
@@ -433,40 +539,32 @@ impl LoopedQ4FusedMetalLm {
         allow_mol_early_exit: bool,
         bidirectional_block: bool,
     ) -> Result<(StepOutput, usize), String> {
-        match self.scheme {
-            QuantScheme::Q4Group64 => self.forward_chunk_mono::<Q4Kernel>(
-                ws,
-                tokens,
-                seq_len,
-                pos_offset,
-                kv_write_offset,
-                kv_len_after,
-                mode,
-                allow_mol_early_exit,
-                bidirectional_block,
-            ),
-            QuantScheme::Q8Group64 => self.forward_chunk_mono::<Q8Kernel>(
-                ws,
-                tokens,
-                seq_len,
-                pos_offset,
-                kv_write_offset,
-                kv_len_after,
-                mode,
-                allow_mol_early_exit,
-                bidirectional_block,
-            ),
-            QuantScheme::Q4MixedQ8 => self.forward_chunk_mono::<Q4MixedQ8Kernel>(
-                ws,
-                tokens,
-                seq_len,
-                pos_offset,
-                kv_write_offset,
-                kv_len_after,
-                mode,
-                allow_mol_early_exit,
-                bidirectional_block,
-            ),
-        }
+        let is_logits = matches!(
+            mode,
+            LogitMode::LastTokenOnly { greedy: false } | LogitMode::AllTokensLogits
+        );
+        let is_argmax = matches!(
+            mode,
+            LogitMode::LastTokenOnly { greedy: true } | LogitMode::AllTokensGreedy
+        );
+        let (out_len, used_loops) = self.forward_chunk_into(
+            ws,
+            tokens,
+            seq_len,
+            pos_offset,
+            kv_write_offset,
+            kv_len_after,
+            mode,
+            allow_mol_early_exit,
+            bidirectional_block,
+        )?;
+        let out = if is_argmax {
+            StepOutput::Argmax(ws.host_argmax_u32[..out_len].to_vec())
+        } else if is_logits {
+            StepOutput::Logits(ws.host_logits_f16[..out_len].to_vec())
+        } else {
+            StepOutput::None
+        };
+        Ok((out, used_loops))
     }
 }

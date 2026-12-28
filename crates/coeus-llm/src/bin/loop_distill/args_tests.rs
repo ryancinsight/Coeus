@@ -433,3 +433,16 @@ fn build_block_diffusion_sample_keeps_anchors_clean_and_cleans_boundary_loss() {
         "expected full={saw_full}, prefix={saw_prefix}, partial={saw_partial}"
     );
 }
+
+#[test]
+fn parse_loop_distill_accepts_diffusion_exact_nar_mode() {
+    let parsed = parse_loop_distill_args(&to_vec(&["--scratch", "--nar-mode", "diffusion-exact"]))
+        .expect("valid diffusion-exact flag")
+        .expect("not help");
+    assert_eq!(parsed.nar_mode, super::args::NarCliMode::DiffusionExact);
+    let alias =
+        parse_loop_distill_args(&to_vec(&["--scratch", "--nar-mode", "block-diffusion-exact"]))
+            .expect("valid alias")
+            .expect("not help");
+    assert_eq!(alias.nar_mode, super::args::NarCliMode::DiffusionExact);
+}

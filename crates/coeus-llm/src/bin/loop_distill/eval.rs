@@ -209,7 +209,7 @@ pub(crate) fn run_looped_quant_eval_and_bench<B>(
     template: ChatTemplate,
     max_new_tokens_override: Option<usize>,
     scratch: bool,
-    nar_cfg: Option<BlockNarConfig>,
+    nar_spec: Option<(BlockNarConfig, bool)>,
 ) -> Result<(), String>
 where
     B: coeus_nn::SdpAttentionDispatch<f32>
@@ -326,13 +326,26 @@ where
         .map_err(|e| e.to_string())?;
     }
 
-    if let Some(nc) = nar_cfg {
-        let nar = q_model.generate_block_nar_with_metrics(prompt_ids, gen_cfg, &nc)?;
+    if let Some((nc, verified_diffusion)) = nar_spec {
+        let is_exact_mode =
+            verified_diffusion || nc.mode == coeus_llm::BlockNarMode::JacobiExact;
+        let run_nar = |p: &[usize], gc: &GenerationConfig| {
+            if verified_diffusion {
+                q_model.generate_block_diffusion_verified_with_metrics(p, gc, &nc)
+            } else {
+                q_model.generate_block_nar_with_metrics(p, gc, &nc)
+            }
+        };
+        let nar = run_nar(prompt_ids, gen_cfg)?;
         let nar_txt = tokenizer.decode(&nar.generation.tokens);
         let nar_tele = crate::format_quant_telemetry(dtype_label, &nar.telemetry);
-        let mode_lbl = match nc.mode {
-            coeus_llm::BlockNarMode::JacobiExact => "jacobi",
-            coeus_llm::BlockNarMode::BlockDiffusion => "block-diffusion",
+        let mode_lbl = if verified_diffusion {
+            "diffusion-exact"
+        } else {
+            match nc.mode {
+                coeus_llm::BlockNarMode::JacobiExact => "jacobi",
+                coeus_llm::BlockNarMode::BlockDiffusion => "block-diffusion",
+            }
         };
         write_line(&format!(
             "{label} NAR ({mode_lbl}, K={}, {dtype_label}, B=1): tok/s={:.1} prefill_ms={:.1} decode_ms={:.1} tokens={} steps={} tok/step={:.2} accept={:.1}% avg_loops={:.2} | {nar_tele}\n  output: {:?}",
@@ -368,12 +381,12 @@ where
                 };
                 let (p_ids, g_cfg) =
                     prepare_generate_inputs(tokenizer, &probe.prompt, cap, 0.0, 1.0, template);
-                let ar_ref = if nc.mode == coeus_llm::BlockNarMode::JacobiExact {
+                let ar_ref = if is_exact_mode {
                     Some(q_model.generate_with_metrics(&p_ids, &g_cfg)?)
                 } else {
                     None
                 };
-                let g = q_model.generate_block_nar_with_metrics(&p_ids, &g_cfg, &nc)?;
+                let g = run_nar(&p_ids, &g_cfg)?;
                 if let Some(ref ar) = ar_ref {
                     if ar.generation.tokens == g.generation.tokens {
                         exact_parity += 1;
@@ -418,7 +431,7 @@ where
                 .map_err(|e| e.to_string())?;
             }
             let n = suite.probes.len().max(1) as f64;
-            let parity_summary = if nc.mode == coeus_llm::BlockNarMode::JacobiExact {
+            let parity_summary = if is_exact_mode {
                 format!(" exact_parity={exact_parity}/{}", suite.probes.len())
             } else {
                 String::new()

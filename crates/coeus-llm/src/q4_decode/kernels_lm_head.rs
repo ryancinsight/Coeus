@@ -173,3 +173,65 @@ pub(crate) fn download_step_output(
         }
     }
 }
+
+/// Download logits or argmax output directly into reusable host staging buffers on `ws`
+/// (zero heap allocations in steady state), returning the valid element count.
+pub(crate) fn download_step_output_into(
+    device: &MetalDevice,
+    ws: &mut Q4Workspace,
+    seq_len: usize,
+    m: usize,
+    vocab: usize,
+    mode: &LogitMode,
+) -> Result<usize, String> {
+    match *mode {
+        LogitMode::None => Ok(0),
+        LogitMode::LastTokenOnly { greedy: true } => {
+            let n = ws.batch;
+            if ws.host_argmax_u32.len() < n {
+                ws.host_argmax_u32.resize(n, 0);
+            }
+            device
+                .download(&ws.last_argmax_buf, &mut ws.host_argmax_u32[..n])
+                .map_err(|e| e.to_string())?;
+            Ok(n)
+        }
+        LogitMode::LastTokenOnly { greedy: false } => {
+            let n = ws.batch * vocab;
+            if ws.host_logits_f16.len() < n {
+                ws.host_logits_f16.resize(n, F16::from_f32(0.0));
+            }
+            device
+                .download(&ws.last_logits_buf, &mut ws.host_logits_f16[..n])
+                .map_err(|e| e.to_string())?;
+            Ok(n)
+        }
+        LogitMode::AllTokensGreedy => {
+            let abuf = ws.scratch_by_seq[seq_len]
+                .as_ref()
+                .and_then(|s| s.argmax_buf.as_ref())
+                .ok_or_else(|| "missing argmax_buf after AllTokensGreedy".to_owned())?;
+            if ws.host_argmax_u32.len() < m {
+                ws.host_argmax_u32.resize(m, 0);
+            }
+            device
+                .download(abuf, &mut ws.host_argmax_u32[..m])
+                .map_err(|e| e.to_string())?;
+            Ok(m)
+        }
+        LogitMode::AllTokensLogits => {
+            let lbuf = ws.scratch_by_seq[seq_len]
+                .as_ref()
+                .and_then(|s| s.logits_buf.as_ref())
+                .ok_or_else(|| "missing logits_buf after AllTokensLogits".to_owned())?;
+            let n = m * vocab;
+            if ws.host_logits_f16.len() < n {
+                ws.host_logits_f16.resize(n, F16::from_f32(0.0));
+            }
+            device
+                .download(lbuf, &mut ws.host_logits_f16[..n])
+                .map_err(|e| e.to_string())?;
+            Ok(n)
+        }
+    }
+}

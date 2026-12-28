@@ -14,7 +14,7 @@ mod jacobi;
 use super::looped::LoopedQ4FusedMetalLm;
 use super::workspace::{
     build_telemetry, empty_telemetry, is_stop_token, snapshot_metal_stats, validate_prompt_u32,
-    LogitMode, StepOutput,
+    LogitMode,
 };
 use super::{Q4DecodeTelemetry, Q4_MAX_BATCH_SIZE};
 use crate::generate::{validate_generation_config, GenerationConfig, GenerationOutput};
@@ -116,6 +116,12 @@ fn validate_block_nar_config(nar_cfg: &BlockNarConfig) -> Result<usize, String> 
     Ok(nar_cfg.block_size)
 }
 
+pub(super) enum NarExecMode {
+    JacobiExact,
+    BlockDiffusion,
+    DiffusionExact,
+}
+
 impl LoopedQ4FusedMetalLm {
     fn reset_all_sparse_mol_loop_counts(
         &self,
@@ -180,13 +186,50 @@ impl LoopedQ4FusedMetalLm {
         cfg: &GenerationConfig,
         nar_cfg: &BlockNarConfig,
     ) -> Result<LoopedQ4BlockNarOutput, String> {
+        let exec_mode = match nar_cfg.mode {
+            BlockNarMode::JacobiExact => NarExecMode::JacobiExact,
+            BlockNarMode::BlockDiffusion => NarExecMode::BlockDiffusion,
+        };
+        self.generate_block_nar_internal(prompt_ids, cfg, nar_cfg, exec_mode)
+    }
+
+    /// Generate tokens using lossless verified `BlockDiffusion` (`DiffusionExact`):
+    /// drafts `K - 1` tokens with `1..=max_refinement_steps` bidirectional masked
+    /// passes and verifies them with a single causal pass, guaranteeing **100%
+    /// token-for-token parity** with greedy autoregressive decoding.
+    ///
+    /// Non-greedy configs fall back cleanly to [`Self::generate_with_metrics`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid prompt/config or Metal dispatch failure.
+    pub fn generate_block_diffusion_verified_with_metrics(
+        &self,
+        prompt_ids: &[usize],
+        cfg: &GenerationConfig,
+        nar_cfg: &BlockNarConfig,
+    ) -> Result<LoopedQ4BlockNarOutput, String> {
+        self.generate_block_nar_internal(prompt_ids, cfg, nar_cfg, NarExecMode::DiffusionExact)
+    }
+
+    fn generate_block_nar_internal(
+        &self,
+        prompt_ids: &[usize],
+        cfg: &GenerationConfig,
+        nar_cfg: &BlockNarConfig,
+        exec_mode: NarExecMode,
+    ) -> Result<LoopedQ4BlockNarOutput, String> {
         let block_k = validate_block_nar_config(nar_cfg)?;
         let prompt_u32 =
             validate_prompt_u32(&self.config.base, self.max_supported_pos(), prompt_ids)?;
         validate_generation_config(cfg)?;
 
         let is_greedy = cfg.temperature <= 1e-6 && (cfg.repetition_penalty - 1.0).abs() <= 1e-9;
-        if nar_cfg.mode == BlockNarMode::JacobiExact && !is_greedy {
+        if matches!(
+            exec_mode,
+            NarExecMode::JacobiExact | NarExecMode::DiffusionExact
+        ) && !is_greedy
+        {
             let single = self.generate_with_metrics(prompt_ids, cfg)?;
             let steps = single.generation.decode_tokens;
             return Ok(LoopedQ4BlockNarOutput {
@@ -231,7 +274,10 @@ impl LoopedQ4FusedMetalLm {
             .map_err(|_| "LoopedQ4 workspace mutex poisoned".to_owned())?;
         let ws = self.ensure_workspace(&mut ws_guard, 1, max_total)?;
 
-        let resolved_mask_id = if nar_cfg.mode == BlockNarMode::BlockDiffusion {
+        let resolved_mask_id = if matches!(
+            exec_mode,
+            NarExecMode::BlockDiffusion | NarExecMode::DiffusionExact
+        ) {
             let vocab = self.config.base.vocab_size;
             Some(match nar_cfg.mask_token_id {
                 Some(id) if id >= vocab => {
@@ -259,19 +305,17 @@ impl LoopedQ4FusedMetalLm {
 
         let prefill_start = Instant::now();
         let mut pos = 0usize;
-        let mut first_out = StepOutput::None;
-        let prefill_greedy = resolved_mask_id.is_none();
         while pos < prompt_u32.len() {
             let chunk = (prompt_u32.len() - pos).min(FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q);
             let is_last = pos + chunk == prompt_u32.len();
             let mode = if is_last {
-                LogitMode::LastTokenOnly {
-                    greedy: prefill_greedy,
-                }
+                // 4-byte GPU-argmax fast-path for all modes; fall back to host logits
+                // only if the predicted anchor happens to equal `mask_id`.
+                LogitMode::LastTokenOnly { greedy: true }
             } else {
                 LogitMode::None
             };
-            let (out, _) = self.forward_chunk(
+            let _ = self.forward_chunk_into(
                 ws,
                 &prompt_u32[pos..pos + chunk],
                 chunk,
@@ -282,20 +326,28 @@ impl LoopedQ4FusedMetalLm {
                 false,
                 false,
             )?;
-            if is_last {
-                first_out = out;
-            }
             pos += chunk;
         }
-        let cur_tok = match (first_out, resolved_mask_id) {
-            (StepOutput::Argmax(first_ids), None) => first_ids[0] as usize,
-            (StepOutput::Logits(f16_logits), Some(mask_id)) => {
-                let mut row_f32 = vec![0.0_f32; self.config.base.vocab_size];
-                eunomia::F16::widen_slice(&f16_logits[..self.config.base.vocab_size], &mut row_f32);
-                diffusion::row_argmax_f32(&row_f32, Some(mask_id))
+        let mut cur_tok = ws.host_argmax_u32[0] as usize;
+        if let Some(mask_id) = resolved_mask_id {
+            if cur_tok == mask_id {
+                let vocab = self.config.base.vocab_size;
+                if ws.host_logits_f16.len() < vocab {
+                    ws.host_logits_f16.resize(vocab, eunomia::F16::from_f32(0.0));
+                }
+                self.device
+                    .download(&ws.last_logits_buf, &mut ws.host_logits_f16[..vocab])
+                    .map_err(|e| e.to_string())?;
+                if ws.host_row_f32.len() < vocab {
+                    ws.host_row_f32.resize(vocab, 0.0);
+                }
+                eunomia::F16::widen_slice(
+                    &ws.host_logits_f16[..vocab],
+                    &mut ws.host_row_f32[..vocab],
+                );
+                cur_tok = diffusion::row_argmax_f32(&ws.host_row_f32[..vocab], Some(mask_id));
             }
-            _ => return Err("Block-NAR prefill returned unexpected output".to_owned()),
-        };
+        }
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1e3;
 
         if is_stop_token(&self.config.base, cfg, cur_tok) {
@@ -335,8 +387,8 @@ impl LoopedQ4FusedMetalLm {
         self.reset_all_sparse_mol_loop_counts(ws)?;
         let decode_start = Instant::now();
 
-        match nar_cfg.mode {
-            BlockNarMode::JacobiExact => self.run_jacobi_exact_loop(
+        match exec_mode {
+            NarExecMode::JacobiExact => self.run_jacobi_exact_loop(
                 ws,
                 cfg,
                 nar_cfg,
@@ -347,13 +399,26 @@ impl LoopedQ4FusedMetalLm {
                 &mut history,
                 &mut stats,
             )?,
-            BlockNarMode::BlockDiffusion => self.run_block_diffusion_loop(
+            NarExecMode::BlockDiffusion => self.run_block_diffusion_loop(
                 ws,
                 cfg,
                 nar_cfg,
                 block_k,
                 pos,
                 cur_tok,
+                resolved_mask_id.ok_or("missing resolved mask_id")?,
+                &mut generated,
+                &mut history,
+                &mut stats,
+            )?,
+            NarExecMode::DiffusionExact => self.run_block_diffusion_verified_loop(
+                ws,
+                cfg,
+                nar_cfg,
+                block_k,
+                pos,
+                cur_tok,
+                resolved_mask_id.ok_or("missing resolved mask_id")?,
                 &mut generated,
                 &mut history,
                 &mut stats,

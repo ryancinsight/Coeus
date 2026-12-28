@@ -3,7 +3,7 @@
 use super::{BlockNarConfig, NarLoopCounters};
 use crate::generate::{prompt_lookup_draft, GenerationConfig};
 use crate::q4_decode::looped::LoopedQ4FusedMetalLm;
-use crate::q4_decode::workspace::{is_stop_token, snapshot_metal_stats, LogitMode, StepOutput};
+use crate::q4_decode::workspace::{is_stop_token, snapshot_metal_stats, LogitMode};
 
 impl LoopedQ4FusedMetalLm {
     #[allow(clippy::too_many_arguments)]
@@ -21,9 +21,10 @@ impl LoopedQ4FusedMetalLm {
     ) -> Result<(), String> {
         let mut jacobi_carry: Vec<usize> = Vec::with_capacity(block_k);
         let mut block_toks: Vec<u32> = Vec::with_capacity(block_k);
+        let mut drafts: Vec<usize> = Vec::with_capacity(block_k);
         while generated.len() < cfg.max_new_tokens && pos < self.max_supported_pos() {
             // When log-length attention scaling activates past `rope_table_cap`,
-            // `forward_chunk` applies `log_length_attention_scale(pos + cur_k)` to all
+            // `forward_chunk_into` applies `log_length_attention_scale(pos + cur_k)` to all
             // rows; drop to `cur_k = 1` to preserve exact token-for-token AR parity.
             let log_scale_active = self.config.log_length_scale_alpha > 0.0
                 && pos.saturating_add(block_k) > self.config.rope_table_cap;
@@ -40,12 +41,12 @@ impl LoopedQ4FusedMetalLm {
             }
             // Build hybrid draft: [cur_tok, d_1, ..., d_{cur_k - 1}]
             let max_draft = cur_k - 1;
-            let mut drafts: Vec<usize> = Vec::with_capacity(max_draft);
+            drafts.clear();
             if max_draft > 0 && nar_cfg.ngram_max > 0 {
                 for n in (1..=nar_cfg.ngram_max).rev() {
                     let cand = prompt_lookup_draft(history, n, max_draft);
                     if !cand.is_empty() {
-                        drafts = cand;
+                        drafts.extend_from_slice(&cand);
                         break;
                     }
                 }
@@ -62,12 +63,12 @@ impl LoopedQ4FusedMetalLm {
                 drafts.push(cur_tok);
             }
             block_toks.clear();
-            block_toks.push(cur_tok as u32);
+            block_toks.push(u32::try_from(cur_tok).map_err(|_| "token id overflow".to_owned())?);
             for &d in &drafts {
-                block_toks.push(d as u32);
+                block_toks.push(u32::try_from(d).map_err(|_| "draft token id overflow".to_owned())?);
             }
 
-            let (out, used_loops) = self.forward_chunk(
+            let (_out_len, used_loops) = self.forward_chunk_into(
                 ws,
                 &block_toks,
                 cur_k,
@@ -78,9 +79,7 @@ impl LoopedQ4FusedMetalLm {
                 true,
                 false,
             )?;
-            let StepOutput::Argmax(preds) = out else {
-                return Err("JacobiExact forward_chunk returned no argmax".to_owned());
-            };
+            let preds = &ws.host_argmax_u32[..cur_k];
             stats.block_steps += 1;
             stats.total_draft_tokens += max_draft;
             stats.total_rows_verified += cur_k;

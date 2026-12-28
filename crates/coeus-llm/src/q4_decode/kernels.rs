@@ -1,6 +1,8 @@
-pub(crate) use super::kernels_lm_head::{download_step_output, execute_lm_head_into};
+pub(crate) use super::kernels_lm_head::{
+    download_step_output, download_step_output_into, execute_lm_head_into,
+};
 pub(crate) use super::kernels_routing::{encode_moe_ffn_sparse_into, encode_moh_router_into};
-use super::weights::{Q4Layer, QuantizedFfn, QuantizedSwiGlu};
+use super::weights::{MetalMohGate, Q4Layer, QuantizedFfn, QuantizedSwiGlu};
 use super::workspace::{hephaestus_core_err, LogitMode, Q4StepScratch};
 use super::QuantKernel;
 use crate::config::CausalLmConfig;
@@ -140,22 +142,21 @@ impl StepLayouts {
     }
 }
 
-/// Execute quantized attention (either standard KV-write or read-only Shared-KV
-/// `q_only` path) + Flash-Decode (or zero-KV-bandwidth head-masked SparseMoH
-/// Flash-Decode) + `o_proj` (head-masked when `d_head` is a multiple of 64).
+/// Execute quantized attention up through `flash_decode*` and optional `attn_transpose`,
+/// leaving the attention output in `scratch.attn_merged_buf` (`seq_len > 1`) or
+/// `scratch.attn_raw_buf` (`seq_len == 1`).
 ///
-/// Leaves the attention output delta `[m, d]` in `scratch.proj_buf`.
-/// When `layer.moh.is_some()`, executes 100% on GPU inside the active batch.
+/// Returns the optional `(moh_gate, moh_weights_buf)` pair for callers that run `o_proj`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_layer_attention_into<K: QuantKernel>(
+pub(crate) fn execute_layer_attention_pre_o_into<'a, K: QuantKernel>(
     dev: &MetalDevice,
     cfg: &CausalLmConfig,
-    layer: &Q4Layer,
+    layer: &'a Q4Layer,
     cos_half: &MetalBuffer<F16>,
     sin_half: &MetalBuffer<F16>,
     k_cache: &MetalBuffer<F16>,
     v_cache: &MetalBuffer<F16>,
-    scratch: &Q4StepScratch,
+    scratch: &'a Q4StepScratch,
     l: &StepLayouts,
     pos_offset: usize,
     kv_stride: usize,
@@ -163,7 +164,7 @@ pub(crate) fn execute_layer_attention_into<K: QuantKernel>(
     kv_len_after: usize,
     shared_kv_readonly: bool,
     bidirectional_block: bool,
-) -> Result<(), HephaestusError> {
+) -> Result<Option<(&'a MetalMohGate, &'a MetalBuffer<F16>)>, HephaestusError> {
     let moh_buf = if let Some(ref moh) = layer.moh {
         let mbuf = scratch
             .moh_weights_buf
@@ -418,6 +419,51 @@ pub(crate) fn execute_layer_attention_into<K: QuantKernel>(
             )?;
         }
     }
+
+    Ok(moh_buf)
+}
+
+/// Execute quantized attention (either standard KV-write or read-only Shared-KV
+/// `q_only` path) + Flash-Decode (or zero-KV-bandwidth head-masked SparseMoH
+/// Flash-Decode) + `o_proj` (head-masked when `d_head` is a multiple of 64).
+///
+/// Leaves the attention output delta `[m, d]` in `scratch.proj_buf`.
+/// When `layer.moh.is_some()`, executes 100% on GPU inside the active batch.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_layer_attention_into<K: QuantKernel>(
+    dev: &MetalDevice,
+    cfg: &CausalLmConfig,
+    layer: &Q4Layer,
+    cos_half: &MetalBuffer<F16>,
+    sin_half: &MetalBuffer<F16>,
+    k_cache: &MetalBuffer<F16>,
+    v_cache: &MetalBuffer<F16>,
+    scratch: &Q4StepScratch,
+    l: &StepLayouts,
+    pos_offset: usize,
+    kv_stride: usize,
+    kv_write_offset: usize,
+    kv_len_after: usize,
+    shared_kv_readonly: bool,
+    bidirectional_block: bool,
+) -> Result<(), HephaestusError> {
+    let moh_buf = execute_layer_attention_pre_o_into::<K>(
+        dev,
+        cfg,
+        layer,
+        cos_half,
+        sin_half,
+        k_cache,
+        v_cache,
+        scratch,
+        l,
+        pos_offset,
+        kv_stride,
+        kv_write_offset,
+        kv_len_after,
+        shared_kv_readonly,
+        bidirectional_block,
+    )?;
 
     let attn_for_o = match (&scratch.attn_merged_buf, l.seq_len > 1) {
         (Some(ref merged), true) => merged,

@@ -567,3 +567,183 @@ fn block_bidirectional_training_updates_nar_mask_embed_with_frozen_embeddings() 
         .sum();
     assert!(delta > 1e-6, "nar_mask_embed must update (delta={delta})");
 }
+
+#[test]
+fn diffusion_exact_matches_ar_parity_with_baked_mask_4d_sparse_and_log_scale() {
+    if !coeus_metal::metal_supports_f16().unwrap_or(false) {
+        return;
+    }
+    let _guard = METAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prompt: Vec<usize> = vec![1, 5, 9, 13, 17, 5, 9, 13];
+    let gen_cfg = greedy_cfg(16);
+
+    // 1. Full-4D sparse + baked nar_mask_embed + exact AR parity (K=4, ref_steps=1 and 2).
+    let mut moh = MixtureOfHeadsConfig::kv_grouped(2, 1, 1);
+    moh.routed_window_size = Some(64);
+    let mut moe = MoeConfig::with_shared_expert(4, 2, 128, 64);
+    moe.routed_scale_init = 0.0;
+    let sparse_cfg = LoopedConfig {
+        base: base_tiny_config(256),
+        prelude_layers: 1,
+        core_blocks: 2,
+        num_loops: 3,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: false,
+        log_length_scale_alpha: 0.0,
+        rope_table_cap: 128,
+        mol: MolConfig {
+            enabled: true,
+            target_avg_loops: 1.5,
+            budget_loss_weight: 0.05,
+            exit_threshold: 0.65,
+            min_loops: 1,
+            sparse_decode: true,
+        },
+        mod_cfg: ModConfig {
+            enabled: true,
+            capacity_ratio: 0.75,
+            decode_threshold: 0.45,
+            aux_loss_weight: 0.01,
+            sparse_decode: true,
+            ..ModConfig::default()
+        },
+        moh: Some(moh),
+        moe: Some(moe),
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+    let mut sparse_cpu = LoopedCausalLm::<f32, MoiraiBackend>::new(sparse_cfg, 0, 907).expect("cpu");
+    let mask_id = sparse_cpu.config.base.resolve_nar_mask_token_id(&[]);
+    sparse_cpu
+        .enable_nar_mask_embedding(mask_id)
+        .expect("enable mask");
+    let sparse_qm = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
+        &sparse_cpu,
+        QuantScheme::Q4MixedQ8,
+        false,
+    )
+    .expect("q4-q8");
+    let ar_sparse = sparse_qm
+        .generate_with_metrics(&prompt, &gen_cfg)
+        .expect("ar sparse");
+    for ref_steps in [1usize, 2usize] {
+        let nar_cfg = BlockNarConfig {
+            mode: BlockNarMode::BlockDiffusion,
+            block_size: 4,
+            max_refinement_steps: ref_steps,
+            confidence_threshold: 0.75,
+            mask_token_id: Some(mask_id),
+            ngram_max: 2,
+        };
+        let _ = sparse_qm
+            .generate_block_diffusion_verified_with_metrics(&prompt, &gen_cfg, &nar_cfg)
+            .expect("warmup diff-exact");
+        let out = sparse_qm
+            .generate_block_diffusion_verified_with_metrics(&prompt, &gen_cfg, &nar_cfg)
+            .expect("diff-exact");
+        assert_eq!(
+            out.generation.tokens, ar_sparse.generation.tokens,
+            "DiffusionExact (ref_steps={ref_steps}) diverged from AR on Full-4D sparse model"
+        );
+        assert_eq!(out.telemetry.steady_bind_group_misses, 0);
+        assert_eq!(out.telemetry.decode_storage_pool_misses, 0);
+    }
+
+    // 2. Log-length attention scaling past `rope_table_cap` drops cleanly to `cur_k = 1`.
+    let cap_cfg = LoopedConfig {
+        base: base_tiny_config(256),
+        prelude_layers: 1,
+        core_blocks: 2,
+        num_loops: 2,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: false,
+        log_length_scale_alpha: 0.25,
+        rope_table_cap: 12,
+        mol: MolConfig {
+            enabled: false,
+            target_avg_loops: 1.5,
+            ..MolConfig::default()
+        },
+        mod_cfg: ModConfig::default(),
+        moh: None,
+        moe: None,
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+    let cap_cpu = LoopedCausalLm::<f32, MoiraiBackend>::new(cap_cfg, 0, 919).expect("cap cpu");
+    let cap_qm = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
+        &cap_cpu,
+        QuantScheme::Q4MixedQ8,
+        false,
+    )
+    .expect("cap q4-q8");
+    let ar_cap = cap_qm.generate_with_metrics(&prompt, &gen_cfg).expect("ar cap");
+    let cap_nar_cfg = BlockNarConfig {
+        mode: BlockNarMode::BlockDiffusion,
+        block_size: 4,
+        max_refinement_steps: 2,
+        confidence_threshold: 0.75,
+        mask_token_id: None,
+        ngram_max: 2,
+    };
+    let cap_out = cap_qm
+        .generate_block_diffusion_verified_with_metrics(&prompt, &gen_cfg, &cap_nar_cfg)
+        .expect("diff-exact cap");
+    assert_eq!(cap_out.generation.tokens, ar_cap.generation.tokens);
+}
+
+#[test]
+fn partial_kv_grow_keeps_workspace_valid_and_matches_fresh_decode() {
+    if !coeus_metal::metal_supports_f16().unwrap_or(false) {
+        return;
+    }
+    let _guard = METAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut base = base_tiny_config(256);
+    base.max_position_embeddings = 1024;
+    let cfg = LoopedConfig {
+        base,
+        prelude_layers: 1,
+        core_blocks: 1,
+        num_loops: 2,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: false,
+        log_length_scale_alpha: 0.0,
+        rope_table_cap: 128,
+        mol: MolConfig {
+            enabled: false,
+            target_avg_loops: 1.5,
+            ..MolConfig::default()
+        },
+        mod_cfg: ModConfig::default(),
+        moh: None,
+        moe: None,
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+    let cpu = LoopedCausalLm::<f32, MoiraiBackend>::new(cfg, 0, 941).expect("cpu");
+    let qm = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
+        &cpu,
+        QuantScheme::Q8Group64,
+        false,
+    )
+    .expect("q8");
+    // Short run allocates kv_stride = 512; long run grows KV caches to 1024 in place.
+    let short_prompt = vec![1usize, 3, 5, 7];
+    let _ = qm
+        .generate_with_metrics(&short_prompt, &greedy_cfg(8))
+        .expect("short decode");
+    let long_prompt: Vec<usize> = (1..=520).map(|i| i % 200 + 1).collect();
+    let long_cfg = greedy_cfg(12);
+    let grown = qm
+        .generate_with_metrics(&long_prompt, &long_cfg)
+        .expect("grown KV decode");
+    qm.clear_workspace();
+    let fresh = qm
+        .generate_with_metrics(&long_prompt, &long_cfg)
+        .expect("fresh KV decode");
+    assert_eq!(
+        grown.generation.tokens, fresh.generation.tokens,
+        "partial KV grow must match fresh workspace decode"
+    );
+    assert_eq!(grown.telemetry.decode_storage_pool_misses, 0);
+}
