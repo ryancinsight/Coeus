@@ -347,3 +347,89 @@ fn parse_and_resolve_router_warmup_lr() {
         );
     }
 }
+
+#[test]
+fn ar_nar_schedule_covers_every_record_for_even_and_odd_corpora() {
+    use super::run::is_nar_distill_step;
+
+    assert!(!is_nar_distill_step(1, 10, 4, 0.0));
+    assert!(is_nar_distill_step(0, 1, 4, 0.35));
+
+    for &n in &[1usize, 2, 3, 4, 10, 48] {
+        let mut saw_ar = vec![false; n];
+        let mut saw_nar = vec![false; n];
+        let total = 2 * n;
+        for local in 0..total {
+            if is_nar_distill_step(local, total, n, 0.35) {
+                saw_nar[local % n] = true;
+            } else {
+                saw_ar[local % n] = true;
+            }
+        }
+        assert!(
+            saw_ar.iter().all(|&v| v),
+            "every record must see AR step for n={n}"
+        );
+        assert!(
+            saw_nar.iter().all(|&v| v),
+            "every record must see NAR step for n={n}"
+        );
+    }
+}
+
+#[test]
+fn build_block_diffusion_sample_keeps_anchors_clean_and_cleans_boundary_loss() {
+    use super::run::build_block_diffusion_sample;
+    use coeus_llm::LoopedDistillSample;
+
+    let mask_id = 999usize;
+    let base = LoopedDistillSample {
+        input_ids: (10..26).collect(),
+        target_ids: (11..27).collect(),
+        assistant_mask: (0..16).map(|i| i >= 3).collect(),
+        teacher_top_ids: None,
+        teacher_top_logprobs: None,
+        top_k: 0,
+        anchor_top_ids: None,
+        anchor_top_logprobs: None,
+        anchor_top_k: 0,
+    };
+    let mut saw_full = false;
+    let mut saw_prefix = false;
+    let mut saw_partial = false;
+    for step in 0..64 {
+        let (masked, bidir) = build_block_diffusion_sample(&base, step, 4, 0.35, mask_id);
+        assert_eq!(bidir, Some((4, 4)));
+        assert!(
+            masked.assistant_mask.iter().any(|&m| m),
+            "at least one active assistant target must remain at step={step}"
+        );
+        // Check each block [4,8), [8,12), [12,16).
+        for blk_start in (4..16).step_by(4) {
+            let blk_end = (blk_start + 4).min(16);
+            // Slot 0 stays clean.
+            assert_eq!(masked.input_ids[blk_start], base.input_ids[blk_start]);
+            // Masked boundary slot before a following block has target disabled.
+            if blk_end < 16 && masked.input_ids[blk_end - 1] == mask_id {
+                assert!(!masked.assistant_mask[blk_end - 1]);
+            }
+            let flags: Vec<bool> = (blk_start + 1..blk_end)
+                .map(|idx| masked.input_ids[idx] == mask_id)
+                .collect();
+            if flags.iter().all(|&m| m) {
+                saw_full = true;
+            } else if flags.iter().any(|&m| m) {
+                let first_m = flags.iter().position(|&m| m).unwrap();
+                if flags[first_m..].iter().all(|&m| m) {
+                    saw_prefix = true;
+                } else {
+                    saw_partial = true;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_full && saw_prefix && saw_partial,
+        "expected full={saw_full}, prefix={saw_prefix}, partial={saw_partial}"
+    );
+}
