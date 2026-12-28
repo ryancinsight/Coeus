@@ -209,6 +209,51 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             + coeus_ops::EmbeddingOps<T>,
         B::Error: From<coeus_core::BackendError>,
     {
+        self.forward_with_rope_shared_kv_batch_row_head_weights_tier_block_bidir_and_mask(
+            x,
+            rope,
+            position_offset,
+            positions,
+            shared_cache,
+            kv_batch_idx,
+            attn_scale_multiplier,
+            head_weights,
+            routed_tier,
+            block_bidir,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::forward_with_rope_shared_kv_batch_row_head_weights_tier_and_block_bidir`]
+    /// accepting an optional reusable `prebuilt_mask` (`[1, n_heads, seq_q, seq_k]` for
+    /// head-tiered MoH or `[1, seq_q, seq_k]` for dense/block-bidirectional attention).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] if `shared_cache` is empty, `kv_batch_idx` is out
+    /// of bounds, shapes disagree, or backend ops fail.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_rope_shared_kv_batch_row_head_weights_tier_block_bidir_and_mask(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        positions: Option<&[usize]>,
+        shared_cache: &KvCache<T, B>,
+        kv_batch_idx: Option<usize>,
+        attn_scale_multiplier: f64,
+        head_weights: Option<&Var<T, B>>,
+        routed_tier: Option<(usize, usize, usize)>,
+        block_bidir: Option<(usize, usize)>,
+        prebuilt_mask: Option<&Var<T, B>>,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>>
+    where
+        B: SdpAttentionDispatch<T>
+            + coeus_ops::RotateHalfOps<T>
+            + coeus_ops::CatOps<T>
+            + coeus_ops::EmbeddingOps<T>,
+        B::Error: From<coeus_core::BackendError>,
+    {
         let x_shape = x.tensor.shape();
         if x_shape.len() != 3 {
             return Err(ModuleError::InvalidRank {
@@ -556,6 +601,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 evicted,
                 tier,
                 block_bidir,
+                prebuilt_mask,
                 &backend,
             )?
         } else if seq_q == 1
@@ -584,8 +630,13 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                     (position_offset..position_offset.saturating_add(seq_q)).collect::<Vec<_>>();
                 &owned_pos
             };
-            let mask_var = if let Some((prefix_len, block_size)) = block_bidir {
-                build_block_bidirectional_mask_var(
+            let owned_mask;
+            let mask_var = if let Some(m) =
+                prebuilt_mask.filter(|m| m.tensor.shape() == [1, seq_q, seq_k])
+            {
+                m
+            } else if let Some((prefix_len, block_size)) = block_bidir {
+                owned_mask = build_block_bidirectional_mask_var(
                     abs_positions,
                     seq_k,
                     sink_len,
@@ -593,11 +644,19 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                     prefix_len,
                     block_size,
                     &backend,
-                )?
+                )?;
+                &owned_mask
             } else {
-                build_positions_causal_mask_var(abs_positions, seq_k, sink_len, evicted, &backend)?
+                owned_mask = build_positions_causal_mask_var(
+                    abs_positions,
+                    seq_k,
+                    sink_len,
+                    evicted,
+                    &backend,
+                )?;
+                &owned_mask
             };
-            let masked = coeus_autograd::add(&scores, &mask_var)?;
+            let masked = coeus_autograd::add(&scores, mask_var)?;
             let probs = coeus_autograd::softmax(&masked, 2)?;
             coeus_autograd::matmul(&probs, &v_flat)?
         };

@@ -253,6 +253,78 @@ pub(crate) fn build_block_bidirectional_mask_var<
     )?)
 }
 
+/// Build a reusable head-tiered additive attention mask `[1, n_heads, seq_q, seq_k]`
+/// matching Hephaestus `HeadMaskedFlashDecodeConfig` (with optional intra-block
+/// bidirectional masking `block_bidir = Some((prefix_len, block_size))`).
+///
+/// # Errors
+///
+/// Returns [`ModuleError`] if `routed_window_size == 0` or tensor upload fails.
+#[allow(clippy::too_many_arguments)]
+pub fn build_head_tiered_attention_mask<
+    T: Float + FloatElement,
+    B: coeus_ops::BackendOps<T> + Default,
+>(
+    n_heads: usize,
+    n_kv_heads: usize,
+    seq_k: usize,
+    q_positions: &[usize],
+    sink_len: usize,
+    evicted: usize,
+    num_shared_kv_heads: usize,
+    routed_window_size: usize,
+    routed_sink_tokens: usize,
+    block_bidir: Option<(usize, usize)>,
+    backend: &B,
+) -> Result<Var<T, B>, ModuleError<B::Error>>
+where
+    B::Error: From<coeus_core::BackendError>,
+{
+    build_head_tiered_causal_mask_var(
+        n_heads,
+        n_kv_heads,
+        seq_k,
+        q_positions,
+        sink_len,
+        evicted,
+        num_shared_kv_heads,
+        routed_window_size,
+        routed_sink_tokens,
+        block_bidir,
+        backend,
+    )
+}
+
+/// Build a reusable additive block-causal / intra-block bidirectional mask
+/// `[1, seq_q, seq_k]` for block-diffusion training and evaluation.
+///
+/// # Errors
+///
+/// Returns [`ModuleError`] on tensor creation/upload failure.
+#[allow(clippy::too_many_arguments)]
+pub fn build_block_bidirectional_attention_mask<
+    T: Float + FloatElement,
+    B: coeus_ops::BackendOps<T> + Default,
+>(
+    q_positions: &[usize],
+    seq_k: usize,
+    sink_len: usize,
+    evicted: usize,
+    prefix_len: usize,
+    block_size: usize,
+    backend: &B,
+) -> Result<Var<T, B>, ModuleError<B::Error>> {
+    build_block_bidirectional_mask_var(
+        q_positions,
+        seq_k,
+        sink_len,
+        evicted,
+        prefix_len,
+        block_size,
+        backend,
+    )
+}
+
 /// Explicit scaled dot-product attention with a head-tiered causal additive mask.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn explicit_head_tiered_attention<
@@ -273,6 +345,7 @@ pub(crate) fn explicit_head_tiered_attention<
     evicted: usize,
     routed_tier: (usize, usize, usize),
     block_bidir: Option<(usize, usize)>,
+    prebuilt_mask: Option<&Var<T, B>>,
     backend: &B,
 ) -> Result<Var<T, B>, ModuleError<B::Error>>
 where
@@ -283,21 +356,29 @@ where
     let q_scaled = coeus_autograd::mul(q_flat, &scale_v)?;
     let k_t = coeus_autograd::permute(k_flat, &[0, 2, 1])?;
     let scores = coeus_autograd::matmul(&q_scaled, &k_t)?;
-    let mask_4d = build_head_tiered_causal_mask_var(
-        n_heads,
-        n_kv_heads,
-        seq_k,
-        q_positions,
-        sink_len,
-        evicted,
-        num_shared_kv,
-        r_win,
-        r_sink,
-        block_bidir,
-        backend,
-    )?;
+    let owned_mask;
+    let mask_4d = if let Some(m) =
+        prebuilt_mask.filter(|m| m.tensor.shape() == [1, n_heads, seq_q, seq_k])
+    {
+        m
+    } else {
+        owned_mask = build_head_tiered_causal_mask_var(
+            n_heads,
+            n_kv_heads,
+            seq_k,
+            q_positions,
+            sink_len,
+            evicted,
+            num_shared_kv,
+            r_win,
+            r_sink,
+            block_bidir,
+            backend,
+        )?;
+        &owned_mask
+    };
     let scores_4d = coeus_autograd::reshape(&scores, [batch, n_heads, seq_q, seq_k])?;
-    let masked_4d = coeus_autograd::add(&scores_4d, &mask_4d)?;
+    let masked_4d = coeus_autograd::add(&scores_4d, mask_4d)?;
     let masked = coeus_autograd::reshape(&masked_4d, [batch * n_heads, seq_q, seq_k])?;
     let probs = coeus_autograd::softmax(&masked, 2)?;
     Ok(coeus_autograd::matmul(&probs, v_flat)?)

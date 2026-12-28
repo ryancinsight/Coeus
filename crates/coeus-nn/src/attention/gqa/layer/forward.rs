@@ -286,6 +286,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 0,
                 tier,
                 block_bidir,
+                prebuilt_mask,
                 &backend,
             )?
         } else if seq_q == 1 && seq_k >= 1 && block_bidir.is_none() && prebuilt_mask.is_none() {
@@ -307,7 +308,9 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             let k_t = coeus_autograd::permute(&k_flat, &[0, 2, 1])?;
             let mut scores = coeus_autograd::matmul(&q_scaled, &k_t)?;
             let owned_mask;
-            let mask_var = if let Some(m) = prebuilt_mask.filter(|m| m.tensor.shape()[2] == seq_k) {
+            let mask_var = if let Some(m) =
+                prebuilt_mask.filter(|m| m.tensor.shape() == [1, seq_q, seq_k])
+            {
                 m
             } else if let Some((prefix_len, block_size)) = block_bidir {
                 let q_positions: Vec<usize> =
