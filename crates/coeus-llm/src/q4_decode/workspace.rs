@@ -3,7 +3,7 @@ use super::{Q4DecodeTelemetry, Q4WeightStats};
 use crate::config::CausalLmConfig;
 use crate::generate::GenerationConfig;
 use coeus_metal::fused_q4::{
-    Buffer, ComputeDevice, HephaestusError, MetalBuffer, MetalDevice,
+    Buffer, ComputeDevice, DeviceBuffer, HephaestusError, MetalBuffer, MetalDevice,
     FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q,
 };
 use coeus_metal::{
@@ -325,7 +325,7 @@ impl Q4StepScratch {
         let sparse_depth = if extra.need_sparse_mol_mod {
             Some(SparseDepthScratch::allocate(
                 dev,
-                batch,
+                m,
                 d,
                 extra.sparse_num_loops,
             )?)
@@ -362,12 +362,16 @@ impl Q4StepScratch {
     pub(crate) fn ensure_sparse_depth(
         &mut self,
         dev: &MetalDevice,
-        batch: usize,
+        rows: usize,
         d: usize,
         num_loops: usize,
     ) -> Result<(), String> {
-        if self.sparse_depth.is_none() {
-            self.sparse_depth = Some(SparseDepthScratch::allocate(dev, batch, d, num_loops)?);
+        let needs_alloc = self
+            .sparse_depth
+            .as_ref()
+            .is_none_or(|sd| sd.mol_remain_buf.len() < rows);
+        if needs_alloc {
+            self.sparse_depth = Some(SparseDepthScratch::allocate(dev, rows, d, num_loops)?);
         }
         Ok(())
     }

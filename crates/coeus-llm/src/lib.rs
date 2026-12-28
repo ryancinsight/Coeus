@@ -19,6 +19,8 @@ pub mod generate;
 pub mod hybrid;
 /// Looped/recurrent-depth causal language model with MoL, Shared-KV, and MoD routing.
 pub mod looped;
+/// CPU reference bidirectional intra-block forward pass for looped block-diffusion NAR.
+pub mod looped_nar_cpu;
 /// Decoder-only causal language model (`Llama`, `Qwen2.5`, `Qwen3`).
 pub mod model;
 /// Reusable continual distillation pipelines, checkpointing, and lineage manifests.
@@ -46,9 +48,10 @@ pub use looped::{
 pub use model::{BlockRoutingAux, CausalLm, DecoderBlock, MaybeLoraLinear, SwiGluMlp};
 #[cfg(feature = "metal")]
 pub use q4_decode::{
-    evaluate_answer_suite_q4, LoopedQ4BatchedOutput, LoopedQ4FusedMetalLm,
-    LoopedQ4GenerationOutput, Q4BatchedOutput, Q4DecodeTelemetry, Q4FusedMetalLm,
-    Q4GenerationOutput, Q4SpeculativeOutput, Q4WeightStats, QuantScheme, Q4_MAX_BATCH_SIZE,
+    evaluate_answer_suite_q4, BlockNarConfig, BlockNarMode, LoopedQ4BatchedOutput,
+    LoopedQ4BlockNarOutput, LoopedQ4FusedMetalLm, LoopedQ4GenerationOutput, Q4BatchedOutput,
+    Q4DecodeTelemetry, Q4FusedMetalLm, Q4GenerationOutput, Q4SpeculativeOutput, Q4WeightStats,
+    QuantScheme, Q4_MAX_BATCH_SIZE,
 };
 pub use tokenizer::{
     BpeTokenizer, ByteTokenizer, ChatRole, ChatTemplate, ChatTurn, EncodedConversation,
