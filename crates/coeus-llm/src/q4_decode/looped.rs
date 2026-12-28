@@ -1,10 +1,12 @@
 use super::looped_adapter::{GpuScalarGateWeights, MetalLoopAdapter, MetalMolGate};
 use super::weights::{
     extract_decoder_block_raw, quantize_all_parallel, tensor_to_f32_vec, to_f16_vec,
-    upload_quantized_layers, validate_q4_config, LmHeadStorage, Q4Layer,
+    upload_quantized_layers, validate_q4_config, LmHeadStorage, Q4Layer, QuantizedFfn,
 };
-use super::workspace::{ensure_workspace_generic, LogitMode, Q4Workspace, StepOutput};
-use super::{Q4Kernel, Q4WeightStats, Q8Kernel, QuantScheme};
+use super::workspace::{
+    ensure_workspace_generic, ExtraScratchSpec, LogitMode, Q4Workspace, StepOutput,
+};
+use super::{Q4Kernel, Q4MixedQ8Kernel, Q4WeightStats, Q8Kernel, QuantScheme};
 use crate::looped::{LoopedCausalLm, LoopedConfig};
 use coeus_core::{Float, FloatElement, MoiraiBackend, NumericElement};
 use coeus_metal::fused_q4::{ComputeDevice, MetalBuffer, MetalDevice};
@@ -46,7 +48,7 @@ pub struct LoopedQ4FusedMetalLm {
     pub(super) rope_pos_scale: f64,
     pub(super) weight_stats: Q4WeightStats,
     pub(super) max_inter: usize,
-    pub(super) max_lora_rank: usize,
+    pub(super) extra_scratch_base: ExtraScratchSpec,
     pub(super) workspace: Mutex<Option<Q4Workspace>>,
 }
 
@@ -287,6 +289,41 @@ impl LoopedQ4FusedMetalLm {
             .max()
             .unwrap_or(cfg.intermediate_size);
 
+        let mut extra_mlp_inters = Vec::new();
+        let mut moe_shapes = Vec::new();
+        let mut need_moh_weights = false;
+        let mut need_moe_tmp = false;
+        for ly in prelude.iter().chain(core.iter()).chain(coda.iter()) {
+            ly.ffn
+                .collect_distinct_inters(max_inter, &mut extra_mlp_inters);
+            if ly.moh.is_some() {
+                need_moh_weights = true;
+            }
+            if let QuantizedFfn::Moe(ref m) = ly.ffn {
+                if m.shared_experts.len() > 1 {
+                    need_moe_tmp = true;
+                }
+                let shape = (m.max_routed_top_k(), m.max_routed_inter());
+                if shape.0 > 0 && shape.1 > 0 && !moe_shapes.contains(&shape) {
+                    moe_shapes.push(shape);
+                }
+            }
+        }
+        let need_loop_buffers = loop_adapters.iter().flatten().any(|ad| !ad.is_identity);
+        let extra_scratch_base = ExtraScratchSpec {
+            need_loop_buffers,
+            need_prelude_ctx: model.config.use_prelude_injection,
+            max_lora_rank,
+            need_moh_weights,
+            need_moe_tmp,
+            moe_shapes,
+            need_mol_weighted: model.config.mol.enabled && model.config.num_loops > 1,
+            need_mol_row_weights: false,
+            need_sparse_mol_mod: false,
+            sparse_num_loops: model.config.num_loops.max(1),
+            extra_mlp_inters,
+        };
+
         Ok(Self {
             config: model.config.clone(),
             scheme,
@@ -309,7 +346,7 @@ impl LoopedQ4FusedMetalLm {
             rope_pos_scale,
             weight_stats,
             max_inter,
-            max_lora_rank,
+            extra_scratch_base,
             workspace: Mutex::new(None),
         })
     }
@@ -397,6 +434,16 @@ impl LoopedQ4FusedMetalLm {
                 allow_mol_early_exit,
             ),
             QuantScheme::Q8Group64 => self.forward_chunk_mono::<Q8Kernel>(
+                ws,
+                tokens,
+                seq_len,
+                pos_offset,
+                kv_write_offset,
+                kv_len_after,
+                mode,
+                allow_mol_early_exit,
+            ),
+            QuantScheme::Q4MixedQ8 => self.forward_chunk_mono::<Q4MixedQ8Kernel>(
                 ws,
                 tokens,
                 seq_len,

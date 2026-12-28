@@ -229,6 +229,22 @@ impl MetalMohGate {
             .num_shared_kv_heads(self.n_heads, self.n_kv_heads)
     }
 
+    /// Fraction of routable head slots active per token (`(shared + top_k) / total`).
+    pub(crate) fn active_head_ratio(&self) -> f32 {
+        let total = if self.config.route_by_kv_group {
+            self.n_kv_heads
+        } else {
+            self.n_heads
+        };
+        ((self.config.num_shared_heads + self.config.top_k_routed) as f32) / (total.max(1) as f32)
+    }
+
+    /// Prefer head-masked quantized matmul only for `m <= 1` or high head sparsity (`<= 50%`),
+    /// where skipping zeroed heads saves DRAM bandwidth over dense tiled matmul.
+    pub(crate) fn prefer_head_masked_proj(&self, m: usize) -> bool {
+        m <= 1 || self.active_head_ratio() <= 0.5
+    }
+
     pub(crate) fn collect_raw<'a>(&'a self, out: &mut Vec<&'a Buffer>) {
         self.router.collect_raw(out);
     }

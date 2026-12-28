@@ -220,6 +220,7 @@ where
 {
     let dtype_label = match scheme {
         QuantScheme::Q4Group64 => "q4",
+        QuantScheme::Q4MixedQ8 => "q4-q8",
         QuantScheme::Q8Group64 => "q8",
     };
     let q_model = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(model, scheme, false)?;

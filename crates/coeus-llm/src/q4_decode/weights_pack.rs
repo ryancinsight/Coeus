@@ -88,8 +88,11 @@ pub(crate) fn quantize_all_parallel(
         .collect();
     let mut lm_head_res: Result<Option<PackedWeights>, String> = Ok(None);
 
+    let block_scheme = scheme.block_scheme();
+    let lm_head_scheme = scheme.lm_head_scheme();
     std::thread::scope(|s| {
-        let lm_handle = lm_head_f32.map(|w| s.spawn(move || quantize_matrix(w, vocab, d, scheme)));
+        let lm_handle =
+            lm_head_f32.map(|w| s.spawn(move || quantize_matrix(w, vocab, d, lm_head_scheme)));
         let layer_workers = workers
             .saturating_sub(usize::from(lm_head_f32.is_some()))
             .max(1)
@@ -103,7 +106,7 @@ pub(crate) fn quantize_all_parallel(
             handles.push(s.spawn(move || {
                 for (slot, dst) in raw_chunk.iter_mut().zip(out_chunk.iter_mut()) {
                     if let Some(raw) = slot.take() {
-                        *dst = quantize_layer_host(raw, qkv_dim, q_dim, d, scheme);
+                        *dst = quantize_layer_host(raw, qkv_dim, q_dim, d, block_scheme);
                     }
                 }
             }));

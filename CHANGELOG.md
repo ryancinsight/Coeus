@@ -7,6 +7,36 @@
 - `[patch]` `coeus-spatial` uses `gaia-cartesian` 0.6.1 and its Aequitas 0.14. The crate has not been published, so it stays at 0.1.0. `coeus_ops::spatial` re-exports it, so a caller that passes it a grid or a length needs those versions too.
 - `[minor]` `coeus-spatial`: errors are a `KernelError` instead of text. `arrival` and `seed_distance` take and return `Option` where they used two different large numbers for "none". `Measure`, `Operation` and `Samples` are `#[non_exhaustive]`. `coeus_ops::spatial::SpatialError::Invalid` holds a `KernelError`. `redistance_sample` returns the centre value unchanged where it has no neighbour to use, instead of 3.4e38.
 
+## [0.36.0] - 2026-12-27 - Hephaestus 0.51.0/0.49.0 Zero-Alloc 4D Sparse Decode, Q4MixedQ8, Exact Zero-D2H `avg_loops` & >2,000 agg tok/s
+
+### Dependencies
+
+- Upgraded workspace dependencies to `hephaestus-core 0.51.0`, `hephaestus-host 0.48.0`, and `hephaestus-{wgpu,metal,cuda,rocm} 0.49.0` (PR #661, PR #662).
+- Bumped workspace version cohort `0.35.0 -> 0.36.0` (`apollo-fft` stays `"0.34.0"`, `coeus-core` remains `0.16.2`, `coeus-python` remains `0.12.1`, `coeus-spatial` remains `0.1.0`).
+
+### Added
+
+- `[minor]` `coeus-llm`: Added `QuantScheme::Q4MixedQ8` (`--dtype q4-q8`, `Q4Group64` transformer blocks + `Q8Group64` `lm_head`) with statically monomorphized `Q4MixedQ8Kernel` (`lm_head_matmul_into` on `QuantKernel`, `block_scheme()`/`lm_head_scheme()` in `weights_pack.rs`) and `DtypeKind::Q4Q8` CLI helpers across `coeus-llm` and `loop-distill`.
+- Added zero-D2H exact end-of-sequence `avg_loops_per_token` / `loop_exit_histogram` / `avg_loops_per_step` readout via device-resident `mol_loop_counts_buf` accumulated with `binary_update_inplace_into::<AddOp, 1>` inside `dev.with_batch` (reset before timed decode, downloaded once after).
+
+### Performance
+
+- Precomputed `ExtraScratchSpec` once in `LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme` (eliminating per-token `Vec` allocations and layer scans), replaced host `write_buffer` MoL initialization with device `init_mol_state_into`, fused `rms_norm_into + rope_into -> q_norm_rope_into`, replaced `scalar_into + copy_strided_into` with `scatter_add_weighted_scaled_rows_into`, chained fused `execute_layer_fused_into` across consecutive identity blocks, and routed MoH `q_only`/`o_proj` to dense tiled matmul when `m > 1 && active_head_ratio > 0.5`.
+- Real `Qwen/Qwen3-0.6B` throughput (`B=8`, Apple M4 Max, `steady_misses=+0, pool_misses=+0`):
+  - Standard 28L `q4-q8`: **`2,031.7 agg tok/s`** (`3.94 ms/step`).
+  - `2+4×3+2` 2D Sparse (`MoL+MoD`, `q4-q8`): **`4,033.8 agg tok/s`** (`1.94 ms/step`, `B=1 784.4 tok/s`).
+  - `2+4×3+2` 3D Sparse (`+MoH` / `+MoE`, `q4-q8`): **`2,919.7` / `2,430.7 agg tok/s`** (linear), **`2,769.1` / `2,235.8`** (MLP-64).
+  - `2+4×3+2` Full-4D (`q4-q8`): **`2,049.8 agg tok/s`** (linear), **`2,102.2 agg tok/s`** (MLP-32), **`1,928.6 agg tok/s`** (MLP-64, up from `1,807.3` pre-C3).
+  - `0+28×2+0` Full-4D post-distill (`ReZeroShared`, `q8` / `q4-q8`): **`296.4` / `299.1 agg tok/s`** (`320.4 agg tok/s` at `mol_exit=0.58`, `mean_loops=1.39`) — **3.92×–4.24×** over Cycle 19 (`75.6 agg tok/s`).
+
+### Verification
+
+- `0+28×2+0` Full-4D Stage 4 on real `Qwen/Qwen3-0.6B` (non-leaked 48-record v7 corpus, `max_jaccard=0.280`, `Pre→Post warmup KL: 1.020 → 0.376 (-63.2%)`):
+  - `--dtype q8 --mol-exit-threshold 0.85`: **`6/6 (100%)`** (`B=1 50.1 tok/s`, `B=8 296.4 agg tok/s`, `B=8 steady_misses=+0, pool_misses=+0`).
+  - `--dtype q4-q8 --mol-exit-threshold 0.85`: **`5/6`** (`B=1 51.9 tok/s`, `B=8 299.1 agg tok/s`, `545.2 MB` linear, `1.62×` smaller than `q8`; `pub fn dot` passed `rustc`, `CEM43` missed acronym phrase).
+  - `--dtype q4-q8 --mol-exit-threshold 0.58`: live device-measured early exit **`mean_loops=1.39`** (`1.15–1.62`), `B=1 53.3 tok/s`, `B=8 320.4 agg tok/s` (`4/6`; valid `pub fn dot` hit 5s `rustc` harness timeout + `CEM43`).
+- Adversarial review: `VERDICT: PASS` (zero critical/high/medium findings; `[LOW]` doc/prelude-coda notes folded).
+
 ## [0.35.0] - 2026-12-27 - Staged 4D Sparsity 6/6 Validation, Loop-0 SparseMoD Parity, Router Warmup LR & Zero-D2H Aliasing Fixes
 
 ### Added

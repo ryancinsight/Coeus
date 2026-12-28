@@ -1,13 +1,11 @@
 use super::kernels::{
     download_step_output, encode_moe_ffn_sparse_into, execute_layer_attention_into,
-    execute_lm_head_into, execute_quantized_swiglu_into, StepLayouts,
+    execute_layer_fused_into, execute_lm_head_into, execute_quantized_swiglu_into, StepLayouts,
 };
 use super::looped::LoopedQ4FusedMetalLm;
 use super::looped_adapter::MetalLoopAdapter;
 use super::weights::{Q4Layer, QuantizedFfn};
-use super::workspace::{
-    hephaestus_core_err, ExtraScratchSpec, LogitMode, Q4StepScratch, Q4Workspace, StepOutput,
-};
+use super::workspace::{hephaestus_core_err, LogitMode, Q4StepScratch, Q4Workspace, StepOutput};
 use super::QuantKernel;
 use coeus_metal::fused_q4::{
     AddOp, ComputeDevice, ElementwiseOps, EmbeddingOps, HephaestusError, MetalBuffer, MetalDevice,
@@ -73,56 +71,23 @@ impl LoopedQ4FusedMetalLm {
         let use_sparse_mol_mod = self.can_run_sparse_mol_mod(seq_len, allow_mol_early_exit);
         let need_mol_host = !use_sparse_mol_mod && (use_mol_hard || use_mol_soft);
 
-        let mut extra_mlp_inters = Vec::new();
-        let mut moe_shapes = Vec::new();
-        for ly in self
-            .prelude
-            .iter()
-            .chain(self.core.iter())
-            .chain(self.coda.iter())
-        {
-            ly.ffn
-                .collect_distinct_inters(self.max_inter, &mut extra_mlp_inters);
-            if let QuantizedFfn::Moe(ref m) = ly.ffn {
-                let shape = (m.max_routed_top_k(), m.max_routed_inter());
-                if shape.0 > 0 && shape.1 > 0 && !moe_shapes.contains(&shape) {
-                    moe_shapes.push(shape);
-                }
-            }
-        }
-        let extra = ExtraScratchSpec {
-            need_loop_buffers: true,
-            need_prelude_ctx: self.config.use_prelude_injection,
-            max_lora_rank: self.max_lora_rank,
-            need_moh_weights: self
-                .prelude
-                .iter()
-                .chain(self.core.iter())
-                .chain(self.coda.iter())
-                .any(|ly| ly.moh.is_some()),
-            need_moe_tmp: self
-                .prelude
-                .iter()
-                .chain(self.core.iter())
-                .chain(self.coda.iter())
-                .any(|ly| matches!(&ly.ffn, QuantizedFfn::Moe(m) if m.shared_experts.len() > 1)),
-            moe_shapes,
-            need_mol_weighted: self.config.mol.enabled && self.config.num_loops > 1,
-            need_sparse_mol_mod: use_sparse_mol_mod,
-            extra_mlp_inters,
-        };
-
         let scratch = match ws.scratch_by_seq[seq_len] {
             Some(ref mut s) => {
                 if need_full_logits {
                     s.ensure_full_logits(self.device, m, l.vocab)?;
                 }
                 if use_sparse_mol_mod {
-                    s.ensure_sparse_depth(self.device, batch, l.d)?;
+                    s.ensure_sparse_depth(self.device, batch, l.d, self.config.num_loops.max(1))?;
+                }
+                if need_mol_host && self.extra_scratch_base.need_mol_weighted {
+                    s.ensure_mol_row_weights(self.device, m)?;
                 }
                 s
             }
             ref mut slot => {
+                let mut extra = self.extra_scratch_base.clone();
+                extra.need_mol_row_weights = need_mol_host && extra.need_mol_weighted;
+                extra.need_sparse_mol_mod = use_sparse_mol_mod;
                 *slot = Some(Q4StepScratch::allocate(
                     self.device,
                     batch,
@@ -231,24 +196,70 @@ impl LoopedQ4FusedMetalLm {
                     &scratch.token_ids,
                     &scratch.h_buf,
                 )?;
+                let mut normed_ready = false;
                 for (i, layer) in self.prelude.iter().enumerate() {
-                    Self::run_block_in_batch::<K>(
-                        dev,
-                        &self.config.base,
-                        layer,
-                        cos_half,
-                        sin_half,
-                        &ws.k_caches[i],
-                        &ws.v_caches[i],
-                        scratch,
-                        l,
-                        rope_pos_offset,
-                        kv_stride,
-                        kv_write_offset,
-                        kv_len_after,
-                        false,
-                        None,
-                    )?;
+                    let next_norm = if i + 1 < self.prelude.len() {
+                        Some(&self.prelude[i + 1].in_norm)
+                    } else if num_loops > 0 && !self.core.is_empty() {
+                        self.loop_adapters[0][0]
+                            .is_identity
+                            .then_some(&self.core[0].in_norm)
+                    } else if let Some(cl) = self.coda.first() {
+                        Some(&cl.in_norm)
+                    } else {
+                        Some(&self.final_norm)
+                    };
+                    if let Some(nn) = next_norm {
+                        if !normed_ready {
+                            MetalRmsNormOps::default().rms_norm_into(
+                                dev,
+                                &scratch.h_buf,
+                                &layer.in_norm,
+                                &scratch.normed_buf,
+                                l.m,
+                                l.d,
+                                l.eps,
+                            )?;
+                            normed_ready = true;
+                        }
+                        execute_layer_fused_into::<K>(
+                            dev,
+                            &self.config.base,
+                            layer,
+                            nn,
+                            cos_half,
+                            sin_half,
+                            &ws.k_caches[i],
+                            &ws.v_caches[i],
+                            scratch,
+                            l,
+                            rope_pos_offset,
+                            kv_stride,
+                            kv_write_offset,
+                            kv_len_after,
+                            false,
+                        )?;
+                    } else {
+                        Self::run_block_in_batch_normed::<K>(
+                            dev,
+                            &self.config.base,
+                            layer,
+                            cos_half,
+                            sin_half,
+                            &ws.k_caches[i],
+                            &ws.v_caches[i],
+                            scratch,
+                            l,
+                            rope_pos_offset,
+                            kv_stride,
+                            kv_write_offset,
+                            kv_len_after,
+                            false,
+                            None,
+                            normed_ready,
+                        )?;
+                        normed_ready = false;
+                    }
                 }
                 if self.config.use_prelude_injection {
                     if let Some(ref pctx) = scratch.prelude_ctx_buf {
@@ -259,6 +270,8 @@ impl LoopedQ4FusedMetalLm {
                         )?;
                     }
                 }
+                // Build flat list of non-skipped core steps so consecutive identity blocks fuse.
+                let mut core_steps = Vec::with_capacity(num_loops * self.core.len());
                 for r in 0..num_loops {
                     for (b, layer) in self.core.iter().enumerate() {
                         let ad = &self.loop_adapters[r][b];
@@ -270,7 +283,54 @@ impl LoopedQ4FusedMetalLm {
                         if ad.is_noop && readonly {
                             continue;
                         }
-                        Self::run_block_in_batch::<K>(
+                        core_steps.push((r, b, layer, c_idx, readonly, ad));
+                    }
+                }
+                for idx in 0..core_steps.len() {
+                    let (_, _, layer, c_idx, readonly, ad) = core_steps[idx];
+                    let next_norm = if ad.is_identity {
+                        if let Some(&(_, _, nlayer, _, _, nad)) = core_steps.get(idx + 1) {
+                            nad.is_identity.then_some(&nlayer.in_norm)
+                        } else if let Some(cl) = self.coda.first() {
+                            Some(&cl.in_norm)
+                        } else {
+                            Some(&self.final_norm)
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(nn) = next_norm {
+                        if !normed_ready {
+                            MetalRmsNormOps::default().rms_norm_into(
+                                dev,
+                                &scratch.h_buf,
+                                &layer.in_norm,
+                                &scratch.normed_buf,
+                                l.m,
+                                l.d,
+                                l.eps,
+                            )?;
+                            normed_ready = true;
+                        }
+                        execute_layer_fused_into::<K>(
+                            dev,
+                            &self.config.base,
+                            layer,
+                            nn,
+                            cos_half,
+                            sin_half,
+                            &ws.k_caches[c_idx],
+                            &ws.v_caches[c_idx],
+                            scratch,
+                            l,
+                            rope_pos_offset,
+                            kv_stride,
+                            kv_write_offset,
+                            kv_len_after,
+                            readonly,
+                        )?;
+                    } else {
+                        Self::run_block_in_batch_normed::<K>(
                             dev,
                             &self.config.base,
                             layer,
@@ -286,14 +346,34 @@ impl LoopedQ4FusedMetalLm {
                             kv_len_after,
                             readonly,
                             Some(ad),
+                            normed_ready,
                         )?;
+                        normed_ready = false;
                     }
                 }
                 for (i, layer) in self.coda.iter().enumerate() {
-                    Self::run_block_in_batch::<K>(
+                    let next_norm = if i + 1 < self.coda.len() {
+                        &self.coda[i + 1].in_norm
+                    } else {
+                        &self.final_norm
+                    };
+                    if !normed_ready {
+                        MetalRmsNormOps::default().rms_norm_into(
+                            dev,
+                            &scratch.h_buf,
+                            &layer.in_norm,
+                            &scratch.normed_buf,
+                            l.m,
+                            l.d,
+                            l.eps,
+                        )?;
+                        normed_ready = true;
+                    }
+                    execute_layer_fused_into::<K>(
                         dev,
                         &self.config.base,
                         layer,
+                        next_norm,
                         cos_half,
                         sin_half,
                         &ws.k_caches[coda_base + i],
@@ -305,18 +385,19 @@ impl LoopedQ4FusedMetalLm {
                         kv_write_offset,
                         kv_len_after,
                         false,
-                        None,
                     )?;
                 }
-                MetalRmsNormOps::default().rms_norm_into(
-                    dev,
-                    &scratch.h_buf,
-                    &self.final_norm,
-                    &scratch.normed_buf,
-                    l.m,
-                    l.d,
-                    l.eps,
-                )?;
+                if !normed_ready {
+                    MetalRmsNormOps::default().rms_norm_into(
+                        dev,
+                        &scratch.h_buf,
+                        &self.final_norm,
+                        &scratch.normed_buf,
+                        l.m,
+                        l.d,
+                        l.eps,
+                    )?;
+                }
                 execute_lm_head_into::<K>(
                     dev,
                     &self.embed_tokens,
@@ -351,6 +432,45 @@ impl LoopedQ4FusedMetalLm {
         shared_kv_readonly: bool,
         adapter: Option<&MetalLoopAdapter>,
     ) -> Result<(), HephaestusError> {
+        Self::run_block_in_batch_normed::<K>(
+            dev,
+            cfg,
+            layer,
+            cos_half,
+            sin_half,
+            k_cache,
+            v_cache,
+            scratch,
+            l,
+            pos_offset,
+            kv_stride,
+            kv_write_offset,
+            kv_len_after,
+            shared_kv_readonly,
+            adapter,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_block_in_batch_normed<K: QuantKernel>(
+        dev: &MetalDevice,
+        cfg: &crate::config::CausalLmConfig,
+        layer: &Q4Layer,
+        cos_half: &MetalBuffer<F16>,
+        sin_half: &MetalBuffer<F16>,
+        k_cache: &MetalBuffer<F16>,
+        v_cache: &MetalBuffer<F16>,
+        scratch: &Q4StepScratch,
+        l: &StepLayouts,
+        pos_offset: usize,
+        kv_stride: usize,
+        kv_write_offset: usize,
+        kv_len_after: usize,
+        shared_kv_readonly: bool,
+        adapter: Option<&MetalLoopAdapter>,
+        normed_ready: bool,
+    ) -> Result<(), HephaestusError> {
         if let Some(ad) = adapter {
             if !ad.is_identity {
                 let prev = scratch
@@ -364,15 +484,17 @@ impl LoopedQ4FusedMetalLm {
                 )?;
             }
         }
-        MetalRmsNormOps::default().rms_norm_into(
-            dev,
-            &scratch.h_buf,
-            &layer.in_norm,
-            &scratch.normed_buf,
-            l.m,
-            l.d,
-            l.eps,
-        )?;
+        if !normed_ready {
+            MetalRmsNormOps::default().rms_norm_into(
+                dev,
+                &scratch.h_buf,
+                &layer.in_norm,
+                &scratch.normed_buf,
+                l.m,
+                l.d,
+                l.eps,
+            )?;
+        }
         execute_layer_attention_into::<K>(
             dev,
             cfg,

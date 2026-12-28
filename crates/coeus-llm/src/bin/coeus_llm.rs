@@ -247,7 +247,32 @@ enum DtypeKind {
     F32,
     F16,
     Q4,
+    Q4Q8,
     Q8,
+}
+
+impl DtypeKind {
+    const fn is_quant(self) -> bool {
+        matches!(self, Self::Q4 | Self::Q4Q8 | Self::Q8)
+    }
+
+    const fn quant_label(self) -> &'static str {
+        match self {
+            Self::Q8 => "Q8",
+            Self::Q4Q8 => "Q4-Q8",
+            _ => "Q4",
+        }
+    }
+
+    #[cfg(feature = "metal")]
+    const fn to_quant_scheme(self) -> Option<coeus_llm::QuantScheme> {
+        match self {
+            Self::Q4 => Some(coeus_llm::QuantScheme::Q4Group64),
+            Self::Q4Q8 => Some(coeus_llm::QuantScheme::Q4MixedQ8),
+            Self::Q8 => Some(coeus_llm::QuantScheme::Q8Group64),
+            Self::F32 | Self::F16 => None,
+        }
+    }
 }
 
 fn parse_dtype_value(val: &str) -> Result<DtypeKind, String> {
@@ -255,10 +280,13 @@ fn parse_dtype_value(val: &str) -> Result<DtypeKind, String> {
         "f32" => Ok(DtypeKind::F32),
         "f16" => Ok(DtypeKind::F16),
         "q4" => Ok(DtypeKind::Q4),
+        "q4-q8" | "q4_q8" => Ok(DtypeKind::Q4Q8),
         "q8" => Ok(DtypeKind::Q8),
-        "" => Err("missing value for --dtype (expected 'f32', 'f16', 'q4', or 'q8')".to_owned()),
+        "" => Err(
+            "missing value for --dtype (expected 'f32', 'f16', 'q4', 'q4-q8', or 'q8')".to_owned(),
+        ),
         other => Err(format!(
-            "unsupported dtype '{other}' (expected 'f32', 'f16', 'q4', or 'q8')"
+            "unsupported dtype '{other}' (expected 'f32', 'f16', 'q4', 'q4-q8', or 'q8')"
         )),
     }
 }
@@ -1238,6 +1266,7 @@ fn run_generate_quant_metal(
 ) -> Result<(), String> {
     let dtype_label = match scheme {
         coeus_llm::QuantScheme::Q4Group64 => "q4",
+        coeus_llm::QuantScheme::Q4MixedQ8 => "q4-q8",
         coeus_llm::QuantScheme::Q8Group64 => "q8",
     };
     if kv_sparse_top_k.is_some() {
@@ -1333,9 +1362,9 @@ fn run_merge_adapter(
     output_dir: &Path,
     dtype: DtypeKind,
 ) -> Result<(), String> {
-    if matches!(dtype, DtypeKind::Q4 | DtypeKind::Q8) {
+    if dtype.is_quant() {
         return Err(
-            "merge-adapter exports safetensors weights in --dtype f32 or f16 (pass --dtype q4 or q8 at generate/eval-answers time)"
+            "merge-adapter exports safetensors weights in --dtype f32 or f16 (pass --dtype q4, q4-q8, or q8 at generate/eval-answers time)"
                 .to_owned(),
         );
     }
@@ -1507,6 +1536,7 @@ fn run_eval_answers_quant_metal(
 ) -> Result<(), String> {
     let dtype_label = match scheme {
         coeus_llm::QuantScheme::Q4Group64 => "q4",
+        coeus_llm::QuantScheme::Q4MixedQ8 => "q4-q8",
         coeus_llm::QuantScheme::Q8Group64 => "q8",
     };
     let tokenizer = load_tokenizer(Some(model_dir))?;
@@ -1733,7 +1763,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => Err(err),
         },
         "eval-answers" => match parse_eval_answers_args(&args[2..]) {
-            Ok(None) => write_line("usage: coeus-llm eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal] [--json]")
+            Ok(None) => write_line("usage: coeus-llm eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q4-q8|q8] [--device cpu|metal] [--json]")
                 .map_err(|e| e.to_string()),
             Ok(Some(e)) => match e.dtype {
                 DtypeKind::F32 => dispatch_device!(
@@ -1798,14 +1828,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                DtypeKind::Q4 | DtypeKind::Q8 => {
+                DtypeKind::Q4 | DtypeKind::Q4Q8 | DtypeKind::Q8 => {
                     let model_dir =
                         validate_f16_generate_dir(e.model_dir.as_deref(), e.no_merge_adapter)?;
-                    let label = if matches!(e.dtype, DtypeKind::Q8) {
-                        "Q8"
-                    } else {
-                        "Q4"
-                    };
+                    let label = e.dtype.quant_label();
                     match e.device {
                         DeviceKind::Cpu => Err(format!(
                             "{label} fused evaluation requires --device metal; use --dtype f32 on cpu"
@@ -1813,11 +1839,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         DeviceKind::Metal => {
                             #[cfg(feature = "metal")]
                             {
-                                let scheme = if matches!(e.dtype, DtypeKind::Q8) {
-                                    coeus_llm::QuantScheme::Q8Group64
-                                } else {
-                                    coeus_llm::QuantScheme::Q4Group64
-                                };
+                                let scheme = e
+                                    .dtype
+                                    .to_quant_scheme()
+                                    .ok_or_else(|| "expected quantized dtype".to_owned())?;
                                 run_eval_answers_quant_metal(
                                     model_dir,
                                     e.adapter.as_deref(),
@@ -1845,7 +1870,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => Err(err),
         },
         "generate" => match parse_generate_args(&args[2..]) {
-            Ok(None) => write_line("usage: coeus-llm generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=8>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal]")
+            Ok(None) => write_line("usage: coeus-llm generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=8>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q4-q8|q8] [--device cpu|metal]")
                 .map_err(|e| e.to_string()),
             Ok(Some(g)) => {
                 // Default to 1.0 for greedy decoding so the zero-readback GPU argmax fast path runs.
@@ -1853,11 +1878,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .repetition_penalty
                     .unwrap_or(if g.temperature <= 1e-6 { 1.0 } else { 1.05 });
                 if g.batch_size > 1
-                    && (!matches!(g.dtype, DtypeKind::Q4 | DtypeKind::Q8)
+                    && (!g.dtype.is_quant()
                         || !matches!(g.device, DeviceKind::Metal))
                 {
                     return Err(
-                        "--batch-size > 1 requires --dtype q4|q8 --device metal"
+                        "--batch-size > 1 requires --dtype q4|q4-q8|q8 --device metal"
                             .to_owned()
                             .into(),
                     );
@@ -1931,14 +1956,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     }
-                    DtypeKind::Q4 | DtypeKind::Q8 => {
+                    DtypeKind::Q4 | DtypeKind::Q4Q8 | DtypeKind::Q8 => {
                         let model_dir =
                             validate_f16_generate_dir(g.model_dir.as_deref(), g.no_merge_adapter)?;
-                        let label = if matches!(g.dtype, DtypeKind::Q8) {
-                            "Q8"
-                        } else {
-                            "Q4"
-                        };
+                        let label = g.dtype.quant_label();
                         match g.device {
                             DeviceKind::Cpu => Err(format!(
                                 "{label} fused inference requires --device metal; use --dtype f32 on cpu"
@@ -1946,11 +1967,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             DeviceKind::Metal => {
                                 #[cfg(feature = "metal")]
                                 {
-                                    let scheme = if matches!(g.dtype, DtypeKind::Q8) {
-                                        coeus_llm::QuantScheme::Q8Group64
-                                    } else {
-                                        coeus_llm::QuantScheme::Q4Group64
-                                    };
+                                    let scheme = g
+                                        .dtype
+                                        .to_quant_scheme()
+                                        .ok_or_else(|| "expected quantized dtype".to_owned())?;
                                     run_generate_quant_metal(
                                         &g.prompt,
                                         model_dir,
@@ -2010,7 +2030,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => Err(err),
         },
         "help" | "--help" | "-h" => write_line(&format!(
-            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  {}\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  merge-adapter --model-dir <dir> --adapter <path> --output-dir <dir> [--dtype f32|f16]\n  eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal] [--json]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=8>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q8] [--device cpu|metal]",
+            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  {}\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  merge-adapter --model-dir <dir> --adapter <path> --output-dir <dir> [--dtype f32|f16]\n  eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q4-q8|q8] [--device cpu|metal] [--json]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=8>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q4-q8|q8] [--device cpu|metal]",
             loop_distill::LOOP_DISTILL_USAGE,
         ))
         .map_err(|e| e.to_string()),

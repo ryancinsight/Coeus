@@ -178,7 +178,7 @@ pub(crate) fn execute_layer_attention_into<K: QuantKernel>(
         let q_mat = layer.q_only.as_ref().ok_or_else(|| {
             hephaestus_core_err("missing q_only matrix for read-only Shared-KV loop")
         })?;
-        if let Some((_, mbuf)) = moh_buf {
+        if let Some((_, mbuf)) = moh_buf.filter(|(moh, _)| moh.prefer_head_masked_proj(l.m)) {
             K::matmul_head_masked_into(
                 dev,
                 &scratch.normed_buf,
@@ -205,21 +205,16 @@ pub(crate) fn execute_layer_attention_into<K: QuantKernel>(
                 l.d,
             )?;
         }
-        if cfg.qk_norm {
-            MetalRmsNormOps::default().rms_norm_into(
-                dev,
-                &scratch.q_rot_buf,
-                &layer.q_norm,
-                &scratch.q_rot_buf,
-                l.m * l.n_q,
-                l.d_head,
-                l.eps,
-            )?;
-        }
         if l.seq_len == 1 {
-            MetalRotaryEmbeddingOps::default().rope_into(
+            let q_norm_w = if cfg.qk_norm {
+                &layer.q_norm
+            } else {
+                &layer.in_norm
+            };
+            MetalRotaryEmbeddingOps::default().q_norm_rope_into(
                 dev,
                 &scratch.q_rot_buf,
+                q_norm_w,
                 cos_half,
                 sin_half,
                 &scratch.q_rot_buf,
@@ -228,8 +223,21 @@ pub(crate) fn execute_layer_attention_into<K: QuantKernel>(
                 1,
                 l.d_head,
                 pos_offset,
+                l.eps,
+                cfg.qk_norm,
             )?;
         } else {
+            if cfg.qk_norm {
+                MetalRmsNormOps::default().rms_norm_into(
+                    dev,
+                    &scratch.q_rot_buf,
+                    &layer.q_norm,
+                    &scratch.q_rot_buf,
+                    l.m * l.n_q,
+                    l.d_head,
+                    l.eps,
+                )?;
+            }
             let (Some((ref src_l, ref dst_l)), Some(ref tmp)) =
                 (&l.q_to_heads_first, &scratch.attn_merged_buf)
             else {
@@ -375,8 +383,8 @@ pub(crate) fn execute_layer_attention_into<K: QuantKernel>(
         _ => &scratch.attn_raw_buf,
     };
 
-    if let Some((_, mbuf)) = moh_buf {
-        if l.d_head.is_multiple_of(64) {
+    if let Some((moh, mbuf)) = moh_buf {
+        if l.d_head.is_multiple_of(64) && moh.prefer_head_masked_proj(l.m) {
             return K::matmul_head_masked_into(
                 dev,
                 attn_for_o,

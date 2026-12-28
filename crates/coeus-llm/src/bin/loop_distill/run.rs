@@ -5,7 +5,7 @@ use super::eval::run_looped_quant_eval_and_bench;
 use super::eval::{loop_distill_domain_corpus, run_looped_eval_answers};
 use super::grpo::run_loop_distill_grpo_stage;
 use super::teacher::extract_teacher_taps_and_topk;
-use crate::{prepare_generate_inputs, scratch_demo_turns, write_line, DtypeKind};
+use crate::{prepare_generate_inputs, scratch_demo_turns, write_line};
 use coeus_autograd::DivergenceKind;
 use coeus_llm::continual::ReplayBuffer;
 use coeus_llm::distill::{HiddenDistillProjectors, HybridDistillationConfig};
@@ -33,7 +33,7 @@ where
         + Default
         + 'static,
 {
-    let quant_eval = matches!(args.dtype, DtypeKind::Q4 | DtypeKind::Q8);
+    let quant_eval = args.dtype.is_quant();
     let (teacher_opt, tokenizer, base_cfg) = if args.scratch {
         let tok = ByteTokenizer;
         let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
@@ -195,11 +195,10 @@ where
     } else if has_training {
         #[cfg(feature = "metal")]
         {
-            let scheme = if matches!(args.dtype, DtypeKind::Q8) {
-                coeus_llm::QuantScheme::Q8Group64
-            } else {
-                coeus_llm::QuantScheme::Q4Group64
-            };
+            let scheme = args
+                .dtype
+                .to_quant_scheme()
+                .ok_or_else(|| "expected quantized dtype".to_owned())?;
             run_looped_quant_eval_and_bench(
                 "Pre-distill",
                 &model,
@@ -508,11 +507,10 @@ where
     if quant_eval {
         #[cfg(feature = "metal")]
         {
-            let scheme = if matches!(args.dtype, DtypeKind::Q8) {
-                coeus_llm::QuantScheme::Q8Group64
-            } else {
-                coeus_llm::QuantScheme::Q4Group64
-            };
+            let scheme = args
+                .dtype
+                .to_quant_scheme()
+                .ok_or_else(|| "expected quantized dtype".to_owned())?;
             let post_label = if has_training { "Post-distill" } else { "Eval" };
             run_looped_quant_eval_and_bench(
                 post_label,

@@ -230,7 +230,7 @@ pub(crate) fn quantize_matrix(
 ) -> Result<PackedWeights, String> {
     let weight_count = (rows as u64) * (cols as u64);
     match scheme {
-        QuantScheme::Q4Group64 => {
+        QuantScheme::Q4Group64 | QuantScheme::Q4MixedQ8 => {
             let p = quantize_q4_group64_f32(src, rows, cols).map_err(|e| e.to_string())?;
             Ok(PackedWeights {
                 q_weights: p.q_weights,

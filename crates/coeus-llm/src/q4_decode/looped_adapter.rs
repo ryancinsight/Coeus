@@ -18,10 +18,12 @@ pub struct LoopedQ4GenerationOutput {
     /// Generated tokens and prefill/decode timings.
     pub generation: GenerationOutput,
     /// Mean number of recurrent core loops executed per decode token.
-    /// Note: zero-D2H `sparse_decode` skips mid-step readbacks and reports `num_loops`.
+    /// Zero-D2H `sparse_decode` reads an exact end-of-sequence device counter
+    /// when `mol.enabled && exit_threshold < 1.0 && num_loops > 1` (otherwise `num_loops`).
     pub avg_loops_per_token: f64,
     /// Histogram of decode token exits indexed by 0-based loop index (`len == num_loops`).
-    /// Note: zero-D2H `sparse_decode` records `num_loops - 1` (no mid-step readback).
+    /// Zero-D2H `sparse_decode` derives exact exit counts from the end-of-sequence
+    /// device counter when `mol.enabled && exit_threshold < 1.0 && num_loops > 1`.
     pub loop_exit_histogram: Vec<usize>,
     /// Packing, allocation, caching, and bandwidth telemetry.
     pub telemetry: Q4DecodeTelemetry,
@@ -43,7 +45,8 @@ pub struct LoopedQ4BatchedOutput {
     /// Mean decode step latency in milliseconds.
     pub step_ms: f64,
     /// Mean loops executed per batched decode step.
-    /// Note: zero-D2H `sparse_decode` skips mid-step readbacks and reports `num_loops`.
+    /// Zero-D2H `sparse_decode` reads an exact end-of-sequence device counter
+    /// when `mol.enabled && exit_threshold < 1.0 && num_loops > 1` (otherwise `num_loops`).
     pub avg_loops_per_step: f64,
     /// Packing, allocation, caching, and bandwidth telemetry.
     pub telemetry: Q4DecodeTelemetry,

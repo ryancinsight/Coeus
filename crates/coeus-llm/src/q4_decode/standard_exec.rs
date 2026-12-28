@@ -7,7 +7,7 @@ use super::workspace::{
     ensure_workspace_generic, validate_prompt_u32, ExtraScratchSpec, LogitMode, Q4StepScratch,
     Q4Workspace, StepOutput,
 };
-use super::{Q4Kernel, Q8Kernel, QuantKernel, QuantScheme};
+use super::{Q4Kernel, Q4MixedQ8Kernel, Q8Kernel, QuantKernel, QuantScheme};
 use coeus_metal::fused_q4::{
     ComputeDevice, EmbeddingOps, MetalEmbeddingOps, MetalRmsNormOps, RmsNormOps,
     FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q,
@@ -54,6 +54,15 @@ impl Q4FusedMetalLm {
                 mode,
             ),
             QuantScheme::Q8Group64 => self.forward_chunk_mono::<Q8Kernel>(
+                ws,
+                tokens,
+                seq_len,
+                pos_offset,
+                kv_write_offset,
+                kv_len_after,
+                mode,
+            ),
+            QuantScheme::Q4MixedQ8 => self.forward_chunk_mono::<Q4MixedQ8Kernel>(
                 ws,
                 tokens,
                 seq_len,

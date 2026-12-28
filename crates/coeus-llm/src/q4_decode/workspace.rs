@@ -35,7 +35,9 @@ pub(crate) struct ExtraScratchSpec {
     /// Distinct `(top_k, routed_inter)` shapes required by indexed GPU SparseMoE layers.
     pub(crate) moe_shapes: Vec<(usize, usize)>,
     pub(crate) need_mol_weighted: bool,
+    pub(crate) need_mol_row_weights: bool,
     pub(crate) need_sparse_mol_mod: bool,
+    pub(crate) sparse_num_loops: usize,
     /// Distinct FFN intermediate widths other than the primary `mlp_buf` width
     /// (e.g., when routed MoE experts have a different width than shared experts).
     pub(crate) extra_mlp_inters: Vec<usize>,
@@ -63,6 +65,7 @@ pub(crate) struct SparseDepthScratch {
     pub(crate) mol_active_mask_buf: MetalBuffer<u32>,
     pub(crate) mol_active_rows_buf: MetalBuffer<u32>,
     pub(crate) mol_active_count_buf: MetalBuffer<u32>,
+    pub(crate) mol_loop_counts_buf: MetalBuffer<u32>,
     pub(crate) mod_selected_rows_buf: MetalBuffer<u32>,
     pub(crate) mod_selected_weights_buf: MetalBuffer<f32>,
     pub(crate) mod_active_count_buf: MetalBuffer<u32>,
@@ -72,7 +75,12 @@ pub(crate) struct SparseDepthScratch {
 }
 
 impl SparseDepthScratch {
-    fn allocate(dev: &MetalDevice, batch: usize, d: usize) -> Result<Self, String> {
+    fn allocate(
+        dev: &MetalDevice,
+        batch: usize,
+        d: usize,
+        num_loops: usize,
+    ) -> Result<Self, String> {
         let one_f16 = [F16::from_f32(1.0)];
         let ones = vec![1.0_f32; batch.max(1)];
         let mk = |name: &str, e: HephaestusError| format!("Q4 scratch alloc {name}: {e}");
@@ -94,6 +102,9 @@ impl SparseDepthScratch {
             mol_active_count_buf: dev
                 .alloc_zeroed::<u32>(4)
                 .map_err(|e| mk("mol_active_count_buf", e))?,
+            mol_loop_counts_buf: dev
+                .alloc_zeroed::<u32>(num_loops.max(1))
+                .map_err(|e| mk("mol_loop_counts_buf", e))?,
             mod_selected_rows_buf: dev
                 .alloc_zeroed::<u32>(batch)
                 .map_err(|e| mk("mod_selected_rows_buf", e))?,
@@ -121,6 +132,7 @@ impl SparseDepthScratch {
         out.push(self.mol_active_mask_buf.wgpu_buffer().raw());
         out.push(self.mol_active_rows_buf.wgpu_buffer().raw());
         out.push(self.mol_active_count_buf.wgpu_buffer().raw());
+        out.push(self.mol_loop_counts_buf.wgpu_buffer().raw());
         out.push(self.mod_selected_rows_buf.wgpu_buffer().raw());
         out.push(self.mod_selected_weights_buf.wgpu_buffer().raw());
         out.push(self.mod_active_count_buf.wgpu_buffer().raw());
@@ -245,19 +257,21 @@ impl Q4StepScratch {
         } else {
             None
         };
-        let (mol_weighted_buf, mol_row_weights_buf) = if extra.need_mol_weighted {
-            (
-                Some(
-                    dev.alloc_uninitialized::<F16>(m * d)
-                        .map_err(|e| format!("Q4 scratch alloc mol_weighted_buf: {e}"))?,
-                ),
-                Some(
-                    dev.alloc_uninitialized::<F16>(m)
-                        .map_err(|e| format!("Q4 scratch alloc mol_row_weights_buf: {e}"))?,
-                ),
+        let mol_weighted_buf = if extra.need_mol_weighted {
+            Some(
+                dev.alloc_uninitialized::<F16>(m * d)
+                    .map_err(|e| format!("Q4 scratch alloc mol_weighted_buf: {e}"))?,
             )
         } else {
-            (None, None)
+            None
+        };
+        let mol_row_weights_buf = if extra.need_mol_row_weights {
+            Some(
+                dev.alloc_uninitialized::<F16>(m)
+                    .map_err(|e| format!("Q4 scratch alloc mol_row_weights_buf: {e}"))?,
+            )
+        } else {
+            None
         };
         let lora_mid_buf = if extra.max_lora_rank > 0 {
             Some(
@@ -308,7 +322,12 @@ impl Q4StepScratch {
         }
 
         let sparse_depth = if extra.need_sparse_mol_mod {
-            Some(SparseDepthScratch::allocate(dev, batch, d)?)
+            Some(SparseDepthScratch::allocate(
+                dev,
+                batch,
+                d,
+                extra.sparse_num_loops,
+            )?)
         } else {
             None
         };
@@ -344,9 +363,24 @@ impl Q4StepScratch {
         dev: &MetalDevice,
         batch: usize,
         d: usize,
+        num_loops: usize,
     ) -> Result<(), String> {
         if self.sparse_depth.is_none() {
-            self.sparse_depth = Some(SparseDepthScratch::allocate(dev, batch, d)?);
+            self.sparse_depth = Some(SparseDepthScratch::allocate(dev, batch, d, num_loops)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_mol_row_weights(
+        &mut self,
+        dev: &MetalDevice,
+        m: usize,
+    ) -> Result<(), String> {
+        if self.mol_row_weights_buf.is_none() {
+            self.mol_row_weights_buf = Some(
+                dev.alloc_uninitialized::<F16>(m)
+                    .map_err(|e| format!("Q4 scratch alloc mol_row_weights_buf: {e}"))?,
+            );
         }
         Ok(())
     }
