@@ -4352,8 +4352,12 @@ mod tests {
             .forward_internal(&ids, 1, 0, Some(&mut caches), false, Some((2, 3)))
             .expect("unshared mask forward");
         let _ = backend;
-        let a = aux_shared.hidden.tensor.to_vec().unwrap();
-        let b = aux_unshared.hidden.tensor.to_vec().unwrap();
+        let a = aux_shared.hidden.tensor.to_vec().expect("shared to_vec");
+        let b = aux_unshared
+            .hidden
+            .tensor
+            .to_vec()
+            .expect("unshared to_vec");
         assert_eq!(a.len(), b.len());
         let max_diff = a
             .iter()
@@ -4398,7 +4402,7 @@ mod tests {
         };
         let mut model =
             LoopedCausalLm::<f32, MoiraiBackend>::new(cfg, 0, 777).expect("build model");
-        let before = model.norm.weight.tensor.to_vec().unwrap();
+        let before = model.norm.weight.tensor.to_vec().expect("before to_vec");
         let loss_cfg = HybridDistillationConfig {
             ce_weight: 0.0,
             kd_weight: 1.0,
@@ -4422,8 +4426,8 @@ mod tests {
             anchor_top_logprobs: None,
             anchor_top_k: 0,
         };
-        let bad_teacher =
-            Tensor::from_slice_on([4, 259], &vec![f32::NAN; 4 * 259], &MoiraiBackend).unwrap();
+        let bad_teacher = Tensor::from_slice_on([4, 259], &vec![f32::NAN; 4 * 259], &MoiraiBackend)
+            .expect("bad_teacher tensor");
         let err = trainer
             .train_step(&mut model, &sample, Some(&bad_teacher), None, None)
             .expect_err("NaN loss must be rejected before optimizer step");
@@ -4431,7 +4435,7 @@ mod tests {
             err.contains("non-finite"),
             "unexpected error message: {err}"
         );
-        let after = model.norm.weight.tensor.to_vec().unwrap();
+        let after = model.norm.weight.tensor.to_vec().expect("after to_vec");
         assert_eq!(before, after, "weights must not change on non-finite step");
         assert_eq!(trainer.step_count, 0);
     }

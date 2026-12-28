@@ -327,8 +327,7 @@ where
     }
 
     if let Some((nc, verified_diffusion)) = nar_spec {
-        let is_exact_mode =
-            verified_diffusion || nc.mode == coeus_llm::BlockNarMode::JacobiExact;
+        let is_exact_mode = verified_diffusion || nc.mode == coeus_llm::BlockNarMode::JacobiExact;
         let run_nar = |p: &[usize], gc: &GenerationConfig| {
             if verified_diffusion {
                 q_model.generate_block_diffusion_verified_with_metrics(p, gc, &nc)

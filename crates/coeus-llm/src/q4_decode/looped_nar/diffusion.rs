@@ -193,8 +193,8 @@ impl LoopedQ4FusedMetalLm {
             stats.total_loops_sum += used_loops * cur_k;
 
             if finalize_now {
-                let any_mask = (1..cur_k)
-                    .any(|s| !locked[s] && ws.host_argmax_u32[s - 1] as usize == mask_id);
+                let any_mask =
+                    (1..cur_k).any(|s| !locked[s] && ws.host_argmax_u32[s - 1] as usize == mask_id);
                 if any_mask {
                     let needed = cur_k * vocab;
                     if ws.host_logits_f16.len() < needed {

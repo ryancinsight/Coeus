@@ -65,7 +65,8 @@ impl LoopedQ4FusedMetalLm {
             block_toks.clear();
             block_toks.push(u32::try_from(cur_tok).map_err(|_| "token id overflow".to_owned())?);
             for &d in &drafts {
-                block_toks.push(u32::try_from(d).map_err(|_| "draft token id overflow".to_owned())?);
+                block_toks
+                    .push(u32::try_from(d).map_err(|_| "draft token id overflow".to_owned())?);
             }
 
             let (_out_len, used_loops) = self.forward_chunk_into(

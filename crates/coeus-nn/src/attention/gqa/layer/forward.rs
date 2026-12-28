@@ -308,27 +308,26 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             let k_t = coeus_autograd::permute(&k_flat, &[0, 2, 1])?;
             let mut scores = coeus_autograd::matmul(&q_scaled, &k_t)?;
             let owned_mask;
-            let mask_var = if let Some(m) =
-                prebuilt_mask.filter(|m| m.tensor.shape() == [1, seq_q, seq_k])
-            {
-                m
-            } else if let Some((prefix_len, block_size)) = block_bidir {
-                let q_positions: Vec<usize> =
-                    (causal_offset..causal_offset.saturating_add(seq_q)).collect();
-                owned_mask = build_block_bidirectional_mask_var(
-                    &q_positions,
-                    seq_k,
-                    0,
-                    0,
-                    prefix_len,
-                    block_size,
-                    &backend,
-                )?;
-                &owned_mask
-            } else {
-                owned_mask = build_causal_mask_var(seq_q, seq_k, causal_offset, &backend)?;
-                &owned_mask
-            };
+            let mask_var =
+                if let Some(m) = prebuilt_mask.filter(|m| m.tensor.shape() == [1, seq_q, seq_k]) {
+                    m
+                } else if let Some((prefix_len, block_size)) = block_bidir {
+                    let q_positions: Vec<usize> =
+                        (causal_offset..causal_offset.saturating_add(seq_q)).collect();
+                    owned_mask = build_block_bidirectional_mask_var(
+                        &q_positions,
+                        seq_k,
+                        0,
+                        0,
+                        prefix_len,
+                        block_size,
+                        &backend,
+                    )?;
+                    &owned_mask
+                } else {
+                    owned_mask = build_causal_mask_var(seq_q, seq_k, causal_offset, &backend)?;
+                    &owned_mask
+                };
             scores = coeus_autograd::add(&scores, mask_var)?;
             let probs = coeus_autograd::softmax(&scores, 2)?;
             coeus_autograd::matmul(&probs, &v_flat)?

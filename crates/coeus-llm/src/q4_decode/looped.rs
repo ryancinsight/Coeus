@@ -359,9 +359,12 @@ impl LoopedQ4FusedMetalLm {
         let mut dense_core_plan = Vec::with_capacity(model.config.num_loops * core.len());
         let shared_kv = model.config.shared_kv_across_loops;
         let core_base = prelude.len();
-        for r in 0..model.config.num_loops {
-            for b in 0..core.len() {
-                let ad = &loop_adapters[r][b];
+        for (r, row) in loop_adapters
+            .iter()
+            .enumerate()
+            .take(model.config.num_loops)
+        {
+            for (b, ad) in row.iter().enumerate().take(core.len()) {
                 let (c_idx, readonly) = if shared_kv {
                     (core_base + b, r > 0)
                 } else {

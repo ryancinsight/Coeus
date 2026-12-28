@@ -399,8 +399,8 @@ impl LoopedQ4FusedMetalLm {
                         "LoopedQ4 batched argmax length mismatch: expected >= {batch}, got {out_len}"
                     ));
                 }
-                for b in 0..batch {
-                    dst[b] = ws.host_argmax_u32[b] as usize;
+                for (dst_slot, &tok) in dst.iter_mut().zip(&ws.host_argmax_u32).take(batch) {
+                    *dst_slot = tok as usize;
                 }
             } else {
                 let needed = batch

@@ -357,26 +357,25 @@ where
     let k_t = coeus_autograd::permute(k_flat, &[0, 2, 1])?;
     let scores = coeus_autograd::matmul(&q_scaled, &k_t)?;
     let owned_mask;
-    let mask_4d = if let Some(m) =
-        prebuilt_mask.filter(|m| m.tensor.shape() == [1, n_heads, seq_q, seq_k])
-    {
-        m
-    } else {
-        owned_mask = build_head_tiered_causal_mask_var(
-            n_heads,
-            n_kv_heads,
-            seq_k,
-            q_positions,
-            sink_len,
-            evicted,
-            num_shared_kv,
-            r_win,
-            r_sink,
-            block_bidir,
-            backend,
-        )?;
-        &owned_mask
-    };
+    let mask_4d =
+        if let Some(m) = prebuilt_mask.filter(|m| m.tensor.shape() == [1, n_heads, seq_q, seq_k]) {
+            m
+        } else {
+            owned_mask = build_head_tiered_causal_mask_var(
+                n_heads,
+                n_kv_heads,
+                seq_k,
+                q_positions,
+                sink_len,
+                evicted,
+                num_shared_kv,
+                r_win,
+                r_sink,
+                block_bidir,
+                backend,
+            )?;
+            &owned_mask
+        };
     let scores_4d = coeus_autograd::reshape(&scores, [batch, n_heads, seq_q, seq_k])?;
     let masked_4d = coeus_autograd::add(&scores_4d, mask_4d)?;
     let masked = coeus_autograd::reshape(&masked_4d, [batch * n_heads, seq_q, seq_k])?;

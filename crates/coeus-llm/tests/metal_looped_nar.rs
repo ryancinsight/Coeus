@@ -612,7 +612,8 @@ fn diffusion_exact_matches_ar_parity_with_baked_mask_4d_sparse_and_log_scale() {
         moe: Some(moe),
         moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
     };
-    let mut sparse_cpu = LoopedCausalLm::<f32, MoiraiBackend>::new(sparse_cfg, 0, 907).expect("cpu");
+    let mut sparse_cpu =
+        LoopedCausalLm::<f32, MoiraiBackend>::new(sparse_cfg, 0, 907).expect("cpu");
     let mask_id = sparse_cpu.config.base.resolve_nar_mask_token_id(&[]);
     sparse_cpu
         .enable_nar_mask_embedding(mask_id)
@@ -677,7 +678,9 @@ fn diffusion_exact_matches_ar_parity_with_baked_mask_4d_sparse_and_log_scale() {
         false,
     )
     .expect("cap q4-q8");
-    let ar_cap = cap_qm.generate_with_metrics(&prompt, &gen_cfg).expect("ar cap");
+    let ar_cap = cap_qm
+        .generate_with_metrics(&prompt, &gen_cfg)
+        .expect("ar cap");
     let cap_nar_cfg = BlockNarConfig {
         mode: BlockNarMode::BlockDiffusion,
         block_size: 4,

@@ -333,7 +333,8 @@ impl LoopedQ4FusedMetalLm {
             if cur_tok == mask_id {
                 let vocab = self.config.base.vocab_size;
                 if ws.host_logits_f16.len() < vocab {
-                    ws.host_logits_f16.resize(vocab, eunomia::F16::from_f32(0.0));
+                    ws.host_logits_f16
+                        .resize(vocab, eunomia::F16::from_f32(0.0));
                 }
                 self.device
                     .download(&ws.last_logits_buf, &mut ws.host_logits_f16[..vocab])

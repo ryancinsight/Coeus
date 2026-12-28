@@ -621,27 +621,27 @@ where
             )?;
             for local in 0..remaining {
                 let (sample, taps_opt) = &prepared[global_step % prepared.len()];
-                let m =
-                    if is_nar_distill_step(local, remaining, prepared.len(), args.nar_mask_prob) {
-                        let (masked, block_bidir) = build_block_diffusion_sample(
-                            sample,
-                            global_step,
-                            args.nar_block_size,
-                            args.nar_mask_prob,
-                            resolved_nar_mask_id,
-                        );
-                        // Exact block-causal + intra-block bidirectional training; drop unmasked hidden taps.
-                        trainer.train_step_with_block_bidirectional(
-                            &mut model,
-                            &masked,
-                            None,
-                            None,
-                            None,
-                            block_bidir,
-                        )?
-                    } else {
-                        trainer.train_step(&mut model, sample, None, taps_opt.as_deref(), None)?
-                    };
+                let m = if is_nar_distill_step(local, remaining, prepared.len(), args.nar_mask_prob)
+                {
+                    let (masked, block_bidir) = build_block_diffusion_sample(
+                        sample,
+                        global_step,
+                        args.nar_block_size,
+                        args.nar_mask_prob,
+                        resolved_nar_mask_id,
+                    );
+                    // Exact block-causal + intra-block bidirectional training; drop unmasked hidden taps.
+                    trainer.train_step_with_block_bidirectional(
+                        &mut model,
+                        &masked,
+                        None,
+                        None,
+                        None,
+                        block_bidir,
+                    )?
+                } else {
+                    trainer.train_step(&mut model, sample, None, taps_opt.as_deref(), None)?
+                };
                 global_step += 1;
                 if local == 0 || local + 1 == remaining || global_step.is_multiple_of(4) {
                     write_line(&format!(

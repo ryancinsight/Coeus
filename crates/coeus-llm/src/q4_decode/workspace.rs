@@ -186,9 +186,9 @@ impl Q4StepScratch {
         need_full_logits: bool,
         extra: ExtraScratchSpec,
     ) -> Result<Self, String> {
-        let m = batch
-            .checked_mul(seq_len)
-            .ok_or_else(|| format!("Q4 scratch size overflow: batch={batch} * seq_len={seq_len}"))?;
+        let m = batch.checked_mul(seq_len).ok_or_else(|| {
+            format!("Q4 scratch size overflow: batch={batch} * seq_len={seq_len}")
+        })?;
         let md = m
             .checked_mul(d)
             .ok_or_else(|| format!("Q4 scratch size overflow: m={m} * d={d}"))?;

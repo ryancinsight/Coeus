@@ -419,7 +419,10 @@ fn build_block_diffusion_sample_keeps_anchors_clean_and_cleans_boundary_loss() {
             if flags.iter().all(|&m| m) {
                 saw_full = true;
             } else if flags.iter().any(|&m| m) {
-                let first_m = flags.iter().position(|&m| m).unwrap();
+                let first_m = flags
+                    .iter()
+                    .position(|&m| m)
+                    .expect("prefix-revealed block must contain mask token");
                 if flags[first_m..].iter().all(|&m| m) {
                     saw_prefix = true;
                 } else {
@@ -440,9 +443,12 @@ fn parse_loop_distill_accepts_diffusion_exact_nar_mode() {
         .expect("valid diffusion-exact flag")
         .expect("not help");
     assert_eq!(parsed.nar_mode, super::args::NarCliMode::DiffusionExact);
-    let alias =
-        parse_loop_distill_args(&to_vec(&["--scratch", "--nar-mode", "block-diffusion-exact"]))
-            .expect("valid alias")
-            .expect("not help");
+    let alias = parse_loop_distill_args(&to_vec(&[
+        "--scratch",
+        "--nar-mode",
+        "block-diffusion-exact",
+    ]))
+    .expect("valid alias")
+    .expect("not help");
     assert_eq!(alias.nar_mode, super::args::NarCliMode::DiffusionExact);
 }

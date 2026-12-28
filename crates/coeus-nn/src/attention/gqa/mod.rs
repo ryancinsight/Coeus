@@ -13,7 +13,8 @@ mod tests;
 
 pub(crate) use dispatch::slice_window_kv_dim1;
 pub use dispatch::{
-    build_block_bidirectional_attention_mask, build_head_tiered_attention_mask, SdpAttentionDispatch,
+    build_block_bidirectional_attention_mask, build_head_tiered_attention_mask,
+    SdpAttentionDispatch,
 };
 pub use kv_cache::{KvCache, KvPair, KV_BLOCK_SIZE};
 pub use layer::GroupedQueryAttention;

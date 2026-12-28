@@ -633,31 +633,30 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 &owned_pos
             };
             let owned_mask;
-            let mask_var = if let Some(m) =
-                prebuilt_mask.filter(|m| m.tensor.shape() == [1, seq_q, seq_k])
-            {
-                m
-            } else if let Some((prefix_len, block_size)) = block_bidir {
-                owned_mask = build_block_bidirectional_mask_var(
-                    abs_positions,
-                    seq_k,
-                    sink_len,
-                    evicted,
-                    prefix_len,
-                    block_size,
-                    &backend,
-                )?;
-                &owned_mask
-            } else {
-                owned_mask = build_positions_causal_mask_var(
-                    abs_positions,
-                    seq_k,
-                    sink_len,
-                    evicted,
-                    &backend,
-                )?;
-                &owned_mask
-            };
+            let mask_var =
+                if let Some(m) = prebuilt_mask.filter(|m| m.tensor.shape() == [1, seq_q, seq_k]) {
+                    m
+                } else if let Some((prefix_len, block_size)) = block_bidir {
+                    owned_mask = build_block_bidirectional_mask_var(
+                        abs_positions,
+                        seq_k,
+                        sink_len,
+                        evicted,
+                        prefix_len,
+                        block_size,
+                        &backend,
+                    )?;
+                    &owned_mask
+                } else {
+                    owned_mask = build_positions_causal_mask_var(
+                        abs_positions,
+                        seq_k,
+                        sink_len,
+                        evicted,
+                        &backend,
+                    )?;
+                    &owned_mask
+                };
             let masked = coeus_autograd::add(&scores, mask_var)?;
             let probs = coeus_autograd::softmax(&masked, 2)?;
             coeus_autograd::matmul(&probs, &v_flat)?
