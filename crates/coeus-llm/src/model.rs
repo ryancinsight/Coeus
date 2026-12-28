@@ -704,13 +704,42 @@ impl<
         prebuilt_mask: Option<&Var<T, B>>,
         attn_scale_multiplier: f64,
     ) -> Result<(Var<T, B>, BlockRoutingAux<T, B>), ModuleError<B::Error>> {
-        let (attn_out, moh_dec) = self.forward_attn_delta_with_scale_and_aux(
+        self.forward_with_mask_scale_bidir_and_aux(
             x,
             rope,
             position_offset,
             kv_cache,
             prebuilt_mask,
             attn_scale_multiplier,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::forward_with_mask_scale_and_aux`] supporting optional
+    /// block-causal / intra-block bidirectional masking `Some((prefix_len, block_size))`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on shape mismatch or backend failure.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn forward_with_mask_scale_bidir_and_aux(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        kv_cache: Option<&mut KvCache<T, B>>,
+        prebuilt_mask: Option<&Var<T, B>>,
+        attn_scale_multiplier: f64,
+        block_bidir: Option<(usize, usize)>,
+    ) -> Result<(Var<T, B>, BlockRoutingAux<T, B>), ModuleError<B::Error>> {
+        let (attn_out, moh_dec) = self.forward_attn_delta_with_scale_bidir_and_aux(
+            x,
+            rope,
+            position_offset,
+            kv_cache,
+            prebuilt_mask,
+            attn_scale_multiplier,
+            block_bidir,
         )?;
         let h = coeus_autograd::add(x, &attn_out)?;
         let (mlp_out, moe_out) = self.forward_mlp_delta_with_aux(&h)?;
@@ -759,12 +788,51 @@ impl<
         prebuilt_mask: Option<&Var<T, B>>,
         attn_scale_multiplier: f64,
     ) -> Result<(Var<T, B>, Option<MohHeadDecision<T, B>>), ModuleError<B::Error>> {
+        self.forward_attn_delta_with_scale_bidir_and_aux(
+            x,
+            rope,
+            position_offset,
+            kv_cache,
+            prebuilt_mask,
+            attn_scale_multiplier,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::forward_attn_delta_with_scale_and_aux`] supporting optional
+    /// block-causal / intra-block bidirectional masking `Some((prefix_len, block_size))`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] on shape mismatch or backend failure.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn forward_attn_delta_with_scale_bidir_and_aux(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        kv_cache: Option<&mut KvCache<T, B>>,
+        prebuilt_mask: Option<&Var<T, B>>,
+        attn_scale_multiplier: f64,
+        block_bidir: Option<(usize, usize)>,
+    ) -> Result<(Var<T, B>, Option<MohHeadDecision<T, B>>), ModuleError<B::Error>> {
         let normed = self.input_layernorm.forward(x)?;
         if self.attn_q_lora.is_some()
             || self.attn_k_lora.is_some()
             || self.attn_v_lora.is_some()
             || self.attn_o_lora.is_some()
         {
+            if block_bidir.is_some() {
+                return Err(ModuleError::Backend {
+                    module: "DecoderBlock",
+                    source: coeus_core::BackendError::Storage {
+                        operation: "forward_attn_delta_with_scale_bidir_and_aux",
+                        reason: "block-bidirectional masking is not supported with LoRA attention"
+                            .to_owned(),
+                    }
+                    .into(),
+                });
+            }
             let out = self.forward_attn_with_lora(
                 &normed,
                 rope,
@@ -780,7 +848,7 @@ impl<
                 .routed_tier(self.self_attn.n_heads, self.self_attn.n_kv_heads);
             let out = self
                 .self_attn
-                .forward_with_rope_cache_mask_scale_head_weights_and_tier(
+                .forward_with_rope_cache_mask_scale_head_weights_tier_and_block_bidir(
                     &normed,
                     rope,
                     position_offset,
@@ -789,18 +857,22 @@ impl<
                     attn_scale_multiplier,
                     Some(&dec.head_weights),
                     routed_tier,
+                    block_bidir,
                 )?;
             Ok((out, Some(dec)))
         } else {
             let out = self
                 .self_attn
-                .forward_with_rope_cache_mask_and_scale_dispatched(
+                .forward_with_rope_cache_mask_scale_head_weights_tier_and_block_bidir(
                     &normed,
                     rope,
                     position_offset,
                     kv_cache,
                     prebuilt_mask,
                     attn_scale_multiplier,
+                    None,
+                    None,
+                    block_bidir,
                 )?;
             Ok((out, None))
         }
@@ -911,11 +983,46 @@ impl<
     where
         B: coeus_ops::EmbeddingOps<T>,
     {
+        self.forward_attn_shared_kv_delta_batch_row_bidir_and_aux(
+            x,
+            rope,
+            position_offset,
+            positions,
+            shared_cache,
+            kv_batch_idx,
+            attn_scale_multiplier,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::forward_attn_shared_kv_delta_batch_row_and_aux`] supporting
+    /// optional block-causal / intra-block bidirectional masking `Some((prefix_len, block_size))`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] if `shared_cache` is empty, `kv_batch_idx` is out
+    /// of bounds, shapes disagree, or backend ops fail.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn forward_attn_shared_kv_delta_batch_row_bidir_and_aux(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        positions: Option<&[usize]>,
+        shared_cache: &KvCache<T, B>,
+        kv_batch_idx: Option<usize>,
+        attn_scale_multiplier: f64,
+        block_bidir: Option<(usize, usize)>,
+    ) -> Result<(Var<T, B>, Option<MohHeadDecision<T, B>>), ModuleError<B::Error>>
+    where
+        B: coeus_ops::EmbeddingOps<T>,
+    {
         let normed = self.input_layernorm.forward(x)?;
         if let Some(ref gate) = self.moh_gate {
             let dec = gate.compute_head_weights(&normed)?;
             let sh = normed.tensor.shape();
             let out = if !coeus_autograd::is_grad_enabled()
+                && block_bidir.is_none()
                 && sh.len() == 3
                 && sh[0] == 1
                 && sh[1] == 1
@@ -943,7 +1050,7 @@ impl<
                 )?
             } else {
                 self.self_attn
-                    .forward_with_rope_shared_kv_batch_row_head_weights_and_tier(
+                    .forward_with_rope_shared_kv_batch_row_head_weights_tier_and_block_bidir(
                         &normed,
                         rope,
                         position_offset,
@@ -954,19 +1061,25 @@ impl<
                         Some(&dec.head_weights),
                         gate.config
                             .routed_tier(self.self_attn.n_heads, self.self_attn.n_kv_heads),
+                        block_bidir,
                     )?
             };
             Ok((out, Some(dec)))
         } else {
-            let out = self.self_attn.forward_with_rope_shared_kv_batch_row(
-                &normed,
-                rope,
-                position_offset,
-                positions,
-                shared_cache,
-                kv_batch_idx,
-                attn_scale_multiplier,
-            )?;
+            let out = self
+                .self_attn
+                .forward_with_rope_shared_kv_batch_row_head_weights_tier_and_block_bidir(
+                    &normed,
+                    rope,
+                    position_offset,
+                    positions,
+                    shared_cache,
+                    kv_batch_idx,
+                    attn_scale_multiplier,
+                    None,
+                    None,
+                    block_bidir,
+                )?;
             Ok((out, None))
         }
     }
@@ -1022,7 +1135,38 @@ impl<
     where
         B: coeus_ops::EmbeddingOps<T>,
     {
-        let (attn_out, moh_dec) = self.forward_attn_shared_kv_delta_batch_row_and_aux(
+        self.forward_with_shared_kv_bidir_and_aux(
+            x,
+            rope,
+            position_offset,
+            positions,
+            shared_cache,
+            attn_scale_multiplier,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::forward_with_shared_kv_and_aux`] supporting optional
+    /// block-causal / intra-block bidirectional masking `Some((prefix_len, block_size))`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] if `shared_cache` is empty, shapes disagree, or backend ops fail.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn forward_with_shared_kv_bidir_and_aux(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        positions: Option<&[usize]>,
+        shared_cache: &KvCache<T, B>,
+        attn_scale_multiplier: f64,
+        block_bidir: Option<(usize, usize)>,
+    ) -> Result<(Var<T, B>, BlockRoutingAux<T, B>), ModuleError<B::Error>>
+    where
+        B: coeus_ops::EmbeddingOps<T>,
+    {
+        let (attn_out, moh_dec) = self.forward_attn_shared_kv_delta_batch_row_bidir_and_aux(
             x,
             rope,
             position_offset,
@@ -1030,6 +1174,7 @@ impl<
             shared_cache,
             None,
             attn_scale_multiplier,
+            block_bidir,
         )?;
         let h = coeus_autograd::add(x, &attn_out)?;
         let (mlp_out, moe_out) = self.forward_mlp_delta_with_aux(&h)?;
