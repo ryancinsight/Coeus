@@ -166,7 +166,7 @@ impl LoopedQ4FusedMetalLm {
                     l.n_q,
                     l.d_head,
                     false,
-                    K::IS_Q8,
+                    K::RESIDUAL_IS_Q8,
                 )?;
             } else {
                 MetalRowIndexedDecodeOps::default().quant_matmul_active_rows_into(
@@ -179,7 +179,7 @@ impl LoopedQ4FusedMetalLm {
                     max_rows,
                     l.d,
                     l.q_dim,
-                    K::IS_Q8,
+                    K::RESIDUAL_IS_Q8,
                 )?;
             }
         } else {
@@ -193,7 +193,7 @@ impl LoopedQ4FusedMetalLm {
                 max_rows,
                 l.d,
                 l.q_dim,
-                K::IS_Q8,
+                K::RESIDUAL_IS_Q8,
             )?;
         }
         MetalRmsNormOps::default().rms_norm_residual_into(
@@ -234,7 +234,7 @@ impl LoopedQ4FusedMetalLm {
                     max_rows,
                     l.d,
                     swiglu.inter,
-                    K::IS_Q8,
+                    K::RESIDUAL_IS_Q8,
                 )?;
             }
             QuantizedFfn::Moe(moe) => {
@@ -292,7 +292,7 @@ impl LoopedQ4FusedMetalLm {
                 max_rows,
                 l.d,
                 se.inter,
-                K::IS_Q8,
+                K::RESIDUAL_IS_Q8,
             )?;
             if has_shared {
                 MetalElementwiseOps::default().binary_update_inplace_into::<AddOp, 2>(
@@ -349,7 +349,7 @@ impl LoopedQ4FusedMetalLm {
                     l.d,
                     packed.inter,
                     has_shared,
-                    K::IS_Q8,
+                    K::RESIDUAL_IS_Q8,
                 )?;
             }
         }

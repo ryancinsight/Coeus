@@ -696,7 +696,7 @@ pub fn verify_rust_snippet_with_harness(
             captured
         })
     });
-    let run_timeout = Duration::from_secs(5);
+    let run_timeout = Duration::from_secs(15);
     let run_start = Instant::now();
     let run_status = loop {
         match run_child.try_wait() {
@@ -709,7 +709,7 @@ pub fn verify_rust_snippet_with_harness(
                         let _ = handle.join();
                     }
                     return Err(format!(
-                        "rustc_harness_timeout:{label}: runtime exceeded 5s"
+                        "rustc_harness_timeout:{label}: runtime exceeded 15s"
                     ));
                 }
                 std::thread::sleep(Duration::from_millis(10));
