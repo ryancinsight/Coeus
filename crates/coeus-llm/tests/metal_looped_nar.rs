@@ -747,3 +747,71 @@ fn partial_kv_grow_keeps_workspace_valid_and_matches_fresh_decode() {
     );
     assert_eq!(grown.telemetry.decode_storage_pool_misses, 0);
 }
+
+#[test]
+fn block_bidirectional_moh_metal_matches_cpu_ref() {
+    if !coeus_metal::metal_supports_f16().unwrap_or(false) {
+        return;
+    }
+    let _guard = METAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut moh = MixtureOfHeadsConfig::kv_grouped(2, 1, 1);
+    moh.routed_window_size = Some(4);
+    moh.routed_sink_tokens = 1;
+    let cfg = LoopedConfig {
+        base: base_tiny_config(256),
+        prelude_layers: 1,
+        core_blocks: 1,
+        num_loops: 2,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: false,
+        log_length_scale_alpha: 0.0,
+        rope_table_cap: 128,
+        mol: MolConfig {
+            enabled: false,
+            target_avg_loops: 1.5,
+            ..MolConfig::default()
+        },
+        mod_cfg: ModConfig::default(),
+        moh: Some(moh),
+        moe: None,
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+    let cpu = LoopedCausalLm::<f32, MoiraiBackend>::new(cfg, 0, 967).expect("cpu moh");
+    let prefix = vec![2usize, 7, 11, 19];
+    let block = vec![23usize, 29, 31, 37];
+    let mut all_ids = prefix.clone();
+    all_ids.extend_from_slice(&block);
+    let aux = cpu
+        .forward_with_block_bidirectional(&all_ids, 1, 0, Some((prefix.len(), block.len())))
+        .expect("cpu moh bi");
+    let all_logits = cpu
+        .project_lm_head(&aux.hidden)
+        .expect("cpu moh lm_head")
+        .tensor
+        .to_vec()
+        .expect("cpu moh to_vec");
+    let vocab = cpu.config.base.vocab_size;
+    let ref_bi = &all_logits[prefix.len() * vocab..];
+    let qm = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
+        &cpu,
+        QuantScheme::Q8Group64,
+        false,
+    )
+    .expect("metal moh q8");
+    let got_bi = qm
+        .forward_block_bidirectional_logits_f32(&prefix, &block)
+        .expect("metal moh bi");
+    assert_eq!(ref_bi.len(), got_bi.len());
+    let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for (&a, &b) in ref_bi.iter().zip(got_bi.iter()) {
+        dot += (a as f64) * (b as f64);
+        na += (a as f64) * (a as f64);
+        nb += (b as f64) * (b as f64);
+    }
+    let cos = dot / (na.sqrt() * nb.sqrt());
+    assert!(
+        cos > 0.995,
+        "MoH bidirectional multi-query Metal logits must match CPU ref (cos={cos:.6})"
+    );
+}

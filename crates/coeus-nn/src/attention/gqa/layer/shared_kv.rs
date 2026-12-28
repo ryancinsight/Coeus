@@ -607,11 +607,13 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         } else if seq_q == 1
             && positions.is_none()
             && block_bidir.is_none()
+            && prebuilt_mask.is_none()
             && position_offset.saturating_add(1) >= total_seen
         {
             B::sdp_attention_dispatch(&q_flat, &k_flat, &v_flat, eff_scale, false)?
         } else if positions.is_none()
             && block_bidir.is_none()
+            && prebuilt_mask.is_none()
             && position_offset == 0
             && seq_q == seq_k
             && evicted == 0

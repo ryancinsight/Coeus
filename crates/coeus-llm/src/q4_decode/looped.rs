@@ -415,7 +415,7 @@ impl LoopedQ4FusedMetalLm {
         pos_offset: usize,
         seq_len: usize,
     ) -> Result<bool, String> {
-        if pos_offset + seq_len <= self.rope_rows {
+        if pos_offset.saturating_add(seq_len) <= self.rope_rows {
             return Ok(false);
         }
         let half_dim = self.rope_inv_freqs.len();

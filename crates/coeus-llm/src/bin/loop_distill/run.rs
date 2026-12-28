@@ -101,7 +101,9 @@ pub(crate) fn build_block_diffusion_sample(
                 && blk_end > blk_start
                 && masked.input_ids[blk_end - 1] == mask_id
             {
-                masked.assistant_mask[blk_end - 1] = false;
+                if let Some(flag) = masked.assistant_mask.get_mut(blk_end - 1) {
+                    *flag = false;
+                }
             }
             blk_start = blk_end;
         }

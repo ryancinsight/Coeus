@@ -264,7 +264,7 @@ impl Q4StepScratch {
         };
         let loop_prev_buf = if extra.need_loop_buffers {
             Some(
-                dev.alloc_uninitialized::<F16>(m * d)
+                dev.alloc_uninitialized::<F16>(md)
                     .map_err(|e| format!("Q4 scratch alloc loop_prev_buf: {e}"))?,
             )
         } else {
@@ -272,7 +272,7 @@ impl Q4StepScratch {
         };
         let prelude_ctx_buf = if extra.need_prelude_ctx {
             Some(
-                dev.alloc_uninitialized::<F16>(m * d)
+                dev.alloc_uninitialized::<F16>(md)
                     .map_err(|e| format!("Q4 scratch alloc prelude_ctx_buf: {e}"))?,
             )
         } else {
@@ -280,7 +280,7 @@ impl Q4StepScratch {
         };
         let mol_weighted_buf = if extra.need_mol_weighted {
             Some(
-                dev.alloc_uninitialized::<F16>(m * d)
+                dev.alloc_uninitialized::<F16>(md)
                     .map_err(|e| format!("Q4 scratch alloc mol_weighted_buf: {e}"))?,
             )
         } else {
@@ -295,16 +295,25 @@ impl Q4StepScratch {
             None
         };
         let lora_mid_buf = if extra.max_lora_rank > 0 {
+            let elems = m.checked_mul(extra.max_lora_rank).ok_or_else(|| {
+                format!(
+                    "Q4 scratch size overflow: m={m} * max_lora_rank={}",
+                    extra.max_lora_rank
+                )
+            })?;
             Some(
-                dev.alloc_uninitialized::<F16>(m * extra.max_lora_rank)
+                dev.alloc_uninitialized::<F16>(elems)
                     .map_err(|e| format!("Q4 scratch alloc lora_mid_buf: {e}"))?,
             )
         } else {
             None
         };
         let moh_weights_buf = if extra.need_moh_weights {
+            let elems = m
+                .checked_mul(n_q)
+                .ok_or_else(|| format!("Q4 scratch size overflow: m={m} * n_q={n_q}"))?;
             Some(
-                dev.alloc_uninitialized::<F16>(m * n_q)
+                dev.alloc_uninitialized::<F16>(elems)
                     .map_err(|e| format!("Q4 scratch alloc moh_weights_buf: {e}"))?,
             )
         } else {
@@ -312,7 +321,7 @@ impl Q4StepScratch {
         };
         let moe_tmp_buf = if extra.need_moe_tmp {
             Some(
-                dev.alloc_uninitialized::<F16>(m * d)
+                dev.alloc_uninitialized::<F16>(md)
                     .map_err(|e| format!("Q4 scratch alloc moe_tmp_buf: {e}"))?,
             )
         } else {
@@ -329,7 +338,12 @@ impl Q4StepScratch {
             {
                 continue;
             }
-            let idx_len = m * top_k;
+            let idx_len = m
+                .checked_mul(top_k)
+                .ok_or_else(|| format!("Q4 scratch size overflow: m={m} * top_k={top_k}"))?;
+            let mlp_elems = idx_len.checked_mul(r_inter).ok_or_else(|| {
+                format!("Q4 scratch size overflow: idx_len={idx_len} * r_inter={r_inter}")
+            })?;
             let idx_buf = dev
                 .alloc_uninitialized::<u32>(idx_len)
                 .map_err(|e| format!("Q4 scratch alloc moe_indices_buf({top_k}): {e}"))?;
@@ -337,7 +351,7 @@ impl Q4StepScratch {
                 .alloc_uninitialized::<f32>(idx_len)
                 .map_err(|e| format!("Q4 scratch alloc moe_weights_buf({top_k}): {e}"))?;
             let mlp_buf = dev
-                .alloc_uninitialized::<F16>(idx_len * r_inter)
+                .alloc_uninitialized::<F16>(mlp_elems)
                 .map_err(|e| format!("Q4 scratch alloc moe_mlp_buf({top_k}x{r_inter}): {e}"))?;
             moe_scratch_by_shape.push((top_k, r_inter, idx_buf, w_buf, mlp_buf));
         }
@@ -562,7 +576,9 @@ impl Drop for Q4Workspace {
 pub(crate) fn next_kv_stride(required: usize, max_pos: usize) -> usize {
     let min_stride = 512usize.min(max_pos.max(required));
     let target = required.max(min_stride);
-    let pow2 = target.checked_next_power_of_two().unwrap_or(max_pos);
+    let pow2 = target
+        .checked_next_power_of_two()
+        .unwrap_or_else(|| max_pos.max(required));
     pow2.min(max_pos.max(required))
 }
 

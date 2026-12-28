@@ -165,15 +165,18 @@ pub(crate) fn quantize_all_parallel(
                 .map(Some);
         }
         if let Some(err) = join_err {
-            lm_head_res = Err(err);
+            if lm_head_res.is_ok() {
+                lm_head_res = Err(err);
+            }
         }
     });
 
+    let lm_head_quant = lm_head_res?;
     let mut quantized_layers = Vec::with_capacity(num_layers);
     for res in layer_results {
         quantized_layers.push(res?);
     }
-    Ok((quantized_layers, lm_head_res?))
+    Ok((quantized_layers, lm_head_quant))
 }
 
 pub(super) fn count_packed(p: &PackedWeights, w_cnt: &mut u64, bytes: &mut u64) {
