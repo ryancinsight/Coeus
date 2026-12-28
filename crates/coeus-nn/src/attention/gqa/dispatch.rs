@@ -136,6 +136,7 @@ pub(crate) fn build_head_tiered_causal_mask_var<
     num_shared_kv_heads: usize,
     routed_window_size: usize,
     routed_sink_tokens: usize,
+    block_bidir: Option<(usize, usize)>,
     backend: &B,
 ) -> Result<Var<T, B>, ModuleError<B::Error>>
 where
@@ -160,7 +161,7 @@ where
         let is_shared = kv_head < num_shared_kv_heads;
         let h_base = h * seq_q * seq_k;
         for (qi, &q_pos) in q_positions.iter().enumerate() {
-            let end_pos = q_pos.saturating_add(1);
+            let end_pos = block_bidir_end_pos(q_pos, block_bidir);
             let sink_end = routed_sink_tokens.min(end_pos);
             let win_start = end_pos.saturating_sub(routed_window_size).max(sink_end);
             let row_base = h_base + qi * seq_k;
@@ -170,7 +171,7 @@ where
                 } else {
                     ki.saturating_add(evicted)
                 };
-                let visible = if key_pos > q_pos {
+                let visible = if key_pos >= end_pos {
                     false
                 } else if is_shared {
                     true
@@ -185,6 +186,61 @@ where
     }
     Ok(Var::new(
         Tensor::from_slice_on([1, n_heads, seq_q, seq_k], &mask_vals, backend)?,
+        false,
+    )?)
+}
+
+/// Exclusive upper bound on visible key positions for query at absolute position `q_pos`.
+///
+/// When `block_bidir = Some((prefix_len, block_size))`:
+/// - `q_pos < prefix_len`: causal (`q_pos + 1`).
+/// - `q_pos >= prefix_len`: causal across blocks, bidirectional inside the active block.
+#[inline]
+pub(crate) fn block_bidir_end_pos(q_pos: usize, block_bidir: Option<(usize, usize)>) -> usize {
+    match block_bidir {
+        Some((prefix_len, block_size)) if q_pos >= prefix_len => {
+            let k = block_size.max(1);
+            let blk = (q_pos - prefix_len) / k;
+            prefix_len.saturating_add(blk.saturating_add(1).saturating_mul(k))
+        }
+        _ => q_pos.saturating_add(1),
+    }
+}
+
+/// Build an additive block-causal / intra-block bidirectional mask `[1, seq_q, seq_k]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_block_bidirectional_mask_var<
+    T: Float + FloatElement,
+    B: coeus_ops::BackendOps<T> + Default,
+>(
+    q_positions: &[usize],
+    seq_k: usize,
+    sink_len: usize,
+    evicted: usize,
+    prefix_len: usize,
+    block_size: usize,
+    backend: &B,
+) -> Result<Var<T, B>, ModuleError<B::Error>> {
+    let seq_q = q_positions.len();
+    let mut mask_vals = vec![T::ZERO; seq_q * seq_k];
+    let neg_inf = <T as FloatElement>::from_f64(f64::NEG_INFINITY);
+    let block_bidir = Some((prefix_len, block_size));
+    for (qi, &q_pos) in q_positions.iter().enumerate() {
+        let end_pos = block_bidir_end_pos(q_pos, block_bidir);
+        let row = qi * seq_k;
+        for ki in 0..seq_k {
+            let key_pos = if ki < sink_len {
+                ki
+            } else {
+                ki.saturating_add(evicted)
+            };
+            if key_pos >= end_pos {
+                mask_vals[row + ki] = neg_inf;
+            }
+        }
+    }
+    Ok(Var::new(
+        Tensor::from_slice_on([1, seq_q, seq_k], &mask_vals, backend)?,
         false,
     )?)
 }
@@ -208,6 +264,7 @@ pub(crate) fn explicit_head_tiered_attention<
     sink_len: usize,
     evicted: usize,
     routed_tier: (usize, usize, usize),
+    block_bidir: Option<(usize, usize)>,
     backend: &B,
 ) -> Result<Var<T, B>, ModuleError<B::Error>>
 where
@@ -228,6 +285,7 @@ where
         num_shared_kv,
         r_win,
         r_sink,
+        block_bidir,
         backend,
     )?;
     let scores_4d = coeus_autograd::reshape(&scores, [batch, n_heads, seq_q, seq_k])?;

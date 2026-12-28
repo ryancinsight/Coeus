@@ -1,4 +1,6 @@
-use super::super::dispatch::{build_causal_mask_var, explicit_head_tiered_attention};
+use super::super::dispatch::{
+    build_block_bidirectional_mask_var, build_causal_mask_var, explicit_head_tiered_attention,
+};
 use super::super::kernels::repeat_kv_tracked;
 use super::super::kv_cache::ops::{compact_dim2_if_needed, concat_dim2};
 use super::super::kv_cache::KvCache;
@@ -42,6 +44,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             1.0,
             None,
             None,
+            None,
             dispatch_sdp,
         )
     }
@@ -57,6 +60,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         attn_scale_multiplier: f64,
         head_weights: Option<&Var<T, B>>,
         routed_tier: Option<(usize, usize, usize)>,
+        block_bidir: Option<(usize, usize)>,
         dispatch_sdp: F,
     ) -> Result<Var<T, B>, ModuleError<B::Error>>
     where
@@ -281,17 +285,22 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 0,
                 0,
                 tier,
+                block_bidir,
                 &backend,
             )?
-        } else if seq_q == 1 && seq_k >= 1 {
+        } else if seq_q == 1 && seq_k >= 1 && block_bidir.is_none() && prebuilt_mask.is_none() {
             // Single-token decode step attends to all cached past keys and itself.
             dispatch_sdp(&q_flat, &k_flat, &v_flat, eff_scale, false)?
-        } else if causal_offset == 0 && seq_q == seq_k {
+        } else if causal_offset == 0
+            && seq_q == seq_k
+            && block_bidir.is_none()
+            && prebuilt_mask.is_none()
+        {
             dispatch_sdp(&q_flat, &k_flat, &v_flat, eff_scale, true)?
         } else {
-            // Multi-token chunked prefill with a non-zero cache offset:
-            // pre-scale `q` before matmul (avoiding F16 dot-product overflow)
-            // and apply causal mask so query i attends to keys 0..=causal_offset+i.
+            // Multi-token chunked prefill with a non-zero cache offset, explicit
+            // prebuilt mask, or block-causal intra-block bidirectional training:
+            // pre-scale `q` before matmul (avoiding F16 dot-product overflow).
             let backend = B::default();
             let scale_t = Var::new(eff_scale_t.clone(), false)?;
             let q_scaled = coeus_autograd::mul(&q_flat, &scale_t)?;
@@ -300,6 +309,19 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
             let owned_mask;
             let mask_var = if let Some(m) = prebuilt_mask.filter(|m| m.tensor.shape()[2] == seq_k) {
                 m
+            } else if let Some((prefix_len, block_size)) = block_bidir {
+                let q_positions: Vec<usize> =
+                    (causal_offset..causal_offset.saturating_add(seq_q)).collect();
+                owned_mask = build_block_bidirectional_mask_var(
+                    &q_positions,
+                    seq_k,
+                    0,
+                    0,
+                    prefix_len,
+                    block_size,
+                    &backend,
+                )?;
+                &owned_mask
             } else {
                 owned_mask = build_causal_mask_var(seq_q, seq_k, causal_offset, &backend)?;
                 &owned_mask

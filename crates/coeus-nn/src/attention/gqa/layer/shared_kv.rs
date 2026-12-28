@@ -1,6 +1,6 @@
 use super::super::dispatch::{
-    build_positions_causal_mask_var, explicit_head_tiered_attention, reshape_contig_3,
-    SdpAttentionDispatch,
+    build_block_bidirectional_mask_var, build_positions_causal_mask_var,
+    explicit_head_tiered_attention, reshape_contig_3, SdpAttentionDispatch,
 };
 use super::super::kernels::{
     repeat_kv_tracked, unmasked_single_tier_attention, unmasked_single_tier_attention_windowed,
@@ -158,6 +158,49 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         attn_scale_multiplier: f64,
         head_weights: Option<&Var<T, B>>,
         routed_tier: Option<(usize, usize, usize)>,
+    ) -> Result<Var<T, B>, ModuleError<B::Error>>
+    where
+        B: SdpAttentionDispatch<T>
+            + coeus_ops::RotateHalfOps<T>
+            + coeus_ops::CatOps<T>
+            + coeus_ops::EmbeddingOps<T>,
+        B::Error: From<coeus_core::BackendError>,
+    {
+        self.forward_with_rope_shared_kv_batch_row_head_weights_tier_and_block_bidir(
+            x,
+            rope,
+            position_offset,
+            positions,
+            shared_cache,
+            kv_batch_idx,
+            attn_scale_multiplier,
+            head_weights,
+            routed_tier,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::forward_with_rope_shared_kv_batch_row_head_weights_and_tier`]
+    /// supporting optional block-causal / intra-block bidirectional masking
+    /// `Some((prefix_len, block_size))` for block-diffusion training.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModuleError`] if `shared_cache` is empty, `kv_batch_idx` is out
+    /// of bounds, shapes disagree, or backend ops fail.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_rope_shared_kv_batch_row_head_weights_tier_and_block_bidir(
+        &self,
+        x: &Var<T, B>,
+        rope: &RotaryEmbedding<T, B>,
+        position_offset: usize,
+        positions: Option<&[usize]>,
+        shared_cache: &KvCache<T, B>,
+        kv_batch_idx: Option<usize>,
+        attn_scale_multiplier: f64,
+        head_weights: Option<&Var<T, B>>,
+        routed_tier: Option<(usize, usize, usize)>,
+        block_bidir: Option<(usize, usize)>,
     ) -> Result<Var<T, B>, ModuleError<B::Error>>
     where
         B: SdpAttentionDispatch<T>
@@ -512,26 +555,47 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                 sink_len,
                 evicted,
                 tier,
+                block_bidir,
                 &backend,
             )?
         } else if seq_q == 1
             && positions.is_none()
+            && block_bidir.is_none()
             && position_offset.saturating_add(1) >= total_seen
         {
             B::sdp_attention_dispatch(&q_flat, &k_flat, &v_flat, eff_scale, false)?
-        } else if positions.is_none() && position_offset == 0 && seq_q == seq_k && evicted == 0 {
+        } else if positions.is_none()
+            && block_bidir.is_none()
+            && position_offset == 0
+            && seq_q == seq_k
+            && evicted == 0
+        {
             B::sdp_attention_dispatch(&q_flat, &k_flat, &v_flat, eff_scale, true)?
         } else {
             let scale_v = Var::new(eff_scale_tensor, false)?;
             let q_scaled = coeus_autograd::mul(&q_flat, &scale_v)?;
             let k_t = coeus_autograd::permute(&k_flat, &[0, 2, 1])?;
             let scores = coeus_autograd::matmul(&q_scaled, &k_t)?;
-            let mask_var = if let Some(pos) = positions {
-                build_positions_causal_mask_var(pos, seq_k, sink_len, evicted, &backend)?
+            let owned_pos;
+            let abs_positions = if let Some(pos) = positions {
+                pos
             } else {
-                let abs_positions: Vec<usize> =
-                    (position_offset..position_offset + seq_q).collect();
-                build_positions_causal_mask_var(&abs_positions, seq_k, sink_len, evicted, &backend)?
+                owned_pos =
+                    (position_offset..position_offset.saturating_add(seq_q)).collect::<Vec<_>>();
+                &owned_pos
+            };
+            let mask_var = if let Some((prefix_len, block_size)) = block_bidir {
+                build_block_bidirectional_mask_var(
+                    abs_positions,
+                    seq_k,
+                    sink_len,
+                    evicted,
+                    prefix_len,
+                    block_size,
+                    &backend,
+                )?
+            } else {
+                build_positions_causal_mask_var(abs_positions, seq_k, sink_len, evicted, &backend)?
             };
             let masked = coeus_autograd::add(&scores, &mask_var)?;
             let probs = coeus_autograd::softmax(&masked, 2)?;
