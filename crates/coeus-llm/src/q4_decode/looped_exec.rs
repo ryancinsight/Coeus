@@ -77,12 +77,7 @@ impl LoopedQ4FusedMetalLm {
                     s.ensure_full_logits(self.device, m, l.vocab)?;
                 }
                 if use_sparse_mol_mod {
-                    s.ensure_sparse_depth(
-                        self.device,
-                        batch,
-                        l.d,
-                        self.config.num_loops.max(1),
-                    )?;
+                    s.ensure_sparse_depth(self.device, batch, l.d, self.config.num_loops.max(1))?;
                 }
                 if need_mol_host && self.extra_scratch_base.need_mol_weighted {
                     s.ensure_mol_row_weights(self.device, m)?;

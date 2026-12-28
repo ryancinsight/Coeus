@@ -60,7 +60,7 @@ impl LoopedQ4FusedMetalLm {
 
     /// Zero the device-resident per-loop continuation counter before a timed decode window.
     pub(super) fn reset_sparse_mol_loop_counts(&self, ws: &Q4Workspace) -> Result<(), String> {
-        if let Some(ref sd) = ws.scratch_by_seq[1]
+        if let Some(sd) = ws.scratch_by_seq[1]
             .as_ref()
             .and_then(|s| s.sparse_depth.as_ref())
         {
@@ -90,7 +90,7 @@ impl LoopedQ4FusedMetalLm {
         {
             return Ok(None);
         }
-        let Some(ref sd) = ws.scratch_by_seq[1]
+        let Some(sd) = ws.scratch_by_seq[1]
             .as_ref()
             .and_then(|s| s.sparse_depth.as_ref())
         else {
@@ -101,7 +101,10 @@ impl LoopedQ4FusedMetalLm {
             .download(&sd.mol_loop_counts_buf, &mut counts)
             .map_err(|e| e.to_string())?;
         let total_token_steps = decode_steps * batch;
-        let cont: Vec<usize> = counts[..num_loops - 1].iter().map(|&v| v as usize).collect();
+        let cont: Vec<usize> = counts[..num_loops - 1]
+            .iter()
+            .map(|&v| v as usize)
+            .collect();
         let extra_loops: usize = cont.iter().sum();
         let avg_loops = ((total_token_steps + extra_loops) as f64) / (total_token_steps as f64);
         let mut hist = vec![0_usize; num_loops];
@@ -171,8 +174,8 @@ impl LoopedQ4FusedMetalLm {
                         self.loop_adapters[0][0]
                             .is_identity
                             .then_some(&cl.in_norm)
-                    } else if let Some(cl) = self.coda.first() {
-                        Some(&cl.in_norm)
+                    } else if !use_mol {
+                        self.coda.first().map(|cl| &cl.in_norm)
                     } else {
                         None
                     };
@@ -493,7 +496,7 @@ impl LoopedQ4FusedMetalLm {
                     )?;
                 }
 
-                let mut coda_normed_ready = false;
+                let mut coda_normed_ready = self.core.is_empty() && normed_ready && !use_mol;
                 for (i, layer) in self.coda.iter().enumerate() {
                     let next_norm = if i + 1 < self.coda.len() {
                         &self.coda[i + 1].in_norm
@@ -623,7 +626,7 @@ mod tests {
         .expect("convert looped test model to Q8 Metal");
         assert!(
             qm.can_run_sparse_mol_mod(1, true),
-            "hephaestus-wgpu 0.48.1 scales active heads by hw; non-unit MoH + MLP router must use zero-D2H path"
+            "hephaestus-wgpu 0.49.0 scales active heads by hw; non-unit MoH + MLP router must use zero-D2H path"
         );
     }
 

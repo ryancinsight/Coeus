@@ -437,10 +437,7 @@ fn metal_q4_mixed_q8_and_zero_d2h_exact_avg_loops() {
     );
     let got_logits = qm.forward_last_logits_f32(&prompt).unwrap();
     let cos = cosine_sim(ref_last, &got_logits);
-    assert!(
-        cos > 0.90,
-        "Q4MixedQ8 parity failed: cos={cos:.6} <= 0.90"
-    );
+    assert!(cos > 0.90, "Q4MixedQ8 parity failed: cos={cos:.6} <= 0.90");
 
     let gen_cfg = GenerationConfig {
         max_new_tokens: 10,
@@ -468,7 +465,9 @@ fn metal_q4_mixed_q8_and_zero_d2h_exact_avg_loops() {
 
     // Batched path must also reset/read back exact counter with zero steady misses.
     let prompts: Vec<&[usize]> = vec![prompt.as_slice(); 4];
-    let bat = qm.generate_batched_with_metrics(&prompts, &gen_cfg).unwrap();
+    let bat = qm
+        .generate_batched_with_metrics(&prompts, &gen_cfg)
+        .unwrap();
     assert_eq!(bat.telemetry.steady_bind_group_misses, 0);
     assert_eq!(bat.telemetry.decode_storage_pool_misses, 0);
     assert!(
