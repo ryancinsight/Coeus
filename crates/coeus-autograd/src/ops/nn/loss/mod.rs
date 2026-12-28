@@ -34,6 +34,8 @@ pub mod poisson_nll;
 pub mod smooth_l1;
 /// Soft-margin (logistic) loss.
 pub mod soft_margin;
+/// Smooth `C^∞` token-level unlikelihood loss.
+pub mod unlikelihood;
 
 pub use bce::{binary_cross_entropy, BinaryCrossEntropyNode};
 pub use bce_with_logits::{bce_with_logits, BceWithLogitsNode};
@@ -56,3 +58,4 @@ pub use pairwise_distance::{pairwise_distance, PairwiseDistanceNode};
 pub use poisson_nll::{poisson_nll, PoissonNllNode};
 pub use smooth_l1::{smooth_l1_loss, SmoothL1LossNode};
 pub use soft_margin::{soft_margin, SoftMarginNode};
+pub use unlikelihood::{token_unlikelihood_loss, token_unlikelihood_loss_device};
