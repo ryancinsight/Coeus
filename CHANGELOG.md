@@ -7,6 +7,21 @@
 - `[patch]` `coeus-spatial` uses `gaia-cartesian` 0.6.1 and its Aequitas 0.14. The crate has not been published, so it stays at 0.1.0. `coeus_ops::spatial` re-exports it, so a caller that passes it a grid or a length needs those versions too.
 - `[minor]` `coeus-spatial`: errors are a `KernelError` instead of text. `arrival` and `seed_distance` take and return `Option` where they used two different large numbers for "none". `Measure`, `Operation` and `Samples` are `#[non_exhaustive]`. `coeus_ops::spatial::SpatialError::Invalid` holds a `KernelError`. `redistance_sample` returns the centre value unchanged where it has no neighbour to use, instead of 3.4e38.
 
+## [0.40.0] - 2026-12-28 - Cycle 24: Repetition Elimination via Leakage-Free NAR Masking, Smooth Unlikelihood Loss & Parallel-Locking Guard
+
+### Added
+
+- `coeus-autograd`: Added smooth $C^\infty$ device-resident `token_unlikelihood_loss` (and `#[doc(hidden)] token_unlikelihood_loss_device`) in `ops/nn/loss/unlikelihood.rs`, reusing `distill_device.rs` helpers with mantissa-precision `ul_eps` (`1e-4` for `f32`/`f64`, `1e-2` for `F16`/`Bf16`), device `threshold_op` clamping + zero-sync `0.0 * x` NaN propagation, pre-reduction `-1/M` scaling, `f64` host gradient accumulation, per-row deduplication, and exact zero-sum logit gradients.
+- `coeus-llm`: Added SemVer-safe `LoopedDistillTrainer::set_unlikelihood(weight, window)` and CLI flags `--unlikelihood-weight` (default `0.0`) / `--unlikelihood-window` (default `32`) in `loop-distill`, excluding target, `nar_mask_id`, and EOS tokens (`eos_token_id` / `eos_token_ids`) from context-window negative sets.
+- `coeus-llm`: Added EOS-protected `anchor_mask` (disables pretrained `anchor_kl` on EOS-predicting slots so $p^*(\text{EOS})$ is not capped below `1.0`), eliminated intra-block bidirectional target leakage and EOS shortcutting in `build_block_diffusion_sample` (clearing causal teacher/anchor top-K targets on NAR samples), prevented parallel-locking adjacent token doubling in `BlockDiffusion` (`row_argmax_f32_excluding2`, `is_parallel_adj_dup`, `cur_k <= 16` guard), and isolated `rustc` / harness binary CWDs to canonicalized `tmp_dir` in `continual/verify.rs`.
+
+### Validation (Real `Qwen/Qwen3-0.6B`, Apple M4 Max, Non-Leaked v7 Corpus `max_jaccard=0.280`)
+
+- **`2+4×3+2` Full-4D `q4-q8` linear router (`B=8`)**: AR **`2,009.4 agg tok/s`** (`3.98 ms/step`), `Jacobi K=8` `256.2 tok/s`, `steady_misses=+0, pool_misses=+0`.
+- **`0+28×2+0` Full-4D `q4-q8` (`distill=288`, `BlockDiffusion K=4`, `ul=0.25`, launched from `/Users/ryanclanton/projects/atlas`)**: AR **`6/6`** (`54.4 mean tok/s`, `avg_loops=1.40`, `rustc` verified cleanly under parent Windows `rust-toolchain.toml`), **all 160-token repetition loops eliminated** (`MI`: `160 → 59 tok`, `CEM43`: `160 → 38 tok`, `wave`: `80 → 66 tok`, `ownership`: `71 → 53 tok`). Unverified `BlockDiffusion K=4`: **`5/6`** (`45.7 mean tok/s`, `mean_accept=97.1%`, `(a(a:` boundary doubling eliminated).
+- **`0+28×2+0` Full-4D `q4-q8` (`distill=288`, `DiffusionExact K=4`, `ref_steps=1`, `ul=0.25`)**: AR **`6/6`** (`53.7 mean tok/s`), `DiffusionExact K=4` **`5/6`** at **`61.0 mean tok/s`** (**+16.6%** vs C23 `52.3`, peak **`66.0`**, **`mean_tok/step=1.35`**, **`mean_accept=58.4%`** [+13.5 pp], `steady_misses=+0, pool_misses=+0`). Honest note: 2 probes showed `parity=DIFF` due to ~1 ULP `F16` multi-query (`seq_q=4`) vs `M=1` GEMV drift on near-ties (`Z` became more accurate `ρ * c` vs AR's `ρ * c²`; `ownership` missed regex keyword `exclusive|shared|mutat` while staying semantically exact).
+- **`0+28×2+0` Full-4D `q4-q8` (`distill=192`, `Jacobi K=8`, `mask=0.0`, `ul=0.25`)**: AR **`6/6`** (`54.3 mean tok/s`, `avg_loops=1.36`), `Jacobi K=8` **`6/6`**, **`exact_parity=6/6`**, **`57.8 mean tok/s`** (peak **`67.0`**, `mean_tok/step=1.43`, `CEM43` `50 → 38 tok`).
+
 ## [0.39.0] - 2026-12-28 - Cycle 23: Lossless `DiffusionExact`, Shared Masks, Zero-Alloc Decode & Perf Hardening
 
 ### Added
