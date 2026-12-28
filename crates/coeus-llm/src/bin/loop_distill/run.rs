@@ -458,6 +458,12 @@ where
             model.unfreeze_transformer_blocks()?;
         }
 
+        let resolved_nar_mask_id = args.nar_mask_token_id.unwrap_or_else(|| {
+            model
+                .config
+                .base
+                .resolve_nar_mask_token_id(&gen_cfg.stop_token_ids)
+        });
         let remaining = args.distill_steps.saturating_sub(warmup);
         if remaining > 0 {
             if !args.freeze_backbone && !args.scratch {
@@ -465,6 +471,31 @@ where
             }
             if preserve_zero_d2h {
                 model.freeze_sparse_incompatible_adapters()?;
+            }
+            if args.nar_mask_prob > 0.0 {
+                if resolved_nar_mask_id >= model.config.base.vocab_size {
+                    return Err(format!(
+                        "--nar-mask-token-id ({resolved_nar_mask_id}) must be < vocab_size ({})",
+                        model.config.base.vocab_size
+                    ));
+                }
+                if gen_cfg.stop_token_ids.contains(&resolved_nar_mask_id)
+                    || model
+                        .config
+                        .base
+                        .eos_token_ids
+                        .contains(&resolved_nar_mask_id)
+                    || model.config.base.eos_token_id == Some(resolved_nar_mask_id)
+                {
+                    return Err(format!(
+                        "--nar-mask-token-id ({resolved_nar_mask_id}) cannot be a stop/EOS token"
+                    ));
+                }
+                model.enable_nar_mask_embedding(resolved_nar_mask_id)?;
+                write_line(&format!(
+                    "Enabled trainable nar_mask_embed for dedicated non-EOS mask_id={resolved_nar_mask_id}"
+                ))
+                .map_err(|e| e.to_string())?;
             }
             let stage1b_projs = match carried_projs {
                 Some(p) => Some(p),
@@ -483,34 +514,50 @@ where
             )?;
             for local in 0..remaining {
                 let (sample, taps_opt) = &prepared[global_step % prepared.len()];
-                let m = if args.nar_mask_prob > 0.0
-                    && (local % 4 == 3 || (remaining < 4 && local + 1 == remaining))
-                {
-                    let mask_id = model
-                        .config
-                        .base
-                        .eos_token_ids
-                        .first()
-                        .copied()
-                        .unwrap_or(0);
+                let m = if args.nar_mask_prob > 0.0 && (local % 2 == 1 || remaining == 1) {
+                    let block_k = args.nar_block_size.max(2);
                     let mut masked = sample.clone();
-                    let mut h = (global_step as u64)
-                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                        .wrapping_add(0xBF58_476D_1CE4_E5B9);
-                    for (idx, tok) in masked.input_ids.iter_mut().enumerate() {
-                        // `assistant_mask` is shifted to align with `target_ids` (i.e. `tokens[1..]`),
-                        // so `assistant_mask[idx - 1]` flags whether `input_ids[idx]` is an assistant token.
-                        if idx > 0 && masked.assistant_mask.get(idx - 1).copied().unwrap_or(false) {
+                    let asst_start = (1..masked.input_ids.len())
+                        .find(|&idx| masked.assistant_mask.get(idx - 1).copied().unwrap_or(false));
+                    if let Some(start) = asst_start {
+                        let mut h = (global_step as u64)
+                            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                            .wrapping_add(0xBF58_476D_1CE4_E5B9);
+                        let mut next_u = || -> f32 {
                             h ^= h >> 30;
                             h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                            let u = ((h >> 40) as f32) / ((1_u64 << 24) as f32);
-                            if u < args.nar_mask_prob {
-                                *tok = mask_id;
+                            ((h >> 40) as f32) / ((1_u64 << 24) as f32)
+                        };
+                        let mut blk_start = start;
+                        while blk_start < masked.input_ids.len() {
+                            let blk_end = (blk_start + block_k).min(masked.input_ids.len());
+                            // 40% fully masked blocks matching step-0 `[anchor, MASK, ..., MASK]`,
+                            // 60% uniform in `[nar_mask_prob, 1.0]` covering partial unmasking.
+                            let p_blk = if next_u() < 0.4 {
+                                1.0_f32
+                            } else {
+                                args.nar_mask_prob + next_u() * (1.0 - args.nar_mask_prob)
+                            };
+                            // Slot 0 of each block stays clean (matches inference anchor `cur_tok`).
+                            for idx in (blk_start + 1)..blk_end {
+                                if masked.assistant_mask.get(idx - 1).copied().unwrap_or(false)
+                                    && next_u() < p_blk
+                                {
+                                    masked.input_ids[idx] = resolved_nar_mask_id;
+                                }
                             }
+                            blk_start = blk_end;
                         }
                     }
-                    // Drop unmasked hidden taps on corrupted denoising inputs.
-                    trainer.train_step(&mut model, &masked, None, None, None)?
+                    // Exact block-causal + intra-block bidirectional training; drop unmasked hidden taps.
+                    trainer.train_step_with_block_bidirectional(
+                        &mut model,
+                        &masked,
+                        None,
+                        None,
+                        None,
+                        asst_start.map(|s| (s, block_k)),
+                    )?
                 } else {
                     trainer.train_step(&mut model, sample, None, taps_opt.as_deref(), None)?
                 };
@@ -554,7 +601,11 @@ where
                 super::args::NarCliMode::BlockDiffusion => Some(coeus_llm::BlockNarConfig {
                     mode: coeus_llm::BlockNarMode::BlockDiffusion,
                     block_size: args.nar_block_size,
+                    max_refinement_steps: args.nar_refinement_steps,
                     confidence_threshold: args.nar_confidence,
+                    mask_token_id: args
+                        .nar_mask_token_id
+                        .or_else(|| model.nar_mask_embed.as_ref().map(|(id, _)| *id)),
                     ..coeus_llm::BlockNarConfig::default()
                 }),
             };

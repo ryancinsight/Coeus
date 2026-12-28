@@ -77,6 +77,9 @@ pub(crate) struct LoopDistillArgs {
     #[cfg_attr(not(feature = "metal"), allow(dead_code))]
     pub(crate) nar_confidence: f32,
     pub(crate) nar_mask_prob: f32,
+    pub(crate) nar_mask_token_id: Option<usize>,
+    #[cfg_attr(not(feature = "metal"), allow(dead_code))]
+    pub(crate) nar_refinement_steps: usize,
 }
 
 fn parse_loop_init_value(val: &str) -> Result<LoopInitStrategy, String> {
@@ -172,6 +175,8 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
     let mut nar_block_size = None;
     let mut nar_confidence = None;
     let mut nar_mask_prob = None;
+    let mut nar_mask_token_id = None;
+    let mut nar_refinement_steps = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -523,6 +528,14 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
                 let val = parse_f64_with(raw, flag, "in [0.0, 1.0)", |v| (0.0..1.0).contains(&v))?;
                 set_once(&mut nar_mask_prob, val as f32, flag)?;
             }
+            "--nar-mask-token-id" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut nar_mask_token_id, parse_usize_flag(raw, flag)?, flag)?;
+            }
+            "--nar-refinement-steps" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(&mut nar_refinement_steps, parse_pos_usize(raw, flag)?, flag)?;
+            }
             other => return Err(format!("unknown loop-distill flag '{other}'")),
         }
     }
@@ -656,5 +669,7 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
         nar_block_size: eff_nar_block_size,
         nar_confidence: eff_nar_conf,
         nar_mask_prob: eff_nar_mask,
+        nar_mask_token_id,
+        nar_refinement_steps: nar_refinement_steps.unwrap_or(4),
     }))
 }

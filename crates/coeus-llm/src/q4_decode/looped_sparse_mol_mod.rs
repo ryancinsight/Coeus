@@ -23,9 +23,9 @@ impl LoopedQ4FusedMetalLm {
         batch: usize,
         seq_len: usize,
         allow_mol_early_exit: bool,
-        bidirectional_block: bool,
+        _bidirectional_block: bool,
     ) -> bool {
-        let shape_ok = seq_len == 1 || (batch == 1 && !bidirectional_block);
+        let shape_ok = seq_len == 1 || batch == 1;
         if !shape_ok
             || !allow_mol_early_exit
             || !self.config.shared_kv_across_loops
@@ -475,7 +475,7 @@ impl LoopedQ4FusedMetalLm {
                                 kv_write_offset,
                                 kv_len_after,
                                 true,
-                                false,
+                                bidirectional_block,
                             )?;
                             MetalElementwiseOps::default().copy_strided_into::<2>(
                                 dev,

@@ -205,7 +205,17 @@ impl LoopedQ4FusedMetalLm {
         let rope_pos_scale = rope.dca_effective_position(1) - rope.dca_effective_position(0);
         let cos_half_f16 = to_f16_vec(rope.cos_half.as_slice());
         let sin_half_f16 = to_f16_vec(rope.sin_half.as_slice());
-        let embed_f16 = to_f16_vec(&embed_f32);
+        let mut embed_f16 = to_f16_vec(&embed_f32);
+        // Bake trained NAR mask embedding strictly into `embed_tokens` AFTER `lm_head`
+        // packing above so mask tokens never pollute LM-head output logits.
+        if let Some((mask_id, ref mask_var)) = model.nar_mask_embed {
+            if mask_id < vocab {
+                let mask_f16 = to_f16_vec(&tensor_to_f32_vec(&mask_var.tensor)?);
+                if mask_f16.len() == d {
+                    embed_f16[mask_id * d..(mask_id + 1) * d].copy_from_slice(&mask_f16);
+                }
+            }
+        }
         let final_norm_f16 = to_f16_vec(&final_norm_f32);
 
         let embed_tokens = device.upload(&embed_f16).map_err(|e| e.to_string())?;

@@ -350,7 +350,10 @@ impl LoopedQ4FusedMetalLm {
         } else {
             0.0
         };
-        if nar_cfg.mode == BlockNarMode::JacobiExact {
+        if matches!(
+            nar_cfg.mode,
+            BlockNarMode::JacobiExact | BlockNarMode::BlockDiffusion
+        ) {
             if let Some(extra) = self.read_sparse_mol_extra_loops_across_seqs(ws)? {
                 if stats.total_rows_verified > 0 && self.config.mol.enabled {
                     avg_loops_per_step = ((stats.total_rows_verified as f64) + extra)

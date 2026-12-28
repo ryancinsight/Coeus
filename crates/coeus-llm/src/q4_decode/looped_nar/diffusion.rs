@@ -11,10 +11,31 @@ use crate::q4_decode::Q4_MAX_BATCH_SIZE;
 use coeus_metal::fused_q4::FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q;
 use eunomia::F16;
 
-pub(super) fn row_argmax_and_confidence_f32(logits: &[f32]) -> (usize, f32) {
+fn row_argmax_f32(logits: &[f32], suppress_id: Option<usize>) -> usize {
     let mut max_v = f32::NEG_INFINITY;
     let mut best_idx = 0usize;
     for (i, &v) in logits.iter().enumerate() {
+        if suppress_id == Some(i) {
+            continue;
+        }
+        if v > max_v {
+            max_v = v;
+            best_idx = i;
+        }
+    }
+    best_idx
+}
+
+pub(super) fn row_argmax_and_confidence_f32(
+    logits: &[f32],
+    suppress_id: Option<usize>,
+) -> (usize, f32) {
+    let mut max_v = f32::NEG_INFINITY;
+    let mut best_idx = 0usize;
+    for (i, &v) in logits.iter().enumerate() {
+        if suppress_id == Some(i) {
+            continue;
+        }
         if v > max_v {
             max_v = v;
             best_idx = i;
@@ -24,7 +45,10 @@ pub(super) fn row_argmax_and_confidence_f32(logits: &[f32]) -> (usize, f32) {
         return (best_idx, 0.0);
     }
     let mut sum_exp = 0.0_f64;
-    for &v in logits {
+    for (i, &v) in logits.iter().enumerate() {
+        if suppress_id == Some(i) {
+            continue;
+        }
         sum_exp += ((v - max_v) as f64).exp();
     }
     let conf = if sum_exp > 0.0 && sum_exp.is_finite() {
@@ -130,17 +154,18 @@ impl LoopedQ4FusedMetalLm {
                     "BlockNarConfig mask_token_id ({id}) must be < vocab_size ({vocab})"
                 ));
             }
+            Some(id) if is_stop_token(&self.config.base, cfg, id) => {
+                return Err(format!(
+                    "BlockNarConfig mask_token_id ({id}) cannot be a stop/EOS token"
+                ));
+            }
             Some(id) => id,
             None => self
                 .config
                 .base
-                .eos_token_ids
-                .first()
-                .copied()
-                .unwrap_or(0)
-                .min(vocab.saturating_sub(1)),
+                .resolve_nar_mask_token_id(&cfg.stop_token_ids),
         };
-        let mut f32_logits = vec![0.0_f32; block_k * vocab];
+        let mut row_f32 = vec![0.0_f32; vocab];
         let mut block_ids = vec![0_u32; block_k];
         let mut locked = vec![false; block_k];
         let mut completed_blocks = 0usize;
@@ -169,7 +194,7 @@ impl LoopedQ4FusedMetalLm {
                     pos,
                     pos + cur_k,
                     LogitMode::AllTokensLogits,
-                    false,
+                    true,
                     true,
                 )?;
                 let StepOutput::Logits(f16_logits) = out else {
@@ -179,10 +204,22 @@ impl LoopedQ4FusedMetalLm {
                 stats.block_steps += 1;
                 stats.total_rows_verified += cur_k;
                 stats.total_loops_sum += used_loops * cur_k;
-                F16::widen_slice(
-                    &f16_logits[..cur_k * vocab],
-                    &mut f32_logits[..cur_k * vocab],
-                );
+
+                let remaining_unlocked = locked[1..cur_k].iter().filter(|&&l| !l).count();
+                let finalize_now =
+                    ref_steps >= nar_cfg.max_refinement_steps || remaining_unlocked == 1;
+                if finalize_now {
+                    for s in 1..cur_k {
+                        if locked[s] {
+                            continue;
+                        }
+                        let row_f16 = &f16_logits[(s - 1) * vocab..s * vocab];
+                        F16::widen_slice(row_f16, &mut row_f32);
+                        block_ids[s] = row_argmax_f32(&row_f32, Some(mask_id)) as u32;
+                        locked[s] = true;
+                    }
+                    break;
+                }
 
                 let mut best_slot = 0usize;
                 let mut best_conf = -1.0_f32;
@@ -192,8 +229,9 @@ impl LoopedQ4FusedMetalLm {
                     if locked[s] {
                         continue;
                     }
-                    let row = &f32_logits[(s - 1) * vocab..s * vocab];
-                    let (tok, conf) = row_argmax_and_confidence_f32(row);
+                    let row_f16 = &f16_logits[(s - 1) * vocab..s * vocab];
+                    F16::widen_slice(row_f16, &mut row_f32);
+                    let (tok, conf) = row_argmax_and_confidence_f32(&row_f32, Some(mask_id));
                     if conf >= nar_cfg.confidence_threshold {
                         block_ids[s] = tok as u32;
                         locked[s] = true;
@@ -211,16 +249,6 @@ impl LoopedQ4FusedMetalLm {
                 }
             }
 
-            // Fill any remaining unlocked positions on the final refinement step.
-            for s in 1..cur_k {
-                if !locked[s] {
-                    let row = &f32_logits[(s - 1) * vocab..s * vocab];
-                    let (tok, _) = row_argmax_and_confidence_f32(row);
-                    block_ids[s] = tok as u32;
-                    locked[s] = true;
-                }
-            }
-
             // Commit finalized block's clean causal KV and sample next block anchor.
             let (commit_out, used_loops) = self.forward_chunk(
                 ws,
@@ -230,7 +258,7 @@ impl LoopedQ4FusedMetalLm {
                 pos,
                 pos + cur_k,
                 LogitMode::LastTokenOnly { greedy: true },
-                false,
+                true,
                 false,
             )?;
             let StepOutput::Argmax(next_ids) = commit_out else {
