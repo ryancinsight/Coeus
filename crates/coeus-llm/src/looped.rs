@@ -3590,6 +3590,8 @@ pub struct LoopedDistillTrainer<
     pub max_lm_head_chunk_tokens: usize,
     /// Completed optimizer steps.
     pub step_count: usize,
+    unlikelihood_weight: f64,
+    unlikelihood_window: usize,
 }
 
 impl<
@@ -3734,7 +3736,32 @@ impl<
             projectors,
             max_lm_head_chunk_tokens: 64,
             step_count: 0,
+            unlikelihood_weight: 0.0,
+            unlikelihood_window: 32,
         })
+    }
+
+    /// Configure smooth `C^∞` context-window token unlikelihood regularization.
+    ///
+    /// When `weight > 0.0`, penalizes recent context tokens in
+    /// `input_ids[pos.saturating_sub(window - 1)..=pos]` (excluding the target
+    /// token and any dedicated `nar_mask_embed` token) on active assistant rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `weight` is negative/non-finite or `window == 0` when `weight > 0.0`.
+    pub fn set_unlikelihood(&mut self, weight: f64, window: usize) -> Result<(), String> {
+        if !weight.is_finite() || weight < 0.0 {
+            return Err(format!(
+                "unlikelihood_weight must be finite and >= 0.0, got {weight}"
+            ));
+        }
+        if weight > 0.0 && window == 0 {
+            return Err("unlikelihood_window must be >= 1 when unlikelihood_weight > 0".to_owned());
+        }
+        self.unlikelihood_weight = weight;
+        self.unlikelihood_window = window.max(1);
+        Ok(())
     }
 
     /// Execute one Stage-1 distillation optimizer step on `sample` with optional
@@ -3909,6 +3936,64 @@ impl<
             let chunk_toks =
                 (8_388_608 / vocab.max(1)).clamp(1, self.max_lm_head_chunk_tokens.max(1));
             let total_active = sample.assistant_mask.iter().filter(|&&m| m).count();
+            // EOS-protected Anchor-KL: skip pretrained anchor KL on positions whose
+            // target is an EOS token so anchor regularization cannot cap p*(EOS) < 1.
+            let anchor_mask: Vec<bool> = sample
+                .assistant_mask
+                .iter()
+                .zip(sample.target_ids.iter())
+                .map(|(&m, &t)| {
+                    if !m {
+                        return false;
+                    }
+                    let is_eos = model.config.base.eos_token_id == Some(t)
+                        || model.config.base.eos_token_ids.contains(&t);
+                    !is_eos
+                })
+                .collect();
+            let total_anchor_active = anchor_mask.iter().filter(|&&m| m).count();
+            let anchor_active_f64 = <f64 as FloatElement>::from_count(total_anchor_active.max(1));
+
+            // Context-window Token Unlikelihood negatives (deduplicated per active row,
+            // excluding the target token and any dedicated NAR mask token).
+            let nar_mask_id = model.nar_mask_embed.as_ref().map(|(id, _)| *id);
+            let ul_rows: Vec<Vec<u32>> = if self.unlikelihood_weight > 0.0 {
+                let win = self.unlikelihood_window.max(1);
+                let mut rows = Vec::with_capacity(seq);
+                let mut seen = std::collections::HashSet::with_capacity(win);
+                for pos in 0..seq {
+                    if !sample.assistant_mask[pos] {
+                        rows.push(Vec::new());
+                        continue;
+                    }
+                    let target = sample.target_ids[pos];
+                    let start = pos.saturating_sub(win - 1);
+                    seen.clear();
+                    let mut negs = Vec::new();
+                    for &tok in &sample.input_ids[start..=pos] {
+                        let is_eos = model.config.base.eos_token_id == Some(tok)
+                            || model.config.base.eos_token_ids.contains(&tok);
+                        if tok >= vocab || tok == target || nar_mask_id == Some(tok) || is_eos {
+                            continue;
+                        }
+                        if seen.insert(tok) {
+                            if let Ok(tok_u32) = u32::try_from(tok) {
+                                negs.push(tok_u32);
+                            }
+                        }
+                    }
+                    rows.push(negs);
+                }
+                rows
+            } else {
+                Vec::new()
+            };
+            let total_ul_active = if self.unlikelihood_weight > 0.0 {
+                ul_rows.iter().filter(|r| !r.is_empty()).count()
+            } else {
+                0
+            };
+            let ul_active_f64 = <f64 as FloatElement>::from_count(total_ul_active.max(1));
             let mut total_var: Option<Var<T, B>> = None;
 
             if total_active > 0 {
@@ -3943,6 +4028,35 @@ impl<
                             &mut total_var,
                             coeus_autograd::mul(&ce, &w).map_err(|e| e.to_string())?,
                         )?;
+                    }
+
+                    if self.unlikelihood_weight > 0.0 && total_ul_active > 0 {
+                        let mut neg_ids = Vec::new();
+                        let mut row_offsets = Vec::with_capacity(clen + 1);
+                        row_offsets.push(0);
+                        let mut chunk_ul_active = 0usize;
+                        for row_negs in &ul_rows[c0..c1] {
+                            if !row_negs.is_empty() {
+                                chunk_ul_active += 1;
+                                neg_ids.extend_from_slice(row_negs);
+                            }
+                            row_offsets.push(neg_ids.len());
+                        }
+                        if chunk_ul_active > 0 {
+                            let ul = coeus_autograd::token_unlikelihood_loss(
+                                &logits_chunk,
+                                &neg_ids,
+                                &row_offsets,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            let ul_frac =
+                                <f64 as FloatElement>::from_count(chunk_ul_active) / ul_active_f64;
+                            let w = scalar_var(self.unlikelihood_weight * ul_frac, &backend)?;
+                            add_opt_loss(
+                                &mut total_var,
+                                coeus_autograd::mul(&ul, &w).map_err(|e| e.to_string())?,
+                            )?;
+                        }
                     }
 
                     if self.loss_cfg.kd_weight > 0.0 {
@@ -3995,53 +4109,63 @@ impl<
                         }
                     }
 
-                    if self.loss_cfg.anchor_kl_weight > 0.0 {
-                        let anc_opt = if let Some(a_logits) = anchor_logits {
-                            let a_chunk = a_logits.slice(&[(c0, c1), (0, vocab)]);
-                            Some(
-                                distillation_kl_loss_dense(
-                                    &logits_chunk,
-                                    &a_chunk,
-                                    1.0,
-                                    coeus_autograd::DivergenceKind::ForwardKl,
-                                    Some(chunk_mask),
-                                )
-                                .map_err(|e| e.to_string())?,
-                            )
-                        } else if let (Some(ids), Some(lps)) =
-                            (&sample.anchor_top_ids, &sample.anchor_top_logprobs)
-                        {
-                            if sample.anchor_top_k > 0 {
-                                let k = sample.anchor_top_k;
-                                let ids_chunk = &ids[c0 * k..c1 * k];
-                                let lps_t: Vec<T> = lps[c0 * k..c1 * k]
-                                    .iter()
-                                    .map(|&v| <T as FloatElement>::from_f64(f64::from(v)))
-                                    .collect();
+                    if self.loss_cfg.anchor_kl_weight > 0.0 && total_anchor_active > 0 {
+                        let anchor_chunk_mask = &anchor_mask[c0..c1];
+                        let chunk_anchor_active = anchor_chunk_mask.iter().filter(|&&m| m).count();
+                        if chunk_anchor_active > 0 {
+                            let anc_opt = if let Some(a_logits) = anchor_logits {
+                                let a_chunk = a_logits.slice(&[(c0, c1), (0, vocab)]);
                                 Some(
-                                    distillation_kl_loss_sparse_topk(
+                                    distillation_kl_loss_dense(
                                         &logits_chunk,
-                                        ids_chunk,
-                                        &lps_t,
-                                        k,
+                                        &a_chunk,
                                         1.0,
                                         coeus_autograd::DivergenceKind::ForwardKl,
-                                        Some(chunk_mask),
+                                        Some(anchor_chunk_mask),
                                     )
                                     .map_err(|e| e.to_string())?,
                                 )
+                            } else if let (Some(ids), Some(lps)) =
+                                (&sample.anchor_top_ids, &sample.anchor_top_logprobs)
+                            {
+                                if sample.anchor_top_k > 0 {
+                                    let k = sample.anchor_top_k;
+                                    let ids_chunk = &ids[c0 * k..c1 * k];
+                                    let lps_t: Vec<T> = lps[c0 * k..c1 * k]
+                                        .iter()
+                                        .map(|&v| <T as FloatElement>::from_f64(f64::from(v)))
+                                        .collect();
+                                    Some(
+                                        distillation_kl_loss_sparse_topk(
+                                            &logits_chunk,
+                                            ids_chunk,
+                                            &lps_t,
+                                            k,
+                                            1.0,
+                                            coeus_autograd::DivergenceKind::ForwardKl,
+                                            Some(anchor_chunk_mask),
+                                        )
+                                        .map_err(|e| e.to_string())?,
+                                    )
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
+                            };
+                            if let Some(anc) = anc_opt {
+                                let anc_frac =
+                                    <f64 as FloatElement>::from_count(chunk_anchor_active)
+                                        / anchor_active_f64;
+                                let w = scalar_var(
+                                    self.loss_cfg.anchor_kl_weight * anc_frac,
+                                    &backend,
+                                )?;
+                                add_opt_loss(
+                                    &mut total_var,
+                                    coeus_autograd::mul(&anc, &w).map_err(|e| e.to_string())?,
+                                )?;
                             }
-                        } else {
-                            None
-                        };
-                        if let Some(anc) = anc_opt {
-                            let w = scalar_var(self.loss_cfg.anchor_kl_weight * frac, &backend)?;
-                            add_opt_loss(
-                                &mut total_var,
-                                coeus_autograd::mul(&anc, &w).map_err(|e| e.to_string())?,
-                            )?;
                         }
                     }
                     c0 = c1;
@@ -4438,5 +4562,81 @@ mod tests {
         let after = model.norm.weight.tensor.to_vec().expect("after to_vec");
         assert_eq!(before, after, "weights must not change on non-finite step");
         assert_eq!(trainer.step_count, 0);
+    }
+
+    #[test]
+    fn unlikelihood_and_eos_protected_anchor_kl_run_cleanly() {
+        let mut base = CausalLmConfig::tiny_scratch(259);
+        base.hidden_size = 16;
+        base.intermediate_size = 32;
+        base.num_hidden_layers = 2;
+        base.num_attention_heads = 2;
+        base.num_key_value_heads = 2;
+        base.head_dim = 8;
+        base.tie_word_embeddings = true;
+        base.eos_token_id = Some(257);
+        base.eos_token_ids = vec![257];
+        let cfg = LoopedConfig {
+            base,
+            prelude_layers: 1,
+            core_blocks: 1,
+            num_loops: 1,
+            coda_layers: 0,
+            shared_kv_across_loops: false,
+            use_prelude_injection: false,
+            log_length_scale_alpha: 0.0,
+            rope_table_cap: 32,
+            mol: MolConfig {
+                enabled: false,
+                target_avg_loops: 1.0,
+                ..MolConfig::default()
+            },
+            mod_cfg: ModConfig::default(),
+            moh: None,
+            moe: None,
+            moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+        };
+        let mut model =
+            LoopedCausalLm::<f32, MoiraiBackend>::new(cfg, 0, 888).expect("build model");
+        let loss_cfg = HybridDistillationConfig {
+            ce_weight: 0.0,
+            kd_weight: 0.0,
+            anchor_kl_weight: 1.0,
+            temperature: 1.0,
+            divergence: coeus_autograd::DivergenceKind::ForwardKl,
+            ..HybridDistillationConfig::default()
+        };
+        let mut trainer = LoopedDistillTrainer::new_with_projectors(
+            &model, 1e-3, 0.0, 1.0, 1, 4, loss_cfg, 0.0, None,
+        )
+        .expect("build trainer");
+        assert!(trainer.set_unlikelihood(-0.1, 8).is_err());
+        assert!(trainer.set_unlikelihood(0.25, 0).is_err());
+        trainer
+            .set_unlikelihood(0.25, 4)
+            .expect("valid unlikelihood cfg");
+
+        // All active positions predict EOS (257), so EOS-protected anchor KL must ignore NaN anchor logits on EOS.
+        let before = model.norm.weight.tensor.to_vec().expect("before");
+        let sample = LoopedDistillSample {
+            input_ids: vec![5, 6, 5, 7],
+            target_ids: vec![257, 257, 257, 257],
+            assistant_mask: vec![false, true, true, true],
+            teacher_top_ids: None,
+            teacher_top_logprobs: None,
+            top_k: 0,
+            anchor_top_ids: None,
+            anchor_top_logprobs: None,
+            anchor_top_k: 0,
+        };
+        let nan_anchor = Tensor::from_slice_on([4, 259], &vec![f32::NAN; 4 * 259], &MoiraiBackend)
+            .expect("nan anchor");
+        let metrics = trainer
+            .train_step(&mut model, &sample, None, None, Some(&nan_anchor))
+            .expect("EOS-protected anchor KL must skip EOS slots and apply finite unlikelihood");
+        assert!(metrics.total_loss.is_finite() && metrics.total_loss > 0.0);
+        assert!(metrics.grad_norm.is_finite());
+        let after = model.norm.weight.tensor.to_vec().expect("after");
+        assert_ne!(before, after, "unlikelihood step must update weights");
     }
 }

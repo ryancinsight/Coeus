@@ -387,19 +387,27 @@ fn build_block_diffusion_sample_keeps_anchors_clean_and_cleans_boundary_loss() {
         input_ids: (10..26).collect(),
         target_ids: (11..27).collect(),
         assistant_mask: (0..16).map(|i| i >= 3).collect(),
-        teacher_top_ids: None,
-        teacher_top_logprobs: None,
-        top_k: 0,
-        anchor_top_ids: None,
-        anchor_top_logprobs: None,
-        anchor_top_k: 0,
+        teacher_top_ids: Some(vec![1; 16]),
+        teacher_top_logprobs: Some(vec![-1.0; 16]),
+        top_k: 1,
+        anchor_top_ids: Some(vec![2; 16]),
+        anchor_top_logprobs: Some(vec![-0.5; 16]),
+        anchor_top_k: 1,
     };
+    let last_asst = base.assistant_mask.iter().rposition(|&m| m);
     let mut saw_full = false;
     let mut saw_prefix = false;
     let mut saw_partial = false;
     for step in 0..64 {
         let (masked, bidir) = build_block_diffusion_sample(&base, step, 4, 0.35, mask_id);
         assert_eq!(bidir, Some((4, 4)));
+        // Mode-matched KL: causal teacher/anchor top-K must be cleared on NAR samples.
+        assert!(masked.teacher_top_ids.is_none());
+        assert!(masked.teacher_top_logprobs.is_none());
+        assert_eq!(masked.top_k, 0);
+        assert!(masked.anchor_top_ids.is_none());
+        assert!(masked.anchor_top_logprobs.is_none());
+        assert_eq!(masked.anchor_top_k, 0);
         assert!(
             masked.assistant_mask.iter().any(|&m| m),
             "at least one active assistant target must remain at step={step}"
@@ -409,6 +417,23 @@ fn build_block_diffusion_sample_keeps_anchors_clean_and_cleans_boundary_loss() {
             let blk_end = (blk_start + 4).min(16);
             // Slot 0 stays clean.
             assert_eq!(masked.input_ids[blk_start], base.input_ids[blk_start]);
+            // Zero intra-block target leakage: active slot `idx` must not see unmasked `idx + 1`.
+            for idx in blk_start..(blk_end - 1) {
+                if masked.assistant_mask[idx] {
+                    assert_eq!(
+                        masked.input_ids[idx + 1],
+                        mask_id,
+                        "intra-block leakage at step={step}, idx={idx}"
+                    );
+                }
+            }
+            // EOS anti-leakage when EOS input lies in a non-anchor slot.
+            if let Some(eos_pos) = last_asst {
+                let eos_in = eos_pos + 1;
+                if eos_in > blk_start && eos_in < blk_end {
+                    assert_eq!(masked.input_ids[eos_in], mask_id);
+                }
+            }
             // Masked boundary slot before a following block has target disabled.
             if blk_end < 16 && masked.input_ids[blk_end - 1] == mask_id {
                 assert!(!masked.assistant_mask[blk_end - 1]);
@@ -434,6 +459,28 @@ fn build_block_diffusion_sample_keeps_anchors_clean_and_cleans_boundary_loss() {
     assert!(
         saw_full && saw_prefix && saw_partial,
         "expected full={saw_full}, prefix={saw_prefix}, partial={saw_partial}"
+    );
+}
+
+#[test]
+fn parse_loop_distill_unlikelihood_flags_and_validation() {
+    let parsed = parse_loop_distill_args(&to_vec(&[
+        "--scratch",
+        "--unlikelihood-weight",
+        "0.25",
+        "--unlikelihood-window",
+        "16",
+    ]))
+    .expect("valid unlikelihood flags")
+    .expect("not help");
+    assert!((parsed.unlikelihood_weight - 0.25).abs() < 1e-12);
+    assert_eq!(parsed.unlikelihood_window, 16);
+
+    assert!(
+        parse_loop_distill_args(&to_vec(&["--scratch", "--unlikelihood-weight", "-0.1"])).is_err()
+    );
+    assert!(
+        parse_loop_distill_args(&to_vec(&["--scratch", "--unlikelihood-window", "0"])).is_err()
     );
 }
 

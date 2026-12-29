@@ -2,7 +2,7 @@
 //! (dense and sparse top-K Forward KL, Reverse KL, and Generalized JSD).
 
 #[path = "distill_device.rs"]
-mod distill_device;
+pub(in crate::ops::nn::loss) mod distill_device;
 
 use crate::grad_buffer::GradBuffer;
 use crate::node::BackwardNode;

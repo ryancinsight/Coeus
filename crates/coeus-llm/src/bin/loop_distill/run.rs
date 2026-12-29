@@ -54,6 +54,7 @@ pub(crate) fn build_block_diffusion_sample(
     let mut masked = sample.clone();
     let asst_start = (1..masked.input_ids.len())
         .find(|&idx| masked.assistant_mask.get(idx - 1).copied().unwrap_or(false));
+    let last_asst_idx = sample.assistant_mask.iter().rposition(|&m| m);
     if let Some(start) = asst_start {
         let mut h = (global_step as u64)
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -95,6 +96,26 @@ pub(crate) fn build_block_diffusion_sample(
                     }
                 }
             }
+            // EOS anti-leakage: if the EOS token sits in a non-anchor intra-block slot,
+            // mask it so bidirectional attention cannot shortcut `<|im_end|>`.
+            if let Some(eos_pos) = last_asst_idx {
+                let eos_input = eos_pos.saturating_add(1);
+                if eos_input > blk_start && eos_input < blk_end {
+                    masked.input_ids[eos_input] = mask_id;
+                }
+            }
+            // Zero intra-block target leakage: query `idx` attends bidirectionally to
+            // `idx + 1` inside `[blk_start, blk_end)`, so disable loss whenever `idx + 1`
+            // reveals its own target token (`input_ids[idx + 1] != mask_id`).
+            if blk_end > blk_start + 1 {
+                for idx in blk_start..(blk_end - 1) {
+                    if masked.input_ids[idx + 1] != mask_id {
+                        if let Some(flag) = masked.assistant_mask.get_mut(idx) {
+                            *flag = false;
+                        }
+                    }
+                }
+            }
             // At inference `next_anchor` is predicted on the clean causal commit pass,
             // never from a masked trailing slot `blk_end - 1`.
             if blk_end < masked.input_ids.len()
@@ -107,13 +128,27 @@ pub(crate) fn build_block_diffusion_sample(
             }
             blk_start = blk_end;
         }
-        // Guarantee at least one active assistant target remains for loss computation.
+        // Leak-free fallback: guarantee at least one active assistant target remains.
         if !masked.assistant_mask.iter().any(|&m| m) {
-            if let Some(first_active) = sample.assistant_mask.iter().position(|&m| m) {
+            if start + 1 < masked.input_ids.len() && sample.assistant_mask.get(start) == Some(&true)
+            {
+                masked.input_ids[start + 1] = mask_id;
+                if let Some(flag) = masked.assistant_mask.get_mut(start) {
+                    *flag = true;
+                }
+            } else if let Some(first_active) = sample.assistant_mask.iter().position(|&m| m) {
                 masked.assistant_mask[first_active] = true;
             }
         }
     }
+    // Mode-matched KL: never apply causal-clean teacher/anchor top-K distributions to
+    // masked bidirectional NAR samples.
+    masked.teacher_top_ids = None;
+    masked.teacher_top_logprobs = None;
+    masked.top_k = 0;
+    masked.anchor_top_ids = None;
+    masked.anchor_top_logprobs = None;
+    masked.anchor_top_k = 0;
     (masked, asst_start.map(|s| (s, k)))
 }
 
@@ -619,6 +654,7 @@ where
                 eff_hid_w,
                 stage1b_projs,
             )?;
+            trainer.set_unlikelihood(args.unlikelihood_weight, args.unlikelihood_window)?;
             for local in 0..remaining {
                 let (sample, taps_opt) = &prepared[global_step % prepared.len()];
                 let m = if is_nar_distill_step(local, remaining, prepared.len(), args.nar_mask_prob)

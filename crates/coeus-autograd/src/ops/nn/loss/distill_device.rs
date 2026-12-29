@@ -14,7 +14,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 #[inline]
-fn tensor_from_buf<T: Scalar, B: coeus_core::ComputeBackend, S: Into<Shape>>(
+pub(in crate::ops::nn::loss) fn tensor_from_buf<
+    T: Scalar,
+    B: coeus_core::ComputeBackend,
+    S: Into<Shape>,
+>(
     buf: B::DeviceBuffer<T>,
     shape: S,
 ) -> Tensor<T, B> {
@@ -49,7 +53,7 @@ fn pack_f32_pair(threshold: f64, value: f64) -> u64 {
 /// `false`, `ThresholdOp` maps `NaN` inputs to `value`. Callers that must preserve
 /// `NaN` from an upstream tensor should carry a separate zero-sync `0.0 * x` check.
 #[inline]
-fn threshold_op<T: Float, B: coeus_ops::BackendOps<T> + Default>(
+pub(in crate::ops::nn::loss) fn threshold_op<T: Float, B: coeus_ops::BackendOps<T> + Default>(
     x: &Tensor<T, B>,
     threshold: f64,
     value: f64,
@@ -111,7 +115,10 @@ fn forward_kl_neg_inf_penalty<T: Float, B: coeus_ops::BackendOps<T> + Default>(
 /// Materialize a compact, contiguous, zero-offset copy on-device without any
 /// host transfer. Returns a cheap `Clone` when `tensor` is already compact.
 #[inline]
-fn ensure_compact_contiguous_device<T: Float, B: coeus_ops::BackendOps<T> + Default>(
+pub(in crate::ops::nn::loss) fn ensure_compact_contiguous_device<
+    T: Float,
+    B: coeus_ops::BackendOps<T> + Default,
+>(
     tensor: &Tensor<T, B>,
     backend: &B,
 ) -> Result<Tensor<T, B>, B::Error> {
@@ -126,7 +133,7 @@ fn ensure_compact_contiguous_device<T: Float, B: coeus_ops::BackendOps<T> + Defa
 
 /// Check whether `m * v` fits in `u32` (required by flat `[M*V, 1]` embedding indices).
 #[inline]
-fn checked_mv_u32(m: usize, v: usize) -> Option<usize> {
+pub(in crate::ops::nn::loss) fn checked_mv_u32(m: usize, v: usize) -> Option<usize> {
     let mv = m.checked_mul(v)?;
     u32::try_from(mv).ok()?;
     Some(mv)
@@ -136,7 +143,7 @@ fn checked_mv_u32(m: usize, v: usize) -> Option<usize> {
 type GatheredRows<T, B> = (Tensor<T, B>, Tensor<u32, B>);
 
 /// Gather `[M, V]` active rows from a compact contiguous `[N, V]` tensor.
-fn gather_active_rows<T, B>(
+pub(in crate::ops::nn::loss) fn gather_active_rows<T, B>(
     compact: &Tensor<T, B>,
     n: usize,
     v: usize,
@@ -158,12 +165,15 @@ where
 /// Backward node that defers `grad_scale` multiplication until `backward()`
 /// (`eff_scale = mul(grad_out, grad_scale_t)`), saving one full `[M, V]` pass
 /// during forward.
-struct DeferredScaleGradNode<T: Scalar, B: coeus_ops::BackendOps<T> + Default> {
-    output_grad: Arc<GradBuffer<T, B>>,
-    inputs: Vec<Var<T, B>>,
-    grad_unit: Tensor<T, B>,
-    grad_scale: T,
-    op: &'static str,
+pub(in crate::ops::nn::loss) struct DeferredScaleGradNode<
+    T: Scalar,
+    B: coeus_ops::BackendOps<T> + Default,
+> {
+    pub(in crate::ops::nn::loss) output_grad: Arc<GradBuffer<T, B>>,
+    pub(in crate::ops::nn::loss) inputs: Vec<Var<T, B>>,
+    pub(in crate::ops::nn::loss) grad_unit: Tensor<T, B>,
+    pub(in crate::ops::nn::loss) grad_scale: T,
+    pub(in crate::ops::nn::loss) op: &'static str,
 }
 
 impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> BackwardNode<T, B>
@@ -199,18 +209,18 @@ impl<T: Float + FloatElement, B: coeus_ops::BackendOps<T> + Default> BackwardNod
 
 /// Backward node that defers `grad_scale` multiplication and scatters `[M, V]`
 /// active-row gradients back into `[N, V]` using `EmbeddingOps`.
-struct DeferredScaleScatterGradNode<
+pub(in crate::ops::nn::loss) struct DeferredScaleScatterGradNode<
     T: Scalar,
     B: coeus_ops::BackendOps<T> + coeus_ops::EmbeddingOps<T> + Default,
 > {
-    output_grad: Arc<GradBuffer<T, B>>,
-    inputs: Vec<Var<T, B>>,
-    grad_unit_active: Tensor<T, B>,
-    active_rows: Tensor<u32, B>,
-    n: usize,
-    v: usize,
-    grad_scale: T,
-    op: &'static str,
+    pub(in crate::ops::nn::loss) output_grad: Arc<GradBuffer<T, B>>,
+    pub(in crate::ops::nn::loss) inputs: Vec<Var<T, B>>,
+    pub(in crate::ops::nn::loss) grad_unit_active: Tensor<T, B>,
+    pub(in crate::ops::nn::loss) active_rows: Tensor<u32, B>,
+    pub(in crate::ops::nn::loss) n: usize,
+    pub(in crate::ops::nn::loss) v: usize,
+    pub(in crate::ops::nn::loss) grad_scale: T,
+    pub(in crate::ops::nn::loss) op: &'static str,
 }
 
 impl<T, B> BackwardNode<T, B> for DeferredScaleScatterGradNode<T, B>
