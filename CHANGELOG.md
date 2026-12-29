@@ -15,6 +15,22 @@
 - `[patch]` `coeus-spatial` uses `gaia-cartesian` 0.6.1 and its Aequitas 0.14. The crate has not been published, so it stays at 0.1.0. `coeus_ops::spatial` re-exports it, so a caller that passes it a grid or a length needs those versions too.
 - `[minor]` `coeus-spatial`: errors are a `KernelError` instead of text. `arrival` and `seed_distance` take and return `Option` where they used two different large numbers for "none". `Measure`, `Operation` and `Samples` are `#[non_exhaustive]`. `coeus_ops::spatial::SpatialError::Invalid` holds a `KernelError`. `redistance_sample` returns the centre value unchanged where it has no neighbour to use, instead of 3.4e38.
 
+## [0.44.0] - 2026-12-29 - Cycle 27: Boundary-Dense `MoH` (`skip_first_layers` / `skip_last_layers`) & Retention / Truncation Isolation
+
+### Added
+
+- `coeus-nn`: Added `skip_first_layers` and `skip_last_layers` fields to `MixtureOfHeadsConfig` (initialized to `0` in `kv_grouped` and `per_query_head`, documenting caller-enforced `skip_first_layers + skip_last_layers < total_blocks`).
+- `coeus-llm`: Updated `LoopedCausalLm::apply_moh_and_moe` and `LoopedConfig::validate()` to keep boundary blocks dense (without MoH routing) and reject configs skipping all blocks. Scoped 4D head-tiered `shared_mask` strictly to MoH-enabled blocks (giving dense boundary blocks `None` for fast SDP dispatch or a matching 3D `block_bidir` mask), and counted dense boundary blocks as `1.0` in `LoopedAuxOutput::moh_active_head_ratio`.
+- `coeus-llm`: Added `--moh-skip-first <n>` and `--moh-skip-last <n>` CLI flags (`moh_enabled = true` only when `n > 0`), `skip=F+L` summary output, unit tests, and Metal CPU-vs-Q4-Q8 parity + `JacobiExact` test (`metal_mixed_dense_boundary_and_interior_moh_parity_and_zero_steady_misses`).
+
+### Verified (Real `Qwen/Qwen3-0.6B`, Apple M4 Max Metal, v7 Corpus `max_jaccard=0.280`)
+
+- **Exp 1a (`0+28×1+0` `MoH 4+3` `skip=1+1`, 0 steps)**: `Pre-warmup KL = 0.43550` (`-21.7%` vs Cycle 26 `0.55591`) / `non-reinforced = 0.38797` (`-30.0%`).
+- **Exp 1b (`0+28×1+0` `MoH 4+3` `skip=2+2`, 48 warmup)**: `Pre-warmup KL = 0.39051` (`-29.8%` vs Cycle 26, `-56.4%` vs Cycle 25 `0.89465`) / `0.33850` -> `Post-warmup = 0.28761` / `0.19776` (`NLL 4.90 -> 4.45`).
+- **Exp 2 (`D2-clean`: `0+28×2+0` Full-4D, `skip=2+2`, `kd=0.0`, `anchor_kl=0.10`, `gen_anchor every=3 w=0.5`, `B=8`, 160 tok)**: **`6/6` domain AR & `6/6` domain `Jacobi K=8` (`exact_parity=12/12` across both suites)**, disjoint held-out non-reinforced **`KL = 0.27919` (`delta = -0.06639`, `NLL 4.95 -> 3.89`)**, `3/6` non-reinforced AR, `B=8` `184.1 agg tok/s` (`steady_misses=+0, pool_misses=+0`).
+- **Exp 3 (`D2-512`: `kd=0.25`, `anchor_kl=0.25`, `gen_anchor w=1.0`, `skip=2+2`, 512 tok)**: `KL 0.85976` / `0.34171` (`-0.004`), `3/6` domain & `0/6` non-reinforced (all 6 stopped in 18–44 tok with duplicate `<think>`).
+- **Exp 4 (`D3-512`: pure-routing `3.51M / 775.8M = 0.5%`, `skip=2+2`, `kd=0.25`, `gen_anchor w=1.0`, 512 tok)**: **`KL 0.26084` (`-0.130`) / `0.14915` (`-0.196`)** (lowest drift yet), `0/6` domain & `0/6` non-reinforced (5/6 non-reinforced stopped in 18–40 tok with duplicate `<think>`), `Jacobi K=8` domain `130.5 mean tok/s`.
+
 ## [0.42.0] - 2026-12-29 - Cycle 26: Incremental Dense-to-Sparse Conversion Fixes, Non-Reinforced Retention Suite, Pure-Routing Mode & Disjoint Anchor Interleaving
 
 ### Added
