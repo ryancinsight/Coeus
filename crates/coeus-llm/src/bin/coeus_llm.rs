@@ -1873,7 +1873,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => Err(err),
         },
         "generate" => match parse_generate_args(&args[2..]) {
-            Ok(None) => write_line("usage: coeus-llm generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=8>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q4-q8|q8] [--device cpu|metal]")
+            Ok(None) => write_line("usage: coeus-llm generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=32>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q4-q8|q8] [--device cpu|metal]")
                 .map_err(|e| e.to_string()),
             Ok(Some(g)) => {
                 // Default to 1.0 for greedy decoding so the zero-readback GPU argmax fast path runs.
@@ -2033,7 +2033,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => Err(err),
         },
         "help" | "--help" | "-h" => write_line(&format!(
-            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  {}\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  merge-adapter --model-dir <dir> --adapter <path> --output-dir <dir> [--dtype f32|f16]\n  eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <atlas|retention|all|probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q4-q8|q8] [--device cpu|metal] [--json]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=8>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q4-q8|q8] [--device cpu|metal]",
+            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  {}\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  merge-adapter --model-dir <dir> --adapter <path> --output-dir <dir> [--dtype f32|f16]\n  eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <atlas|retention|all|probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q4-q8|q8] [--device cpu|metal] [--json]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=32>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q4-q8|q8] [--device cpu|metal]",
             loop_distill::LOOP_DISTILL_USAGE,
         ))
         .map_err(|e| e.to_string()),
@@ -2383,8 +2383,8 @@ fn parse_generate_args(args: &[String]) -> Result<Option<GenerateArgs>, String> 
             "--batch-size" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
                 let v = parse_pos_usize(raw, flag)?;
-                if v > 8 {
-                    return Err(format!("--batch-size must be in 1..=8, got {v}"));
+                if v > 32 {
+                    return Err(format!("--batch-size must be in 1..=32, got {v}"));
                 }
                 set_once(&mut batch_size, v, flag)?;
             }
@@ -2581,7 +2581,7 @@ mod tests {
         assert_eq!(parsed_q8.dtype, DtypeKind::Q8);
         assert_eq!(parsed_q8.batch_size, 4);
 
-        let too_big: Vec<String> = ["--scratch", "--prompt", "hi", "--batch-size", "9"]
+        let too_big: Vec<String> = ["--scratch", "--prompt", "hi", "--batch-size", "33"]
             .into_iter()
             .map(str::to_owned)
             .collect();

@@ -1,6 +1,4 @@
-pub(crate) use super::kernels_lm_head::{
-    download_step_output, download_step_output_into, execute_lm_head_into,
-};
+pub(crate) use super::kernels_lm_head::{download_step_output_into, execute_lm_head_into};
 pub(crate) use super::kernels_routing::{encode_moe_ffn_sparse_into, encode_moh_router_into};
 use super::weights::{MetalMohGate, Q4Layer, QuantizedFfn, QuantizedSwiGlu};
 use super::workspace::{hephaestus_core_err, LogitMode, Q4StepScratch};

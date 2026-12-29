@@ -29,7 +29,7 @@ pub struct LoopedQ4GenerationOutput {
     pub telemetry: Q4DecodeTelemetry,
 }
 
-/// Lockstep batched (`1 <= B <= 8`) quantized looped generation output.
+/// Lockstep batched (`1 <= B <= 32`) quantized looped generation output.
 #[derive(Debug, Clone)]
 pub struct LoopedQ4BatchedOutput {
     /// Generated token IDs for each sequence in the batch.

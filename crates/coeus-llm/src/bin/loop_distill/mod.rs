@@ -2,7 +2,7 @@
 //! - Weight-tied recurrent-depth (`prelude -> core × R -> coda`) distillation & GRPO RL
 //! - Stability-focused Mixture-of-Heads (`--moh*`) and Sparse Mixture-of-Experts (`--moe*`)
 //! - Quantized fused Metal evaluation & lockstep batched benchmarking (`--dtype q4|q8`,
-//!   `--batch-size 1..=8`) via [`coeus_llm::LoopedQ4FusedMetalLm`].
+//!   `--batch-size 1..=32`) via [`coeus_llm::LoopedQ4FusedMetalLm`].
 
 mod args;
 #[cfg(test)]

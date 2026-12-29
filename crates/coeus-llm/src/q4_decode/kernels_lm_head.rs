@@ -1,6 +1,6 @@
 use super::kernels::StepLayouts;
 use super::weights::LmHeadStorage;
-use super::workspace::{hephaestus_core_err, LogitMode, Q4StepScratch, Q4Workspace, StepOutput};
+use super::workspace::{hephaestus_core_err, LogitMode, Q4StepScratch, Q4Workspace};
 use super::QuantKernel;
 use coeus_metal::fused_q4::{
     ArgReduceOps, ComputeDevice, DenseProductOps, ElementwiseOps, HephaestusError,
@@ -124,52 +124,6 @@ pub(crate) fn execute_lm_head_into<K: QuantKernel>(
             } else {
                 Ok(())
             }
-        }
-    }
-}
-
-/// Download logits or argmax output matching `mode` after `execute_lm_head_into`.
-pub(crate) fn download_step_output(
-    device: &MetalDevice,
-    ws: &Q4Workspace,
-    seq_len: usize,
-    m: usize,
-    vocab: usize,
-    mode: &LogitMode,
-) -> Result<StepOutput, String> {
-    match *mode {
-        LogitMode::None => Ok(StepOutput::None),
-        LogitMode::LastTokenOnly { greedy: true } => {
-            let mut out = vec![0_u32; ws.batch];
-            device
-                .download(&ws.last_argmax_buf, &mut out)
-                .map_err(|e| e.to_string())?;
-            Ok(StepOutput::Argmax(out))
-        }
-        LogitMode::LastTokenOnly { greedy: false } => {
-            let mut out = vec![F16::from_f32(0.0); ws.batch * vocab];
-            device
-                .download(&ws.last_logits_buf, &mut out)
-                .map_err(|e| e.to_string())?;
-            Ok(StepOutput::Logits(out))
-        }
-        LogitMode::AllTokensGreedy => {
-            let abuf = ws.scratch_by_seq[seq_len]
-                .as_ref()
-                .and_then(|s| s.argmax_buf.as_ref())
-                .ok_or_else(|| "missing argmax_buf after AllTokensGreedy".to_owned())?;
-            let mut out = vec![0_u32; m];
-            device.download(abuf, &mut out).map_err(|e| e.to_string())?;
-            Ok(StepOutput::Argmax(out))
-        }
-        LogitMode::AllTokensLogits => {
-            let lbuf = ws.scratch_by_seq[seq_len]
-                .as_ref()
-                .and_then(|s| s.logits_buf.as_ref())
-                .ok_or_else(|| "missing logits_buf after AllTokensLogits".to_owned())?;
-            let mut out = vec![F16::from_f32(0.0); m * vocab];
-            device.download(lbuf, &mut out).map_err(|e| e.to_string())?;
-            Ok(StepOutput::Logits(out))
         }
     }
 }

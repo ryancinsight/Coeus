@@ -22,7 +22,7 @@ use std::sync::Mutex;
 /// selective bind-group eviction, and LM-head dispatch while adding:
 /// - **Shared-KV `q_only` loops** (loops `r >= 1` skip K/V weight reads & projections)
 /// - **Folded/elided `LoopStepAdapter`s** (ReZero no-op skip + identity zero-overhead path)
-/// - **PonderNet-aligned MoL early exit** (`B=1` & `B=1..=8`)
+/// - **PonderNet-aligned MoL early exit** (`B=1` & `B=1..=32`)
 /// - **MoH head routing & sparse top-K quantized MoE experts**
 /// - **Capped 1M-context RoPE tables + log-length attention scaling**
 pub struct LoopedQ4FusedMetalLm {

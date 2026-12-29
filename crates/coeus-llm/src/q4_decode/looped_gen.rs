@@ -305,12 +305,12 @@ impl LoopedQ4FusedMetalLm {
         })
     }
 
-    /// Generate `B` (`1 <= B <= 8`) equal-length prompts in lockstep, sharing every
+    /// Generate `B` (`1 <= B <= 32`) equal-length prompts in lockstep, sharing every
     /// quantized weight read across all `B` sequences in a fused Metal command buffer.
     ///
     /// # Errors
     ///
-    /// Returns an error if `prompts.is_empty()`, `prompts.len() > 8`, prompts have
+    /// Returns an error if `prompts.is_empty()`, `prompts.len() > 32`, prompts have
     /// unequal lengths, any token is out of range, or Metal dispatch fails.
     pub fn generate_batched_with_metrics(
         &self,

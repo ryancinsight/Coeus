@@ -20,6 +20,10 @@ pub(crate) enum LogitMode {
 
 pub(crate) enum StepOutput {
     None,
+    #[expect(
+        dead_code,
+        reason = "kept for symmetry with LoopedQ4FusedMetalLm::forward_chunk argmax mode"
+    )]
     Argmax(Vec<u32>),
     Logits(Vec<F16>),
 }

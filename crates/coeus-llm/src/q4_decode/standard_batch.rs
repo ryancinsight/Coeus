@@ -1,7 +1,7 @@
 use super::standard::Q4FusedMetalLm;
 use super::workspace::{
     build_telemetry, empty_telemetry, is_stop_token, snapshot_metal_stats, validate_prompt_u32,
-    LogitMode, StepOutput,
+    LogitMode,
 };
 use super::{Q4BatchedOutput, Q4_MAX_BATCH_SIZE};
 use crate::continual::eval::{
@@ -19,12 +19,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
 impl Q4FusedMetalLm {
-    /// Generate `B` (`1 <= B <= 8`) equal-length prompts in lockstep, sharing every
+    /// Generate `B` (`1 <= B <= 32`) equal-length prompts in lockstep, sharing every
     /// quantized weight read across all `B` sequences in a single fused Metal command buffer.
     ///
     /// # Errors
     ///
-    /// Returns an error if `prompts.is_empty()`, `prompts.len() > 8`, prompts have
+    /// Returns an error if `prompts.is_empty()`, `prompts.len() > 32`, prompts have
     /// unequal lengths, any token is out of range, or Metal dispatch fails.
     pub fn generate_batched_with_metrics(
         &self,
@@ -98,41 +98,42 @@ impl Q4FusedMetalLm {
             .collect();
         let mut finished = vec![false; batch];
 
-        let resolve_batch = |out: StepOutput,
+        let mut next_toks = vec![0usize; batch];
+        let resolve_batch = |ws: &super::workspace::Q4Workspace,
+                             out_len: usize,
+                             next_toks: &mut [usize],
                              seen: &[HashSet<usize>],
                              lbuf: &mut Vec<f32>,
                              rngs: &mut [SplitMix64],
                              cands: &mut Vec<(usize, f32)>|
-         -> Result<Vec<usize>, String> {
-            match out {
-                StepOutput::Argmax(ids) => Ok(ids.into_iter().map(|v| v as usize).collect()),
-                StepOutput::Logits(f16s) => {
-                    if lbuf.len() != vocab {
-                        lbuf.resize(vocab, 0.0);
-                    }
-                    let mut picked = Vec::with_capacity(batch);
-                    for b in 0..batch {
-                        F16::widen_slice(&f16s[b * vocab..(b + 1) * vocab], lbuf);
-                        picked.push(sample_next_token_f32(
-                            lbuf,
-                            &seen[b],
-                            cfg,
-                            &mut rngs[b],
-                            cands,
-                        )?);
-                    }
-                    Ok(picked)
+         -> Result<(), String> {
+            if use_gpu_greedy {
+                if out_len < batch {
+                    return Err("unexpected truncated argmax output in batched decode".to_owned());
                 }
-                StepOutput::None => {
-                    Err("unexpected empty step output in batched decode".to_owned())
+                for (slot, &id) in next_toks.iter_mut().zip(&ws.host_argmax_u32[..batch]) {
+                    *slot = id as usize;
                 }
+                Ok(())
+            } else {
+                if out_len < batch * vocab {
+                    return Err("unexpected truncated logits output in batched decode".to_owned());
+                }
+                if lbuf.len() != vocab {
+                    lbuf.resize(vocab, 0.0);
+                }
+                for b in 0..batch {
+                    F16::widen_slice(&ws.host_logits_f16[b * vocab..(b + 1) * vocab], lbuf);
+                    next_toks[b] = sample_next_token_f32(lbuf, &seen[b], cfg, &mut rngs[b], cands)?;
+                }
+                Ok(())
             }
         };
 
         let prefill_start = Instant::now();
         let mut pos = 0usize;
         let mut chunk_tokens = Vec::with_capacity(batch * FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q);
-        let mut first_out = StepOutput::None;
+        let mut first_len = 0usize;
         while pos < prompt_len {
             let chunk = (prompt_len - pos).min(FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q);
             let is_last = pos + chunk == prompt_len;
@@ -147,14 +148,22 @@ impl Q4FusedMetalLm {
             } else {
                 LogitMode::None
             };
-            let res = self.forward_chunk(ws, &chunk_tokens, chunk, pos, pos, pos + chunk, mode)?;
+            let out_len =
+                self.forward_chunk_into(ws, &chunk_tokens, chunk, pos, pos, pos + chunk, mode)?;
             if is_last {
-                first_out = res;
+                first_len = out_len;
             }
             pos += chunk;
         }
-        let mut next_toks =
-            resolve_batch(first_out, &seen, &mut logit_buf, &mut rngs, &mut candidates)?;
+        resolve_batch(
+            ws,
+            first_len,
+            &mut next_toks,
+            &seen,
+            &mut logit_buf,
+            &mut rngs,
+            &mut candidates,
+        )?;
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1e3;
 
         for b in 0..batch {
@@ -174,6 +183,7 @@ impl Q4FusedMetalLm {
         let mut decode_steps = 0usize;
         let mut step_u32 = vec![0_u32; batch];
 
+        let mut picked = vec![0usize; batch];
         for (kv_pos, step_idx) in (prompt_len..).zip(1..cfg.max_new_tokens) {
             if finished.iter().all(|&f| f) {
                 break;
@@ -184,7 +194,7 @@ impl Q4FusedMetalLm {
             for b in 0..batch {
                 step_u32[b] = if finished[b] { 0 } else { next_toks[b] as u32 };
             }
-            let out = self.forward_chunk(
+            let out_len = self.forward_chunk_into(
                 ws,
                 &step_u32,
                 1,
@@ -199,7 +209,15 @@ impl Q4FusedMetalLm {
             if step_idx == 1 {
                 bg_after_step1 = snapshot_metal_stats().0;
             }
-            let picked = resolve_batch(out, &seen, &mut logit_buf, &mut rngs, &mut candidates)?;
+            resolve_batch(
+                ws,
+                out_len,
+                &mut picked,
+                &seen,
+                &mut logit_buf,
+                &mut rngs,
+                &mut candidates,
+            )?;
             for b in 0..batch {
                 if !finished[b] {
                     let tok = picked[b];
