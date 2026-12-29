@@ -16,7 +16,7 @@ use super::workspace::{
     build_telemetry, empty_telemetry, is_stop_token, snapshot_metal_stats, validate_prompt_u32,
     LogitMode,
 };
-use super::{Q4DecodeTelemetry};
+use super::Q4DecodeTelemetry;
 use crate::generate::{validate_generation_config, GenerationConfig, GenerationOutput};
 use coeus_metal::fused_q4::{ComputeDevice, FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q};
 use std::time::Instant;

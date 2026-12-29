@@ -111,10 +111,7 @@ impl Q4FusedMetalLm {
                 if out_len < batch {
                     return Err("unexpected truncated argmax output in batched decode".to_owned());
                 }
-                for (slot, &id) in next_toks
-                    .iter_mut()
-                    .zip(&ws.host_argmax_u32[..batch])
-                {
+                for (slot, &id) in next_toks.iter_mut().zip(&ws.host_argmax_u32[..batch]) {
                     *slot = id as usize;
                 }
                 Ok(())
@@ -151,15 +148,8 @@ impl Q4FusedMetalLm {
             } else {
                 LogitMode::None
             };
-            let out_len = self.forward_chunk_into(
-                ws,
-                &chunk_tokens,
-                chunk,
-                pos,
-                pos,
-                pos + chunk,
-                mode,
-            )?;
+            let out_len =
+                self.forward_chunk_into(ws, &chunk_tokens, chunk, pos, pos, pos + chunk, mode)?;
             if is_last {
                 first_len = out_len;
             }

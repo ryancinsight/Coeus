@@ -534,7 +534,15 @@ fn metal_q4_batched_decode_b16_matches_b1_with_zero_steady_misses() {
         ..GenerationConfig::default()
     };
     let prompts_owned: Vec<Vec<usize>> = (0..16)
-        .map(|i| vec![1 + (i % 17), 5 + (i % 11), 9 + (i % 7), 13 + (i % 13), 2 + i])
+        .map(|i| {
+            vec![
+                1 + (i % 17),
+                5 + (i % 11),
+                9 + (i % 7),
+                13 + (i % 13),
+                2 + i,
+            ]
+        })
         .collect();
     let prompt_refs: Vec<&[usize]> = prompts_owned.iter().map(Vec::as_slice).collect();
 
@@ -557,7 +565,9 @@ fn metal_q4_batched_decode_b16_matches_b1_with_zero_steady_misses() {
     for i in 0..33 {
         too_many.push(prompt_refs[i % prompt_refs.len()]);
     }
-    assert!(q4.generate_batched_with_metrics(&too_many, &gen_cfg).is_err());
+    assert!(q4
+        .generate_batched_with_metrics(&too_many, &gen_cfg)
+        .is_err());
 
     // Verify token-for-token parity against batch=1 on representative streams.
     for idx in [0, 7, 15] {
