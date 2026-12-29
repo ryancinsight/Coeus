@@ -1,7 +1,7 @@
 use super::standard::Q4FusedMetalLm;
 use super::workspace::{
     build_telemetry, empty_telemetry, is_stop_token, snapshot_metal_stats, validate_prompt_u32,
-    LogitMode, StepOutput,
+    LogitMode,
 };
 use super::{Q4GenerationOutput, Q4SpeculativeOutput};
 use crate::generate::{
@@ -67,28 +67,33 @@ impl Q4FusedMetalLm {
         let mut candidates = Vec::new();
         let mut generated = Vec::with_capacity(cfg.max_new_tokens);
 
-        let resolve = |out: StepOutput,
+        let resolve = |ws: &super::workspace::Q4Workspace,
+                       out_len: usize,
                        seen: &HashSet<usize>,
                        lbuf: &mut Vec<f32>,
                        rng: &mut SplitMix64,
                        cands: &mut Vec<(usize, f32)>|
          -> Result<usize, String> {
-            match out {
-                StepOutput::Argmax(ids) => Ok(ids[0] as usize),
-                StepOutput::Logits(f16s) => {
-                    if lbuf.len() != vocab {
-                        lbuf.resize(vocab, 0.0);
-                    }
-                    F16::widen_slice(&f16s[..vocab], lbuf);
-                    sample_next_token_f32(lbuf, seen, cfg, rng, cands)
+            if use_gpu_greedy {
+                if out_len == 0 {
+                    return Err("unexpected empty argmax output".to_owned());
                 }
-                StepOutput::None => Err("unexpected empty step output".to_owned()),
+                Ok(ws.host_argmax_u32[0] as usize)
+            } else {
+                if out_len < vocab {
+                    return Err("unexpected truncated logits output".to_owned());
+                }
+                if lbuf.len() != vocab {
+                    lbuf.resize(vocab, 0.0);
+                }
+                F16::widen_slice(&ws.host_logits_f16[..vocab], lbuf);
+                sample_next_token_f32(lbuf, seen, cfg, rng, cands)
             }
         };
 
         let prefill_start = Instant::now();
         let mut pos = 0usize;
-        let mut first_out = StepOutput::None;
+        let mut first_len = 0usize;
         while pos < prompt_u32.len() {
             let chunk = (prompt_u32.len() - pos).min(FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q);
             let is_last = pos + chunk == prompt_u32.len();
@@ -99,7 +104,7 @@ impl Q4FusedMetalLm {
             } else {
                 LogitMode::None
             };
-            let res = self.forward_chunk(
+            let out_len = self.forward_chunk_into(
                 ws,
                 &prompt_u32[pos..pos + chunk],
                 chunk,
@@ -109,12 +114,13 @@ impl Q4FusedMetalLm {
                 mode,
             )?;
             if is_last {
-                first_out = res;
+                first_len = out_len;
             }
             pos += chunk;
         }
         let mut next_tok = resolve(
-            first_out,
+            ws,
+            first_len,
             &seen_tokens,
             &mut logit_buf,
             &mut rng,
@@ -148,7 +154,7 @@ impl Q4FusedMetalLm {
                 break;
             }
             let tok_u32 = [next_tok as u32];
-            let out = self.forward_chunk(
+            let out_len = self.forward_chunk_into(
                 ws,
                 &tok_u32,
                 1,
@@ -163,7 +169,14 @@ impl Q4FusedMetalLm {
             if step_idx == 1 {
                 bg_after_step1 = snapshot_metal_stats().0;
             }
-            next_tok = resolve(out, &seen_tokens, &mut logit_buf, &mut rng, &mut candidates)?;
+            next_tok = resolve(
+                ws,
+                out_len,
+                &seen_tokens,
+                &mut logit_buf,
+                &mut rng,
+                &mut candidates,
+            )?;
             decode_tokens += 1;
             if is_stop_token(&self.config, cfg, next_tok) {
                 break;
@@ -288,7 +301,7 @@ impl Q4FusedMetalLm {
             } else {
                 LogitMode::None
             };
-            let res = self.forward_chunk(
+            let out_len = self.forward_chunk_into(
                 ws,
                 &prompt_u32[pos..pos + chunk],
                 chunk,
@@ -297,8 +310,8 @@ impl Q4FusedMetalLm {
                 pos + chunk,
                 mode,
             )?;
-            if let StepOutput::Argmax(ids) = res {
-                first_tok = ids[0] as usize;
+            if is_last && out_len > 0 {
+                first_tok = ws.host_argmax_u32[0] as usize;
             }
             pos += chunk;
         }
@@ -361,7 +374,7 @@ impl Q4FusedMetalLm {
 
             if draft.is_empty() {
                 let tok_u32 = [current_tok as u32];
-                let out = self.forward_chunk(
+                let out_len = self.forward_chunk_into(
                     ws,
                     &tok_u32,
                     1,
@@ -375,10 +388,10 @@ impl Q4FusedMetalLm {
                 if decode_steps == 1 {
                     bg_after_step1 = snapshot_metal_stats().0;
                 }
-                let next_tok = match out {
-                    StepOutput::Argmax(ids) => ids[0] as usize,
-                    _ => return Err("unexpected non-argmax output in speculative step".to_owned()),
-                };
+                if out_len == 0 {
+                    return Err("unexpected empty argmax output in speculative step".to_owned());
+                }
+                let next_tok = ws.host_argmax_u32[0] as usize;
                 decode_tokens += 1;
                 if is_stop_token(&self.config, cfg, next_tok) {
                     break;
@@ -399,7 +412,7 @@ impl Q4FusedMetalLm {
                 verify_buf.push(d_tok as u32);
             }
 
-            let out = self.forward_chunk(
+            let out_len = self.forward_chunk_into(
                 ws,
                 &verify_buf,
                 m,
@@ -412,10 +425,10 @@ impl Q4FusedMetalLm {
             if decode_steps == 1 {
                 bg_after_step1 = snapshot_metal_stats().0;
             }
-            let preds = match out {
-                StepOutput::Argmax(ids) => ids,
-                _ => return Err("unexpected non-argmax output in speculative verify".to_owned()),
-            };
+            if out_len < m {
+                return Err("unexpected truncated argmax output in speculative verify".to_owned());
+            }
+            let preds = &ws.host_argmax_u32[..m];
 
             let mut matched_all = true;
             let mut stopped = false;
