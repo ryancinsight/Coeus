@@ -62,9 +62,12 @@ fn assert_close(label: &str, actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
     for (i, (&res, &exp)) in actual.iter().zip(expected.iter()).enumerate() {
         let diff = (res - exp).abs();
+        // Scale with f32 ULP at large gradient magnitudes (at |exp| ~ 537, 1 ULP is 6.1e-5)
+        // while keeping TOL as the absolute floor near zero.
+        let tol = TOL.max(16.0 * f32::EPSILON * exp.abs());
         assert!(
-            diff < TOL,
-            "{label}[{i}]: actual={res:.6} expected={exp:.6} diff={diff:.2e}"
+            diff <= tol,
+            "{label}[{i}]: actual={res:.6} expected={exp:.6} diff={diff:.2e} tol={tol:.2e}"
         );
     }
 }
