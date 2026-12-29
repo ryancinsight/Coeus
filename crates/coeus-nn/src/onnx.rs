@@ -580,7 +580,8 @@ where
             let src = x_c.storage().as_slice();
             let mut dst = vec![0.0_f32; src.len()];
             for (d, &v) in dst.iter_mut().zip(src.iter()) {
-                *d = if v > 0.0 { v } else { 0.0 };
+                // Preserve NaN per ONNX/IEEE semantics (`NaN <= 0.0` is false -> returns `NaN`).
+                *d = if v <= 0.0 { 0.0 } else { v };
             }
             let y = Tensor::from_slice_on(x_c.shape(), &dst, backend)
                 .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
@@ -980,12 +981,20 @@ fn compute_auto_pads(
     let [dh, dw] = dilation_hw;
     match auto_pad {
         "SAME_UPPER" | "SAME_LOWER" => {
-            let eff_kh = dh * (kh - 1) + 1;
-            let eff_kw = dw * (kw - 1) + 1;
+            let eff_kh = dh * kh.saturating_sub(1) + 1;
+            let eff_kw = dw * kw.saturating_sub(1) + 1;
             let out_h = in_h.div_ceil(sh);
             let out_w = in_w.div_ceil(sw);
-            let pad_h = ((out_h - 1) * sh + eff_kh).saturating_sub(in_h);
-            let pad_w = ((out_w - 1) * sw + eff_kw).saturating_sub(in_w);
+            let pad_h = if out_h == 0 {
+                0
+            } else {
+                ((out_h - 1) * sh + eff_kh).saturating_sub(in_h)
+            };
+            let pad_w = if out_w == 0 {
+                0
+            } else {
+                ((out_w - 1) * sw + eff_kw).saturating_sub(in_w)
+            };
             if auto_pad == "SAME_UPPER" {
                 [pad_h / 2, pad_w / 2, pad_h - pad_h / 2, pad_w - pad_w / 2]
             } else {
@@ -1238,6 +1247,11 @@ where
     }
     let (batch, c_in, in_h, in_w) = (xs[0], xs[1], xs[2], xs[3]);
     let (c_out, c_in_per_group, kh, kw) = (ws[0], ws[1], ws[2], ws[3]);
+    if kh == 0 || kw == 0 {
+        return Err(OnnxError::InvalidGraph(format!(
+            "Conv kernel spatial dimensions must be > 0, got [{kh}, {kw}]"
+        )));
+    }
     let group = node.attr_int("group").unwrap_or(1).max(1) as usize;
     if c_in != c_in_per_group * group || !c_out.is_multiple_of(group) {
         return Err(OnnxError::InvalidGraph(format!(
@@ -1649,11 +1663,11 @@ where
         span_w / sw + 1
     };
     if ceil_mode {
-        // ONNX/PyTorch ceil_mode: drop trailing window if it starts strictly inside bottom/right padding.
-        if out_h > 1 && (out_h - 1) * sh >= in_h + pt {
+        // ONNX/PyTorch ceil_mode: drop trailing windows starting strictly inside bottom/right padding.
+        while out_h > 1 && (out_h - 1) * sh >= in_h + pt {
             out_h -= 1;
         }
-        if out_w > 1 && (out_w - 1) * sw >= in_w + pl {
+        while out_w > 1 && (out_w - 1) * sw >= in_w + pl {
             out_w -= 1;
         }
     }
@@ -1840,10 +1854,10 @@ where
         span_w / sw + 1
     };
     if ceil_mode {
-        if out_h > 1 && (out_h - 1) * sh >= in_h + pt {
+        while out_h > 1 && (out_h - 1) * sh >= in_h + pt {
             out_h -= 1;
         }
-        if out_w > 1 && (out_w - 1) * sw >= in_w + pl {
+        while out_w > 1 && (out_w - 1) * sw >= in_w + pl {
             out_w -= 1;
         }
     }
@@ -2244,8 +2258,18 @@ where
     };
     let mut pairs = Vec::with_capacity(rank);
     for d in 0..rank {
-        let before = pads_raw[d].max(0) as usize;
-        let after = pads_raw[rank + d].max(0) as usize;
+        let before = usize::try_from(pads_raw[d]).map_err(|_| {
+            OnnxError::InvalidGraph(format!(
+                "negative Pad begin value {} on axis {d} is not supported",
+                pads_raw[d]
+            ))
+        })?;
+        let after = usize::try_from(pads_raw[rank + d]).map_err(|_| {
+            OnnxError::InvalidGraph(format!(
+                "negative Pad end value {} on axis {d} is not supported",
+                pads_raw[rank + d]
+            ))
+        })?;
         pairs.push((before, after));
     }
     // Fast 4-D NCHW constant-pad using bulk `copy_from_slice` instead of per-element N-D indexing.
@@ -2256,12 +2280,29 @@ where
         let (pc0, pc1) = pairs[1];
         let (ph0, ph1) = pairs[2];
         let (pw0, pw1) = pairs[3];
-        let on = n + pn0 + pn1;
-        let oc = c + pc0 + pc1;
-        let oh = h + ph0 + ph1;
-        let ow = w + pw0 + pw1;
+        let on = n
+            .checked_add(pn0)
+            .and_then(|v| v.checked_add(pn1))
+            .ok_or_else(|| OnnxError::InvalidGraph("Pad output batch overflow".into()))?;
+        let oc = c
+            .checked_add(pc0)
+            .and_then(|v| v.checked_add(pc1))
+            .ok_or_else(|| OnnxError::InvalidGraph("Pad output channel overflow".into()))?;
+        let oh = h
+            .checked_add(ph0)
+            .and_then(|v| v.checked_add(ph1))
+            .ok_or_else(|| OnnxError::InvalidGraph("Pad output height overflow".into()))?;
+        let ow = w
+            .checked_add(pw0)
+            .and_then(|v| v.checked_add(pw1))
+            .ok_or_else(|| OnnxError::InvalidGraph("Pad output width overflow".into()))?;
+        let total = on
+            .checked_mul(oc)
+            .and_then(|v| v.checked_mul(oh))
+            .and_then(|v| v.checked_mul(ow))
+            .ok_or_else(|| OnnxError::InvalidGraph("Pad output element count overflow".into()))?;
         let src = x_c.storage().as_slice();
-        let mut dst = vec![fill; on * oc * oh * ow];
+        let mut dst = vec![fill; total];
         if ph0 == 0 && ph1 == 0 && pw0 == 0 && pw1 == 0 {
             let chw = c * h * w;
             let ochw = oc * h * w;
@@ -2478,28 +2519,55 @@ where
             "Resize expects 4D NCHW tensor, got {xs:?}"
         )));
     }
-    let (in_h, in_w) = (xs[2], xs[3]);
-    let (out_h, out_w) = if let Some(sizes_val) = get_opt_input(node, 3, env) {
+    let (batch, channels, in_h, in_w) = (xs[0], xs[1], xs[2], xs[3]);
+    if in_h == 0 || in_w == 0 {
+        return Err(OnnxError::InvalidGraph(format!(
+            "Resize input spatial dimensions must be > 0, got {xs:?}"
+        )));
+    }
+    let (out_h, out_w, scale_h, scale_w) = if let Some(sizes_val) = get_opt_input(node, 3, env) {
         let sizes = sizes_val.to_i64_vec(backend)?;
-        if sizes.len() == 4 {
-            (sizes[2].max(1) as usize, sizes[3].max(1) as usize)
-        } else {
+        if sizes.len() != 4 {
             return Err(OnnxError::InvalidGraph(format!(
                 "Resize sizes must have length 4, got {sizes:?}"
             )));
         }
+        if sizes[0] != batch as i64 || sizes[1] != channels as i64 {
+            return Err(OnnxError::InvalidGraph(format!(
+                "Resize only supports spatial resizing; sizes[0..2]={:?} != input [{batch}, {channels}]",
+                &sizes[..2]
+            )));
+        }
+        if sizes[2] <= 0 || sizes[3] <= 0 {
+            return Err(OnnxError::InvalidGraph(format!(
+                "Resize output spatial sizes must be > 0, got {sizes:?}"
+            )));
+        }
+        let oh = sizes[2] as usize;
+        let ow = sizes[3] as usize;
+        (oh, ow, oh as f64 / in_h as f64, ow as f64 / in_w as f64)
     } else if let Some(scales_val) = get_opt_input(node, 2, env) {
         let scales = scales_val.to_f32_vec(backend)?;
-        if scales.len() == 4 {
-            (
-                ((in_h as f32) * scales[2]).floor().max(1.0) as usize,
-                ((in_w as f32) * scales[3]).floor().max(1.0) as usize,
-            )
-        } else {
+        if scales.len() != 4 {
             return Err(OnnxError::InvalidGraph(format!(
                 "Resize scales must have length 4, got {scales:?}"
             )));
         }
+        if (scales[0] - 1.0).abs() > 1e-6 || (scales[1] - 1.0).abs() > 1e-6 {
+            return Err(OnnxError::InvalidGraph(format!(
+                "Resize only supports unit batch/channel scales, got {:?}",
+                &scales[..2]
+            )));
+        }
+        if !scales[2].is_finite() || !scales[3].is_finite() || scales[2] <= 0.0 || scales[3] <= 0.0
+        {
+            return Err(OnnxError::InvalidGraph(format!(
+                "Resize spatial scales must be finite and > 0, got {scales:?}"
+            )));
+        }
+        let oh = ((in_h as f64) * f64::from(scales[2])).floor().max(1.0) as usize;
+        let ow = ((in_w as f64) * f64::from(scales[3])).floor().max(1.0) as usize;
+        (oh, ow, f64::from(scales[2]), f64::from(scales[3]))
     } else {
         return Err(OnnxError::InvalidGraph(
             "Resize requires scales or sizes input".into(),
@@ -2517,19 +2585,62 @@ where
         }
     };
     if matches!(mode, ResizeMode::Nearest) {
-        let (batch, channels) = (xs[0], xs[1]);
+        let ctm = node
+            .attr_str("coordinate_transformation_mode")
+            .unwrap_or("half_pixel");
+        let nearest_mode = node
+            .attr_str("nearest_mode")
+            .unwrap_or("round_prefer_floor");
+        let map_axis = |in_len: usize, out_len: usize, scale: f64| -> OnnxResult<Vec<usize>> {
+            let mut lut = Vec::with_capacity(out_len);
+            for o in 0..out_len {
+                let x_resized = o as f64;
+                let x_orig = match ctm {
+                    "half_pixel" => (x_resized + 0.5) / scale - 0.5,
+                    "pytorch_half_pixel" => {
+                        if out_len > 1 {
+                            (x_resized + 0.5) / scale - 0.5
+                        } else {
+                            0.0
+                        }
+                    }
+                    "align_corners" => {
+                        if out_len > 1 {
+                            x_resized * (in_len - 1) as f64 / (out_len - 1) as f64
+                        } else {
+                            0.0
+                        }
+                    }
+                    "asymmetric" => x_resized / scale,
+                    "tf_half_pixel_for_nn" => (x_resized + 0.5) / scale,
+                    other => {
+                        return Err(OnnxError::InvalidGraph(format!(
+                            "unsupported Resize coordinate_transformation_mode '{other}'"
+                        )));
+                    }
+                };
+                let rounded = match nearest_mode {
+                    "round_prefer_floor" => (x_orig - 0.5).ceil(),
+                    "round_prefer_ceil" => (x_orig + 0.5).floor(),
+                    "floor" => x_orig.floor(),
+                    "ceil" => x_orig.ceil(),
+                    other => {
+                        return Err(OnnxError::InvalidGraph(format!(
+                            "unsupported Resize nearest_mode '{other}'"
+                        )));
+                    }
+                };
+                let idx = rounded.clamp(0.0, (in_len - 1) as f64) as usize;
+                lut.push(idx);
+            }
+            Ok(lut)
+        };
+        let src_y = map_axis(in_h, out_h, scale_h)?;
+        let src_x = map_axis(in_w, out_w, scale_w)?;
         let src = x_c.storage().as_slice();
         let in_hw = in_h * in_w;
         let out_hw = out_h * out_w;
         let mut dst = vec![0.0_f32; batch * channels * out_hw];
-        let sy = in_h as f64 / out_h as f64;
-        let sx = in_w as f64 / out_w as f64;
-        let src_y: Vec<usize> = (0..out_h)
-            .map(|oy| ((oy as f64 * sy).floor() as usize).min(in_h - 1))
-            .collect();
-        let src_x: Vec<usize> = (0..out_w)
-            .map(|ox| ((ox as f64 * sx).floor() as usize).min(in_w - 1))
-            .collect();
         for nc in 0..batch * channels {
             let in_plane = &src[nc * in_hw..(nc + 1) * in_hw];
             let out_plane = &mut dst[nc * out_hw..(nc + 1) * out_hw];
@@ -3419,5 +3530,201 @@ mod tests {
                 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // ch 1
             ]
         );
+    }
+
+    #[test]
+    fn resize_nearest_modes_relu_nan_pad_neg_and_dilated_ceil_maxpool() {
+        let backend = SequentialBackend;
+
+        // 1. ONNX Resize (nearest) respects coordinate_transformation_mode & nearest_mode:
+        //    Downsampling 4 -> 3 ([10, 20, 30, 40]) across batch=2:
+        //    - default (half_pixel + round_prefer_floor): x_orig = [0.167, 1.5, 2.833] -> [0, 1, 3] = [10, 20, 40]
+        //    - asymmetric + floor:                        x_orig = [0.0, 1.333, 2.667] -> [0, 1, 2] = [10, 20, 30]
+        //    - align_corners + round_prefer_ceil:         x_orig = [0.0, 1.5, 3.0]     -> [0, 2, 3] = [10, 30, 40]
+        let x_rz = Tensor::from_slice_on(
+            [2, 1, 1, 4],
+            &[10.0_f32, 20.0, 30.0, 40.0, 1.0, 2.0, 3.0, 4.0],
+            &backend,
+        )
+        .unwrap();
+        let sizes_2_1_1_3 = pb_tensor_i64("sizes", &[4], &[2, 1, 1, 3]);
+        for (attrs, expected) in [
+            (
+                vec![pb_attr_str("mode", "nearest")],
+                vec![10.0_f32, 20.0, 40.0, 1.0, 2.0, 4.0],
+            ),
+            (
+                vec![
+                    pb_attr_str("mode", "nearest"),
+                    pb_attr_str("coordinate_transformation_mode", "asymmetric"),
+                    pb_attr_str("nearest_mode", "floor"),
+                ],
+                vec![10.0_f32, 20.0, 30.0, 1.0, 2.0, 3.0],
+            ),
+            (
+                vec![
+                    pb_attr_str("mode", "nearest"),
+                    pb_attr_str("coordinate_transformation_mode", "align_corners"),
+                    pb_attr_str("nearest_mode", "round_prefer_ceil"),
+                ],
+                vec![10.0_f32, 30.0, 40.0, 1.0, 3.0, 4.0],
+            ),
+        ] {
+            let bytes = build_single_node_model(
+                pb_node("Resize", &["x", "", "", "sizes"], &["y"], &attrs),
+                std::slice::from_ref(&sizes_2_1_1_3),
+                &["x"],
+                &["y"],
+            );
+            let m = OnnxModel::<SequentialBackend>::from_bytes_with_limits(
+                &bytes,
+                ParseLimits::default(),
+                &backend,
+            )
+            .unwrap();
+            let y = m
+                .run(&[("x", OnnxValue::Float(x_rz.clone()))], &backend)
+                .unwrap()[0]
+                .1
+                .to_f32_vec(&backend)
+                .unwrap();
+            assert_eq!(y, expected);
+        }
+
+        // Resize rejects unsupported coordinate_transformation_mode and mismatched batch/channel sizes.
+        let bad_ctm = build_single_node_model(
+            pb_node(
+                "Resize",
+                &["x", "", "", "sizes"],
+                &["y"],
+                &[
+                    pb_attr_str("mode", "nearest"),
+                    pb_attr_str("coordinate_transformation_mode", "tf_crop_and_resize"),
+                ],
+            ),
+            &[sizes_2_1_1_3],
+            &["x"],
+            &["y"],
+        );
+        let bad_ctm_m = OnnxModel::<SequentialBackend>::from_bytes_with_limits(
+            &bad_ctm,
+            ParseLimits::default(),
+            &backend,
+        )
+        .unwrap();
+        assert!(matches!(
+            bad_ctm_m.run(&[("x", OnnxValue::Float(x_rz.clone()))], &backend),
+            Err(OnnxError::InvalidGraph(_))
+        ));
+
+        let bad_nc = build_single_node_model(
+            pb_node(
+                "Resize",
+                &["x", "", "", "sizes"],
+                &["y"],
+                &[pb_attr_str("mode", "nearest")],
+            ),
+            &[pb_tensor_i64("sizes", &[4], &[1, 1, 1, 3])],
+            &["x"],
+            &["y"],
+        );
+        let bad_nc_m = OnnxModel::<SequentialBackend>::from_bytes_with_limits(
+            &bad_nc,
+            ParseLimits::default(),
+            &backend,
+        )
+        .unwrap();
+        assert!(matches!(
+            bad_nc_m.run(&[("x", OnnxValue::Float(x_rz))], &backend),
+            Err(OnnxError::InvalidGraph(_))
+        ));
+
+        // 2. Relu preserves NaN and zeroes negatives / -0.0.
+        let relu_bytes =
+            build_single_node_model(pb_node("Relu", &["x"], &["y"], &[]), &[], &["x"], &["y"]);
+        let relu_m = OnnxModel::<SequentialBackend>::from_bytes_with_limits(
+            &relu_bytes,
+            ParseLimits::default(),
+            &backend,
+        )
+        .unwrap();
+        let x_nan = Tensor::from_slice_on([4], &[-2.0_f32, -0.0, 3.5, f32::NAN], &backend).unwrap();
+        let y_nan = relu_m
+            .run(&[("x", OnnxValue::Float(x_nan))], &backend)
+            .unwrap()[0]
+            .1
+            .to_f32_vec(&backend)
+            .unwrap();
+        assert_eq!(y_nan[0], 0.0);
+        assert_eq!(y_nan[1].to_bits(), 0.0_f32.to_bits());
+        assert_eq!(y_nan[2], 3.5);
+        assert!(
+            y_nan[3].is_nan(),
+            "Relu must preserve NaN, got {}",
+            y_nan[3]
+        );
+
+        // 3. Pad rejects negative pad values instead of silently clamping to 0.
+        let neg_pad_bytes = build_single_node_model(
+            pb_node("Pad", &["x", "pads"], &["y"], &[]),
+            &[pb_tensor_i64("pads", &[8], &[0, 0, -1, 0, 0, 0, 0, 0])],
+            &["x"],
+            &["y"],
+        );
+        let neg_pad_m = OnnxModel::<SequentialBackend>::from_bytes_with_limits(
+            &neg_pad_bytes,
+            ParseLimits::default(),
+            &backend,
+        )
+        .unwrap();
+        let x_pad = Tensor::from_slice_on([1, 1, 2, 2], &[1.0_f32; 4], &backend).unwrap();
+        assert!(matches!(
+            neg_pad_m.run(&[("x", OnnxValue::Float(x_pad))], &backend),
+            Err(OnnxError::InvalidGraph(_))
+        ));
+
+        // 4. MaxPool with dilations=[2,2], ceil_mode=1, batch=2 matches exact ONNX spec.
+        //    in=4x4, k=2x2, d=2x2 -> eff_k=3x3, s=2x2, pads=[0,0,0,0], ceil_mode=1:
+        //    span = 4 - 3 = 1 -> ceil(1/2) + 1 = 2 -> out = 2x2.
+        //    (0,0) samples {(0,0),(0,2),(2,0),(2,2)}; (0,1) samples {(0,2),(2,2)};
+        //    (1,0) samples {(2,0),(2,2)}; (1,1) samples {(2,2)}.
+        let mp_dil = build_single_node_model(
+            pb_node(
+                "MaxPool",
+                &["x"],
+                &["y"],
+                &[
+                    pb_attr_ints("kernel_shape", &[2, 2]),
+                    pb_attr_ints("strides", &[2, 2]),
+                    pb_attr_ints("dilations", &[2, 2]),
+                    pb_attr_int("ceil_mode", 1),
+                ],
+            ),
+            &[],
+            &["x"],
+            &["y"],
+        );
+        let mp_dil_m = OnnxModel::<SequentialBackend>::from_bytes_with_limits(
+            &mp_dil,
+            ParseLimits::default(),
+            &backend,
+        )
+        .unwrap();
+        let mut x_mp = Vec::with_capacity(32);
+        for i in 0..16 {
+            x_mp.push(i as f32);
+        }
+        for i in 0..16 {
+            x_mp.push(-(i as f32));
+        }
+        let x_mp_t = Tensor::from_slice_on([2, 1, 4, 4], &x_mp, &backend).unwrap();
+        let y_mp = mp_dil_m
+            .run(&[("x", OnnxValue::Float(x_mp_t))], &backend)
+            .unwrap();
+        assert_eq!(y_mp[0].1.shape(), &[2, 1, 2, 2]);
+        let y_mp_v = y_mp[0].1.to_f32_vec(&backend).unwrap();
+        // Batch 0: (0,0)=0, (0,2)=2, (2,0)=8, (2,2)=10 -> maxes [10, 10, 10, 10].
+        // Batch 1: (0,0)=0, (0,2)=-2, (2,0)=-8, (2,2)=-10 -> maxes [0, -2, -8, -10].
+        assert_eq!(y_mp_v, vec![10.0, 10.0, 10.0, 10.0, 0.0, -2.0, -8.0, -10.0]);
     }
 }
