@@ -520,3 +520,46 @@ fn metal_cli_loop_distill_q4_q8_moh_moe_batched_smoke() {
         );
     }
 }
+
+#[test]
+fn metal_q4_batched_decode_b16_matches_b1_with_zero_steady_misses() {
+    let cfg = base_cfg(2);
+    let model = CausalLm::<f32, MoiraiBackend>::new(cfg, 0xC28B_1600).unwrap();
+    let q4 = Q4FusedMetalLm::from_causal_lm_with_scheme(&model, QuantScheme::Q4MixedQ8, false)
+        .expect("pack Q4-Q8 model");
+    let gen_cfg = GenerationConfig {
+        max_new_tokens: 12,
+        temperature: 0.0,
+        repetition_penalty: 1.0,
+        ..GenerationConfig::default()
+    };
+    let prompts_owned: Vec<Vec<usize>> = (0..16)
+        .map(|i| vec![1 + (i % 17), 5 + (i % 11), 9 + (i % 7), 13 + (i % 13), 2 + i])
+        .collect();
+    let prompt_refs: Vec<&[usize]> = prompts_owned.iter().map(Vec::as_slice).collect();
+
+    let batched = q4
+        .generate_batched_with_metrics(&prompt_refs, &gen_cfg)
+        .expect("batch=16 decode");
+    assert_eq!(batched.sequences.len(), 16);
+    assert_eq!(
+        batched.telemetry.steady_bind_group_misses, 0,
+        "batch=16 steady-state bind-group misses must be 0: {:?}",
+        batched.telemetry
+    );
+    assert_eq!(
+        batched.telemetry.decode_storage_pool_misses, 0,
+        "batch=16 steady-state pool misses must be 0: {:?}",
+        batched.telemetry
+    );
+    // Verify token-for-token parity against batch=1 on representative streams.
+    for idx in [0, 7, 15] {
+        let single = q4
+            .generate_with_metrics(&prompts_owned[idx], &gen_cfg)
+            .expect("batch=1 decode");
+        assert_eq!(
+            batched.sequences[idx], single.generation.tokens,
+            "batch=16 stream {idx} diverged from batch=1"
+        );
+    }
+}

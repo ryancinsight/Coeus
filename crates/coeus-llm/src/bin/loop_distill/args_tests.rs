@@ -104,10 +104,10 @@ fn parse_loop_distill_rejects_invalid_dtype_batch_moh_and_moe() {
         "--dtype",
         "q4",
         "--batch-size",
-        "9"
+        "33"
     ]))
-    .expect_err("batch-size 9 must fail")
-    .contains("1..=8"));
+    .expect_err("batch-size 33 must fail")
+    .contains("1..=32"));
     assert!(
         parse_loop_distill_args(&to_vec(&["--moe-shared", "0", "--moe-upcycle", "rezero"]))
             .expect_err("rezero with 0 shared experts must fail")

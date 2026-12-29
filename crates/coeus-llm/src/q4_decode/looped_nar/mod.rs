@@ -16,7 +16,7 @@ use super::workspace::{
     build_telemetry, empty_telemetry, is_stop_token, snapshot_metal_stats, validate_prompt_u32,
     LogitMode,
 };
-use super::{Q4DecodeTelemetry, Q4_MAX_BATCH_SIZE};
+use super::{Q4DecodeTelemetry};
 use crate::generate::{validate_generation_config, GenerationConfig, GenerationOutput};
 use coeus_metal::fused_q4::{ComputeDevice, FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q};
 use std::time::Instant;
@@ -95,9 +95,9 @@ pub(super) struct NarLoopCounters {
 }
 
 fn validate_block_nar_config(nar_cfg: &BlockNarConfig) -> Result<usize, String> {
-    if nar_cfg.block_size < 2 || nar_cfg.block_size > Q4_MAX_BATCH_SIZE {
+    if nar_cfg.block_size < 2 || nar_cfg.block_size > FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q {
         return Err(format!(
-            "BlockNarConfig block_size ({}) must be in 2..={Q4_MAX_BATCH_SIZE}",
+            "BlockNarConfig block_size ({}) must be in 2..={FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q}",
             nar_cfg.block_size
         ));
     }
