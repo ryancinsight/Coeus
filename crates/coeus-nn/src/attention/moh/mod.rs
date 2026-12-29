@@ -391,14 +391,25 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                     o_sq += val * val;
                 }
             }
+            if !o_sq.is_finite() {
+                return Err(format!(
+                    "MohHeadGate::from_gqa_weights encountered non-finite o_proj weight in slot {s}"
+                ));
+            }
             log_energies.push((o_sq.sqrt() + 1e-6).ln());
         }
-        gate.router.init_from_directions(&dirs, 0.5)?;
+        // Normalize logit amplitude across linear and MLP routers so step-0
+        // routing weights remain well-conditioned instead of saturating softmax.
+        let init_scale = match config.router.mlp_hidden {
+            Some(r) => 0.05 / (r.max(1) as f64).sqrt(),
+            None => 0.05,
+        };
+        gate.router.init_from_directions(&dirs, init_scale)?;
         if config.router.use_bias {
             let mean_le = log_energies.iter().sum::<f64>() / (slots.max(1) as f64);
             let b_vals: Vec<T> = log_energies
                 .iter()
-                .map(|&le| <T as FloatElement>::from_f64((le - mean_le) * 0.25))
+                .map(|&le| <T as FloatElement>::from_f64((le - mean_le) * 0.05))
                 .collect();
             let backend = B::default();
             let req_grad = gate

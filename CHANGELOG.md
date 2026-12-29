@@ -7,6 +7,30 @@
 - `[patch]` `coeus-spatial` uses `gaia-cartesian` 0.6.1 and its Aequitas 0.14. The crate has not been published, so it stays at 0.1.0. `coeus_ops::spatial` re-exports it, so a caller that passes it a grid or a length needs those versions too.
 - `[minor]` `coeus-spatial`: errors are a `KernelError` instead of text. `arrival` and `seed_distance` take and return `Option` where they used two different large numbers for "none". `Measure`, `Operation` and `Samples` are `#[non_exhaustive]`. `coeus_ops::spatial::SpatialError::Invalid` holds a `KernelError`. `redistance_sample` returns the centre value unchanged where it has no neighbour to use, instead of 3.4e38.
 
+## [0.42.0] - 2026-12-29 - Cycle 26: Incremental Dense-to-Sparse Conversion Fixes, Non-Reinforced Retention Suite, Pure-Routing Mode & Disjoint Anchor Interleaving
+
+### Added
+
+- `coeus-llm`: Added built-in **Non-Reinforced Pretrained Knowledge Retention Suite** (`AnswerEvalSuite::general_retention()`, `AnswerEvalSuite::atlas_with_general_retention()`, and disjoint `non_reinforced_retention_calibration_turns()` in `continual/eval.rs`, re-exported from `coeus_llm::continual`), calibrated to `6/6` on unmodified dense F16 `Qwen/Qwen3-0.6B` (`5/6` on Q4-Q8).
+- `coeus-llm`: Added `LoopedCausalLm::freeze_backbone_and_routed_experts()` (pure-routing mode: ~3.78M / 776M = **0.5%** trainable params on Qwen3-0.6B) and `LoopedDistillTrainer::train_anchor_only_step()` with non-EOS active-mask validation, panic-safe loss-weight restoration (`catch_unwind`/`resume_unwind`), and router aux-loss/dynamic bias documentation.
+- `coeus-llm`: Added `eval-answers --suite <atlas|retention|all|probes.jsonl>`, `loop-distill --freeze-routed-experts`, `--general-anchor-every <n>`, and `--general-anchor-weight <w>`, dual `in-domain` + `non-reinforced` KL/NLL and AR/NAR answer-suite reporting, and disjoint even/odd partitioning of `non_reinforced_retention_calibration_turns()` when anchor interleaving is active.
+- `coeus-llm`: Added `DecoderBlock::permute_kv_groups_by_importance()` (called from `enable_moh` when `route_by_kv_group && num_shared_heads > 0`) to place the strongest `||W_{O,g}||_F * ||W_{V,g}||_F` KV groups in `0..num_shared_heads` as an exact, atomic dense GQA identity with upfront bias/shape validation and non-finite guards.
+
+### Fixed
+
+- `coeus-nn`: Normalized `MohHeadGate::from_gqa_weights` step-0 router initialization (`0.05 / sqrt(r)` for MLP, `0.05` for linear, bias scale `0.05`, non-finite `o_sq` guard), cutting `0+28×1+0` `MoH 4+3` pre-warmup KL by **-37.9%** (`0.89465 -> 0.55591`) on `Qwen/Qwen3-0.6B`.
+- `coeus-llm`: Preserved frozen `moe.routed_experts` `requires_grad` across `run_router_oracle_warmup` via snapshot/restore so pure-routing callers never have routed experts silently unfrozen.
+
+### Verified (Real `Qwen/Qwen3-0.6B`, Apple M4 Max Metal)
+
+- **Stage A**: Dense F16 `general_retention()` `6/6` (`108.0 tok/s`), Dense Q4-Q8 `5/6` (`375.3 tok/s`); `2+4×3+2` linear `B=8` `4,042.6 agg tok/s` (`1.76 ms/step`, `steady_misses=+0, pool_misses=+0`).
+- **Stage B (`Dense + ReZeroShared MoE` only, 0 steps)**: `KL=0.00000` on both in-domain (`348` tok) and non-reinforced (`226` tok).
+- **Stage C (`Dense + MoH 4+3` only, 48 warmup steps)**: `Pre-warmup KL=0.55591` (`-37.9%` vs Cycle 25 `0.89465`) -> `Post-warmup in-domain=0.33106`, `non-reinforced=0.21913` (`-60.5%`).
+- **Stage D (`0+28×2+0` Full-4D, 192 steps, `Jacobi K=8`)**:
+  - **D1 Control** (unfrozen `79.9%`, no gen-anchor): `KL 1.93276` / `1.03952`, **`4/6` domain** & **`5/6` non-reinforced** (`6/6` Jacobi exact parity on both = `12/12`).
+  - **D2 Unfrozen + Gen-Anchor** (`every=3, w=1.0`): `KL 0.83095` (`-57%`) / `0.34599` (`-67%`, negative delta `-0.22120`), `2/6` domain & `3/6` non-reinforced (`5/6` & `6/6` parity).
+  - **D3 Pure-Routing + Gen-Anchor** (`0.5%` trainable): `KL 0.33993` (`-82%`) / **`0.18710`** (`-82%`, negative delta `-0.38009`), `0/6` domain & `2/6` non-reinforced (`3/6` & `6/6` parity).
+
 ## [0.41.0] - 2026-12-29 - Cycle 25: Identity-Preserving `MoH` Soft-to-Sparse Scaling, Full-Sequence Teacher-KL Warmup, Separate Routing LR Group & Post-Distill Retention Telemetry
 
 ### Added

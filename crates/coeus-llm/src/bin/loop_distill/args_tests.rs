@@ -520,3 +520,38 @@ fn parse_loop_distill_routing_lr_mult_and_validation() {
         );
     }
 }
+
+#[test]
+fn parse_loop_distill_freeze_routed_experts_and_general_anchor_flags() {
+    let default = parse_loop_distill_args(&to_vec(&["--scratch"]))
+        .expect("default")
+        .expect("not help");
+    assert!(!default.freeze_routed_experts);
+    assert_eq!(default.general_anchor_every, 0);
+    assert!((default.general_anchor_weight - 0.5).abs() < 1e-12);
+
+    let custom = parse_loop_distill_args(&to_vec(&[
+        "--scratch",
+        "--freeze-routed-experts",
+        "--general-anchor-every",
+        "3",
+        "--general-anchor-weight",
+        "1.25",
+    ]))
+    .expect("valid flags")
+    .expect("not help");
+    assert!(custom.freeze_routed_experts);
+    assert_eq!(custom.general_anchor_every, 3);
+    assert!((custom.general_anchor_weight - 1.25).abs() < 1e-12);
+
+    for bad in ["0", "-0.5", "NaN", "inf"] {
+        assert!(
+            parse_loop_distill_args(&to_vec(&["--scratch", "--general-anchor-weight", bad]))
+                .expect_err(&format!("invalid general-anchor-weight '{bad}' must fail"))
+                .contains("> 0")
+        );
+    }
+    assert!(
+        parse_loop_distill_args(&to_vec(&["--scratch", "--general-anchor-every", "-1"])).is_err()
+    );
+}

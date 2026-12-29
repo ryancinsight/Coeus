@@ -263,7 +263,10 @@ where
     } else {
         LoopedCausalLm::<f32, B>::new(looped_cfg, args.lora_rank, 7)?
     };
-    if args.freeze_backbone {
+    let effective_freeze_bb = args.freeze_backbone || args.freeze_routed_experts;
+    if args.freeze_routed_experts {
+        model.freeze_backbone_and_routed_experts()?;
+    } else if args.freeze_backbone {
         model.freeze_backbone_preserving_routing()?;
     } else if !args.scratch {
         model.freeze_embeddings()?;
@@ -492,6 +495,70 @@ where
         }
     }
 
+    let mut non_reinforced_seqs: Vec<Vec<usize>> = Vec::new();
+    let mut general_anchor_samples: Vec<LoopedDistillSample> = Vec::new();
+    let need_nr_anchors = args.general_anchor_every > 0 && args.distill_steps > 0;
+    if need_nr_anchors && teacher_opt.is_none() {
+        write_line("WARNING: --general-anchor-every ignored because no teacher model is loaded")
+            .map_err(|e| e.to_string())?;
+    }
+    if args.retention_eval || need_nr_anchors {
+        let nr_turns = coeus_llm::continual::non_reinforced_retention_calibration_turns();
+        // When anchor-KL interleaving is active, partition `nr_turns` into disjoint
+        // even-indexed anchor turns and odd-indexed held-out KL-eval turns so the
+        // `retention (non-reinforced)` metric is never trained on.
+        for (idx, turns) in nr_turns.iter().enumerate() {
+            let enc = resolved_template.encode_conversation(turns, &tokenizer);
+            let len = enc.input_ids.len().min(128);
+            if len < 2 {
+                continue;
+            }
+            let use_for_anchor = need_nr_anchors && idx.is_multiple_of(2);
+            let use_for_eval = args.retention_eval && (!need_nr_anchors || !idx.is_multiple_of(2));
+            if use_for_eval {
+                non_reinforced_seqs.push(enc.input_ids[..len].to_vec());
+            }
+            if use_for_anchor {
+                if let Some(ref teacher) = teacher_opt {
+                    let input_ids = enc.input_ids[..len].to_vec();
+                    let target_ids = enc.target_ids[..len].to_vec();
+                    let tt = extract_teacher_taps_and_topk(
+                        teacher,
+                        &input_ids,
+                        &[],
+                        32,
+                        2.0,
+                        32,
+                        false,
+                        false,
+                        true,
+                    )?;
+                    if tt.anchor_top_k > 0 {
+                        general_anchor_samples.push(LoopedDistillSample {
+                            input_ids,
+                            target_ids,
+                            assistant_mask: vec![true; len],
+                            teacher_top_ids: None,
+                            teacher_top_logprobs: None,
+                            top_k: 0,
+                            anchor_top_ids: tt.anchor_ids,
+                            anchor_top_logprobs: tt.anchor_lps,
+                            anchor_top_k: tt.anchor_top_k,
+                        });
+                    }
+                }
+            }
+        }
+        if need_nr_anchors {
+            write_line(&format!(
+                "Non-reinforced calibration split: {} anchor-interleaving turns, {} disjoint held-out KL-eval turns",
+                general_anchor_samples.len(),
+                non_reinforced_seqs.len()
+            ))
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
     // Evaluate pre-warmup retention while teacher is live; if `!retention_eval`,
     // reclaim teacher GPU memory (~2.4 GiB for Qwen3-0.6B f32) BEFORE warmup.
     let pre_kl = super::router_warmup::maybe_eval_retention(
@@ -499,6 +566,7 @@ where
         teacher_opt.as_ref(),
         &model,
         &prepared,
+        &non_reinforced_seqs,
         "Pre-warmup",
         None,
     )?;
@@ -513,6 +581,7 @@ where
                 teacher_opt.as_ref(),
                 &model,
                 &prepared,
+                &non_reinforced_seqs,
                 "Post-warmup",
                 pre_kl,
             )?;
@@ -520,6 +589,9 @@ where
         // Opt-in `--retention-eval` keeps `teacher_opt` (~2.4 GiB f32 for Qwen3-0.6B)
         // alive across Stage 1 so `Post-distill retention` can be measured before freeing
         // teacher GPU memory ahead of Stage 2 GRPO and quantized Metal export/eval.
+    }
+    if args.freeze_routed_experts {
+        model.freeze_backbone_and_routed_experts()?;
     }
     if preserve_zero_d2h {
         model.freeze_sparse_incompatible_adapters()?;
@@ -549,19 +621,22 @@ where
         };
 
         write_line(&format!(
-            "--- Stage 1: Distillation ({} samples, ce={:.2}, kd={:.2}, anchor_kl={:.2}, hid={:.2}, freeze_bb={}, warmup={}, routing_lr_mult={:.2}) ---",
+            "--- Stage 1: Distillation ({} samples, ce={:.2}, kd={:.2}, anchor_kl={:.2}, hid={:.2}, freeze_bb={}, freeze_routed={}, gen_anchor_every={}, gen_anchor_w={:.2}, warmup={}, routing_lr_mult={:.2}) ---",
             prepared.len(),
             eff_ce_w,
             eff_kd_w,
             eff_anchor_w,
             eff_hid_w,
-            args.freeze_backbone,
+            effective_freeze_bb,
+            args.freeze_routed_experts,
+            args.general_anchor_every,
+            args.general_anchor_weight,
             args.adapter_warmup_steps,
             args.routing_lr_mult,
         ))
         .map_err(|e| e.to_string())?;
 
-        let warmup = if args.freeze_backbone {
+        let warmup = if effective_freeze_bb {
             0
         } else {
             args.adapter_warmup_steps.min(args.distill_steps)
@@ -631,7 +706,7 @@ where
             ));
         }
         if remaining > 0 {
-            if !args.freeze_backbone && !args.scratch {
+            if !effective_freeze_bb && !args.scratch {
                 model.freeze_embeddings()?;
             }
             if preserve_zero_d2h {
@@ -659,8 +734,15 @@ where
             } else {
                 0.0
             };
+            let num_general_anchors =
+                if args.general_anchor_every > 0 && !general_anchor_samples.is_empty() {
+                    remaining / args.general_anchor_every
+                } else {
+                    0
+                };
+            let total_stage1b_steps = remaining + num_general_anchors;
             write_line(&format!(
-                "  Stage 1b trainable={} / {} ({:.1}%), routing_lr_mult={:.2}",
+                "  Stage 1b trainable={} / {} ({:.1}%), routing_lr_mult={:.2}, general_anchors={num_general_anchors}",
                 trainable_params, total_model_params, trainable_pct, args.routing_lr_mult
             ))
             .map_err(|e| e.to_string())?;
@@ -673,14 +755,15 @@ where
                 args.lr,
                 0.0,
                 1.0,
-                (remaining / 10).max(1),
-                remaining,
+                (total_stage1b_steps / 10).max(1),
+                total_stage1b_steps,
                 loss_cfg,
                 eff_hid_w,
                 stage1b_projs,
                 args.routing_lr_mult,
             )?;
             trainer.set_unlikelihood(args.unlikelihood_weight, args.unlikelihood_window)?;
+            let mut anchor_idx = 0usize;
             for local in 0..remaining {
                 let (sample, taps_opt) = &prepared[global_step % prepared.len()];
                 let m = if is_nar_distill_step(local, remaining, prepared.len(), args.nar_mask_prob)
@@ -712,6 +795,26 @@ where
                     ))
                     .map_err(|e| e.to_string())?;
                 }
+                if args.general_anchor_every > 0
+                    && !general_anchor_samples.is_empty()
+                    && (local + 1).is_multiple_of(args.general_anchor_every)
+                {
+                    let anchor_sample =
+                        &general_anchor_samples[anchor_idx % general_anchor_samples.len()];
+                    let am = trainer.train_anchor_only_step(
+                        &mut model,
+                        anchor_sample,
+                        args.general_anchor_weight,
+                    )?;
+                    anchor_idx += 1;
+                    if anchor_idx == 1 || anchor_idx.is_multiple_of(8) {
+                        write_line(&format!(
+                            "  ganchor {:>3}: loss={:.4} gnorm={:.3}",
+                            anchor_idx, am.total_loss, am.grad_norm
+                        ))
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
             }
         }
     }
@@ -722,6 +825,7 @@ where
             teacher_opt.as_ref(),
             &model,
             &prepared,
+            &non_reinforced_seqs,
             "Post-distill",
             pre_kl,
         )?;

@@ -9,7 +9,7 @@ use crate::generate::{
     generate_speculative_with_metrics, generate_with_metrics, GenerationConfig, SpeculativeConfig,
 };
 use crate::model::CausalLm;
-use crate::tokenizer::{ChatTemplate, Tokenizer};
+use crate::tokenizer::{ChatRole, ChatTemplate, ChatTurn, Tokenizer};
 use coeus_autograd::{masked_cross_entropy_loss, no_grad_guard};
 use coeus_core::{FloatElement, NumericElement};
 use coeus_tensor::Tensor;
@@ -695,6 +695,109 @@ impl AnswerEvalSuite {
         }
     }
 
+    /// Built-in non-reinforced general-knowledge retention suite (6 probes)
+    /// disjoint from [`Self::atlas_default`] and
+    /// [`non_reinforced_retention_calibration_turns`], used to detect
+    /// catastrophic forgetting of pretrained factual and arithmetic knowledge.
+    #[must_use]
+    pub fn general_retention() -> Self {
+        Self {
+            probes: vec![
+                AnswerProbe {
+                    id: "general_geography_capital".to_owned(),
+                    domain: DomainTag::General,
+                    prompt: "What is the capital city of Japan, and on which continent is Japan located?".to_owned(),
+                    required_all: Vec::new(),
+                    required_any: vec![
+                        vec!["tokyo".to_owned()],
+                        vec!["asia".to_owned()],
+                    ],
+                    forbidden: Vec::new(),
+                    check_rust_compile: false,
+                    rust_test_harness: None,
+                    require_balanced_think: true,
+                    max_new_tokens: 192,
+                },
+                AnswerProbe {
+                    id: "general_chemistry_water".to_owned(),
+                    domain: DomainTag::General,
+                    prompt: "Give the chemical formula for water and name the two elements it contains.".to_owned(),
+                    required_all: Vec::new(),
+                    required_any: vec![
+                        vec!["h2o".to_owned(), "h₂o".to_owned(), "h_2o".to_owned()],
+                        vec!["hydrogen".to_owned()],
+                        vec!["oxygen".to_owned()],
+                    ],
+                    forbidden: Vec::new(),
+                    check_rust_compile: false,
+                    rust_test_harness: None,
+                    require_balanced_think: true,
+                    max_new_tokens: 192,
+                },
+                AnswerProbe {
+                    id: "general_math_arithmetic".to_owned(),
+                    domain: DomainTag::General,
+                    prompt: "Compute 12 * 8 and state the exact integer result.".to_owned(),
+                    required_all: Vec::new(),
+                    required_any: vec![vec!["96".to_owned()]],
+                    forbidden: Vec::new(),
+                    check_rust_compile: false,
+                    rust_test_harness: None,
+                    require_balanced_think: true,
+                    max_new_tokens: 192,
+                },
+                AnswerProbe {
+                    id: "general_history_printing".to_owned(),
+                    domain: DomainTag::General,
+                    prompt: "Who invented the movable-type printing press in Europe around 1440?".to_owned(),
+                    required_all: Vec::new(),
+                    required_any: vec![vec!["gutenberg".to_owned()]],
+                    forbidden: Vec::new(),
+                    check_rust_compile: false,
+                    rust_test_harness: None,
+                    require_balanced_think: true,
+                    max_new_tokens: 192,
+                },
+                AnswerProbe {
+                    id: "general_astronomy_planets".to_owned(),
+                    domain: DomainTag::General,
+                    prompt: "Which planet in our Solar System is closest to the Sun, and which planet is the largest?".to_owned(),
+                    required_all: Vec::new(),
+                    required_any: vec![
+                        vec!["mercury".to_owned()],
+                        vec!["jupiter".to_owned()],
+                    ],
+                    forbidden: Vec::new(),
+                    check_rust_compile: false,
+                    rust_test_harness: None,
+                    require_balanced_think: true,
+                    max_new_tokens: 192,
+                },
+                AnswerProbe {
+                    id: "general_literature_hamlet".to_owned(),
+                    domain: DomainTag::General,
+                    prompt: "Who wrote the tragedy Hamlet?".to_owned(),
+                    required_all: Vec::new(),
+                    required_any: vec![vec!["shakespeare".to_owned()]],
+                    forbidden: Vec::new(),
+                    check_rust_compile: false,
+                    rust_test_harness: None,
+                    require_balanced_think: true,
+                    max_new_tokens: 192,
+                },
+            ],
+        }
+    }
+
+    /// Combined 12-probe suite: [`Self::atlas_default`] followed by
+    /// [`Self::general_retention`].
+    #[must_use]
+    pub fn atlas_with_general_retention() -> Self {
+        let mut probes = Self::atlas_default().probes;
+        probes.extend(Self::general_retention().probes);
+        Self { probes }
+    }
+
     /// Load an [`AnswerEvalSuite`] from a JSONL file (one [`AnswerProbe`] JSON object per line).
     ///
     /// # Errors
@@ -985,4 +1088,154 @@ where
         overall_pass_rate,
         mean_tok_per_sec,
     })
+}
+
+/// Built-in non-reinforced general-knowledge calibration conversations (6 turns)
+/// disjoint from both [`AnswerEvalSuite::atlas_default`] and
+/// [`AnswerEvalSuite::general_retention`], used for measuring teacher-KL drift on
+/// untouched pretrained facts and optional general-knowledge anchor interleaving.
+#[must_use]
+pub fn non_reinforced_retention_calibration_turns() -> Vec<Vec<ChatTurn>> {
+    let pairs: &[(&str, &str)] = &[
+        (
+            "Which river flows through the center of Paris, France?",
+            "The Seine flows through the center of Paris.",
+        ),
+        (
+            "What is the common name and chemical composition of NaCl?",
+            "NaCl is table salt (sodium chloride), composed of sodium (Na) and chlorine (Cl).",
+        ),
+        (
+            "In what year was the Magna Carta sealed by King John of England?",
+            "The Magna Carta was sealed in 1215 at Runnymede.",
+        ),
+        (
+            "Which cellular organelle generates most of a eukaryotic cell's ATP through oxidative phosphorylation?",
+            "The mitochondrion generates most ATP via oxidative phosphorylation.",
+        ),
+        (
+            "Approximately how many Earth days make up one synodic lunar month from full moon to full moon?",
+            "One synodic lunar month lasts approximately 29.5 days.",
+        ),
+        (
+            "Who is the ancient Greek poet traditionally credited with composing the Odyssey?",
+            "Homer is traditionally credited with composing the Odyssey.",
+        ),
+    ];
+    pairs
+        .iter()
+        .map(|&(user, assistant)| {
+            vec![
+                ChatTurn {
+                    role: ChatRole::User,
+                    content: user.to_owned(),
+                    reasoning: None,
+                },
+                ChatTurn {
+                    role: ChatRole::Assistant,
+                    content: assistant.to_owned(),
+                    reasoning: None,
+                },
+            ]
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn word_set(text: &str) -> BTreeSet<String> {
+        text.to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn jaccard(a: &str, b: &str) -> f64 {
+        let sa = word_set(a);
+        let sb = word_set(b);
+        let inter = sa.intersection(&sb).count() as f64;
+        let union = sa.union(&sb).count().max(1) as f64;
+        inter / union
+    }
+
+    #[test]
+    fn general_retention_suite_is_disjoint_from_atlas_and_calibration() {
+        let atlas = AnswerEvalSuite::atlas_default();
+        let retention = AnswerEvalSuite::general_retention();
+        let combined = AnswerEvalSuite::atlas_with_general_retention();
+        let cal = non_reinforced_retention_calibration_turns();
+
+        assert_eq!(atlas.probes.len(), 6);
+        assert_eq!(retention.probes.len(), 6);
+        assert_eq!(combined.probes.len(), 12);
+        assert_eq!(cal.len(), 6);
+
+        let ids: BTreeSet<&str> = combined.probes.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids.len(), 12, "combined probe IDs must be unique");
+
+        for p in &retention.probes {
+            assert_eq!(p.domain, DomainTag::General);
+            for a in &atlas.probes {
+                let j = jaccard(&p.prompt, &a.prompt);
+                assert!(
+                    j < 0.25,
+                    "retention probe '{}' overlaps too much with atlas probe '{}' (jaccard={j:.3})",
+                    p.id,
+                    a.id
+                );
+            }
+            for turns in &cal {
+                let cal_text = turns
+                    .iter()
+                    .map(|t| t.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let j = jaccard(&p.prompt, &cal_text);
+                assert!(
+                    j < 0.25,
+                    "retention probe '{}' overlaps too much with calibration turn (jaccard={j:.3})",
+                    p.id
+                );
+            }
+        }
+
+        // Verify positive and negative scoring for every retention probe.
+        let sample_answers = [
+            (
+                "Tokyo is the capital of Japan, which is located in Asia.",
+                "Osaka is a city in Japan.",
+            ),
+            (
+                "Water has formula H2O and contains hydrogen and oxygen.",
+                "Water is a wet liquid.",
+            ),
+            ("12 * 8 = 96.", "12 * 8 = 86."),
+            (
+                "Johannes Gutenberg invented the European movable-type printing press.",
+                "It was invented in the 15th century.",
+            ),
+            (
+                "Mercury is closest to the Sun and Jupiter is the largest planet.",
+                "Mars is red and Saturn has rings.",
+            ),
+            (
+                "William Shakespeare wrote Hamlet.",
+                "Hamlet is a famous tragedy.",
+            ),
+        ];
+        for (probe, &(good, bad)) in retention.probes.iter().zip(sample_answers.iter()) {
+            let (ok, _, errs) = score_answer_probe(probe, good);
+            assert!(
+                ok,
+                "probe '{}' should pass '{good}', errs={errs:?}",
+                probe.id
+            );
+            let (ok_bad, _, _) = score_answer_probe(probe, bad);
+            assert!(!ok_bad, "probe '{}' should fail '{bad}'", probe.id);
+        }
+    }
 }

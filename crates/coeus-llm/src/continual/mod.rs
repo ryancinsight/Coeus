@@ -15,8 +15,9 @@ pub mod verify;
 
 pub use eval::{
     compute_dataset_perplexity, compute_dataset_perplexity_with_limits, evaluate_answer_suite,
-    score_answer_probe, strip_think_block, AnswerEvalReport, AnswerEvalSuite, AnswerProbe,
-    BenchmarkSuite, EvalResult, ProbeOutcome, PromotionDecision, PromotionGate,
+    non_reinforced_retention_calibration_turns, score_answer_probe, strip_think_block,
+    AnswerEvalReport, AnswerEvalSuite, AnswerProbe, BenchmarkSuite, EvalResult, ProbeOutcome,
+    PromotionDecision, PromotionGate,
 };
 pub use ingest::{
     import_antigravity_transcript, import_chatgpt_export, import_claude_export,
