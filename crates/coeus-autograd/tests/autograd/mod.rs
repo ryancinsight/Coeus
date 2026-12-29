@@ -5,6 +5,7 @@ mod float16;
 mod grad_mode;
 mod gradcheck;
 mod index_put;
+mod input_tracking;
 mod linalg;
 mod losses;
 mod minmax;
@@ -21,3 +22,12 @@ mod unary_failure;
 mod unary_math;
 
 mod gammaln;
+
+fn trace() -> tracing::subscriber::DefaultGuard {
+    tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_test_writer()
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::FULL)
+            .finish(),
+    )
+}

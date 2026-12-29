@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `[patch]` `coeus-autograd` 0.41.1 records `binary_cross_entropy` and
+  `kl_divergence` when either input requires gradients. Both propagate
+  target gradients, including the sum over broadcast BCE targets. At zero
+  probability KL has a negative infinite right derivative for finite log
+  probabilities. A zero backward seed contributes zero.
+
 ### Changed
 
 - `[patch]` `coeus-spatial` uses `gaia-cartesian` 0.6.1 and its Aequitas 0.14. The crate has not been published, so it stays at 0.1.0. `coeus_ops::spatial` re-exports it, so a caller that passes it a grid or a length needs those versions too.

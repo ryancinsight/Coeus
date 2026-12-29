@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-autograd"
-version = "0.41.0"
+version = "0.41.1"
 dependencies = [
  "aequitas 0.12.0",
  "apollo-fft",

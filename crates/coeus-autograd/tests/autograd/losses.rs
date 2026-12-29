@@ -3,14 +3,11 @@ use coeus_core::SequentialBackend;
 use coeus_tensor::Tensor;
 use tracing::info_span;
 
+mod targets;
+
 #[test]
 fn huber_loss_differentiates_a_tracked_target_with_untracked_prediction() {
-    let _trace = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_test_writer()
-            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::FULL)
-            .finish(),
-    );
+    let _trace = super::trace();
     let (pred, target) = info_span!("arrange").in_scope(|| {
         let leaf = |values: &[f64], tracked| {
             let tensor =
