@@ -10,8 +10,8 @@ use coeus_core::{
     Backend, ComputeBackend, CpuAddressableStorage, CpuAddressableStorageMut, MoiraiBackend,
 };
 use coeus_ops::{
-    add, broadcast_to, cat, div, leaky_relu, matmul, minimum, mul, pad, relu, resize_2d, sigmoid,
-    sub, tanh, BackendOps, ConvolutionForward, ResizeMode,
+    add, broadcast_to, cat, div, leaky_relu, matmul, mul, pad, relu, resize_2d, sigmoid, sub, tanh,
+    BackendOps, ConvolutionForward, ResizeMode,
 };
 use coeus_tensor::Tensor;
 use consus_onnx::{
@@ -250,6 +250,14 @@ where
             } else {
                 td.int32_data.iter().map(|&v| i64::from(v)).collect()
             };
+            if data.len() != expected {
+                return Err(OnnxError::InvalidGraph(format!(
+                    "Uint8 tensor '{}' length {} != expected {}",
+                    td.name,
+                    data.len(),
+                    expected
+                )));
+            }
             Ok(OnnxValue::Int64 { data, shape })
         }
         ElementType::Bool => {
@@ -258,6 +266,14 @@ where
             } else {
                 td.int32_data.iter().map(|&v| i64::from(v != 0)).collect()
             };
+            if data.len() != expected {
+                return Err(OnnxError::InvalidGraph(format!(
+                    "Bool tensor '{}' length {} != expected {}",
+                    td.name,
+                    data.len(),
+                    expected
+                )));
+            }
             Ok(OnnxValue::Int64 { data, shape })
         }
         other => Err(OnnxError::InvalidGraph(format!(
@@ -758,14 +774,50 @@ where
     let slope = get_input(node, 1, env)?
         .as_float()
         .ok_or_else(|| OnnxError::InvalidGraph("PRelu slope must be Float".into()))?;
-    let (x_b, s_b) = broadcast_pair(x, slope, backend)?;
-    let zeros =
-        Tensor::zeros_on(x_b.shape(), backend).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    let pos = relu(&x_b, backend).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    let neg = minimum(&x_b, &zeros, backend).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    let scaled_neg = mul(&s_b, &neg, backend).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    let out = add(&pos, &scaled_neg, backend).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    Ok(vec![OnnxValue::Float(out)])
+    let x_c = ensure_contiguous(x, backend)?;
+    let s_c = ensure_contiguous(slope, backend)?;
+    let xs = x_c.shape();
+    let ss = s_c.shape();
+    let x_buf = x_c.storage().as_slice();
+    let s_buf = s_c.storage().as_slice();
+
+    // Fast path for standard NCHW per-channel slope (`[C, 1, 1]` or `[1, C, 1, 1]` or `[C]`):
+    // single allocation, single cache-friendly pass (eliminates 6 intermediate tensor allocations).
+    if xs.len() == 4 {
+        let (batch, channels, spatial) = (xs[0], xs[1], xs[2] * xs[3]);
+        let is_channel_slope = (ss == [channels, 1, 1])
+            || (ss == [1, channels, 1, 1])
+            || (ss.len() == 1 && ss[0] == channels && spatial == 1);
+        if is_channel_slope {
+            let mut out = vec![0.0_f32; x_buf.len()];
+            for n in 0..batch {
+                for (c, &sc) in s_buf.iter().enumerate() {
+                    let base = (n * channels + c) * spatial;
+                    let src = &x_buf[base..base + spatial];
+                    let dst = &mut out[base..base + spatial];
+                    for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                        *d = if v >= 0.0 { v } else { v * sc };
+                    }
+                }
+            }
+            let t = Tensor::from_slice_on(xs, &out, backend)
+                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+            return Ok(vec![OnnxValue::Float(t)]);
+        }
+    }
+
+    // General NumPy-broadcast PRelu fallback.
+    let (x_b, s_b) = broadcast_pair(&x_c, &s_c, backend)?;
+    let xb = x_b.storage().as_slice();
+    let sb = s_b.storage().as_slice();
+    let out: Vec<f32> = xb
+        .iter()
+        .zip(sb.iter())
+        .map(|(&v, &s)| if v >= 0.0 { v } else { v * s })
+        .collect();
+    let t = Tensor::from_slice_on(x_b.shape(), &out, backend)
+        .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+    Ok(vec![OnnxValue::Float(t)])
 }
 
 fn exec_clip<B>(
@@ -800,7 +852,13 @@ where
         .to_vec_on(backend)
         .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
     for v in &mut vals {
-        *v = v.clamp(min_v, max_v);
+        // ONNX Clip semantics: min(max(x, min_v), max_v); never panics even if min_v > max_v or NaN.
+        if *v < min_v {
+            *v = min_v;
+        }
+        if *v > max_v {
+            *v = max_v;
+        }
     }
     let out = Tensor::from_slice_on(x.shape(), &vals, backend)
         .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
@@ -879,6 +937,9 @@ where
                     "Div" => {
                         if vb == 0 {
                             return Err(OnnxError::InvalidGraph("Int64 division by zero".into()));
+                        }
+                        if va == i64::MIN && vb == -1 {
+                            return Err(OnnxError::InvalidGraph("Int64 division overflow".into()));
                         }
                         va / vb
                     }
@@ -999,30 +1060,32 @@ where
         explicit_pads,
     );
 
-    let (x_eff, conv_pad) = if pt != pb || pl != pr {
-        let padded = pad(&x_c, &[(0, 0), (0, 0), (pt, pb), (pl, pr)], 0.0)
-            .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-        (padded, [0usize, 0usize])
-    } else {
-        (x_c, [pt, pl])
-    };
-
-    let eff_h = x_eff.shape()[2];
-    let eff_w = x_eff.shape()[3];
-    let k_eff_h = dh * (kh - 1) + 1;
-    let k_eff_w = dw * (kw - 1) + 1;
-    let out_h = (eff_h + 2 * conv_pad[0])
-        .checked_sub(k_eff_h)
-        .ok_or_else(|| OnnxError::InvalidGraph("Conv kernel taller than padded input".into()))?
-        / sh
-        + 1;
-    let out_w = (eff_w + 2 * conv_pad[1])
-        .checked_sub(k_eff_w)
-        .ok_or_else(|| OnnxError::InvalidGraph("Conv kernel wider than padded input".into()))?
-        / sw
-        + 1;
-
     if group == 1 {
+        let (x_eff, conv_pad) = if pt != pb || pl != pr {
+            let padded = pad(&x_c, &[(0, 0), (0, 0), (pt, pb), (pl, pr)], 0.0)
+                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+            (padded, [0usize, 0usize])
+        } else {
+            (x_c, [pt, pl])
+        };
+
+        let eff_h = x_eff.shape()[2];
+        let eff_w = x_eff.shape()[3];
+        let k_eff_h = dh * (kh - 1) + 1;
+        let k_eff_w = dw * (kw - 1) + 1;
+        let out_h = (eff_h + 2 * conv_pad[0])
+            .checked_sub(k_eff_h)
+            .ok_or_else(|| {
+                OnnxError::InvalidGraph("Conv kernel taller than padded input".into())
+            })?
+            / sh
+            + 1;
+        let out_w = (eff_w + 2 * conv_pad[1])
+            .checked_sub(k_eff_w)
+            .ok_or_else(|| OnnxError::InvalidGraph("Conv kernel wider than padded input".into()))?
+            / sw
+            + 1;
+
         let mut out = Tensor::zeros_on([batch, c_out, out_h, out_w], backend)
             .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
         {
@@ -1049,58 +1112,189 @@ where
         return Ok(vec![OnnxValue::Float(out)]);
     }
 
-    // Grouped / depthwise 2-D convolution delegated per group to Coeus `ConvOps::convolution_forward`.
-    let c_out_g = c_out / group;
-    let mut group_outputs = Vec::with_capacity(group);
-    for g in 0..group {
-        let x_g_view = x_eff.slice(&[
-            (0, batch),
-            (g * c_in_per_group, (g + 1) * c_in_per_group),
-            (0, eff_h),
-            (0, eff_w),
-        ]);
-        let x_g = ensure_contiguous(&x_g_view, backend)?;
-        let w_g_view = w_c.slice(&[
-            (g * c_out_g, (g + 1) * c_out_g),
-            (0, c_in_per_group),
-            (0, kh),
-            (0, kw),
-        ]);
-        let w_g = ensure_contiguous(&w_g_view, backend)?;
-        let b_g = if let Some(ref bias) = b_c {
-            let bv = bias.slice(&[(g * c_out_g, (g + 1) * c_out_g)]);
-            Some(ensure_contiguous(&bv, backend)?)
-        } else {
-            None
-        };
-        let mut out_g = Tensor::zeros_on([batch, c_out_g, out_h, out_w], backend)
-            .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-        {
-            let (out_buf, out_layout) = out_g
-                .storage_mut_and_layout()
-                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            backend
-                .convolution_forward::<4, 2>(
-                    ConvolutionForward {
-                        input: x_g.storage(),
-                        input_layout: x_g.layout(),
-                        weight: w_g.storage(),
-                        weight_layout: w_g.layout(),
-                        bias: b_g.as_ref().map(Tensor::storage),
-                        output: out_buf,
-                        output_layout: out_layout,
-                    },
-                    [sh, sw],
-                    conv_pad,
-                    [dh, dw],
-                )
-                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+    // Fused allocation-free depthwise & grouped 2-D convolution (handles arbitrary asymmetric pads
+    // directly without per-group slicing, padding copies, or `cat` concatenation).
+    let k_eff_h = dh * (kh - 1) + 1;
+    let k_eff_w = dw * (kw - 1) + 1;
+    let out_h = (in_h + pt + pb)
+        .checked_sub(k_eff_h)
+        .ok_or_else(|| OnnxError::InvalidGraph("Conv kernel taller than padded input".into()))?
+        / sh
+        + 1;
+    let out_w = (in_w + pl + pr)
+        .checked_sub(k_eff_w)
+        .ok_or_else(|| OnnxError::InvalidGraph("Conv kernel wider than padded input".into()))?
+        / sw
+        + 1;
+    let x_slice = x_c.storage().as_slice();
+    let w_slice = w_c.storage().as_slice();
+    let b_slice = b_c.as_ref().map(|b| b.storage().as_slice());
+    if let Some(bs) = b_slice {
+        if bs.len() != c_out {
+            return Err(OnnxError::InvalidGraph(format!(
+                "Conv bias length {} != c_out {c_out}",
+                bs.len()
+            )));
         }
-        group_outputs.push(out_g);
     }
-    let refs: Vec<&Tensor<f32, B>> = group_outputs.iter().collect();
-    let combined = cat(&refs, 1).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    Ok(vec![OnnxValue::Float(combined)])
+
+    let c_out_g = c_out / group;
+    let in_hw = in_h * in_w;
+    let out_hw = out_h * out_w;
+    let k_hw = kh * kw;
+    let mut dst = vec![0.0_f32; batch * c_out * out_hw];
+
+    if c_in_per_group == 1 {
+        // Fast depthwise (and depthwise-multiplier) kernel with zero-check interior loop.
+        let interior_y_start = pt.div_ceil(sh).min(out_h);
+        let interior_y_end = if in_h + pt >= k_eff_h {
+            (((in_h + pt - k_eff_h) / sh) + 1).min(out_h)
+        } else {
+            0
+        };
+        let interior_x_start = pl.div_ceil(sw).min(out_w);
+        let interior_x_end = if in_w + pl >= k_eff_w {
+            (((in_w + pl - k_eff_w) / sw) + 1).min(out_w)
+        } else {
+            0
+        };
+        for n in 0..batch {
+            for oc in 0..c_out {
+                let ic = oc / c_out_g;
+                let in_plane = &x_slice[(n * c_in + ic) * in_hw..(n * c_in + ic + 1) * in_hw];
+                let w_kern = &w_slice[oc * k_hw..(oc + 1) * k_hw];
+                let out_plane = &mut dst[(n * c_out + oc) * out_hw..(n * c_out + oc + 1) * out_hw];
+                let bias_v = b_slice.map_or(0.0_f32, |bs| bs[oc]);
+
+                for oh in 0..out_h {
+                    let row_out = &mut out_plane[oh * out_w..(oh + 1) * out_w];
+                    let y_is_interior = oh >= interior_y_start && oh < interior_y_end;
+                    if y_is_interior && interior_x_start < interior_x_end {
+                        // Left border
+                        for (ow, slot) in row_out[..interior_x_start].iter_mut().enumerate() {
+                            let mut acc = bias_v;
+                            for ky in 0..kh {
+                                let iy = (oh * sh + ky * dh) - pt;
+                                let in_row = iy * in_w;
+                                let k_row = ky * kw;
+                                for kx in 0..kw {
+                                    let ix = (ow * sw + kx * dw) as isize - pl as isize;
+                                    if ix >= 0 && ix < in_w as isize {
+                                        acc += in_plane[in_row + ix as usize] * w_kern[k_row + kx];
+                                    }
+                                }
+                            }
+                            *slot = acc;
+                        }
+                        // Interior: zero bounds checks, vectorizable
+                        for (ow, slot) in row_out
+                            .iter_mut()
+                            .enumerate()
+                            .take(interior_x_end)
+                            .skip(interior_x_start)
+                        {
+                            let mut acc = bias_v;
+                            let ix0 = ow * sw - pl;
+                            for ky in 0..kh {
+                                let iy = (oh * sh + ky * dh) - pt;
+                                let in_row = iy * in_w + ix0;
+                                let k_row = ky * kw;
+                                for kx in 0..kw {
+                                    acc += in_plane[in_row + kx * dw] * w_kern[k_row + kx];
+                                }
+                            }
+                            *slot = acc;
+                        }
+                        // Right border
+                        for (ow, slot) in row_out
+                            .iter_mut()
+                            .enumerate()
+                            .take(out_w)
+                            .skip(interior_x_end)
+                        {
+                            let mut acc = bias_v;
+                            for ky in 0..kh {
+                                let iy = (oh * sh + ky * dh) - pt;
+                                let in_row = iy * in_w;
+                                let k_row = ky * kw;
+                                for kx in 0..kw {
+                                    let ix = (ow * sw + kx * dw) as isize - pl as isize;
+                                    if ix >= 0 && ix < in_w as isize {
+                                        acc += in_plane[in_row + ix as usize] * w_kern[k_row + kx];
+                                    }
+                                }
+                            }
+                            *slot = acc;
+                        }
+                    } else {
+                        for (ow, slot) in row_out.iter_mut().enumerate() {
+                            let mut acc = bias_v;
+                            for ky in 0..kh {
+                                let iy = (oh * sh + ky * dh) as isize - pt as isize;
+                                if iy < 0 || iy >= in_h as isize {
+                                    continue;
+                                }
+                                let in_row = iy as usize * in_w;
+                                let k_row = ky * kw;
+                                for kx in 0..kw {
+                                    let ix = (ow * sw + kx * dw) as isize - pl as isize;
+                                    if ix >= 0 && ix < in_w as isize {
+                                        acc += in_plane[in_row + ix as usize] * w_kern[k_row + kx];
+                                    }
+                                }
+                            }
+                            *slot = acc;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // General grouped 2-D convolution (`group > 1`, `c_in_per_group > 1`).
+        for n in 0..batch {
+            for g in 0..group {
+                let ic_base = g * c_in_per_group;
+                let oc_base = g * c_out_g;
+                for oc_local in 0..c_out_g {
+                    let oc = oc_base + oc_local;
+                    let bias_v = b_slice.map_or(0.0_f32, |bs| bs[oc]);
+                    let out_plane =
+                        &mut dst[(n * c_out + oc) * out_hw..(n * c_out + oc + 1) * out_hw];
+                    for oh in 0..out_h {
+                        for ow in 0..out_w {
+                            let mut acc = bias_v;
+                            for ic_local in 0..c_in_per_group {
+                                let ic = ic_base + ic_local;
+                                let in_plane =
+                                    &x_slice[(n * c_in + ic) * in_hw..(n * c_in + ic + 1) * in_hw];
+                                let w_base = (oc * c_in_per_group + ic_local) * k_hw;
+                                for ky in 0..kh {
+                                    let iy = (oh * sh + ky * dh) as isize - pt as isize;
+                                    if iy < 0 || iy >= in_h as isize {
+                                        continue;
+                                    }
+                                    let in_row = iy as usize * in_w;
+                                    let k_row = w_base + ky * kw;
+                                    for kx in 0..kw {
+                                        let ix = (ow * sw + kx * dw) as isize - pl as isize;
+                                        if ix >= 0 && ix < in_w as isize {
+                                            acc += in_plane[in_row + ix as usize]
+                                                * w_slice[k_row + kx];
+                                        }
+                                    }
+                                }
+                            }
+                            out_plane[oh * out_w + ow] = acc;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let out = Tensor::from_slice_on([batch, c_out, out_h, out_w], &dst, backend)
+        .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+    Ok(vec![OnnxValue::Float(out)])
 }
 
 fn exec_max_pool2d<B>(
@@ -1125,6 +1319,7 @@ where
     let (batch, channels, in_h, in_w) = (xs[0], xs[1], xs[2], xs[3]);
     let kshape = node
         .attr_ints("kernel_shape")
+        .filter(|k| !k.is_empty())
         .ok_or_else(|| OnnxError::InvalidGraph("MaxPool missing kernel_shape".into()))?;
     let kh = kshape[0].max(1) as usize;
     let kw = kshape.get(1).copied().unwrap_or(kh as i64).max(1) as usize;
@@ -1148,17 +1343,30 @@ where
     );
     let eff_kh = dh * (kh - 1) + 1;
     let eff_kw = dw * (kw - 1) + 1;
-    let out_h = if ceil_mode {
-        (in_h + pt + pb).saturating_sub(eff_kh).div_ceil(sh) + 1
+    let span_h = (in_h + pt + pb)
+        .checked_sub(eff_kh)
+        .ok_or_else(|| OnnxError::InvalidGraph("MaxPool kernel taller than padded input".into()))?;
+    let span_w = (in_w + pl + pr)
+        .checked_sub(eff_kw)
+        .ok_or_else(|| OnnxError::InvalidGraph("MaxPool kernel wider than padded input".into()))?;
+    let mut out_h = if ceil_mode {
+        span_h.div_ceil(sh) + 1
     } else {
-        (in_h + pt + pb).saturating_sub(eff_kh) / sh + 1
+        span_h / sh + 1
     };
-    let out_w = if ceil_mode {
-        (in_w + pl + pr).saturating_sub(eff_kw).div_ceil(sw) + 1
+    let mut out_w = if ceil_mode {
+        span_w.div_ceil(sw) + 1
     } else {
-        (in_w + pl + pr).saturating_sub(eff_kw) / sw + 1
+        span_w / sw + 1
     };
     if ceil_mode {
+        // ONNX/PyTorch ceil_mode: drop trailing window if it starts strictly inside bottom/right padding.
+        if out_h > 1 && (out_h - 1) * sh >= in_h + pt {
+            out_h -= 1;
+        }
+        if out_w > 1 && (out_w - 1) * sw >= in_w + pl {
+            out_w -= 1;
+        }
         let need_h = (out_h - 1) * sh + eff_kh;
         let need_w = (out_w - 1) * sw + eff_kw;
         pb += need_h.saturating_sub(in_h + pt + pb);
@@ -1260,6 +1468,7 @@ where
     let (batch, channels, in_h, in_w) = (xs[0], xs[1], xs[2], xs[3]);
     let kshape = node
         .attr_ints("kernel_shape")
+        .filter(|k| !k.is_empty())
         .ok_or_else(|| OnnxError::InvalidGraph("AveragePool missing kernel_shape".into()))?;
     let kh = kshape[0].max(1) as usize;
     let kw = kshape.get(1).copied().unwrap_or(kh as i64).max(1) as usize;
@@ -1269,6 +1478,7 @@ where
     let explicit_pads = node.attr_ints("pads").unwrap_or(&[0, 0, 0, 0]);
     let auto_pad = node.attr_str("auto_pad").unwrap_or("NOTSET");
     let count_include_pad = node.attr_int("count_include_pad").unwrap_or(0) != 0;
+    let ceil_mode = node.attr_int("ceil_mode").unwrap_or(0) != 0;
     let [pt, pl, pb, pr] = compute_auto_pads(
         auto_pad,
         [in_h, in_w],
@@ -1277,8 +1487,30 @@ where
         [1, 1],
         explicit_pads,
     );
-    let out_h = (in_h + pt + pb).saturating_sub(kh) / sh + 1;
-    let out_w = (in_w + pl + pr).saturating_sub(kw) / sw + 1;
+    let span_h = (in_h + pt + pb).checked_sub(kh).ok_or_else(|| {
+        OnnxError::InvalidGraph("AveragePool kernel taller than padded input".into())
+    })?;
+    let span_w = (in_w + pl + pr).checked_sub(kw).ok_or_else(|| {
+        OnnxError::InvalidGraph("AveragePool kernel wider than padded input".into())
+    })?;
+    let mut out_h = if ceil_mode {
+        span_h.div_ceil(sh) + 1
+    } else {
+        span_h / sh + 1
+    };
+    let mut out_w = if ceil_mode {
+        span_w.div_ceil(sw) + 1
+    } else {
+        span_w / sw + 1
+    };
+    if ceil_mode {
+        if out_h > 1 && (out_h - 1) * sh >= in_h + pt {
+            out_h -= 1;
+        }
+        if out_w > 1 && (out_w - 1) * sw >= in_w + pl {
+            out_w -= 1;
+        }
+    }
 
     let src = x_c
         .to_vec_on(backend)
@@ -1374,13 +1606,27 @@ where
     }
     let batch = xs[0];
     let channels = xs[1];
+    if scale.len() != channels
+        || bias.len() != channels
+        || mean.len() != channels
+        || var.len() != channels
+    {
+        return Err(OnnxError::InvalidGraph(format!(
+            "BatchNormalization parameter lengths (scale={}, bias={}, mean={}, var={}) must match channels={channels}",
+            scale.len(),
+            bias.len(),
+            mean.len(),
+            var.len()
+        )));
+    }
     let spatial: usize = xs[2..].iter().product();
     let mut vals = x
         .to_vec_on(backend)
         .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
     for n in 0..batch {
         for c in 0..channels {
-            let inv_std = scale[c] / (var[c] + eps).sqrt();
+            let denom = (var[c] + eps).max(0.0).sqrt();
+            let inv_std = if denom > 0.0 { scale[c] / denom } else { 0.0 };
             let offset = bias[c] - mean[c] * inv_std;
             let base = (n * channels + c) * spatial;
             for v in &mut vals[base..base + spatial] {
@@ -1491,15 +1737,29 @@ where
     let x = get_input(node, 0, env)?;
     let rank = x.shape().len();
     let perm: Vec<usize> = if let Some(p) = node.attr_ints("perm") {
-        p.iter().map(|&v| v as usize).collect()
+        if p.len() != rank {
+            return Err(OnnxError::InvalidGraph(format!(
+                "Transpose perm {p:?} does not match rank {rank}"
+            )));
+        }
+        let mut seen = vec![false; rank];
+        let mut validated = Vec::with_capacity(rank);
+        for &v in p {
+            let ax = usize::try_from(v).map_err(|_| {
+                OnnxError::InvalidGraph(format!("Transpose perm contains negative axis {v}"))
+            })?;
+            if ax >= rank || seen[ax] {
+                return Err(OnnxError::InvalidGraph(format!(
+                    "Transpose perm {p:?} is not a valid permutation of 0..{rank}"
+                )));
+            }
+            seen[ax] = true;
+            validated.push(ax);
+        }
+        validated
     } else {
         (0..rank).rev().collect()
     };
-    if perm.len() != rank {
-        return Err(OnnxError::InvalidGraph(format!(
-            "Transpose perm {perm:?} does not match rank {rank}"
-        )));
-    }
     match x {
         OnnxValue::Float(t) => {
             let p = t.permute(&perm);
@@ -1573,6 +1833,16 @@ where
                 let OnnxValue::Int64 { data, shape } = get_input(node, i, env)? else {
                     return Err(OnnxError::InvalidGraph("Concat mixed types".into()));
                 };
+                if shape.len() != out_shape.len()
+                    || shape
+                        .iter()
+                        .enumerate()
+                        .any(|(d, &dim)| d != axis && dim != out_shape[d])
+                {
+                    return Err(OnnxError::InvalidGraph(format!(
+                        "Concat input #{i} shape {shape:?} incompatible with {out_shape:?} along axis {axis}"
+                    )));
+                }
                 out_shape[axis] += shape[axis];
                 vals.push((data.as_slice(), shape.as_slice()));
             }
@@ -1699,10 +1969,27 @@ where
         (starts, ends, axes, steps)
     };
 
+    if ends.len() != starts.len() || axes.len() != starts.len() || steps.len() != starts.len() {
+        return Err(OnnxError::InvalidGraph(format!(
+            "Slice input length mismatch: starts={}, ends={}, axes={}, steps={}",
+            starts.len(),
+            ends.len(),
+            axes.len(),
+            steps.len()
+        )));
+    }
+
     let mut per_axis: Vec<(isize, isize, isize)> =
         shape.iter().map(|&d| (0, d as isize, 1)).collect();
+    let mut seen_axes = vec![false; rank];
     for i in 0..starts.len() {
         let ax = normalize_axis(axes[i], rank)?;
+        if seen_axes[ax] {
+            return Err(OnnxError::InvalidGraph(format!(
+                "Slice contains duplicate axis {ax}"
+            )));
+        }
+        seen_axes[ax] = true;
         let st = steps[i];
         if st == 0 {
             return Err(OnnxError::InvalidGraph("Slice step cannot be 0".into()));
@@ -1712,9 +1999,9 @@ where
         per_axis[ax] = (s, e, st as isize);
     }
 
-    // Fast path for unit-step float tensor slices via Coeus `Tensor::slice`.
+    // Fast path for non-empty unit-step float tensor slices via Coeus `Tensor::slice`.
     if let OnnxValue::Float(t) = x {
-        if per_axis.iter().all(|&(s, e, st)| st == 1 && e >= s) {
+        if per_axis.iter().all(|&(s, e, st)| st == 1 && e > s) {
             let ranges: Vec<(usize, usize)> = per_axis
                 .iter()
                 .map(|&(s, e, _)| (s as usize, e as usize))
@@ -1905,6 +2192,17 @@ where
         let mut drop_set = vec![false; shape.len()];
         for a in axes {
             let ax = normalize_axis(a, shape.len())?;
+            if drop_set[ax] {
+                return Err(OnnxError::InvalidGraph(format!(
+                    "Squeeze contains duplicate axis {ax}"
+                )));
+            }
+            if shape[ax] != 1 {
+                return Err(OnnxError::InvalidGraph(format!(
+                    "Squeeze axis {ax} has dimension {}, expected 1",
+                    shape[ax]
+                )));
+            }
             drop_set[ax] = true;
         }
         shape
@@ -1959,6 +2257,11 @@ where
         .map(|&a| normalize_axis(a, out_rank))
         .collect::<OnnxResult<_>>()?;
     norm_axes.sort_unstable();
+    if norm_axes.windows(2).any(|w| w[0] == w[1]) {
+        return Err(OnnxError::InvalidGraph(format!(
+            "Unsqueeze contains duplicate axes in {axes:?}"
+        )));
+    }
     let mut new_shape = x.shape().to_vec();
     for ax in norm_axes {
         new_shape.insert(ax, 1);
@@ -2339,5 +2642,229 @@ mod tests {
             .err()
             .unwrap();
         assert!(matches!(err, OnnxError::UnsupportedOp(op) if op == "NonExistentOp"));
+    }
+
+    fn pb_attr_float(name: &str, v: f32) -> Vec<u8> {
+        let mut a = pb_bytes(1, name.as_bytes());
+        a.extend(pb_key(2, 5));
+        a.extend_from_slice(&v.to_le_bytes());
+        a.extend(pb_varint(20, 1));
+        a
+    }
+
+    fn build_single_node_model(
+        node: Vec<u8>,
+        inits: &[Vec<u8>],
+        inputs: &[&str],
+        outputs: &[&str],
+    ) -> Vec<u8> {
+        let mut graph = pb_bytes(1, &node);
+        for init in inits {
+            graph.extend(pb_bytes(5, init));
+        }
+        for &inp in inputs {
+            graph.extend(pb_bytes(11, &pb_value_info(inp)));
+        }
+        for &out in outputs {
+            graph.extend(pb_bytes(12, &pb_value_info(out)));
+        }
+        let mut model_bytes = pb_varint(1, 8);
+        model_bytes.extend(pb_bytes(7, &graph));
+        model_bytes
+    }
+
+    #[test]
+    fn guards_invalid_attributes_and_edge_cases_without_panicking() {
+        let backend = SequentialBackend::new();
+
+        // 1. Clip with min > max must not panic (ONNX semantics: min(max(x, min), max) == max).
+        let clip_bytes = build_single_node_model(
+            pb_node(
+                "Clip",
+                &["x"],
+                &["y"],
+                &[pb_attr_float("min", 5.0), pb_attr_float("max", 1.0)],
+            ),
+            &[],
+            &["x"],
+            &["y"],
+        );
+        let clip_m = OnnxModel::<SequentialBackend>::from_bytes_with_limits(
+            &clip_bytes,
+            ParseLimits::default(),
+            &backend,
+        )
+        .unwrap();
+        let x = Tensor::from_slice_on([3], &[-2.0_f32, 3.0, 10.0], &backend).unwrap();
+        let y = clip_m.run(&[("x", OnnxValue::Float(x))], &backend).unwrap()[0]
+            .1
+            .to_f32_vec(&backend)
+            .unwrap();
+        assert_eq!(y, vec![1.0, 1.0, 1.0]);
+
+        // 2. Transpose with invalid (negative or duplicate) perm returns InvalidGraph.
+        for bad_perm in [vec![-1, 0], vec![0, 0], vec![0, 2]] {
+            let bytes = build_single_node_model(
+                pb_node(
+                    "Transpose",
+                    &["x"],
+                    &["y"],
+                    &[pb_attr_ints("perm", &bad_perm)],
+                ),
+                &[],
+                &["x"],
+                &["y"],
+            );
+            let m = OnnxModel::<SequentialBackend>::from_bytes_with_limits(
+                &bytes,
+                ParseLimits::default(),
+                &backend,
+            )
+            .unwrap();
+            let x = Tensor::from_slice_on([2, 2], &[1.0_f32; 4], &backend).unwrap();
+            assert!(matches!(
+                m.run(&[("x", OnnxValue::Float(x))], &backend),
+                Err(OnnxError::InvalidGraph(_))
+            ));
+        }
+
+        // 3. Squeeze on a non-unit axis returns InvalidGraph instead of panicking in reshape.
+        let sq_bytes = build_single_node_model(
+            pb_node("Squeeze", &["x"], &["y"], &[pb_attr_ints("axes", &[0])]),
+            &[],
+            &["x"],
+            &["y"],
+        );
+        let sq_m = OnnxModel::<SequentialBackend>::from_bytes_with_limits(
+            &sq_bytes,
+            ParseLimits::default(),
+            &backend,
+        )
+        .unwrap();
+        let x = Tensor::from_slice_on([2, 3], &[1.0_f32; 6], &backend).unwrap();
+        assert!(matches!(
+            sq_m.run(&[("x", OnnxValue::Float(x))], &backend),
+            Err(OnnxError::InvalidGraph(_))
+        ));
+
+        // 4. Unsqueeze with duplicate axes returns InvalidGraph.
+        let unsq_bytes = build_single_node_model(
+            pb_node(
+                "Unsqueeze",
+                &["x"],
+                &["y"],
+                &[pb_attr_ints("axes", &[0, 0])],
+            ),
+            &[],
+            &["x"],
+            &["y"],
+        );
+        let unsq_m = OnnxModel::<SequentialBackend>::from_bytes_with_limits(
+            &unsq_bytes,
+            ParseLimits::default(),
+            &backend,
+        )
+        .unwrap();
+        let x = Tensor::from_slice_on([2], &[1.0_f32; 2], &backend).unwrap();
+        assert!(matches!(
+            unsq_m.run(&[("x", OnnxValue::Float(x))], &backend),
+            Err(OnnxError::InvalidGraph(_))
+        ));
+
+        // 5. BatchNormalization with mismatched channel parameter length returns InvalidGraph.
+        let bn_bytes = build_single_node_model(
+            pb_node(
+                "BatchNormalization",
+                &["x", "s", "b", "m", "v"],
+                &["y"],
+                &[],
+            ),
+            &[
+                pb_tensor_f32("s", &[1], &[1.0]),
+                pb_tensor_f32("b", &[1], &[0.0]),
+                pb_tensor_f32("m", &[1], &[0.0]),
+                pb_tensor_f32("v", &[1], &[1.0]),
+            ],
+            &["x"],
+            &["y"],
+        );
+        let bn_m = OnnxModel::<SequentialBackend>::from_bytes_with_limits(
+            &bn_bytes,
+            ParseLimits::default(),
+            &backend,
+        )
+        .unwrap();
+        let x = Tensor::from_slice_on([1, 2, 2, 2], &[1.0_f32; 8], &backend).unwrap();
+        assert!(matches!(
+            bn_m.run(&[("x", OnnxValue::Float(x))], &backend),
+            Err(OnnxError::InvalidGraph(_))
+        ));
+
+        // 6. MaxPool ceil_mode drops trailing all-padding window per ONNX spec:
+        //    in=4, k=2, s=2, pad=[0,0,1,1] -> windows at 0, 2; window at 4 starts at in_h+pt=4 -> dropped -> out=2x2.
+        let mp_bytes = build_single_node_model(
+            pb_node(
+                "MaxPool",
+                &["x"],
+                &["y"],
+                &[
+                    pb_attr_ints("kernel_shape", &[2, 2]),
+                    pb_attr_ints("strides", &[2, 2]),
+                    pb_attr_ints("pads", &[0, 0, 1, 1]),
+                    pb_attr_int("ceil_mode", 1),
+                ],
+            ),
+            &[],
+            &["x"],
+            &["y"],
+        );
+        let mp_m = OnnxModel::<SequentialBackend>::from_bytes_with_limits(
+            &mp_bytes,
+            ParseLimits::default(),
+            &backend,
+        )
+        .unwrap();
+        let x = Tensor::from_slice_on([1, 1, 4, 4], &[2.0_f32; 16], &backend).unwrap();
+        let mp_out = mp_m.run(&[("x", OnnxValue::Float(x))], &backend).unwrap();
+        assert_eq!(mp_out[0].1.shape(), &[1, 1, 2, 2]);
+        assert!(mp_out[0]
+            .1
+            .to_f32_vec(&backend)
+            .unwrap()
+            .iter()
+            .all(|&v| v == 2.0));
+
+        // 7. Fused depthwise 3x3 Conv2d with asymmetric padding & stride 2 matches exact analytical result.
+        let dw_w = pb_tensor_f32("w", &[2, 1, 3, 3], &[1.0; 18]);
+        let dw_b = pb_tensor_f32("b", &[2], &[0.5, -0.5]);
+        let dw_bytes = build_single_node_model(
+            pb_node(
+                "Conv",
+                &["x", "w", "b"],
+                &["y"],
+                &[
+                    pb_attr_int("group", 2),
+                    pb_attr_ints("strides", &[2, 2]),
+                    pb_attr_ints("pads", &[0, 0, 1, 1]),
+                ],
+            ),
+            &[dw_w, dw_b],
+            &["x"],
+            &["y"],
+        );
+        let dw_m = OnnxModel::<SequentialBackend>::from_bytes_with_limits(
+            &dw_bytes,
+            ParseLimits::default(),
+            &backend,
+        )
+        .unwrap();
+        let x_dw = Tensor::from_slice_on([1, 2, 4, 4], &[1.0_f32; 32], &backend).unwrap();
+        let y_dw = dw_m
+            .run(&[("x", OnnxValue::Float(x_dw))], &backend)
+            .unwrap();
+        assert_eq!(y_dw[0].1.shape(), &[1, 2, 2, 2]);
+        // Window (0,0) covers 3x3=9 ones; (0,1) covers 3x2=6; (1,0) covers 2x3=6; (1,1) covers 2x2=4.
+        let y_dw_v = y_dw[0].1.to_f32_vec(&backend).unwrap();
+        assert_eq!(y_dw_v, vec![9.5, 6.5, 6.5, 4.5, 8.5, 5.5, 5.5, 3.5]);
     }
 }
