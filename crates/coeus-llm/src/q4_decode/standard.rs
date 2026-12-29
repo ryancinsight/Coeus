@@ -3,7 +3,7 @@ use super::weights::{
     upload_quantized_layers, validate_q4_config, HostFfnRaw, HostLayerRaw, HostSwiGluRaw,
     LmHeadStorage, Q4Layer,
 };
-use super::workspace::Q4Workspace;
+use super::workspace::{ExtraScratchSpec, Q4Workspace};
 use super::{Q4WeightStats, QuantScheme};
 use crate::config::CausalLmConfig;
 use crate::model::CausalLm;
@@ -32,6 +32,7 @@ pub struct Q4FusedMetalLm {
     pub(super) sin_half: MetalBuffer<F16>,
     pub(super) weight_stats: Q4WeightStats,
     pub(super) max_inter: usize,
+    pub(super) extra_scratch_base: ExtraScratchSpec,
     pub(super) workspace: Mutex<Option<Q4Workspace>>,
 }
 
@@ -403,6 +404,33 @@ impl Q4FusedMetalLm {
             .map(|l| l.ffn.max_inter())
             .max()
             .unwrap_or(cfg.intermediate_size);
+        let mut extra_mlp_inters = Vec::new();
+        let mut moe_shapes = Vec::new();
+        let mut need_moh_weights = false;
+        let mut need_moe_tmp = false;
+        for ly in &layers {
+            ly.ffn
+                .collect_distinct_inters(max_inter, &mut extra_mlp_inters);
+            if ly.moh.is_some() {
+                need_moh_weights = true;
+            }
+            if let super::weights::QuantizedFfn::Moe(ref m) = ly.ffn {
+                if m.shared_experts.len() > 1 {
+                    need_moe_tmp = true;
+                }
+                let shape = (m.max_routed_top_k(), m.max_routed_inter());
+                if shape.0 > 0 && shape.1 > 0 && !moe_shapes.contains(&shape) {
+                    moe_shapes.push(shape);
+                }
+            }
+        }
+        let extra_scratch_base = ExtraScratchSpec {
+            need_moh_weights,
+            need_moe_tmp,
+            moe_shapes,
+            extra_mlp_inters,
+            ..ExtraScratchSpec::default()
+        };
 
         Ok(Self {
             config: cfg,
@@ -416,6 +444,7 @@ impl Q4FusedMetalLm {
             sin_half,
             weight_stats,
             max_inter,
+            extra_scratch_base,
             workspace: Mutex::new(None),
         })
     }

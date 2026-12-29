@@ -1,11 +1,9 @@
 use super::kernels::{
-    download_step_output, execute_layer_fused_into, execute_lm_head_into, StepLayouts,
+    download_step_output_into, execute_layer_fused_into, execute_lm_head_into, StepLayouts,
 };
 use super::standard::Q4FusedMetalLm;
-use super::weights::QuantizedFfn;
 use super::workspace::{
-    ensure_workspace_generic, validate_prompt_u32, ExtraScratchSpec, LogitMode, Q4StepScratch,
-    Q4Workspace, StepOutput,
+    ensure_workspace_generic, validate_prompt_u32, LogitMode, Q4StepScratch, Q4Workspace,
 };
 use super::{Q4Kernel, Q4MixedQ8Kernel, Q8Kernel, QuantKernel, QuantScheme};
 use coeus_metal::fused_q4::{
@@ -33,7 +31,7 @@ impl Q4FusedMetalLm {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn forward_chunk(
+    pub(super) fn forward_chunk_into(
         &self,
         ws: &mut Q4Workspace,
         tokens: &[u32],
@@ -42,9 +40,9 @@ impl Q4FusedMetalLm {
         kv_write_offset: usize,
         kv_len_after: usize,
         mode: LogitMode,
-    ) -> Result<StepOutput, String> {
+    ) -> Result<usize, String> {
         match self.scheme {
-            QuantScheme::Q4Group64 => self.forward_chunk_mono::<Q4Kernel>(
+            QuantScheme::Q4Group64 => self.forward_chunk_mono_into::<Q4Kernel>(
                 ws,
                 tokens,
                 seq_len,
@@ -53,7 +51,7 @@ impl Q4FusedMetalLm {
                 kv_len_after,
                 mode,
             ),
-            QuantScheme::Q8Group64 => self.forward_chunk_mono::<Q8Kernel>(
+            QuantScheme::Q8Group64 => self.forward_chunk_mono_into::<Q8Kernel>(
                 ws,
                 tokens,
                 seq_len,
@@ -62,7 +60,7 @@ impl Q4FusedMetalLm {
                 kv_len_after,
                 mode,
             ),
-            QuantScheme::Q4MixedQ8 => self.forward_chunk_mono::<Q4MixedQ8Kernel>(
+            QuantScheme::Q4MixedQ8 => self.forward_chunk_mono_into::<Q4MixedQ8Kernel>(
                 ws,
                 tokens,
                 seq_len,
@@ -75,7 +73,7 @@ impl Q4FusedMetalLm {
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn forward_chunk_mono<K: QuantKernel>(
+    fn forward_chunk_mono_into<K: QuantKernel>(
         &self,
         ws: &mut Q4Workspace,
         tokens: &[u32],
@@ -84,7 +82,7 @@ impl Q4FusedMetalLm {
         kv_write_offset: usize,
         kv_len_after: usize,
         mode: LogitMode,
-    ) -> Result<StepOutput, String> {
+    ) -> Result<usize, String> {
         let batch = ws.batch;
         let m = batch * seq_len;
         if tokens.len() != m {
@@ -104,28 +102,6 @@ impl Q4FusedMetalLm {
             mode,
             LogitMode::AllTokensGreedy | LogitMode::AllTokensLogits
         );
-        let mut extra_mlp_inters = Vec::new();
-        let mut moe_shapes = Vec::new();
-        for ly in &self.layers {
-            ly.ffn
-                .collect_distinct_inters(self.max_inter, &mut extra_mlp_inters);
-            if let QuantizedFfn::Moe(ref m) = ly.ffn {
-                let shape = (m.max_routed_top_k(), m.max_routed_inter());
-                if shape.0 > 0 && shape.1 > 0 && !moe_shapes.contains(&shape) {
-                    moe_shapes.push(shape);
-                }
-            }
-        }
-        let extra = ExtraScratchSpec {
-            need_moh_weights: self.layers.iter().any(|ly| ly.moh.is_some()),
-            need_moe_tmp: self
-                .layers
-                .iter()
-                .any(|ly| matches!(&ly.ffn, QuantizedFfn::Moe(m) if m.shared_experts.len() > 1)),
-            moe_shapes,
-            extra_mlp_inters,
-            ..ExtraScratchSpec::default()
-        };
 
         let scratch = match ws.scratch_by_seq[seq_len] {
             Some(ref mut s) => {
@@ -146,7 +122,7 @@ impl Q4FusedMetalLm {
                     self.max_inter,
                     l.vocab,
                     need_full_logits,
-                    extra,
+                    self.extra_scratch_base.clone(),
                 )?);
                 slot.as_mut()
                     .ok_or_else(|| "Q4 step scratch allocation invariant violated".to_owned())?
@@ -221,7 +197,7 @@ impl Q4FusedMetalLm {
             })
             .map_err(|e| e.to_string())?;
 
-        download_step_output(self.device, ws, seq_len, m, l.vocab, &mode)
+        download_step_output_into(self.device, ws, seq_len, m, l.vocab, &mode)
     }
 
     /// Run a single-stream (`batch = 1`) forward pass over `prompt_ids` and
@@ -244,7 +220,7 @@ impl Q4FusedMetalLm {
 
         let mut pos = 0usize;
         let total = prompt_u32.len();
-        let mut out_f16 = Vec::new();
+        let mut last_len = 0usize;
         while pos < total {
             let chunk = (total - pos).min(FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q);
             let is_last = pos + chunk == total;
@@ -253,7 +229,7 @@ impl Q4FusedMetalLm {
             } else {
                 LogitMode::None
             };
-            let res = self.forward_chunk(
+            let out_len = self.forward_chunk_into(
                 ws,
                 &prompt_u32[pos..pos + chunk],
                 chunk,
@@ -262,13 +238,13 @@ impl Q4FusedMetalLm {
                 pos + chunk,
                 mode,
             )?;
-            if let StepOutput::Logits(v) = res {
-                out_f16 = v;
+            if is_last {
+                last_len = out_len;
             }
             pos += chunk;
         }
-        let mut out_f32 = vec![0.0_f32; out_f16.len()];
-        F16::widen_slice(&out_f16, &mut out_f32);
+        let mut out_f32 = vec![0.0_f32; last_len];
+        F16::widen_slice(&ws.host_logits_f16[..last_len], &mut out_f32);
         Ok(out_f32)
     }
 }
