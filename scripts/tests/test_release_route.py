@@ -16,13 +16,13 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = (ROOT / ".github" / "workflows" / "rust-release.yml").read_text()
 CPU_COHORT = {
-    "coeus-core": "0.16.2", "coeus-cpu": "0.42.0", "coeus-tensor": "0.42.0",
-    "coeus-sparse": "0.42.0", "coeus-ops": "0.42.0", "coeus-autograd": "0.42.1",
-    "coeus-nn": "0.42.0", "coeus-optim": "0.42.0",
+    "coeus-core": "0.17.0", "coeus-cpu": "0.43.0", "coeus-tensor": "0.43.0",
+    "coeus-sparse": "0.43.0", "coeus-ops": "0.43.0", "coeus-autograd": "0.43.0",
+    "coeus-nn": "0.43.0", "coeus-optim": "0.43.0",
 }
 CPU_PACKAGES = set(CPU_COHORT)
 # The dispatch names the batch by its release line, the highest member version.
-CPU_LINE = "0.42.1"
+CPU_LINE = "0.43.0"
 
 
 @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "needs Bash and jq")
