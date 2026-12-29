@@ -15,6 +15,25 @@
 - `[patch]` `coeus-spatial` uses `gaia-cartesian` 0.6.1 and its Aequitas 0.14. The crate has not been published, so it stays at 0.1.0. `coeus_ops::spatial` re-exports it, so a caller that passes it a grid or a length needs those versions too.
 - `[minor]` `coeus-spatial`: errors are a `KernelError` instead of text. `arrival` and `seed_distance` take and return `Option` where they used two different large numbers for "none". `Measure`, `Operation` and `Samples` are `#[non_exhaustive]`. `coeus_ops::spatial::SpatialError::Invalid` holds a `KernelError`. `redistance_sample` returns the centre value unchanged where it has no neighbour to use, instead of 3.4e38.
 
+## [0.45.0] - 2026-12-29 - Cycle 28: Autoregressive Qwen Acceleration (`B=32`, Zero-Alloc `Q4FusedMetalLm`) & Pure-Dense Retention Evaluation
+
+### Added
+
+- `coeus-llm`: Decoupled `Q4_MAX_BATCH_SIZE` (`8 -> 32`) from `FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q` (`8`) so autoregressive batched decode (`seq_len = 1` via `flash_decode_into`) scales to `B=32` while keeping multi-query prefill chunks and NAR block sizes bounded to `<= 8`. Updated CLI `--batch-size` limits (`coeus-llm generate` and `loop-distill`) and added `metal_q4_batched_decode_b16_matches_b1_with_zero_steady_misses` (including API-level `batch = 33` rejection).
+
+### Changed
+
+- `coeus-llm`: Eliminated per-step host heap allocations in `Q4FusedMetalLm` by precomputing `extra_scratch_base` once in `upload_from_host`, switching `standard_exec.rs`/`standard_gen.rs`/`standard_batch.rs` to zero-alloc `download_step_output_into`, removing dead `download_step_output`, adding an explicit empty-output error check in speculative prefill, and updating stale `1..=8` batch-size doc comments.
+
+### Verified (Real `Qwen/Qwen3-0.6B`, Apple M4 Max Metal)
+
+- **Throughput (`steady_misses=+0, pool_misses=+0` for `B>=8`)**:
+  - Crates.io `hephaestus-wgpu 0.51.0` + Coeus `B=32`/zero-alloc: `Q4 B=1: 433.67`, `B=8: 1,968.60`, `B=16: 2,501.26`, `B=32: 2,985.68 agg tok/s`; `Q4-Q8 B=32: 2,855.11`; `Q8 B=32: 2,792.58`.
+  - Companion `hephaestus-wgpu/metal 0.51.1` (PR #668, merged `f246b2d5`, `vec2<u32>` Q4 chunks + native `vec4<f16>` loads): `Q4 B=1: 447.05` (`+3.1%`), `B=8: 2,220.87` (`+12.8%`), `B=16: 2,677.25` (`+7.0%`), **`B=32: 3,083.53 agg tok/s` (`+3.3%`)**; `Q4-Q8 B=16: 2,611.74` (`+8.4%`), **`B=32: 3,068.83` (`+7.5%`)**; `Q8 B=8: 2,091.15` (`+11.9%`), `B=16: 2,605.67` (`+12.4%`).
+- **Pure-Dense `0+28×1+0` Continual Distillation** (`mod_cap=1.0`, NO MoH/MoE/MoL/MoD/NAR, `440.5M / 596.1M = 73.9%`, `steps=192`, `lr=2.5e-5`, `kd=0.0`, `anchor_kl=0.10`, `gen_anchor every=3 w=0.5`, `max_new=512`):
+  - Verified exact pretrained identity start (`Pre-warmup KL = 0.00000`, `0/6` domain `<think>` truncation, `5/6` non-reinforced at `372.3 tok/s`).
+  - Post-distill: `in-domain KL 1.43414` (`NLL 4.20 -> 1.69`), `non-reinforced KL 0.34477` (`NLL 4.45 -> 3.82`), **`4/6` domain AR** (zero `<think>` truncation, 37–75 tok), **`3/6` non-reinforced AR** (14–41 tok; full-weight SFT mild forgetting), `B=32` `2,505.9 agg tok/s` (`0/0` misses).
+
 ## [0.44.0] - 2026-12-29 - Cycle 27: Boundary-Dense `MoH` (`skip_first_layers` / `skip_last_layers`) & Retention / Truncation Isolation
 
 ### Added
