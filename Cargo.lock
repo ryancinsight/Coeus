@@ -613,6 +613,7 @@ dependencies = [
  "leto",
  "leto-ops",
  "thiserror",
+ "tyche-core",
 ]
 
 [[package]]
@@ -632,6 +633,7 @@ dependencies = [
  "moirai-runtime",
  "pyo3",
  "smallvec",
+ "tyche-core",
 ]
 
 [[package]]

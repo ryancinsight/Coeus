@@ -218,10 +218,12 @@ impl ReplayBuffer {
         if extra > 0 {
             let rem_total: f64 = quotas.iter().map(|(_, _, r)| *r).sum();
             if rem_total > 0.0 {
-                // Exact 64-bit golden-ratio Weyl sequence in [0, 1) keyed by (seed, nonce).
+                // Exact 64-bit golden-ratio Weyl sequence in [0, 1) with initial
+                // phase keyed by `tyche-core`'s domain-separated stream.
+                let seed_offset = ReplayShuffleStream::word(seed, 0, u64::MAX);
                 let phase_bits = nonce
                     .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                    .wrapping_add(cfg.seed.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                    .wrapping_add(seed_offset);
                 let phase = ((phase_bits >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64));
                 let step = rem_total / (extra as f64);
                 let mut picked = vec![false; quotas.len()];

@@ -4,6 +4,12 @@ use coeus_core::{BackendError, MoiraiBackend};
 use coeus_tensor::Tensor;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use tyche_core::{Counter, Seed, SplitMix64, UserDomain};
+
+const PY_RANDINT_DOMAIN_TAG: u64 = u64::from_le_bytes(*b"cpyrint1");
+const PY_BERNOULLI_DOMAIN_TAG: u64 = u64::from_le_bytes(*b"cpybern1");
+type PyRandIntStream = Counter<UserDomain<PY_RANDINT_DOMAIN_TAG>, SplitMix64>;
+type PyBernoulliStream = Counter<UserDomain<PY_BERNOULLI_DOMAIN_TAG>, SplitMix64>;
 
 fn time_seed(fallback: u64, salt: u64) -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,11 +19,16 @@ fn time_seed(fallback: u64, salt: u64) -> u64 {
         .unwrap_or(fallback)
 }
 
-fn next_xorshift64(state: &mut u64) -> u64 {
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    *state
+fn unbiased_u64(seed: Seed, sample: u64, range: u64) -> u64 {
+    let zone = u64::MAX - (u64::MAX % range);
+    let mut draw = 0_u64;
+    loop {
+        let word = PyRandIntStream::word(seed, sample, draw);
+        if word < zone {
+            return word % range;
+        }
+        draw = draw.wrapping_add(1);
+    }
 }
 
 fn create_tensor(
@@ -157,13 +168,13 @@ pub fn randint(low: i64, high: i64, shape: Vec<usize>, requires_grad: bool) -> P
             "randint: high ({high}) must be greater than low ({low})"
         )));
     }
-    let seed = time_seed(99991, 0x6c62_272e_07bb_0142);
+    let seed = Seed::new(time_seed(99991, 0x6c62_272e_07bb_0142));
     let numel: usize = shape.iter().product();
-    let range = (high - low) as u64;
-    let mut state = seed.wrapping_add(0x6c62272e07bb0142);
+    let range = high.abs_diff(low);
     let data: Vec<f64> = (0..numel)
-        .map(|_| {
-            let v = low + (next_xorshift64(&mut state) % range) as i64;
+        .map(|idx| {
+            let offset = unbiased_u64(seed, idx as u64, range);
+            let v = low.wrapping_add_unsigned(offset);
             v as f64
         })
         .collect();
@@ -181,12 +192,11 @@ pub fn bernoulli(shape: Vec<usize>, p: f64, requires_grad: bool) -> PyResult<PyT
             "bernoulli: p must be in [0, 1], got {p}"
         )));
     }
-    let seed = time_seed(77777, 0xdead_beef_cafe_1234);
+    let seed = Seed::new(time_seed(77777, 0xdead_beef_cafe_1234));
     let numel: usize = shape.iter().product();
-    let mut state = seed.wrapping_add(0xdeadbeefcafe1234);
     let data: Vec<f64> = (0..numel)
-        .map(|_| {
-            let frac = (next_xorshift64(&mut state) as f64) / (u64::MAX as f64);
+        .map(|idx| {
+            let frac = PyBernoulliStream::unit::<f64>(seed, idx as u64, 0);
             if frac < p {
                 1.0
             } else {
