@@ -1489,6 +1489,31 @@ impl<
         self.set_backbone_requires_grad(false, false)
     }
 
+    /// Freeze dense/shared pretrained backbone weights AND newly-initialized MoE
+    /// `routed_experts`, leaving only routing gates, `routed_scale`, loop adapters,
+    /// MoL/MoD gates, and any dedicated `nar_mask_embed` trainable (~0.5% of params
+    /// on Qwen3-0.6B).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if updating `requires_grad` fails.
+    pub fn freeze_backbone_and_routed_experts(&mut self) -> Result<(), String> {
+        self.freeze_backbone_preserving_routing()?;
+        for blk in self
+            .prelude
+            .iter_mut()
+            .chain(self.core.iter_mut())
+            .chain(self.coda.iter_mut())
+        {
+            if let Some(ref mut moe) = blk.moe {
+                for exp in &mut moe.routed_experts {
+                    exp.set_requires_grad(false)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Set `soft_to_sparse_alpha` across all active MoH and MoE routers.
     pub fn set_soft_to_sparse_alpha(&mut self, alpha: f64) {
         for blk in self
@@ -3848,6 +3873,57 @@ impl<
         Ok(())
     }
 
+    /// Execute a single non-reinforced **anchor-KL-only** distillation step using
+    /// `sample`'s sparse `anchor_top_ids` / `anchor_top_logprobs`.
+    ///
+    /// Temporarily zeroes `ce_weight`, `kd_weight`, `hidden_weight`, and
+    /// `unlikelihood_weight`, sets `anchor_kl_weight = anchor_weight`, runs
+    /// [`Self::train_step`], and unconditionally restores all five loss weights
+    /// even if the step returns `Err`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `anchor_weight` is non-finite or `<= 0.0`, if
+    /// sparse anchor targets are missing, or if the underlying step fails.
+    pub fn train_anchor_only_step(
+        &mut self,
+        model: &mut LoopedCausalLm<T, B>,
+        sample: &LoopedDistillSample,
+        anchor_weight: f64,
+    ) -> Result<LoopedDistillStepMetrics, String> {
+        if !anchor_weight.is_finite() || anchor_weight <= 0.0 {
+            return Err(format!(
+                "anchor_weight must be finite and > 0.0, got {anchor_weight}"
+            ));
+        }
+        if sample.anchor_top_ids.is_none()
+            || sample.anchor_top_logprobs.is_none()
+            || sample.anchor_top_k == 0
+        {
+            return Err(
+                "train_anchor_only_step requires Some(anchor_top_ids), Some(anchor_top_logprobs), and anchor_top_k > 0"
+                    .to_owned(),
+            );
+        }
+        let saved_ce = self.loss_cfg.ce_weight;
+        let saved_kd = self.loss_cfg.kd_weight;
+        let saved_anchor = self.loss_cfg.anchor_kl_weight;
+        let saved_hidden = self.hidden_weight;
+        let saved_ul = self.unlikelihood_weight;
+        self.loss_cfg.ce_weight = 0.0;
+        self.loss_cfg.kd_weight = 0.0;
+        self.loss_cfg.anchor_kl_weight = anchor_weight;
+        self.hidden_weight = 0.0;
+        self.unlikelihood_weight = 0.0;
+        let res = self.train_step(model, sample, None, None, None);
+        self.loss_cfg.ce_weight = saved_ce;
+        self.loss_cfg.kd_weight = saved_kd;
+        self.loss_cfg.anchor_kl_weight = saved_anchor;
+        self.hidden_weight = saved_hidden;
+        self.unlikelihood_weight = saved_ul;
+        res
+    }
+
     /// Execute one Stage-1 distillation optimizer step on `sample` with optional
     /// dense teacher logits `[seq_len, vocab_size]` and optional teacher hidden tap.
     ///
@@ -5110,5 +5186,194 @@ mod tests {
         blk.enable_moh(MixtureOfHeadsConfig::kv_grouped(n_kv, 2, 1), 9)
             .expect("enable_moh");
         assert!(blk.permute_kv_groups_by_importance().is_err());
+    }
+
+    #[test]
+    fn freeze_backbone_and_routed_experts_keeps_only_routing_and_scales_trainable() {
+        let mut base = CausalLmConfig::tiny_scratch(259);
+        base.hidden_size = 32;
+        base.intermediate_size = 64;
+        base.num_hidden_layers = 2;
+        base.num_attention_heads = 4;
+        base.num_key_value_heads = 2;
+        base.head_dim = 8;
+        base.tie_word_embeddings = false;
+        let teacher = CausalLm::<f32, MoiraiBackend>::new(base.clone(), 51).expect("teacher");
+        let cfg = LoopedConfig {
+            base,
+            prelude_layers: 0,
+            core_blocks: 2,
+            num_loops: 2,
+            coda_layers: 0,
+            shared_kv_across_loops: true,
+            use_prelude_injection: false,
+            log_length_scale_alpha: 0.0,
+            rope_table_cap: 64,
+            mol: MolConfig {
+                enabled: true,
+                target_avg_loops: 1.5,
+                exit_threshold: 0.8,
+                sparse_decode: true,
+                ..MolConfig::default()
+            },
+            mod_cfg: ModConfig {
+                enabled: true,
+                capacity_ratio: 0.5,
+                min_seq_len: 4,
+                sparse_decode: true,
+                ..ModConfig::default()
+            },
+            moh: Some(MixtureOfHeadsConfig::kv_grouped(2, 1, 1)),
+            moe: Some(coeus_nn::MoeConfig::with_shared_expert(2, 1, 64, 32)),
+            moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+        };
+        let mut model = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
+            &teacher,
+            cfg,
+            LoopInitStrategy::StridedFirst,
+            0,
+            13,
+        )
+        .expect("model");
+        model
+            .freeze_backbone_and_routed_experts()
+            .expect("freeze pure routing");
+        let names: Vec<String> = model
+            .trainable_named_parameters()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        for forbidden in [
+            "embed_tokens",
+            "lm_head",
+            ".q_proj",
+            ".k_proj",
+            ".v_proj",
+            ".o_proj",
+            "shared_experts",
+            ".moe.experts.",
+        ] {
+            assert!(
+                !names.iter().any(|n| n.contains(forbidden)),
+                "param matching '{forbidden}' must be frozen in pure-routing mode: {names:?}"
+            );
+        }
+        for required in [".self_attn.moh.", ".moe.router.", ".moe.routed_scale"] {
+            assert!(
+                names.iter().any(|n| n.contains(required)),
+                "routing param matching '{required}' must remain trainable: {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn train_anchor_only_step_validates_and_restores_all_loss_weights() {
+        let mut base = CausalLmConfig::tiny_scratch(259);
+        base.hidden_size = 16;
+        base.intermediate_size = 32;
+        base.num_hidden_layers = 1;
+        base.num_attention_heads = 2;
+        base.num_key_value_heads = 2;
+        base.head_dim = 8;
+        base.tie_word_embeddings = true;
+        let cfg = LoopedConfig {
+            base,
+            prelude_layers: 0,
+            core_blocks: 1,
+            num_loops: 1,
+            coda_layers: 0,
+            shared_kv_across_loops: true,
+            use_prelude_injection: false,
+            log_length_scale_alpha: 0.0,
+            rope_table_cap: 32,
+            mol: MolConfig {
+                target_avg_loops: 1.0,
+                ..MolConfig::default()
+            },
+            mod_cfg: ModConfig::default(),
+            moh: None,
+            moe: None,
+            moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+        };
+        let mut model =
+            LoopedCausalLm::<f32, MoiraiBackend>::new(cfg, 0, 29).expect("looped model");
+        let loss_cfg = HybridDistillationConfig {
+            ce_weight: 0.7,
+            kd_weight: 0.3,
+            anchor_kl_weight: 0.15,
+            temperature: 2.0,
+            divergence: coeus_autograd::DivergenceKind::ForwardKl,
+            ..HybridDistillationConfig::default()
+        };
+        let mut trainer =
+            LoopedDistillTrainer::new(&model, 1e-3, 0.0, 1.0, 1, 4, loss_cfg, 0.25)
+                .expect("trainer");
+        trainer.set_unlikelihood(0.2, 8).expect("set ul");
+
+        // Missing anchor targets must fail without mutating loss weights.
+        let bad_sample = LoopedDistillSample {
+            input_ids: vec![1, 2, 3],
+            target_ids: vec![2, 3, 4],
+            assistant_mask: vec![true, true, true],
+            teacher_top_ids: None,
+            teacher_top_logprobs: None,
+            top_k: 0,
+            anchor_top_ids: None,
+            anchor_top_logprobs: None,
+            anchor_top_k: 0,
+        };
+        assert!(trainer
+            .train_anchor_only_step(&mut model, &bad_sample, 0.5)
+            .is_err());
+        assert!((trainer.loss_cfg.ce_weight - 0.7).abs() < 1e-12);
+        assert!((trainer.loss_cfg.kd_weight - 0.3).abs() < 1e-12);
+        assert!((trainer.loss_cfg.anchor_kl_weight - 0.15).abs() < 1e-12);
+        assert!((trainer.hidden_weight - 0.25).abs() < 1e-12);
+        assert!((trainer.unlikelihood_weight - 0.2).abs() < 1e-12);
+
+        // Invalid anchor_weight must fail without mutating weights.
+        let k = 2usize;
+        let good_sample = LoopedDistillSample {
+            input_ids: vec![1, 2, 3],
+            target_ids: vec![2, 3, 4],
+            assistant_mask: vec![true, true, true],
+            teacher_top_ids: None,
+            teacher_top_logprobs: None,
+            top_k: 0,
+            anchor_top_ids: Some(vec![0, 1, 1, 2, 2, 3]),
+            anchor_top_logprobs: Some(vec![-0.5, -1.0, -0.5, -1.0, -0.5, -1.0]),
+            anchor_top_k: k,
+        };
+        for bad_w in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(trainer
+                .train_anchor_only_step(&mut model, &good_sample, bad_w)
+                .is_err());
+        }
+
+        // Valid step succeeds and restores all 5 weights.
+        let m = trainer
+            .train_anchor_only_step(&mut model, &good_sample, 0.8)
+            .expect("anchor-only step");
+        assert!(m.total_loss.is_finite());
+        assert!((trainer.loss_cfg.ce_weight - 0.7).abs() < 1e-12);
+        assert!((trainer.loss_cfg.kd_weight - 0.3).abs() < 1e-12);
+        assert!((trainer.loss_cfg.anchor_kl_weight - 0.15).abs() < 1e-12);
+        assert!((trainer.hidden_weight - 0.25).abs() < 1e-12);
+        assert!((trainer.unlikelihood_weight - 0.2).abs() < 1e-12);
+
+        // Mismatched anchor lengths fail inside train_step AND still restore weights.
+        let mismatched = LoopedDistillSample {
+            anchor_top_ids: Some(vec![0, 1]),
+            anchor_top_logprobs: Some(vec![-0.5, -1.0]),
+            ..good_sample
+        };
+        assert!(trainer
+            .train_anchor_only_step(&mut model, &mismatched, 0.8)
+            .is_err());
+        assert!((trainer.loss_cfg.ce_weight - 0.7).abs() < 1e-12);
+        assert!((trainer.loss_cfg.kd_weight - 0.3).abs() < 1e-12);
+        assert!((trainer.loss_cfg.anchor_kl_weight - 0.15).abs() < 1e-12);
+        assert!((trainer.hidden_weight - 0.25).abs() < 1e-12);
+        assert!((trainer.unlikelihood_weight - 0.2).abs() < 1e-12);
     }
 }
