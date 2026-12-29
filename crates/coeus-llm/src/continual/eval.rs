@@ -1229,7 +1229,11 @@ mod tests {
         ];
         for (probe, &(good, bad)) in retention.probes.iter().zip(sample_answers.iter()) {
             let (ok, _, errs) = score_answer_probe(probe, good);
-            assert!(ok, "probe '{}' should pass '{good}', errs={errs:?}", probe.id);
+            assert!(
+                ok,
+                "probe '{}' should pass '{good}', errs={errs:?}",
+                probe.id
+            );
             let (ok_bad, _, _) = score_answer_probe(probe, bad);
             assert!(!ok_bad, "probe '{}' should fail '{bad}'", probe.id);
         }

@@ -1427,6 +1427,18 @@ fn report_answer_eval(
     Ok(())
 }
 
+fn resolve_answer_suite(suite_path: Option<&Path>) -> Result<AnswerEvalSuite, String> {
+    match suite_path {
+        None => Ok(AnswerEvalSuite::atlas_default()),
+        Some(p) => match p.to_str() {
+            Some("atlas") => Ok(AnswerEvalSuite::atlas_default()),
+            Some("retention") => Ok(AnswerEvalSuite::general_retention()),
+            Some("all") => Ok(AnswerEvalSuite::atlas_with_general_retention()),
+            _ => AnswerEvalSuite::from_jsonl_file(p),
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_eval_answers_f32_on<B>(
     model_dir: Option<&Path>,
@@ -1453,10 +1465,7 @@ where
 {
     let tokenizer = load_tokenizer(model_dir)?;
     let resolved_template = template.unwrap_or_else(|| tokenizer.suggested_chat_template());
-    let suite = match suite_path {
-        Some(p) => AnswerEvalSuite::from_jsonl_file(p)?,
-        None => AnswerEvalSuite::atlas_default(),
-    };
+    let suite = resolve_answer_suite(suite_path)?;
     let mut model = match model_dir {
         Some(dir) => CausalLm::<f32, B>::from_safetensors_dir_inference(dir)?,
         None => CausalLm::<f32, B>::new(CausalLmConfig::tiny_scratch(tokenizer.vocab_size()), 42)?,
@@ -1500,10 +1509,7 @@ fn run_eval_answers_f16_metal(
 ) -> Result<(), String> {
     let tokenizer = load_tokenizer(Some(model_dir))?;
     let resolved_template = template.unwrap_or_else(|| tokenizer.suggested_chat_template());
-    let suite = match suite_path {
-        Some(p) => AnswerEvalSuite::from_jsonl_file(p)?,
-        None => AnswerEvalSuite::atlas_default(),
-    };
+    let suite = resolve_answer_suite(suite_path)?;
     let model = load_f16_metal_model(model_dir, adapter, None, 0, None)?;
     let spec_cfg = speculative_draft.map(|k| SpeculativeConfig {
         draft_tokens: k,
@@ -1541,10 +1547,7 @@ fn run_eval_answers_quant_metal(
     };
     let tokenizer = load_tokenizer(Some(model_dir))?;
     let resolved_template = template.unwrap_or_else(|| tokenizer.suggested_chat_template());
-    let suite = match suite_path {
-        Some(p) => AnswerEvalSuite::from_jsonl_file(p)?,
-        None => AnswerEvalSuite::atlas_default(),
-    };
+    let suite = resolve_answer_suite(suite_path)?;
     let model = coeus_llm::Q4FusedMetalLm::from_safetensors_dir_with_scheme(
         model_dir, adapter, scheme, false,
     )?;
@@ -1763,7 +1766,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => Err(err),
         },
         "eval-answers" => match parse_eval_answers_args(&args[2..]) {
-            Ok(None) => write_line("usage: coeus-llm eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q4-q8|q8] [--device cpu|metal] [--json]")
+            Ok(None) => write_line("usage: coeus-llm eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <atlas|retention|all|probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q4-q8|q8] [--device cpu|metal] [--json]")
                 .map_err(|e| e.to_string()),
             Ok(Some(e)) => match e.dtype {
                 DtypeKind::F32 => dispatch_device!(
@@ -2030,7 +2033,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => Err(err),
         },
         "help" | "--help" | "-h" => write_line(&format!(
-            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  {}\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  merge-adapter --model-dir <dir> --adapter <path> --output-dir <dir> [--dtype f32|f16]\n  eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q4-q8|q8] [--device cpu|metal] [--json]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=8>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q4-q8|q8] [--device cpu|metal]",
+            "coeus-llm commands:\n  distill-scratch-demo [--device cpu|metal]\n  {}\n  inspect-safetensors <path>\n  ingest <antigravity|markdown|claude|chatgpt|gemini|atlas> <input> <output.jsonl> [--rustc] [--max-files 200]\n  cache-teacher --model-dir <dir> --input <replay.jsonl> --output <teacher.ckd> [--top-k 32] [--temperature 2.0] [--chunk-tokens 128] [--max-seq-len 1024] [--template plain|chatml|llama3] [--lskd] [--device cpu|metal]\n  distill --output-dir <dir> --replay <replay.jsonl> [--model-dir <dir> | --scratch] [--teacher-cache <teacher.ckd>] [--resume-adapter <path>] [--resume-optim <path>] [--steps 8] [--samples-per-step 2] [--max-seq-len 1024] [--chunk-tokens 128] [--gradient-checkpointing] [--dora] [--lskd] [--jsd-anneal] [--lr 2e-4] [--rank 8] [--anchor-kl 0.05] [--eval-per-domain 2] [--template plain|chatml|llama3] [--device cpu|metal]\n  merge-adapter --model-dir <dir> --adapter <path> --output-dir <dir> [--dtype f32|f16]\n  eval-answers [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--suite <atlas|retention|all|probes.jsonl>] [--max-new-tokens <usize>] [--temperature 0.0] [--speculative-draft <usize>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q4-q8|q8] [--device cpu|metal] [--json]\n  generate --prompt <text> [--model-dir <dir> | --scratch] [--adapter <path>] [--no-merge-adapter] [--max-new-tokens 32] [--temperature 0.0] [--repetition-penalty <f64>] [--sliding-window <usize>] [--sink-tokens <usize>] [--kv-sparse-top-k <usize>] [--speculative-draft <usize>] [--batch-size <1..=8>] [--template plain|chatml|llama3] [--dtype f32|f16|q4|q4-q8|q8] [--device cpu|metal]",
             loop_distill::LOOP_DISTILL_USAGE,
         ))
         .map_err(|e| e.to_string()),

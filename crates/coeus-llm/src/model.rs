@@ -670,7 +670,9 @@ impl<
         for r in 0..d_model {
             let row_base = r * q_dim;
             for &old_g in &perm {
-                o_dst.extend_from_slice(&o_w[row_base + old_g * q_grp..row_base + (old_g + 1) * q_grp]);
+                o_dst.extend_from_slice(
+                    &o_w[row_base + old_g * q_grp..row_base + (old_g + 1) * q_grp],
+                );
             }
         }
         let o_req_grad = self.self_attn.o_proj.weight.grad.is_some();

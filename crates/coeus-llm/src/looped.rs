@@ -5153,7 +5153,10 @@ mod tests {
             .permute_kv_groups_by_importance()
             .expect("permute_kv_groups_by_importance");
         assert_eq!(perm[0], 2, "strongest KV group 2 must move to slot 0");
-        assert_eq!(perm[1], 3, "second strongest KV group 3 must move to slot 1");
+        assert_eq!(
+            perm[1], 3,
+            "second strongest KV group 3 must move to slot 1"
+        );
 
         // All projections must keep requires_grad == true.
         assert!(blk.self_attn.q_proj.weight.grad.is_some());
@@ -5305,9 +5308,8 @@ mod tests {
             divergence: coeus_autograd::DivergenceKind::ForwardKl,
             ..HybridDistillationConfig::default()
         };
-        let mut trainer =
-            LoopedDistillTrainer::new(&model, 1e-3, 0.0, 1.0, 1, 4, loss_cfg, 0.25)
-                .expect("trainer");
+        let mut trainer = LoopedDistillTrainer::new(&model, 1e-3, 0.0, 1.0, 1, 4, loss_cfg, 0.25)
+            .expect("trainer");
         trainer.set_unlikelihood(0.2, 8).expect("set ul");
 
         // Missing anchor targets must fail without mutating loss weights.
