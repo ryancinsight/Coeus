@@ -19,6 +19,7 @@ coeus-autograd = { workspace = true, default-features = false }
 leto           = { workspace = true }
 leto-ops       = { workspace = true }
 thiserror      = { workspace = true }
+tyche-core     = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }

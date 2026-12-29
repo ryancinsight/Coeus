@@ -32,6 +32,7 @@ moirai         = { workspace = true }
 pyo3           = { workspace = true, features = ["multiple-pymethods"] }
 smallvec       = { workspace = true }
 eunomia        = { workspace = true }
+tyche-core     = { workspace = true }
 # Allocation SSOT — registered as the global allocator (see lib.rs). Optional so
 # `--no-default-features` cleanly drops it (system allocator for sanitizers/profiling).
 mnemosyne      = { workspace = true, optional = true }
