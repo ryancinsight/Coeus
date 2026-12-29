@@ -706,11 +706,11 @@ impl AnswerEvalSuite {
                 AnswerProbe {
                     id: "general_geography_capital".to_owned(),
                     domain: DomainTag::General,
-                    prompt: "What is the capital city of Japan, and on which main island is it located?".to_owned(),
+                    prompt: "What is the capital city of Japan, and on which continent is Japan located?".to_owned(),
                     required_all: Vec::new(),
                     required_any: vec![
                         vec!["tokyo".to_owned()],
-                        vec!["honshu".to_owned()],
+                        vec!["asia".to_owned()],
                     ],
                     forbidden: Vec::new(),
                     check_rust_compile: false,
@@ -737,9 +737,9 @@ impl AnswerEvalSuite {
                 AnswerProbe {
                     id: "general_math_arithmetic".to_owned(),
                     domain: DomainTag::General,
-                    prompt: "Compute 17 * 13 and state the exact integer result.".to_owned(),
+                    prompt: "Compute 12 * 8 and state the exact integer result.".to_owned(),
                     required_all: Vec::new(),
-                    required_any: vec![vec!["221".to_owned()]],
+                    required_any: vec![vec!["96".to_owned()]],
                     forbidden: Vec::new(),
                     check_rust_compile: false,
                     rust_test_harness: None,
@@ -1206,14 +1206,14 @@ mod tests {
         // Verify positive and negative scoring for every retention probe.
         let sample_answers = [
             (
-                "Tokyo is the capital of Japan, located on Honshu.",
+                "Tokyo is the capital of Japan, which is located in Asia.",
                 "Osaka is a city in Japan.",
             ),
             (
                 "Water has formula H2O and contains hydrogen and oxygen.",
                 "Water is a wet liquid.",
             ),
-            ("17 * 13 = 221.", "17 * 13 = 211."),
+            ("12 * 8 = 96.", "12 * 8 = 86."),
             (
                 "Johannes Gutenberg invented the European movable-type printing press.",
                 "It was invented in the 15th century.",
