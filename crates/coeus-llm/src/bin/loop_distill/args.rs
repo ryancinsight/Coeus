@@ -15,7 +15,7 @@ pub(crate) enum NarCliMode {
     DiffusionExact,
 }
 
-pub(crate) const LOOP_DISTILL_USAGE: &str = "loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--dtype f32|q4|q4-q8|q8] [--batch-size <1..=8>] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--init strided|average|middle] [--shared-kv | --no-shared-kv] [--no-mol] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--mod-decode-threshold 0.5] [--sparse-mol] [--sparse-mod] [--moh] [--moh-shared <n>] [--moh-top-k <k>] [--moh-per-head] [--moh-rezero] [--moh-routed-window <w>] [--moe] [--moe-experts <n>] [--moe-top-k <k>] [--moe-shared <n>] [--moe-inter <d>] [--moe-upcycle rezero|split|clustered] [--router-mlp-hidden <r>] [--router-oracle-weight <w>] [--router-warmup-steps <n>] [--router-warmup-lr <lr>] [--soft-to-sparse] [--retention-eval] [--replay <jsonl>] [--distill-steps 24] [--adapter-warmup-steps 0] [--freeze-backbone] [--freeze-routed-experts] [--ce-weight 0.5] [--kd-weight 0.5] [--anchor-kl 0.0] [--general-anchor-every <n>] [--general-anchor-weight 0.5] [--hidden-weight 0.5] [--unlikelihood-weight 0.0] [--unlikelihood-window 32] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--routing-lr-mult 1.0] [--nar-mode none|jacobi|block-diffusion|diffusion-exact] [--nar-block-size <2..=8>] [--nar-confidence <f32>] [--nar-mask-prob <f32>] [--nar-mask-token-id <id>] [--nar-refinement-steps <n>] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain|llama3]";
+pub(crate) const LOOP_DISTILL_USAGE: &str = "loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--dtype f32|q4|q4-q8|q8] [--batch-size <1..=8>] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--init strided|average|middle] [--shared-kv | --no-shared-kv] [--no-mol] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--mod-decode-threshold 0.5] [--sparse-mol] [--sparse-mod] [--moh] [--moh-shared <n>] [--moh-top-k <k>] [--moh-per-head] [--moh-rezero] [--moh-routed-window <w>] [--moh-skip-first <n>] [--moh-skip-last <n>] [--moe] [--moe-experts <n>] [--moe-top-k <k>] [--moe-shared <n>] [--moe-inter <d>] [--moe-upcycle rezero|split|clustered] [--router-mlp-hidden <r>] [--router-oracle-weight <w>] [--router-warmup-steps <n>] [--router-warmup-lr <lr>] [--soft-to-sparse] [--retention-eval] [--replay <jsonl>] [--distill-steps 24] [--adapter-warmup-steps 0] [--freeze-backbone] [--freeze-routed-experts] [--ce-weight 0.5] [--kd-weight 0.5] [--anchor-kl 0.0] [--general-anchor-every <n>] [--general-anchor-weight 0.5] [--hidden-weight 0.5] [--unlikelihood-weight 0.0] [--unlikelihood-window 32] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--routing-lr-mult 1.0] [--nar-mode none|jacobi|block-diffusion|diffusion-exact] [--nar-block-size <2..=8>] [--nar-confidence <f32>] [--nar-mask-prob <f32>] [--nar-mask-token-id <id>] [--nar-refinement-steps <n>] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain|llama3]";
 
 #[derive(Debug, Clone)]
 pub(crate) struct LoopDistillArgs {
@@ -45,6 +45,8 @@ pub(crate) struct LoopDistillArgs {
     pub(crate) moh_per_head: bool,
     pub(crate) moh_rezero: bool,
     pub(crate) moh_routed_window: Option<usize>,
+    pub(crate) moh_skip_first: usize,
+    pub(crate) moh_skip_last: usize,
     pub(crate) moe_enabled: bool,
     pub(crate) moe_experts: Option<usize>,
     pub(crate) moe_top_k: Option<usize>,
@@ -152,6 +154,8 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
     let mut moh_per_head = false;
     let mut moh_rezero = false;
     let mut moh_routed_window = None;
+    let mut moh_skip_first = None;
+    let mut moh_skip_last = None;
     let mut moe_enabled = false;
     let mut moe_experts = None;
     let mut moe_top_k = None;
@@ -365,6 +369,16 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
                 moh_enabled = true;
                 set_once(&mut moh_routed_window, parse_pos_usize(raw, flag)?, flag)?;
+            }
+            "--moh-skip-first" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                moh_enabled = true;
+                set_once(&mut moh_skip_first, parse_usize_flag(raw, flag)?, flag)?;
+            }
+            "--moh-skip-last" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                moh_enabled = true;
+                set_once(&mut moh_skip_last, parse_usize_flag(raw, flag)?, flag)?;
             }
             "--moe" => {
                 reject_inline_value(inline, flag)?;
@@ -691,6 +705,8 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
         moh_per_head,
         moh_rezero,
         moh_routed_window,
+        moh_skip_first: moh_skip_first.unwrap_or(0),
+        moh_skip_last: moh_skip_last.unwrap_or(0),
         moe_enabled,
         moe_experts,
         moe_top_k,

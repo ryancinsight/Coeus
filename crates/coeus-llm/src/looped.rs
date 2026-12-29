@@ -1293,6 +1293,18 @@ impl<
         coda: &mut [DecoderBlock<T, B>],
         seed: u64,
     ) -> Result<(), String> {
+        let total_blocks = prelude.len() + core.len() + coda.len();
+        if let Some(ref moh_cfg) = config.moh {
+            let skipped = moh_cfg
+                .skip_first_layers
+                .saturating_add(moh_cfg.skip_last_layers);
+            if skipped >= total_blocks {
+                return Err(format!(
+                    "MoH skip_first_layers ({}) + skip_last_layers ({}) must be < total_blocks ({total_blocks})",
+                    moh_cfg.skip_first_layers, moh_cfg.skip_last_layers
+                ));
+            }
+        }
         for (idx, blk) in prelude
             .iter_mut()
             .chain(core.iter_mut())
@@ -1301,7 +1313,11 @@ impl<
         {
             let blk_seed = seed.wrapping_add(50_000 + (idx as u64).wrapping_mul(97));
             if let Some(ref moh_cfg) = config.moh {
-                blk.enable_moh(moh_cfg.clone(), blk_seed)?;
+                let keep_dense = idx < moh_cfg.skip_first_layers
+                    || idx >= total_blocks.saturating_sub(moh_cfg.skip_last_layers);
+                if !keep_dense {
+                    blk.enable_moh(moh_cfg.clone(), blk_seed)?;
+                }
             }
             if let Some(ref moe_cfg) = config.moe {
                 blk.upcycle_mlp_to_moe(
@@ -5447,5 +5463,108 @@ mod tests {
         assert!((trainer.loss_cfg.anchor_kl_weight - 0.15).abs() < 1e-12);
         assert!((trainer.hidden_weight - 0.25).abs() < 1e-12);
         assert!((trainer.unlikelihood_weight - 0.2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn moh_skip_first_and_last_keeps_boundary_blocks_dense_and_rejects_all_skipped() {
+        let mut base = CausalLmConfig::tiny_scratch(259);
+        base.hidden_size = 32;
+        base.intermediate_size = 64;
+        base.num_hidden_layers = 4;
+        base.num_attention_heads = 4;
+        base.num_key_value_heads = 2;
+        base.head_dim = 8;
+        base.tie_word_embeddings = true;
+        let teacher = CausalLm::<f32, MoiraiBackend>::new(base.clone(), 61).expect("teacher");
+
+        let mut bad_moh = MixtureOfHeadsConfig::kv_grouped(2, 1, 1);
+        bad_moh.skip_first_layers = 2;
+        bad_moh.skip_last_layers = 2;
+        let bad_cfg = LoopedConfig {
+            base: base.clone(),
+            prelude_layers: 1,
+            core_blocks: 2,
+            num_loops: 2,
+            coda_layers: 1,
+            shared_kv_across_loops: true,
+            use_prelude_injection: true,
+            log_length_scale_alpha: 0.0,
+            rope_table_cap: 64,
+            mol: MolConfig {
+                target_avg_loops: 1.5,
+                ..MolConfig::default()
+            },
+            mod_cfg: ModConfig::default(),
+            moh: Some(bad_moh),
+            moe: None,
+            moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+        };
+        assert!(
+            LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
+                &teacher,
+                bad_cfg,
+                LoopInitStrategy::StridedFirst,
+                0,
+                19,
+            )
+            .is_err(),
+            "skip_first + skip_last >= total_blocks must fail"
+        );
+
+        let mut moh = MixtureOfHeadsConfig::kv_grouped(2, 1, 1);
+        moh.skip_first_layers = 1;
+        moh.skip_last_layers = 1;
+        moh.router.bias_update_rate = 0.01;
+        let cfg = LoopedConfig {
+            base,
+            prelude_layers: 1,
+            core_blocks: 2,
+            num_loops: 2,
+            coda_layers: 1,
+            shared_kv_across_loops: true,
+            use_prelude_injection: true,
+            log_length_scale_alpha: 0.0,
+            rope_table_cap: 64,
+            mol: MolConfig {
+                target_avg_loops: 1.5,
+                ..MolConfig::default()
+            },
+            mod_cfg: ModConfig::default(),
+            moh: Some(moh),
+            moe: None,
+            moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+        };
+        let mut model = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
+            &teacher,
+            cfg,
+            LoopInitStrategy::StridedFirst,
+            0,
+            23,
+        )
+        .expect("mixed boundary-dense MoH model");
+
+        assert!(model.prelude[0].moh_gate.is_none());
+        assert!(model.core[0].moh_gate.is_some());
+        assert!(model.core[1].moh_gate.is_some());
+        assert!(model.coda[0].moh_gate.is_none());
+
+        let (logits, aux) = model
+            .forward_logits_and_aux(&[1, 2, 3, 4], 1)
+            .expect("forward");
+        assert!(logits
+            .tensor
+            .to_vec()
+            .expect("logits")
+            .iter()
+            .all(|v| v.is_finite()));
+        assert_eq!(aux.moh_slot_loads.len(), 4);
+        assert!(aux.moh_slot_loads[0].is_none());
+        assert!(aux.moh_slot_loads[1].is_some());
+        assert!(aux.moh_slot_loads[2].is_some());
+        assert!(aux.moh_slot_loads[3].is_none());
+        let loss = coeus_autograd::mean(&logits).expect("mean");
+        let loss = coeus_autograd::add(&loss, &aux.moh_aux_loss).expect("add");
+        loss.backward().expect("backward");
+        model.update_load_balance_biases(&aux.moh_slot_loads, &aux.moe_slot_loads);
     }
 }
