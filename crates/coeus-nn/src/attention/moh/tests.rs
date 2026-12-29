@@ -166,3 +166,73 @@ fn moh_per_query_head_zero_shared_and_swa_policy_parity() {
         "MoH Shared-KV must respect SlidingWindow masking instead of bypassing via Full fast path, max_diff={max_diff}"
     );
 }
+
+#[test]
+fn moh_soft_to_sparse_alpha_zero_preserves_exact_dense_head_weights() {
+    let backend = MoiraiBackend::new();
+    let mut cfg = MixtureOfHeadsConfig::kv_grouped(4, 1, 1);
+    cfg.router.use_bias = true;
+    cfg.router.soft_to_sparse_alpha = 0.0;
+    let mut gate = MohHeadGate::<f32, MoiraiBackend>::new(16, 8, 4, cfg, 7).expect("gate");
+    gate.router.gate.weight = Var::new(Tensor::zeros_on([3, 16], &backend).expect("w"), true)
+        .expect("w var");
+    gate.router.gate.bias = Some(
+        Var::new(Tensor::zeros_on([3], &backend).expect("b"), true).expect("b var"),
+    );
+
+    let x_vals: Vec<f32> = (0..16).map(|i| (i as f32 - 7.5) * 0.1).collect();
+    let x = Var::new(
+        Tensor::from_slice_on([1, 1, 16], &x_vals, &backend).expect("x"),
+        false,
+    )
+    .expect("x var");
+
+    let dec0 = gate.compute_head_weights(&x).expect("alpha=0");
+    let hw0 = dec0.head_weights.tensor.to_vec().expect("hw0");
+    assert_eq!(hw0.len(), 8);
+    for (h, &v) in hw0.iter().enumerate() {
+        assert!(
+            (v - 1.0).abs() < 1e-5,
+            "alpha=0.0 head {h} weight expected 1.0, got {v}"
+        );
+        assert!(
+            (dec0.single_token_head_weights[h] - 1.0).abs() < 1e-5,
+            "alpha=0.0 single-token head {h} weight expected 1.0, got {}",
+            dec0.single_token_head_weights[h]
+        );
+    }
+
+    gate.router.set_soft_to_sparse_alpha(0.5);
+    let dec_half = gate.compute_head_weights(&x).expect("alpha=0.5");
+    let hw_half = dec_half.head_weights.tensor.to_vec().expect("hw_half");
+    // Shared group 0 stays 1.0; routed slots have total weight 0.5*1 + 0.5*3 = 2.0
+    // -> top-1 = (0.5*1 + 0.5/3)*2 = 4/3, unselected = (0.5/3)*2 = 1/3.
+    let expected = [1.0_f32, 1.0, 4.0 / 3.0, 4.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0];
+    for (h, (&got, &exp)) in hw_half.iter().zip(expected.iter()).enumerate() {
+        assert!(
+            (got - exp).abs() < 1e-5,
+            "alpha=0.5 head {h} expected {exp}, got {got}"
+        );
+        assert!(
+            (dec_half.single_token_head_weights[h] - f64::from(exp)).abs() < 1e-5,
+            "alpha=0.5 single-token head {h} expected {exp}, got {}",
+            dec_half.single_token_head_weights[h]
+        );
+    }
+
+    gate.router.set_soft_to_sparse_alpha(1.0);
+    let dec1 = gate.compute_head_weights(&x).expect("alpha=1.0");
+    let hw1 = dec1.head_weights.tensor.to_vec().expect("hw1");
+    let exp1 = [1.0_f32, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+    for (h, (&got, &exp)) in hw1.iter().zip(exp1.iter()).enumerate() {
+        assert!(
+            (got - exp).abs() < 1e-5,
+            "alpha=1.0 head {h} expected {exp}, got {got}"
+        );
+        assert!(
+            (dec1.single_token_head_weights[h] - f64::from(exp)).abs() < 1e-5,
+            "alpha=1.0 single-token head {h} expected {exp}, got {}",
+            dec1.single_token_head_weights[h]
+        );
+    }
+}
