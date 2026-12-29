@@ -280,11 +280,10 @@ fn moh_soft_to_sparse_alpha_zero_preserves_exact_dense_head_weights() {
     let dec_sig = sig_gate.compute_head_weights(&x).expect("sig alpha=0");
     let hw_sig = dec_sig.head_weights.tensor.to_vec().expect("hw_sig");
     // Shared group 0 = 1.0; routed slots = sigmoid(0) * routed_scale(1.0) = 0.5 (NOT 1.5).
-    for h in 2..8 {
+    for (h, &v) in hw_sig.iter().enumerate().take(8).skip(2) {
         assert!(
-            (hw_sig[h] - 0.5).abs() < 1e-5,
-            "sigmoid alpha=0 head {h} expected 0.5, got {}",
-            hw_sig[h]
+            (v - 0.5).abs() < 1e-5,
+            "sigmoid alpha=0 head {h} expected 0.5, got {v}"
         );
         assert!(
             (dec_sig.single_token_head_weights[h] - 0.5).abs() < 1e-5,
@@ -300,9 +299,9 @@ fn moh_soft_to_sparse_alpha_zero_preserves_exact_dense_head_weights() {
     let rz_gate = MohHeadGate::<f32, MoiraiBackend>::new(16, 8, 4, rz_cfg, 23).expect("rz");
     let dec_rz = rz_gate.compute_head_weights(&x).expect("rz alpha=0");
     let hw_rz = dec_rz.head_weights.tensor.to_vec().expect("hw_rz");
-    for h in 2..8 {
+    for (h, &v) in hw_rz.iter().enumerate().take(8).skip(2) {
         assert!(
-            hw_rz[h].abs() < 1e-6 && dec_rz.single_token_head_weights[h].abs() < 1e-6,
+            v.abs() < 1e-6 && dec_rz.single_token_head_weights[h].abs() < 1e-6,
             "routed_scale=0.0 head {h} must stay 0.0"
         );
     }
