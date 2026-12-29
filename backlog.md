@@ -10,7 +10,7 @@ verification, tightening, feature}.
 <a id="milestone-ladder"></a>
 ## Release sprint roadmap
 
-Active release target **v0.16.0**. Active development sprint **v0.17.10**.
+CPU release **v0.16.0** [verified](docs/coeus-016-cpu-release.md#published-cohort). Active development sprint **v0.17.10**.
 Stable target **v1.0.0**. The
 [release sprint checklist](docs/checklist.md) enumerates every prospective
 version from `.0` through `.9` per minor line. A line opens at `.0`,
@@ -97,10 +97,6 @@ implementation decisions stay in the Atlas register.
   the authorized CPU batch. Verify each indexed prerequisite before upload
   of any dependent. Rehearse the locked archives after every provider
   update, including Git dependencies Cargo converts to registry requirements.
-- [ ] [patch] Reconcile the landed v0.16.0 candidate with the eight published
-  v0.15.0 baselines and any newly indexed artifacts. Confirm exact-revision
-  checks, the public Scalar migration, and dependency consumers before
-  advancing the release target.
 - [ ] [patch] Verify the [target-only Huber regression](gap_audit.md#huber-target-gradient)
   on the integrated `coeus-autograd` 0.16.1 revision before closing
   [#762](https://github.com/ryancinsight/Coeus/issues/762).

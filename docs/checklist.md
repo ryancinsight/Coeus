@@ -2,7 +2,7 @@
 
 **Active development sprint v0.17.10 · Closure · Dist and FFT packages [patch]**
 
-**Active release target v0.16.0 · Closure · eight Rust CPU packages**
+**v0.16.0 · Published and verified · eight Rust CPU packages**
 
 The [backlog](../backlog.md#milestone-ladder) sets scope and dependencies.
 Each row here is one ordered sprint with an acceptance outcome. Start a
@@ -44,14 +44,14 @@ requires a selected, dependency-closed cohort and separate release authority.
 ## v0.16.0–v0.16.9+ · CPU release and compatibility
 
 Entry is [Coeus `941f58a7`](../gap_audit.md#incremental-release-baseline).
-The read-only release and native both-mode jobs passed. The registry still
-carries the eight v0.15.0 baselines. The approved v0.16.0 cohort is core,
+The read-only release and native both-mode jobs passed. The release gate
+compared the cohort with eight v0.15.0 baselines. The approved v0.16.0 cohort is core,
 CPU, tensor, sparse, ops, autograd, NN and optim. See the
 [release procedure](coeus-016-cpu-release.md).
 
 | Sprint | Scope and exit evidence |
 | --- | --- |
-| `v0.16.0` [major] | Close the landed eight-crate candidate. Record the approved Scalar migration and the binary16, log-gamma and physical-gradient witnesses for this exact tree. The Conv/ConvTranspose correction and its exact-landed eight-package qualification are complete. Confirm the read-only gate and separate publication record. |
+| `v0.16.0` [major] | Published at `dbcaccc2`. [Scalar migration, exact checks, numerical tests and receipts](coeus-016-cpu-release.md#published-cohort). |
 | `v0.16.1` [patch] | **Provider identity.** Use independent Rust 1.95 Cargo projects in both autograd feature modes. Prove Eunomia and Leto type identity at actual Core/CPU/tensor boundaries. Reconcile the [split lock sources](../gap_audit.md#provider-type-identity) through Apollo and verify the normalized archive graph separately. |
 | `v0.16.2` [patch] | **Public API migration.** Keep source witnesses for old generic code that relies on `Scalar` implying `bytemuck::Pod`, expected rejection on 0.16, and successful explicit-bound and Eunomia migrations. Compare the patched package API with the 0.16 baseline. |
 | `v0.16.3` [patch] | **Scalar edge values.** Check the predecessor, first normal and successor at binary16 encodings `0x03ff`, `0x0400`, `0x0401`, bfloat16's distinct boundary, and exact round trips for signed zero. |
@@ -84,8 +84,7 @@ CPU, tensor, sparse, ops, autograd, NN and optim. See the
   validation read-only by default. [Release procedure](coeus-016-cpu-release.md)
 - [x] [patch] Align registry Themis with the 0.11.6 minimum in the published
   Hermes 0.11 manifest. Keep the separate Git source explicit in the lock.
-- [ ] [patch] After authorized publication, reconcile registry receipts and
-  fresh-consumer evidence for the released cohort.
+- [x] [patch] Verify all eight non-yanked archives and tags. The [external consumer](coeus-016-cpu-release.md#external-consumer) passed 29 tests.
 
 ## v0.17.0–v0.17.9+ · Tensor semantics, host collectives and FFT
 
