@@ -396,19 +396,28 @@ where
                 let d_model = aux.hidden.tensor.shape()[2];
                 let mut kd_var: Option<Var<f32, B>> = None;
 
-                if total_active > 0 && cfg.kd_weight > 0.0 {
-                    let active_f64 = <f64 as FloatElement>::from_count(total_active);
+                if cfg.kd_weight > 0.0 && (!used_ce_fallback || total_active > 0) {
+                    let denom = if used_ce_fallback {
+                        total_active
+                    } else {
+                        seq
+                    };
+                    let denom_f64 = <f64 as FloatElement>::from_count(denom);
                     let mut c0 = 0usize;
                     while c0 < seq {
                         let c1 = (c0 + chunk_toks).min(seq);
                         let chunk_mask = &sample.assistant_mask[c0..c1];
-                        let chunk_active = chunk_mask.iter().filter(|&&m| m).count();
+                        let chunk_active = if used_ce_fallback {
+                            chunk_mask.iter().filter(|&&m| m).count()
+                        } else {
+                            c1 - c0
+                        };
                         if chunk_active == 0 {
                             c0 = c1;
                             continue;
                         }
                         let clen = c1 - c0;
-                        let frac = <f64 as FloatElement>::from_count(chunk_active) / active_f64;
+                        let frac = <f64 as FloatElement>::from_count(chunk_active) / denom_f64;
                         let h_chunk =
                             coeus_autograd::slice(&aux.hidden, &[(0, 1), (c0, c1), (0, d_model)])
                                 .map_err(|e| e.to_string())?;
@@ -422,6 +431,8 @@ where
                         {
                             if sample.top_k > 0 {
                                 let k = sample.top_k;
+                                // Full-sequence teacher-KL supervises both prompt/prefill and
+                                // assistant positions for MoH/MoE/MoL/MoD routing.
                                 distillation_kl_loss_sparse_topk(
                                     &logits_chunk,
                                     &t_ids[c0 * k..c1 * k],
@@ -429,7 +440,7 @@ where
                                     k,
                                     temp,
                                     DivergenceKind::ForwardKl,
-                                    Some(chunk_mask),
+                                    None,
                                 )
                                 .map_err(|e| e.to_string())?
                             } else {

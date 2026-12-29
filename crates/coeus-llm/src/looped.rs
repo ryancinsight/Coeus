@@ -3590,8 +3590,20 @@ pub struct LoopedDistillTrainer<
     pub max_lm_head_chunk_tokens: usize,
     /// Completed optimizer steps.
     pub step_count: usize,
+    scheduler_base_lr: f64,
     unlikelihood_weight: f64,
     unlikelihood_window: usize,
+}
+
+fn is_routing_or_adapter_param(name: &str) -> bool {
+    name.contains(".self_attn.moh.")
+        || name.contains(".moe.router.")
+        || name.ends_with(".moe.routed_scale")
+        || name.starts_with("loop_adapters.")
+        || name.starts_with("mol_halting_gates.")
+        || name.starts_with("mod_routers.")
+        || name == "model.nar_mask_embed"
+        || name.contains(".lora_")
 }
 
 impl<
@@ -3656,6 +3668,46 @@ impl<
         hidden_weight: f64,
         projectors: Option<HiddenDistillProjectors<T, B>>,
     ) -> Result<Self, String> {
+        Self::new_with_projectors_and_routing_lr_mult(
+            model,
+            learning_rate,
+            weight_decay,
+            max_grad_norm,
+            warmup_steps,
+            total_steps,
+            loss_cfg,
+            hidden_weight,
+            projectors,
+            1.0,
+        )
+    }
+
+    /// Construct a [`LoopedDistillTrainer`] with optional [`HiddenDistillProjectors`]
+    /// and a dedicated learning-rate multiplier `routing_lr_mult` for added routing,
+    /// ReZero scale, loop-adapter, LoRA, and `nar_mask_embed` parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `routing_lr_mult` is non-finite/`<= 0.0`, `model` has
+    /// no trainable parameters, or optimizer init fails.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn new_with_projectors_and_routing_lr_mult(
+        model: &LoopedCausalLm<T, B>,
+        learning_rate: f64,
+        weight_decay: f64,
+        max_grad_norm: f64,
+        warmup_steps: usize,
+        total_steps: usize,
+        loss_cfg: HybridDistillationConfig,
+        hidden_weight: f64,
+        projectors: Option<HiddenDistillProjectors<T, B>>,
+        routing_lr_mult: f64,
+    ) -> Result<Self, String> {
+        if !routing_lr_mult.is_finite() || routing_lr_mult <= 0.0 {
+            return Err(format!(
+                "routing_lr_mult must be finite and > 0.0, got {routing_lr_mult}"
+            ));
+        }
         let mut all_params = model.trainable_named_parameters();
         if let Some(ref p) = projectors {
             all_params.extend(p.named_parameters());
@@ -3665,15 +3717,16 @@ impl<
         }
         let mut decay = Vec::new();
         let mut no_decay = Vec::new();
+        let mut routing_and_scales = Vec::new();
         for (idx, p) in all_params.into_iter().enumerate() {
+            if is_routing_or_adapter_param(&p.name) {
+                routing_and_scales.push((idx, p));
+                continue;
+            }
             let skip_wd = p.var.tensor.ndim() < 2
                 || p.name.contains("norm")
                 || p.name.contains("bias")
-                || p.name.contains("lora_")
-                || p.name.contains("gate")
-                || p.name.contains("router")
-                || p.name.contains("embed_tokens")
-                || p.name.contains("nar_mask_embed");
+                || p.name.contains("embed_tokens");
             if skip_wd {
                 no_decay.push((idx, p));
             } else {
@@ -3681,8 +3734,16 @@ impl<
             }
         }
         let lr_t = <T as FloatElement>::from_f64(learning_rate);
+        let routing_lr_f64 = learning_rate * routing_lr_mult;
+        let routing_lr_t = <T as FloatElement>::from_f64(routing_lr_f64);
         let wd_t = <T as FloatElement>::from_f64(weight_decay);
-        let mut opt_to_model = Vec::with_capacity(decay.len() + no_decay.len());
+        let scheduler_base_lr = if !decay.is_empty() || !no_decay.is_empty() {
+            learning_rate
+        } else {
+            routing_lr_f64
+        };
+        let mut opt_to_model =
+            Vec::with_capacity(decay.len() + no_decay.len() + routing_and_scales.len());
         let mut groups = Vec::new();
         if !decay.is_empty() {
             let mut ps = Vec::with_capacity(decay.len());
@@ -3708,6 +3769,18 @@ impl<
                 weight_decay: T::ZERO,
             });
         }
+        if !routing_and_scales.is_empty() {
+            let mut ps = Vec::with_capacity(routing_and_scales.len());
+            for (i, p) in routing_and_scales {
+                opt_to_model.push(i);
+                ps.push(p);
+            }
+            groups.push(AdamWParamGroup {
+                params: ps,
+                lr: routing_lr_t,
+                weight_decay: T::ZERO,
+            });
+        }
         let mut optimizer = AdamW::from_groups(
             groups,
             <T as FloatElement>::from_f64(0.9),
@@ -3723,7 +3796,7 @@ impl<
         let scheduler = WarmupCosine {
             warmup_steps,
             t_max: total_steps.saturating_sub(warmup_steps).max(1),
-            eta_min: learning_rate * 0.05,
+            eta_min: scheduler_base_lr * 0.05,
         };
         Ok(Self {
             optimizer,
@@ -3736,6 +3809,7 @@ impl<
             projectors,
             max_lm_head_chunk_tokens: 64,
             step_count: 0,
+            scheduler_base_lr,
             unlikelihood_weight: 0.0,
             unlikelihood_window: 32,
         })
@@ -3809,7 +3883,7 @@ impl<
             return Err("LoopedDistillSample length mismatch or empty sequence".to_owned());
         }
         let next_step = self.step_count.saturating_add(1);
-        let lr_f64 = self.scheduler.lr(self.learning_rate, next_step);
+        let lr_f64 = self.scheduler.lr(self.scheduler_base_lr, next_step);
         self.optimizer.set_lr(<T as FloatElement>::from_f64(lr_f64));
         self.optimizer.zero_grad().map_err(|e| e.to_string())?;
 
@@ -4638,5 +4712,256 @@ mod tests {
         assert!(metrics.grad_norm.is_finite());
         let after = model.norm.weight.tensor.to_vec().expect("after");
         assert_ne!(before, after, "unlikelihood step must update weights");
+    }
+
+    #[test]
+    fn freeze_backbone_preserving_routing_keeps_zero_pretrained_backbone_params_trainable() {
+        let mut base = CausalLmConfig::tiny_scratch(259);
+        base.hidden_size = 32;
+        base.intermediate_size = 64;
+        base.num_hidden_layers = 2;
+        base.num_attention_heads = 4;
+        base.num_key_value_heads = 2;
+        base.head_dim = 8;
+        base.tie_word_embeddings = false;
+        let teacher = CausalLm::<f32, MoiraiBackend>::new(base.clone(), 41).expect("teacher");
+        let cfg = LoopedConfig {
+            base,
+            prelude_layers: 0,
+            core_blocks: 2,
+            num_loops: 2,
+            coda_layers: 0,
+            shared_kv_across_loops: true,
+            use_prelude_injection: false,
+            log_length_scale_alpha: 0.0,
+            rope_table_cap: 64,
+            mol: MolConfig {
+                enabled: true,
+                target_avg_loops: 1.5,
+                exit_threshold: 0.8,
+                sparse_decode: true,
+                ..MolConfig::default()
+            },
+            mod_cfg: ModConfig {
+                enabled: true,
+                capacity_ratio: 0.5,
+                min_seq_len: 4,
+                sparse_decode: true,
+                ..ModConfig::default()
+            },
+            moh: Some(MixtureOfHeadsConfig::kv_grouped(2, 1, 1)),
+            moe: Some(coeus_nn::MoeConfig::with_shared_expert(2, 1, 64, 32)),
+            moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+        };
+        let mut model = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
+            &teacher,
+            cfg,
+            LoopInitStrategy::StridedFirst,
+            0,
+            9,
+        )
+        .expect("model");
+        model
+            .freeze_backbone_preserving_routing()
+            .expect("freeze backbone");
+        model
+            .freeze_sparse_incompatible_adapters()
+            .expect("freeze sparse incompatible");
+        model
+            .enable_nar_mask_embedding(258)
+            .expect("enable nar mask embed");
+
+        let names: Vec<String> = model
+            .trainable_named_parameters()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        for forbidden in [
+            "embed_tokens",
+            "lm_head",
+            "model.norm",
+            "input_layernorm",
+            "post_attention_layernorm",
+            ".q_proj",
+            ".k_proj",
+            ".v_proj",
+            ".o_proj",
+            ".q_norm",
+            ".k_norm",
+            "shared_experts",
+        ] {
+            assert!(
+                !names.iter().any(|n| n.contains(forbidden)),
+                "pretrained param matching '{forbidden}' must be frozen: {names:?}"
+            );
+        }
+        for required in [
+            ".self_attn.moh.",
+            ".moe.router.",
+            ".moe.routed_scale",
+            ".moe.experts.",
+            "loop_adapters.",
+            "mol_halting_gates.",
+            "mod_routers.",
+            "model.nar_mask_embed",
+        ] {
+            assert!(
+                names.iter().any(|n| n.contains(required)),
+                "routing/residual param matching '{required}' must remain trainable: {names:?}"
+            );
+        }
+
+        let emb_before = model.embed_tokens.weight.tensor.to_vec().expect("emb0");
+        let q_before = model.core[0]
+            .self_attn
+            .q_proj
+            .weight
+            .tensor
+            .to_vec()
+            .expect("q0");
+        let sh_before = model.core[0].moe.as_ref().expect("moe").shared_experts[0]
+            .down_proj
+            .weight
+            .tensor
+            .to_vec()
+            .expect("sh0");
+        let norm_before = model.norm.weight.tensor.to_vec().expect("n0");
+
+        let loss_cfg = HybridDistillationConfig {
+            ce_weight: 1.0,
+            kd_weight: 0.0,
+            anchor_kl_weight: 0.0,
+            temperature: 2.0,
+            divergence: coeus_autograd::DivergenceKind::ForwardKl,
+            ..HybridDistillationConfig::default()
+        };
+        let mut trainer = LoopedDistillTrainer::new_with_projectors_and_routing_lr_mult(
+            &model, 1e-3, 0.01, 1.0, 1, 2, loss_cfg, 0.0, None, 5.0,
+        )
+        .expect("trainer");
+        let sample = LoopedDistillSample {
+            input_ids: vec![1, 2, 258, 3],
+            target_ids: vec![2, 3, 4, 5],
+            assistant_mask: vec![true, true, true, true],
+            teacher_top_ids: None,
+            teacher_top_logprobs: None,
+            top_k: 0,
+            anchor_top_ids: None,
+            anchor_top_logprobs: None,
+            anchor_top_k: 0,
+        };
+        trainer
+            .train_step(&mut model, &sample, None, None, None)
+            .expect("train step");
+
+        assert_eq!(emb_before, model.embed_tokens.weight.tensor.to_vec().expect("emb1"));
+        assert_eq!(q_before, model.core[0].self_attn.q_proj.weight.tensor.to_vec().expect("q1"));
+        assert_eq!(
+            sh_before,
+            model.core[0].moe.as_ref().expect("moe").shared_experts[0]
+                .down_proj
+                .weight
+                .tensor
+                .to_vec()
+                .expect("sh1")
+        );
+        assert_eq!(norm_before, model.norm.weight.tensor.to_vec().expect("n1"));
+    }
+
+    #[test]
+    fn routing_lr_mult_scales_routing_and_rezero_groups_cleanly() {
+        let mut base = CausalLmConfig::tiny_scratch(259);
+        base.hidden_size = 32;
+        base.intermediate_size = 64;
+        base.num_hidden_layers = 2;
+        base.num_attention_heads = 4;
+        base.num_key_value_heads = 2;
+        base.head_dim = 8;
+        base.tie_word_embeddings = true;
+        let teacher = CausalLm::<f32, MoiraiBackend>::new(base.clone(), 43).expect("teacher");
+        let cfg = LoopedConfig {
+            base,
+            prelude_layers: 0,
+            core_blocks: 1,
+            num_loops: 2,
+            coda_layers: 0,
+            shared_kv_across_loops: true,
+            use_prelude_injection: false,
+            log_length_scale_alpha: 0.0,
+            rope_table_cap: 64,
+            mol: MolConfig {
+                target_avg_loops: 1.5,
+                ..MolConfig::default()
+            },
+            mod_cfg: ModConfig::default(),
+            moh: Some(MixtureOfHeadsConfig::kv_grouped(2, 1, 1)),
+            moe: Some(coeus_nn::MoeConfig::with_shared_expert(2, 1, 64, 32)),
+            moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+        };
+        let mut model = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
+            &teacher,
+            cfg,
+            LoopInitStrategy::StridedFirst,
+            0,
+            11,
+        )
+        .expect("model");
+        model
+            .freeze_backbone_preserving_routing()
+            .expect("freeze backbone");
+        let loss_cfg = HybridDistillationConfig::default();
+        for bad in [0.0, -2.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                LoopedDistillTrainer::new_with_projectors_and_routing_lr_mult(
+                    &model, 1e-4, 0.01, 1.0, 1, 4, loss_cfg.clone(), 0.0, None, bad,
+                )
+                .is_err(),
+                "invalid routing_lr_mult={bad} must fail"
+            );
+        }
+
+        // Case 1: routed_experts (decay) + routing_and_scales (5x lr, wd=0).
+        let t_mixed = LoopedDistillTrainer::new_with_projectors_and_routing_lr_mult(
+            &model, 1e-4, 0.01, 1.0, 1, 4, loss_cfg.clone(), 0.0, None, 5.0,
+        )
+        .expect("mixed trainer");
+        let mut saw_base = false;
+        let mut saw_routed = false;
+        for (i, p) in t_mixed.optimizer.params.iter().enumerate() {
+            let lr = t_mixed.optimizer.param_lrs[i];
+            if p.name.contains(".moe.experts.") && p.name.contains("gate_proj") {
+                assert!(
+                    (lr - 1e-4).abs() < 1e-7,
+                    "moe routed expert gate_proj must use base LR 1e-4, got {lr} ({})",
+                    p.name
+                );
+                saw_base = true;
+            }
+            if p.name.ends_with(".moe.routed_scale") || p.name.contains(".self_attn.moh.") {
+                assert!(
+                    (lr - 5e-4).abs() < 1e-7,
+                    "routing/scale param must use 5x LR 5e-4, got {lr} ({})",
+                    p.name
+                );
+                saw_routed = true;
+            }
+        }
+        assert!(saw_base && saw_routed);
+
+        // Case 2: router-only warmup state (only routing_and_scales group present).
+        model.freeze_for_router_warmup().expect("router only");
+        let t_only = LoopedDistillTrainer::new_with_projectors_and_routing_lr_mult(
+            &model, 1e-4, 0.01, 1.0, 1, 4, loss_cfg, 0.0, None, 5.0,
+        )
+        .expect("router-only trainer");
+        assert!((t_only.scheduler_base_lr - 5e-4).abs() < 1e-10);
+        assert!(
+            t_only
+                .optimizer
+                .param_lrs
+                .iter()
+                .all(|&lr| (lr - 5e-4).abs() < 1e-7),
+            "all router-only params must receive scaled LR 5e-4"
+        );
     }
 }
