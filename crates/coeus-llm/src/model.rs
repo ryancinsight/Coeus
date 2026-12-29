@@ -516,7 +516,178 @@ impl<
         })
     }
 
+    /// Permute KV head groups descending by importance `||W_{O,g}||_F * ||W_{V,g}||_F`
+    /// so the strongest KV groups occupy `0..num_shared_heads` before attaching MoH.
+    ///
+    /// Because each KV group carries its own query heads (`n_rep` rows of `q_proj` and
+    /// `n_rep` column blocks of `o_proj`), corresponding `k_proj`/`v_proj` rows, and
+    /// `q_norm`/`k_norm` are shared `[d_head]` vectors, this is an exact mathematical
+    /// identity on dense GQA outputs (`o_proj.bias` is untouched).
+    ///
+    /// Returns the applied permutation `perm` where new group `i` came from old group `perm[i]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if LoRA or MoH is already attached, if attention shapes
+    /// are inconsistent, or if tensor transfer fails.
+    pub fn permute_kv_groups_by_importance(&mut self) -> Result<Vec<usize>, String> {
+        if self.has_lora() {
+            return Err("merge LoRA adapters before permuting KV groups".to_owned());
+        }
+        if self.moh_gate.is_some() {
+            return Err("cannot permute KV groups after MoH gate is attached".to_owned());
+        }
+        let n_heads = self.self_attn.n_heads;
+        let n_kv = self.self_attn.n_kv_heads;
+        let d_head = self.self_attn.d_head;
+        if n_kv == 0 || d_head == 0 || !n_heads.is_multiple_of(n_kv) {
+            return Err(format!(
+                "invalid GQA head geometry: n_heads={n_heads}, n_kv_heads={n_kv}, d_head={d_head}"
+            ));
+        }
+        let n_rep = n_heads / n_kv;
+        let q_dim = n_heads * d_head;
+        let kv_dim = n_kv * d_head;
+        let q_sh = self.self_attn.q_proj.weight.tensor.shape().to_vec();
+        let k_sh = self.self_attn.k_proj.weight.tensor.shape().to_vec();
+        let v_sh = self.self_attn.v_proj.weight.tensor.shape().to_vec();
+        let o_sh = self.self_attn.o_proj.weight.tensor.shape().to_vec();
+        if q_sh.len() != 2 || q_sh[0] != q_dim {
+            return Err(format!(
+                "q_proj weight shape {q_sh:?} incompatible with q_dim={q_dim}"
+            ));
+        }
+        let d_model = q_sh[1];
+        if k_sh != [kv_dim, d_model] || v_sh != [kv_dim, d_model] || o_sh != [d_model, q_dim] {
+            return Err(format!(
+                "GQA projection shape mismatch: q={q_sh:?}, k={k_sh:?}, v={v_sh:?}, o={o_sh:?}"
+            ));
+        }
+
+        let v_w = self
+            .self_attn
+            .v_proj
+            .weight
+            .tensor
+            .to_vec()
+            .map_err(|e| e.to_string())?;
+        let o_w = self
+            .self_attn
+            .o_proj
+            .weight
+            .tensor
+            .to_vec()
+            .map_err(|e| e.to_string())?;
+        let q_grp = n_rep * d_head;
+
+        let mut scores = Vec::with_capacity(n_kv);
+        for g in 0..n_kv {
+            let v_start = g * d_head * d_model;
+            let v_end = (g + 1) * d_head * d_model;
+            let v_frob = v_w[v_start..v_end]
+                .iter()
+                .map(|&x| {
+                    let fx = <T as coeus_core::NumericElement>::to_f64(x);
+                    fx * fx
+                })
+                .sum::<f64>()
+                .sqrt();
+            let c_start = g * q_grp;
+            let c_end = (g + 1) * q_grp;
+            let mut o_sq = 0.0_f64;
+            for r in 0..d_model {
+                let row = &o_w[r * q_dim + c_start..r * q_dim + c_end];
+                for &x in row {
+                    let fx = <T as coeus_core::NumericElement>::to_f64(x);
+                    o_sq += fx * fx;
+                }
+            }
+            let s = o_sq.sqrt() * v_frob;
+            scores.push(if s.is_finite() { s } else { 0.0 });
+        }
+
+        let mut perm: Vec<usize> = (0..n_kv).collect();
+        perm.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
+        if perm.iter().enumerate().all(|(i, &p)| i == p) {
+            return Ok(perm);
+        }
+
+        let backend = B::default();
+        let permute_rows = |var: &mut Var<T, B>, rows_per_group: usize| -> Result<(), String> {
+            let sh = var.tensor.shape().to_vec();
+            let cols = sh[1];
+            let src = var.tensor.to_vec().map_err(|e| e.to_string())?;
+            let chunk = rows_per_group * cols;
+            let mut dst = Vec::with_capacity(src.len());
+            for &old_g in &perm {
+                dst.extend_from_slice(&src[old_g * chunk..(old_g + 1) * chunk]);
+            }
+            let req_grad = var.grad.is_some();
+            *var = Var::new(
+                Tensor::from_slice_on(sh, &dst, &backend).map_err(|e| e.to_string())?,
+                req_grad,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        };
+        let permute_bias = |bias: &mut Option<Var<T, B>>,
+                            elems_per_group: usize|
+         -> Result<(), String> {
+            if let Some(ref mut b) = bias {
+                let src = b.tensor.to_vec().map_err(|e| e.to_string())?;
+                let expected = n_kv * elems_per_group;
+                if src.len() != expected {
+                    return Err(format!(
+                        "GQA bias length mismatch: expected {expected}, got {}",
+                        src.len()
+                    ));
+                }
+                let mut dst = Vec::with_capacity(src.len());
+                for &old_g in &perm {
+                    dst.extend_from_slice(
+                        &src[old_g * elems_per_group..(old_g + 1) * elems_per_group],
+                    );
+                }
+                let req_grad = b.grad.is_some();
+                *b = Var::new(
+                    Tensor::from_slice_on([expected], &dst, &backend).map_err(|e| e.to_string())?,
+                    req_grad,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        };
+
+        permute_rows(&mut self.self_attn.q_proj.weight, q_grp)?;
+        permute_bias(&mut self.self_attn.q_proj.bias, q_grp)?;
+        permute_rows(&mut self.self_attn.k_proj.weight, d_head)?;
+        permute_bias(&mut self.self_attn.k_proj.bias, d_head)?;
+        permute_rows(&mut self.self_attn.v_proj.weight, d_head)?;
+        permute_bias(&mut self.self_attn.v_proj.bias, d_head)?;
+
+        // Permute columns of `o_proj.weight` (`[d_model, q_dim]`); `o_proj.bias` stays untouched.
+        let mut o_dst = Vec::with_capacity(o_w.len());
+        for r in 0..d_model {
+            let row_base = r * q_dim;
+            for &old_g in &perm {
+                o_dst.extend_from_slice(&o_w[row_base + old_g * q_grp..row_base + (old_g + 1) * q_grp]);
+            }
+        }
+        let o_req_grad = self.self_attn.o_proj.weight.grad.is_some();
+        self.self_attn.o_proj.weight = Var::new(
+            Tensor::from_slice_on([d_model, q_dim], &o_dst, &backend).map_err(|e| e.to_string())?,
+            o_req_grad,
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(perm)
+    }
+
     /// Attach a stability-focused **Mixture of Heads (MoH)** router to this block's attention.
+    ///
+    /// When `cfg.route_by_kv_group && cfg.num_shared_heads > 0`, KV groups are first
+    /// permuted descending by `||W_{O,g}||_F * ||W_{V,g}||_F` so the most important
+    /// groups remain always-active shared heads (exact identity on dense GQA).
     ///
     /// # Errors
     ///
@@ -525,6 +696,9 @@ impl<
     pub fn enable_moh(&mut self, cfg: MixtureOfHeadsConfig, seed: u64) -> Result<(), String> {
         if self.has_lora() {
             return Err("merge LoRA adapters before enabling MoH".to_owned());
+        }
+        if cfg.route_by_kv_group && cfg.num_shared_heads > 0 {
+            let _ = self.permute_kv_groups_by_importance()?;
         }
         let d_model = self.self_attn.q_proj.weight.tensor.shape()[1];
         let gate = MohHeadGate::from_gqa_weights(

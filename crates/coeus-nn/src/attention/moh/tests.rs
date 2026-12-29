@@ -306,3 +306,56 @@ fn moh_soft_to_sparse_alpha_zero_preserves_exact_dense_head_weights() {
         );
     }
 }
+
+#[test]
+fn moh_gqa_geometry_init_preserves_well_conditioned_head_weights() {
+    let backend = MoiraiBackend::new();
+    let d_model = 128usize;
+    let n_heads = 16usize;
+    let n_kv_heads = 8usize;
+    let d_head = 16usize;
+    let gqa = GroupedQueryAttention::<f32, MoiraiBackend>::new(
+        d_model, n_heads, n_kv_heads, d_head, false, true, 1e-6, 31,
+    )
+    .expect("gqa");
+    let x_vals: Vec<f32> = (0..d_model)
+        .map(|i| (((i * 37 + 13) % 97) as f32 - 48.0) * 0.05)
+        .collect();
+    let x = Var::new(
+        Tensor::from_slice_on([1, 1, d_model], &x_vals, &backend).expect("x"),
+        false,
+    )
+    .expect("x var");
+
+    for mlp_hidden in [None, Some(64)] {
+        let mut cfg = MixtureOfHeadsConfig::kv_grouped(n_kv_heads, 4, 3);
+        cfg.router.use_bias = true;
+        cfg.router.mlp_hidden = mlp_hidden;
+        cfg.router.soft_to_sparse_alpha = 0.0;
+        let gate = MohHeadGate::<f32, MoiraiBackend>::from_gqa_weights(
+            &gqa.q_proj,
+            &gqa.o_proj,
+            d_model,
+            n_heads,
+            n_kv_heads,
+            cfg,
+            71,
+        )
+        .expect("from_gqa_weights");
+        let dec = gate.compute_head_weights(&x).expect("compute_head_weights");
+        let hw = dec.head_weights.tensor.to_vec().expect("hw");
+        assert_eq!(hw.len(), n_heads);
+        let routed = &hw[8..16];
+        let min_w = routed.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_w = routed.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            min_w > 0.0 && max_w.is_finite(),
+            "mlp_hidden={mlp_hidden:?}: non-positive or non-finite routed weight min={min_w} max={max_w}"
+        );
+        let ratio = max_w / min_w;
+        assert!(
+            ratio < 1.5,
+            "mlp_hidden={mlp_hidden:?}: step-0 MoH routed weight ratio {ratio:.4} >= 1.5 (min={min_w:.4}, max={max_w:.4}, routed={routed:?})"
+        );
+    }
+}

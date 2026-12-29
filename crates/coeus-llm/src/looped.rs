@@ -5004,4 +5004,111 @@ mod tests {
             "all router-only params must receive scaled LR 5e-4"
         );
     }
+
+    #[test]
+    fn permute_kv_groups_by_importance_is_exact_identity_and_orders_shared_heads() {
+        let mut cfg = CausalLmConfig::tiny_scratch(64);
+        cfg.hidden_size = 32;
+        cfg.intermediate_size = 64;
+        cfg.num_hidden_layers = 1;
+        cfg.num_attention_heads = 8;
+        cfg.num_key_value_heads = 4;
+        cfg.head_dim = 8;
+        cfg.attention_bias = true;
+        cfg.qk_norm = true;
+
+        let mut blk = DecoderBlock::<f32, MoiraiBackend>::new(&cfg, 0, 17).expect("block");
+        // Scale KV group 2's v_proj rows and o_proj cols by 5.0 so group 2 must move to slot 0,
+        // and group 3 by 2.5 so group 3 moves to slot 1.
+        let backend = MoiraiBackend::new();
+        let d_model = 32usize;
+        let d_head = 8usize;
+        let n_kv = 4usize;
+        let n_rep = 2usize;
+        let q_dim = 64usize;
+        let mut v_w = blk.self_attn.v_proj.weight.tensor.to_vec().expect("v");
+        let mut o_w = blk.self_attn.o_proj.weight.tensor.to_vec().expect("o");
+        for (g, factor) in [(2usize, 5.0_f32), (3usize, 2.5_f32)] {
+            for r in g * d_head..(g + 1) * d_head {
+                for c in 0..d_model {
+                    v_w[r * d_model + c] *= factor;
+                }
+            }
+            for r in 0..d_model {
+                for c in g * n_rep * d_head..(g + 1) * n_rep * d_head {
+                    o_w[r * q_dim + c] *= factor;
+                }
+            }
+        }
+        blk.self_attn.v_proj.weight = Var::new(
+            Tensor::from_slice_on([n_kv * d_head, d_model], &v_w, &backend).expect("v"),
+            true,
+        )
+        .expect("v var");
+        blk.self_attn.o_proj.weight = Var::new(
+            Tensor::from_slice_on([d_model, q_dim], &o_w, &backend).expect("o"),
+            true,
+        )
+        .expect("o var");
+
+        let rope = RotaryEmbedding::<f32, MoiraiBackend>::with_scaling(
+            32,
+            d_head,
+            10_000.0,
+            coeus_nn::RopeScaling::None,
+        )
+        .expect("rope");
+        let x_vals: Vec<f32> = (0..4 * d_model)
+            .map(|i| (((i * 19 + 5) % 41) as f32 - 20.0) * 0.04)
+            .collect();
+        let x = Var::new(
+            Tensor::from_slice_on([1, 4, d_model], &x_vals, &backend).expect("x"),
+            false,
+        )
+        .expect("x var");
+        let before = blk
+            .forward_with_mask(&x, &rope, 0, None, None)
+            .expect("before")
+            .tensor
+            .to_vec()
+            .expect("before vec");
+
+        let perm = blk
+            .permute_kv_groups_by_importance()
+            .expect("permute_kv_groups_by_importance");
+        assert_eq!(perm[0], 2, "strongest KV group 2 must move to slot 0");
+        assert_eq!(perm[1], 3, "second strongest KV group 3 must move to slot 1");
+
+        // All projections must keep requires_grad == true.
+        assert!(blk.self_attn.q_proj.weight.grad.is_some());
+        assert!(blk.self_attn.k_proj.weight.grad.is_some());
+        assert!(blk.self_attn.v_proj.weight.grad.is_some());
+        assert!(blk.self_attn.o_proj.weight.grad.is_some());
+        assert!(blk.self_attn.q_proj.bias.as_ref().unwrap().grad.is_some());
+
+        let after = blk
+            .forward_with_mask(&x, &rope, 0, None, None)
+            .expect("after")
+            .tensor
+            .to_vec()
+            .expect("after vec");
+        let max_diff = before
+            .iter()
+            .zip(after.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "KV group permutation must be an exact dense identity, max_diff={max_diff}"
+        );
+
+        // Second call must now be the identity permutation.
+        let perm2 = blk.permute_kv_groups_by_importance().expect("idempotent");
+        assert_eq!(perm2, vec![0, 1, 2, 3]);
+
+        // Reject permutation after MoH gate is attached.
+        blk.enable_moh(MixtureOfHeadsConfig::kv_grouped(n_kv, 2, 1), 9)
+            .expect("enable_moh");
+        assert!(blk.permute_kv_groups_by_importance().is_err());
+    }
 }
