@@ -369,6 +369,8 @@ fn metal_moh_and_sparse_moe_q4_q8_parity_and_long_context_stability() {
         },
         routed_window_size: None,
         routed_sink_tokens: 0,
+        skip_first_layers: 0,
+        skip_last_layers: 0,
     };
     let moe_cfg = MoeConfig {
         num_shared_experts: 1,
@@ -840,6 +842,8 @@ fn bench_metal_looped_q4_q8_0_6b_scale_throughput() {
             },
             routed_window_size: None,
             routed_sink_tokens: 0,
+            skip_first_layers: 0,
+            skip_last_layers: 0,
         }),
         moe: Some(MoeConfig {
             num_shared_experts: 1,
@@ -940,6 +944,8 @@ fn metal_sparse_moh_tiered_window_parity_and_zero_steady_misses() {
         },
         routed_window_size: Some(4),
         routed_sink_tokens: 2,
+        skip_first_layers: 0,
+        skip_last_layers: 0,
     };
     let moe_cfg = MoeConfig {
         num_shared_experts: 1,
@@ -1329,5 +1335,101 @@ fn bench_metal_sparse_moh_long_context_kv_speedup() {
         "[KV_LEN=8192 B=8 4L FLASH-DECODE] dense={dense8_ms:.3} ms | SparseMoH(2/8 KV)={sparse8_ms:.3} ms ({:.2}x) | SparseMoH(2/8 KV + win=128)={tiered8_ms:.3} ms ({:.2}x)",
         dense8_ms / sparse8_ms.max(1e-9),
         dense8_ms / tiered8_ms.max(1e-9),
+    );
+}
+
+#[test]
+fn metal_mixed_dense_boundary_and_interior_moh_parity_and_zero_steady_misses() {
+    let _guard = METAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !coeus_metal::metal_supports_f16().unwrap_or(false) {
+        return;
+    }
+    let mut base = q4_friendly_base_cfg(4);
+    base.hidden_size = 128;
+    base.intermediate_size = 256;
+    base.num_attention_heads = 8;
+    base.num_key_value_heads = 4;
+    base.head_dim = 64;
+
+    let mut moh_cfg = MixtureOfHeadsConfig::kv_grouped(4, 1, 1);
+    moh_cfg.skip_first_layers = 1;
+    moh_cfg.skip_last_layers = 1;
+    moh_cfg.routed_window_size = Some(4);
+    moh_cfg.routed_sink_tokens = 2;
+    let looped_cfg = LoopedConfig {
+        base,
+        prelude_layers: 1,
+        core_blocks: 2,
+        num_loops: 2,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: true,
+        log_length_scale_alpha: 0.0,
+        rope_table_cap: 128,
+        mol: MolConfig {
+            enabled: false,
+            target_avg_loops: 2.0,
+            budget_loss_weight: 0.0,
+            exit_threshold: 1.0,
+            min_loops: 1,
+            ..MolConfig::default()
+        },
+        mod_cfg: ModConfig::default(),
+        moh: Some(moh_cfg),
+        moe: None,
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+    let mut cpu_model = LoopedCausalLm::<f32, MoiraiBackend>::new(looped_cfg, 0, 777).unwrap();
+    assert!(cpu_model.prelude[0].moh_gate.is_none());
+    assert!(cpu_model.core[0].moh_gate.is_some());
+    assert!(cpu_model.core[1].moh_gate.is_some());
+    assert!(cpu_model.coda[0].moh_gate.is_none());
+    for blk in &mut cpu_model.core {
+        if let Some(ref mut g) = blk.moh_gate {
+            g.router.load_balance_bias = vec![0.0, 1.5, 0.0];
+        }
+    }
+
+    let prompt: Vec<usize> = vec![3, 7, 11, 13, 17, 19, 23, 29];
+    let vocab = cpu_model.config.base.vocab_size;
+    let (ref_all, _) = cpu_model.forward_logits_and_aux(&prompt, 1).unwrap();
+    let ref_slice = ref_all.tensor.as_slice();
+    let ref_last = ref_slice[(prompt.len() - 1) * vocab..prompt.len() * vocab].to_vec();
+
+    let m_q = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
+        &cpu_model,
+        QuantScheme::Q4MixedQ8,
+        false,
+    )
+    .unwrap();
+    let got_last = m_q.forward_last_logits_f32(&prompt).unwrap();
+    let cos = cosine_sim(&ref_last, &got_last);
+    assert!(
+        cos > 0.90,
+        "mixed dense-boundary + interior-MoH CPU vs Metal Q4-Q8 parity failed: cos={cos:.6}"
+    );
+    let gen_cfg = GenerationConfig {
+        max_new_tokens: 12,
+        temperature: 0.0,
+        repetition_penalty: 1.0,
+        stop_token_ids: vec![2],
+        ..GenerationConfig::default()
+    };
+    let _ = m_q.generate_with_metrics(&prompt, &gen_cfg).unwrap();
+    let ar = m_q.generate_with_metrics(&prompt, &gen_cfg).unwrap();
+    assert_eq!(ar.telemetry.steady_bind_group_misses, 0);
+    assert_eq!(ar.telemetry.decode_storage_pool_misses, 0);
+
+    let nar_cfg = coeus_llm::BlockNarConfig {
+        mode: coeus_llm::BlockNarMode::JacobiExact,
+        block_size: 4,
+        ..coeus_llm::BlockNarConfig::default()
+    };
+    let nar = m_q
+        .generate_block_nar_with_metrics(&prompt, &gen_cfg, &nar_cfg)
+        .unwrap();
+    assert_eq!(
+        ar.generation.tokens, nar.generation.tokens,
+        "mixed dense-boundary + interior-MoH JacobiExact must match AR token-for-token"
     );
 }

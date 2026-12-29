@@ -263,6 +263,17 @@ impl LoopedConfig {
         }
         if let Some(ref moh) = self.moh {
             moh.validate(self.base.num_attention_heads, self.base.num_key_value_heads)?;
+            let total_blocks = self
+                .prelude_layers
+                .saturating_add(self.core_blocks)
+                .saturating_add(self.coda_layers);
+            let skipped = moh.skip_first_layers.saturating_add(moh.skip_last_layers);
+            if skipped >= total_blocks {
+                return Err(format!(
+                    "MoH skip_first_layers ({}) + skip_last_layers ({}) must be < total_blocks ({total_blocks})",
+                    moh.skip_first_layers, moh.skip_last_layers
+                ));
+            }
         }
         if let Some(ref moe) = self.moe {
             moe.validate()?;
@@ -1293,6 +1304,18 @@ impl<
         coda: &mut [DecoderBlock<T, B>],
         seed: u64,
     ) -> Result<(), String> {
+        let total_blocks = prelude.len() + core.len() + coda.len();
+        if let Some(ref moh_cfg) = config.moh {
+            let skipped = moh_cfg
+                .skip_first_layers
+                .saturating_add(moh_cfg.skip_last_layers);
+            if skipped >= total_blocks {
+                return Err(format!(
+                    "MoH skip_first_layers ({}) + skip_last_layers ({}) must be < total_blocks ({total_blocks})",
+                    moh_cfg.skip_first_layers, moh_cfg.skip_last_layers
+                ));
+            }
+        }
         for (idx, blk) in prelude
             .iter_mut()
             .chain(core.iter_mut())
@@ -1301,7 +1324,11 @@ impl<
         {
             let blk_seed = seed.wrapping_add(50_000 + (idx as u64).wrapping_mul(97));
             if let Some(ref moh_cfg) = config.moh {
-                blk.enable_moh(moh_cfg.clone(), blk_seed)?;
+                let keep_dense = idx < moh_cfg.skip_first_layers
+                    || idx >= total_blocks.saturating_sub(moh_cfg.skip_last_layers);
+                if !keep_dense {
+                    blk.enable_moh(moh_cfg.clone(), blk_seed)?;
+                }
             }
             if let Some(ref moe_cfg) = config.moe {
                 blk.upcycle_mlp_to_moe(
@@ -2577,34 +2604,65 @@ impl<
         let attn_scale = self.attn_scale_multiplier(kv_len_est);
         // Build a single shared attention mask per forward pass when `caches.is_none()`
         // and `seq_len > 1`, avoiding 28–56x redundant mask allocations + H2D uploads.
-        let shared_mask: Option<Var<T, B>> = if caches.is_none() && seq_len > 1 {
-            let q_positions: Vec<usize> = (position_offset..kv_len_est).collect();
-            let n_heads = self.config.base.num_attention_heads;
-            let n_kv = self.config.base.num_key_value_heads;
-            if let Some((num_shared_kv, r_win, r_sink)) = self
-                .config
-                .moh
-                .as_ref()
-                .and_then(|m| m.routed_tier(n_heads, n_kv))
-                .filter(|&(_, r_win, _)| r_win > 0)
-            {
-                Some(
-                    build_head_tiered_attention_mask(
-                        n_heads,
-                        n_kv,
-                        seq_len,
-                        &q_positions,
-                        0,
-                        0,
-                        num_shared_kv,
-                        r_win,
-                        r_sink,
-                        block_bidir,
-                        &backend,
+        let (shared_mask, shared_mask_is_4d): (Option<Var<T, B>>, bool) =
+            if caches.is_none() && seq_len > 1 {
+                let q_positions: Vec<usize> = (position_offset..kv_len_est).collect();
+                let n_heads = self.config.base.num_attention_heads;
+                let n_kv = self.config.base.num_key_value_heads;
+                if let Some((num_shared_kv, r_win, r_sink)) = self
+                    .config
+                    .moh
+                    .as_ref()
+                    .and_then(|m| m.routed_tier(n_heads, n_kv))
+                    .filter(|&(_, r_win, _)| r_win > 0)
+                {
+                    (
+                        Some(
+                            build_head_tiered_attention_mask(
+                                n_heads,
+                                n_kv,
+                                seq_len,
+                                &q_positions,
+                                0,
+                                0,
+                                num_shared_kv,
+                                r_win,
+                                r_sink,
+                                block_bidir,
+                                &backend,
+                            )
+                            .map_err(|e| e.to_string())?,
+                        ),
+                        true,
                     )
-                    .map_err(|e| e.to_string())?,
-                )
-            } else if let Some((prefix_len, block_size)) = block_bidir {
+                } else if let Some((prefix_len, block_size)) = block_bidir {
+                    (
+                        Some(
+                            build_block_bidirectional_attention_mask(
+                                &q_positions,
+                                seq_len,
+                                0,
+                                0,
+                                prefix_len,
+                                block_size,
+                                &backend,
+                            )
+                            .map_err(|e| e.to_string())?,
+                        ),
+                        false,
+                    )
+                } else {
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            };
+        // Dense boundary blocks (moh_gate == None) must not receive a 4D head-tiered
+        // mask (which would defeat fast SDP dispatch and reallocate a causal mask).
+        // When `block_bidir` is also active, give them the matching 3D block-bidir mask.
+        let dense_block_mask: Option<Var<T, B>> = if shared_mask_is_4d {
+            if let Some((prefix_len, block_size)) = block_bidir {
+                let q_positions: Vec<usize> = (position_offset..kv_len_est).collect();
                 Some(
                     build_block_bidirectional_attention_mask(
                         &q_positions,
@@ -2622,6 +2680,13 @@ impl<
             }
         } else {
             None
+        };
+        let mask_for_block = |has_moh: bool| -> Option<&Var<T, B>> {
+            if shared_mask_is_4d && !has_moh {
+                dense_block_mask.as_ref()
+            } else {
+                shared_mask.as_ref()
+            }
         };
 
         let mut h = self.embed_input_ids(input_ids, batch_size)?;
@@ -2693,6 +2758,11 @@ impl<
                 if let Some(r) = r_aux.moh_active_head_ratio {
                     moh_ratio_sum += r;
                     moh_ratio_cnt += 1;
+                } else if self.config.moh.is_some() {
+                    // Dense boundary blocks skipped by `skip_first_layers`/`skip_last_layers`
+                    // keep 100% of attention heads active.
+                    moh_ratio_sum += 1.0;
+                    moh_ratio_cnt += 1;
                 }
                 if let Some(cv) = r_aux.moe_load_cv {
                     moe_cv_sum += cv;
@@ -2739,7 +2809,7 @@ impl<
                     &self.rope,
                     position_offset,
                     c_opt,
-                    shared_mask.as_ref(),
+                    mask_for_block(blk.moh_gate.is_some()),
                     attn_scale,
                     block_bidir,
                 )
@@ -2801,7 +2871,7 @@ impl<
                             None,
                             attn_scale,
                             block_bidir,
-                            shared_mask.as_ref(),
+                            mask_for_block(self.core[b].moh_gate.is_some()),
                             &backend,
                         )?
                     } else {
@@ -2819,7 +2889,7 @@ impl<
                             ro_opt,
                             attn_scale,
                             block_bidir,
-                            shared_mask.as_ref(),
+                            mask_for_block(self.core[b].moh_gate.is_some()),
                             &backend,
                         )?
                     }
@@ -2835,7 +2905,7 @@ impl<
                         None,
                         attn_scale,
                         block_bidir,
-                        shared_mask.as_ref(),
+                        mask_for_block(self.core[b].moh_gate.is_some()),
                         &backend,
                     )?
                 };
@@ -3002,7 +3072,7 @@ impl<
                     &self.rope,
                     position_offset,
                     c_opt,
-                    shared_mask.as_ref(),
+                    mask_for_block(blk.moh_gate.is_some()),
                     attn_scale,
                     block_bidir,
                 )
@@ -5447,5 +5517,128 @@ mod tests {
         assert!((trainer.loss_cfg.anchor_kl_weight - 0.15).abs() < 1e-12);
         assert!((trainer.hidden_weight - 0.25).abs() < 1e-12);
         assert!((trainer.unlikelihood_weight - 0.2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn moh_skip_first_and_last_keeps_boundary_blocks_dense_and_rejects_all_skipped() {
+        let mut base = CausalLmConfig::tiny_scratch(259);
+        base.hidden_size = 32;
+        base.intermediate_size = 64;
+        base.num_hidden_layers = 4;
+        base.num_attention_heads = 4;
+        base.num_key_value_heads = 4;
+        base.head_dim = 8;
+        base.tie_word_embeddings = true;
+        let teacher = CausalLm::<f32, MoiraiBackend>::new(base.clone(), 61).expect("teacher");
+
+        let mut bad_moh = MixtureOfHeadsConfig::kv_grouped(4, 1, 1);
+        bad_moh.skip_first_layers = 2;
+        bad_moh.skip_last_layers = 2;
+        let bad_cfg = LoopedConfig {
+            base: base.clone(),
+            prelude_layers: 1,
+            core_blocks: 2,
+            num_loops: 2,
+            coda_layers: 1,
+            shared_kv_across_loops: true,
+            use_prelude_injection: true,
+            log_length_scale_alpha: 0.0,
+            rope_table_cap: 64,
+            mol: MolConfig {
+                target_avg_loops: 1.5,
+                ..MolConfig::default()
+            },
+            mod_cfg: ModConfig::default(),
+            moh: Some(bad_moh),
+            moe: None,
+            moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+        };
+        assert!(
+            LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
+                &teacher,
+                bad_cfg,
+                LoopInitStrategy::StridedFirst,
+                0,
+                19,
+            )
+            .is_err(),
+            "skip_first + skip_last >= total_blocks must fail"
+        );
+
+        let mut moh = MixtureOfHeadsConfig::kv_grouped(4, 1, 1);
+        moh.skip_first_layers = 1;
+        moh.skip_last_layers = 1;
+        moh.router.bias_update_rate = 0.01;
+        let cfg = LoopedConfig {
+            base,
+            prelude_layers: 1,
+            core_blocks: 2,
+            num_loops: 2,
+            coda_layers: 1,
+            shared_kv_across_loops: true,
+            use_prelude_injection: true,
+            log_length_scale_alpha: 0.0,
+            rope_table_cap: 64,
+            mol: MolConfig {
+                target_avg_loops: 1.5,
+                ..MolConfig::default()
+            },
+            mod_cfg: ModConfig::default(),
+            moh: Some(moh),
+            moe: None,
+            moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+        };
+        let mut model = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
+            &teacher,
+            cfg,
+            LoopInitStrategy::StridedFirst,
+            0,
+            23,
+        )
+        .expect("mixed boundary-dense MoH model");
+
+        assert!(model.prelude[0].moh_gate.is_none());
+        assert!(model.core[0].moh_gate.is_some());
+        assert!(model.core[1].moh_gate.is_some());
+        assert!(model.coda[0].moh_gate.is_none());
+
+        let (logits, aux) = model
+            .forward_logits_and_aux(&[1, 2, 3, 4], 1)
+            .expect("forward");
+        assert!(logits
+            .tensor
+            .to_vec()
+            .expect("logits")
+            .iter()
+            .all(|v| v.is_finite()));
+        assert_eq!(aux.moh_slot_loads.len(), 4);
+        assert!(aux.moh_slot_loads[0].is_none());
+        assert!(aux.moh_slot_loads[1].is_some());
+        assert!(aux.moh_slot_loads[2].is_some());
+        assert!(aux.moh_slot_loads[3].is_none());
+        assert!(
+            aux.moh_active_head_ratio > 0.5 && aux.moh_active_head_ratio < 1.0,
+            "block-mean moh_active_head_ratio must average dense boundary (1.0) and interior MoH (0.5): got {}",
+            aux.moh_active_head_ratio
+        );
+        let bias_before: Vec<f64> = model.core[0]
+            .moh_gate
+            .as_ref()
+            .expect("core[0] moh")
+            .router
+            .load_balance_bias
+            .clone();
+        let loss = coeus_autograd::mean(&logits).expect("mean");
+        let loss = coeus_autograd::add(&loss, &aux.moh_aux_loss).expect("add");
+        loss.backward().expect("backward");
+        model.update_load_balance_biases(&aux.moh_slot_loads, &aux.moe_slot_loads);
+        let bias_after = &model.core[0]
+            .moh_gate
+            .as_ref()
+            .expect("core[0] moh")
+            .router
+            .load_balance_bias;
+        assert!(bias_after.iter().all(|v| v.is_finite()));
+        assert_eq!(bias_after.len(), bias_before.len());
     }
 }

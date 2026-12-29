@@ -351,6 +351,8 @@ fn metal_long_context_past_rope_cap_mixed_dense_moe_and_full_combo_b8() {
         },
         routed_window_size: None,
         routed_sink_tokens: 0,
+        skip_first_layers: 0,
+        skip_last_layers: 0,
     };
     let moe_routed_only = MoeConfig {
         num_shared_experts: 0,

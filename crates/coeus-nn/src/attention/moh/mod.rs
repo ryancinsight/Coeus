@@ -53,6 +53,16 @@ pub struct MixtureOfHeadsConfig {
     /// Number of leading sink tokens retained by routed KV groups when
     /// `routed_window_size` is `Some`.
     pub routed_sink_tokens: usize,
+    /// Number of leading transformer blocks kept dense (without MoH routing).
+    ///
+    /// Callers such as `LoopedCausalLm` enforce
+    /// `skip_first_layers + skip_last_layers < total_blocks`.
+    pub skip_first_layers: usize,
+    /// Number of trailing transformer blocks kept dense (without MoH routing).
+    ///
+    /// Callers such as `LoopedCausalLm` enforce
+    /// `skip_first_layers + skip_last_layers < total_blocks`.
+    pub skip_last_layers: usize,
 }
 
 impl MixtureOfHeadsConfig {
@@ -75,6 +85,8 @@ impl MixtureOfHeadsConfig {
             router,
             routed_window_size: None,
             routed_sink_tokens: 0,
+            skip_first_layers: 0,
+            skip_last_layers: 0,
         }
     }
 
@@ -97,6 +109,8 @@ impl MixtureOfHeadsConfig {
             router,
             routed_window_size: None,
             routed_sink_tokens: 0,
+            skip_first_layers: 0,
+            skip_last_layers: 0,
         }
     }
 

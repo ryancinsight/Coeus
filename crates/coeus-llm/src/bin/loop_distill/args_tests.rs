@@ -555,3 +555,57 @@ fn parse_loop_distill_freeze_routed_experts_and_general_anchor_flags() {
         parse_loop_distill_args(&to_vec(&["--scratch", "--general-anchor-every", "-1"])).is_err()
     );
 }
+
+#[test]
+fn parse_loop_distill_moh_skip_first_and_last() {
+    let default = parse_loop_distill_args(&to_vec(&["--scratch"]))
+        .expect("default")
+        .expect("not help");
+    assert_eq!(default.moh_skip_first, 0);
+    assert_eq!(default.moh_skip_last, 0);
+
+    let custom = parse_loop_distill_args(&to_vec(&[
+        "--scratch",
+        "--moh-skip-first",
+        "2",
+        "--moh-skip-last",
+        "3",
+    ]))
+    .expect("valid skip flags")
+    .expect("not help");
+    assert!(custom.moh_enabled);
+    assert_eq!(custom.moh_skip_first, 2);
+    assert_eq!(custom.moh_skip_last, 3);
+
+    let mut base = CausalLmConfig::tiny_scratch(259);
+    base.num_attention_heads = 16;
+    base.num_key_value_heads = 8;
+    let moh = build_moh_config(&custom, &base)
+        .expect("valid moh config")
+        .expect("moh enabled");
+    assert_eq!(moh.skip_first_layers, 2);
+    assert_eq!(moh.skip_last_layers, 3);
+
+    assert!(parse_loop_distill_args(&to_vec(&["--scratch", "--moh-skip-first", "-1"])).is_err());
+    assert!(parse_loop_distill_args(&to_vec(&["--scratch", "--moh-skip-last", "abc"])).is_err());
+    assert!(parse_loop_distill_args(&to_vec(&[
+        "--scratch",
+        "--moh-skip-first",
+        "1",
+        "--moh-skip-first=2"
+    ]))
+    .is_err());
+    let zero_skip = parse_loop_distill_args(&to_vec(&[
+        "--scratch",
+        "--moh-skip-first",
+        "0",
+        "--moh-skip-last",
+        "0",
+    ]))
+    .expect("zero skip")
+    .expect("not help");
+    assert!(
+        !zero_skip.moh_enabled,
+        "0 skip must not implicitly enable MoH"
+    );
+}

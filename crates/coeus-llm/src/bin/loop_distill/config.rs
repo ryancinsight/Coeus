@@ -43,6 +43,8 @@ pub(crate) fn build_moh_config(
         cfg.routed_window_size = Some(win);
         cfg.routed_sink_tokens = 4;
     }
+    cfg.skip_first_layers = args.moh_skip_first;
+    cfg.skip_last_layers = args.moh_skip_last;
     if let Some(h) = args.router_mlp_hidden {
         cfg.router.mlp_hidden = Some(h);
         cfg.router.use_bias = true;

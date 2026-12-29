@@ -203,8 +203,13 @@ where
             let win = c.routed_window_size.map_or_else(String::new, |w| {
                 format!(", win={w}+sink{}", c.routed_sink_tokens)
             });
+            let skip = if c.skip_first_layers > 0 || c.skip_last_layers > 0 {
+                format!(", skip={}+{}", c.skip_first_layers, c.skip_last_layers)
+            } else {
+                String::new()
+            };
             format!(
-                "shared={}+top{} ({}{win})",
+                "shared={}+top{} ({}{win}{skip})",
                 c.num_shared_heads,
                 c.top_k_routed,
                 if c.route_by_kv_group { "kv" } else { "head" }
