@@ -10,7 +10,7 @@ use coeus_core::{
     Backend, ComputeBackend, CpuAddressableStorage, CpuAddressableStorageMut, MoiraiBackend,
 };
 use coeus_ops::{
-    add, broadcast_to, cat, div, leaky_relu, matmul, mul, pad, relu, resize_2d, sigmoid, sub, tanh,
+    add, broadcast_to, cat, div, leaky_relu, matmul, mul, pad, resize_2d, sigmoid, sub, tanh,
     BackendOps, ConvolutionForward, ResizeMode,
 };
 use coeus_tensor::Tensor;
@@ -576,7 +576,14 @@ where
             let x = get_input(node, 0, env)?
                 .as_float()
                 .ok_or_else(|| OnnxError::InvalidGraph("Relu expects Float input".into()))?;
-            let y = relu(x, backend).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+            let x_c = ensure_contiguous(x, backend)?;
+            let src = x_c.storage().as_slice();
+            let mut dst = vec![0.0_f32; src.len()];
+            for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                *d = if v > 0.0 { v } else { 0.0 };
+            }
+            let y = Tensor::from_slice_on(x_c.shape(), &dst, backend)
+                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
             Ok(vec![OnnxValue::Float(y)])
         }
         "Sigmoid" => {
@@ -1001,6 +1008,201 @@ fn compute_auto_pads(
     }
 }
 
+/// Cache- and register-blocked single-thread `f32` GEMM with fused per-row bias:
+/// `c[m, n] = bias[m] + sum_k a[m, k] * b[k, n]`.
+///
+/// Uses a `4x16` register microkernel (16 SIMD vectors of 4 `f32`s — zero register spills on
+/// AArch64 NEON and AVX2) over `NB = 64` column panels so `B` stays cache-resident across output
+/// channels with zero heap allocations and zero threadpool wake-up stalls on small CNN layers.
+fn gemm_f32_bias(
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+    a: &[f32],
+    b: &[f32],
+    bias: Option<&[f32]>,
+    c: &mut [f32],
+) {
+    debug_assert_eq!(a.len(), m_dim * k_dim);
+    debug_assert_eq!(b.len(), k_dim * n_dim);
+    debug_assert_eq!(c.len(), m_dim * n_dim);
+
+    const NB: usize = 64;
+    const NR: usize = 16;
+
+    let mut j_blk = 0;
+    while j_blk < n_dim {
+        let j_blk_end = (j_blk + NB).min(n_dim);
+        let mut m = 0;
+        while m + 4 <= m_dim {
+            let a0 = &a[m * k_dim..(m + 1) * k_dim];
+            let a1 = &a[(m + 1) * k_dim..(m + 2) * k_dim];
+            let a2 = &a[(m + 2) * k_dim..(m + 3) * k_dim];
+            let a3 = &a[(m + 3) * k_dim..(m + 4) * k_dim];
+            let (b0, b1, b2, b3) = match bias {
+                Some(bs) => (bs[m], bs[m + 1], bs[m + 2], bs[m + 3]),
+                None => (0.0, 0.0, 0.0, 0.0),
+            };
+            let mut j = j_blk;
+            while j + NR <= j_blk_end {
+                let mut c0 = [b0; NR];
+                let mut c1 = [b1; NR];
+                let mut c2 = [b2; NR];
+                let mut c3 = [b3; NR];
+                for k in 0..k_dim {
+                    let av0 = a0[k];
+                    let av1 = a1[k];
+                    let av2 = a2[k];
+                    let av3 = a3[k];
+                    let b_row = &b[k * n_dim + j..k * n_dim + j + NR];
+                    for lane in 0..NR {
+                        let bv = b_row[lane];
+                        c0[lane] += av0 * bv;
+                        c1[lane] += av1 * bv;
+                        c2[lane] += av2 * bv;
+                        c3[lane] += av3 * bv;
+                    }
+                }
+                c[m * n_dim + j..m * n_dim + j + NR].copy_from_slice(&c0);
+                c[(m + 1) * n_dim + j..(m + 1) * n_dim + j + NR].copy_from_slice(&c1);
+                c[(m + 2) * n_dim + j..(m + 2) * n_dim + j + NR].copy_from_slice(&c2);
+                c[(m + 3) * n_dim + j..(m + 3) * n_dim + j + NR].copy_from_slice(&c3);
+                j += NR;
+            }
+            let rem = j_blk_end - j;
+            if rem > 0 {
+                let mut c0 = [b0; NR];
+                let mut c1 = [b1; NR];
+                let mut c2 = [b2; NR];
+                let mut c3 = [b3; NR];
+                for k in 0..k_dim {
+                    let av0 = a0[k];
+                    let av1 = a1[k];
+                    let av2 = a2[k];
+                    let av3 = a3[k];
+                    let b_row = &b[k * n_dim + j..k * n_dim + j + rem];
+                    for lane in 0..rem {
+                        let bv = b_row[lane];
+                        c0[lane] += av0 * bv;
+                        c1[lane] += av1 * bv;
+                        c2[lane] += av2 * bv;
+                        c3[lane] += av3 * bv;
+                    }
+                }
+                c[m * n_dim + j..m * n_dim + j + rem].copy_from_slice(&c0[..rem]);
+                c[(m + 1) * n_dim + j..(m + 1) * n_dim + j + rem].copy_from_slice(&c1[..rem]);
+                c[(m + 2) * n_dim + j..(m + 2) * n_dim + j + rem].copy_from_slice(&c2[..rem]);
+                c[(m + 3) * n_dim + j..(m + 3) * n_dim + j + rem].copy_from_slice(&c3[..rem]);
+            }
+            m += 4;
+        }
+        while m < m_dim {
+            let a0 = &a[m * k_dim..(m + 1) * k_dim];
+            let b0 = bias.map_or(0.0, |bs| bs[m]);
+            let mut j = j_blk;
+            while j + NR <= j_blk_end {
+                let mut c0 = [b0; NR];
+                for k in 0..k_dim {
+                    let av0 = a0[k];
+                    let b_row = &b[k * n_dim + j..k * n_dim + j + NR];
+                    for lane in 0..NR {
+                        c0[lane] += av0 * b_row[lane];
+                    }
+                }
+                c[m * n_dim + j..m * n_dim + j + NR].copy_from_slice(&c0);
+                j += NR;
+            }
+            let rem = j_blk_end - j;
+            if rem > 0 {
+                let mut c0 = [b0; NR];
+                for k in 0..k_dim {
+                    let av0 = a0[k];
+                    let b_row = &b[k * n_dim + j..k * n_dim + j + rem];
+                    for lane in 0..rem {
+                        c0[lane] += av0 * b_row[lane];
+                    }
+                }
+                c[m * n_dim + j..m * n_dim + j + rem].copy_from_slice(&c0[..rem]);
+            }
+            m += 1;
+        }
+        j_blk = j_blk_end;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn im2col_2d_nchw(
+    x_n: &[f32],
+    c_in: usize,
+    in_h: usize,
+    in_w: usize,
+    kh: usize,
+    kw: usize,
+    sh: usize,
+    sw: usize,
+    dh: usize,
+    dw: usize,
+    pt: usize,
+    pl: usize,
+    out_h: usize,
+    out_w: usize,
+    col: &mut [f32],
+) {
+    let in_hw = in_h * in_w;
+    let out_hw = out_h * out_w;
+    let k_hw = kh * kw;
+    for ic in 0..c_in {
+        let in_plane = &x_n[ic * in_hw..(ic + 1) * in_hw];
+        let col_c_base = ic * k_hw * out_hw;
+        for ky in 0..kh {
+            let ky_d = ky * dh;
+            for kx in 0..kw {
+                let kx_d = kx * dw;
+                let col_k_base = col_c_base + (ky * kw + kx) * out_hw;
+                if sw == 1 {
+                    let ow_start = pl.saturating_sub(kx_d).min(out_w);
+                    let ow_end = (in_w + pl).saturating_sub(kx_d).min(out_w);
+                    if ow_start >= ow_end {
+                        continue;
+                    }
+                    let ix_start = ow_start + kx_d - pl;
+                    let len = ow_end - ow_start;
+                    for oh in 0..out_h {
+                        let iy = (oh * sh + ky_d) as isize - pt as isize;
+                        if iy >= 0 && iy < in_h as isize {
+                            let in_off = iy as usize * in_w + ix_start;
+                            let col_off = col_k_base + oh * out_w + ow_start;
+                            col[col_off..col_off + len]
+                                .copy_from_slice(&in_plane[in_off..in_off + len]);
+                        }
+                    }
+                } else {
+                    let ow_start = pl.saturating_sub(kx_d).div_ceil(sw).min(out_w);
+                    let ix_limit = (in_w + pl).saturating_sub(kx_d);
+                    let ow_end = if ix_limit == 0 {
+                        0
+                    } else {
+                        ix_limit.div_ceil(sw).min(out_w)
+                    };
+                    if ow_start >= ow_end {
+                        continue;
+                    }
+                    for oh in 0..out_h {
+                        let iy = (oh * sh + ky_d) as isize - pt as isize;
+                        if iy >= 0 && iy < in_h as isize {
+                            let in_row = &in_plane[iy as usize * in_w..];
+                            let col_row = &mut col[col_k_base + oh * out_w..];
+                            for ow in ow_start..ow_end {
+                                col_row[ow] = in_row[ow * sw + kx_d - pl];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn exec_conv2d<B>(
     node: &OwnedNode<B>,
     env: &HashMap<&str, OnnxValue<B>>,
@@ -1060,7 +1262,116 @@ where
         explicit_pads,
     );
 
+    let k_eff_h = dh * (kh - 1) + 1;
+    let k_eff_w = dw * (kw - 1) + 1;
+    let out_h = (in_h + pt + pb)
+        .checked_sub(k_eff_h)
+        .ok_or_else(|| OnnxError::InvalidGraph("Conv kernel taller than padded input".into()))?
+        / sh
+        + 1;
+    let out_w = (in_w + pl + pr)
+        .checked_sub(k_eff_w)
+        .ok_or_else(|| OnnxError::InvalidGraph("Conv kernel wider than padded input".into()))?
+        / sw
+        + 1;
+    let b_slice = b_c.as_ref().map(|b| b.storage().as_slice());
+    if let Some(bs) = b_slice {
+        if bs.len() != c_out {
+            return Err(OnnxError::InvalidGraph(format!(
+                "Conv bias length {} != c_out {c_out}",
+                bs.len()
+            )));
+        }
+    }
+    let in_hw = in_h * in_w;
+    let out_hw = out_h * out_w;
+    let k_hw = kh * kw;
+
     if group == 1 {
+        let k_dim = c_in * k_hw;
+        let x_slice = x_c.storage().as_slice();
+        let w_slice = w_c.storage().as_slice();
+
+        // Fast path 1: pointwise 1x1 convolution with unit stride and zero padding reduces
+        // directly to register-blocked `W [c_out, c_in] @ X [c_in, H*W] + bias` with zero im2col.
+        if kh == 1 && kw == 1 && sh == 1 && sw == 1 && pt == 0 && pb == 0 && pl == 0 && pr == 0 {
+            let mut out = Tensor::zeros_on([batch, c_out, out_h, out_w], backend)
+                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+            {
+                let (out_buf, _) = out
+                    .storage_mut_and_layout()
+                    .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+                let out_slice = out_buf
+                    .as_mut_slice()
+                    .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+                for n in 0..batch {
+                    gemm_f32_bias(
+                        c_out,
+                        c_in,
+                        out_hw,
+                        w_slice,
+                        &x_slice[n * c_in * in_hw..(n + 1) * c_in * in_hw],
+                        b_slice,
+                        &mut out_slice[n * c_out * out_hw..(n + 1) * c_out * out_hw],
+                    );
+                }
+            }
+            return Ok(vec![OnnxValue::Float(out)]);
+        }
+
+        // Fast path 2: im2col + register-blocked GEMM with fused bias for general 2-D
+        // `group == 1` convolutions (handles asymmetric pads, strides, and dilations directly).
+        const MAX_IM2COL_ELEMS: usize = 32_000_000;
+        if k_dim
+            .checked_mul(out_hw)
+            .is_some_and(|n| n > 0 && n <= MAX_IM2COL_ELEMS)
+        {
+            let mut col = vec![0.0_f32; k_dim * out_hw];
+            let mut out = Tensor::zeros_on([batch, c_out, out_h, out_w], backend)
+                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+            {
+                let (out_buf, _) = out
+                    .storage_mut_and_layout()
+                    .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+                let out_slice = out_buf
+                    .as_mut_slice()
+                    .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+                for n in 0..batch {
+                    if n > 0 {
+                        col.fill(0.0);
+                    }
+                    im2col_2d_nchw(
+                        &x_slice[n * c_in * in_hw..(n + 1) * c_in * in_hw],
+                        c_in,
+                        in_h,
+                        in_w,
+                        kh,
+                        kw,
+                        sh,
+                        sw,
+                        dh,
+                        dw,
+                        pt,
+                        pl,
+                        out_h,
+                        out_w,
+                        &mut col,
+                    );
+                    gemm_f32_bias(
+                        c_out,
+                        k_dim,
+                        out_hw,
+                        w_slice,
+                        &col,
+                        b_slice,
+                        &mut out_slice[n * c_out * out_hw..(n + 1) * c_out * out_hw],
+                    );
+                }
+            }
+            return Ok(vec![OnnxValue::Float(out)]);
+        }
+
+        // Large-activation fallback: zero-im2col direct convolution via `BackendOps::convolution_forward`.
         let (x_eff, conv_pad) = if pt != pb || pl != pr {
             let padded = pad(&x_c, &[(0, 0), (0, 0), (pt, pb), (pl, pr)], 0.0)
                 .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
@@ -1068,23 +1379,6 @@ where
         } else {
             (x_c, [pt, pl])
         };
-
-        let eff_h = x_eff.shape()[2];
-        let eff_w = x_eff.shape()[3];
-        let k_eff_h = dh * (kh - 1) + 1;
-        let k_eff_w = dw * (kw - 1) + 1;
-        let out_h = (eff_h + 2 * conv_pad[0])
-            .checked_sub(k_eff_h)
-            .ok_or_else(|| {
-                OnnxError::InvalidGraph("Conv kernel taller than padded input".into())
-            })?
-            / sh
-            + 1;
-        let out_w = (eff_w + 2 * conv_pad[1])
-            .checked_sub(k_eff_w)
-            .ok_or_else(|| OnnxError::InvalidGraph("Conv kernel wider than padded input".into()))?
-            / sw
-            + 1;
 
         let mut out = Tensor::zeros_on([batch, c_out, out_h, out_w], backend)
             .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
@@ -1114,34 +1408,9 @@ where
 
     // Fused allocation-free depthwise & grouped 2-D convolution (handles arbitrary asymmetric pads
     // directly without per-group slicing, padding copies, or `cat` concatenation).
-    let k_eff_h = dh * (kh - 1) + 1;
-    let k_eff_w = dw * (kw - 1) + 1;
-    let out_h = (in_h + pt + pb)
-        .checked_sub(k_eff_h)
-        .ok_or_else(|| OnnxError::InvalidGraph("Conv kernel taller than padded input".into()))?
-        / sh
-        + 1;
-    let out_w = (in_w + pl + pr)
-        .checked_sub(k_eff_w)
-        .ok_or_else(|| OnnxError::InvalidGraph("Conv kernel wider than padded input".into()))?
-        / sw
-        + 1;
     let x_slice = x_c.storage().as_slice();
     let w_slice = w_c.storage().as_slice();
-    let b_slice = b_c.as_ref().map(|b| b.storage().as_slice());
-    if let Some(bs) = b_slice {
-        if bs.len() != c_out {
-            return Err(OnnxError::InvalidGraph(format!(
-                "Conv bias length {} != c_out {c_out}",
-                bs.len()
-            )));
-        }
-    }
-
     let c_out_g = c_out / group;
-    let in_hw = in_h * in_w;
-    let out_hw = out_h * out_w;
-    let k_hw = kh * kw;
     let mut dst = vec![0.0_f32; batch * c_out * out_hw];
 
     if c_in_per_group == 1 {
@@ -1187,23 +1456,43 @@ where
                             *slot = acc;
                         }
                         // Interior: zero bounds checks, vectorizable
-                        for (ow, slot) in row_out
-                            .iter_mut()
-                            .enumerate()
-                            .take(interior_x_end)
-                            .skip(interior_x_start)
-                        {
-                            let mut acc = bias_v;
-                            let ix0 = ow * sw - pl;
+                        if sw == 1 {
+                            let interior_dst = &mut row_out[interior_x_start..interior_x_end];
+                            interior_dst.fill(bias_v);
+                            let interior_len = interior_dst.len();
                             for ky in 0..kh {
                                 let iy = (oh * sh + ky * dh) - pt;
-                                let in_row = iy * in_w + ix0;
+                                let in_row = iy * in_w;
                                 let k_row = ky * kw;
                                 for kx in 0..kw {
-                                    acc += in_plane[in_row + kx * dw] * w_kern[k_row + kx];
+                                    let w = w_kern[k_row + kx];
+                                    let ix_start = interior_x_start + kx * dw - pl;
+                                    let src = &in_plane
+                                        [in_row + ix_start..in_row + ix_start + interior_len];
+                                    for (dst, &v) in interior_dst.iter_mut().zip(src.iter()) {
+                                        *dst += v * w;
+                                    }
                                 }
                             }
-                            *slot = acc;
+                        } else {
+                            for (ow, slot) in row_out
+                                .iter_mut()
+                                .enumerate()
+                                .take(interior_x_end)
+                                .skip(interior_x_start)
+                            {
+                                let mut acc = bias_v;
+                                let ix0 = ow * sw - pl;
+                                for ky in 0..kh {
+                                    let iy = (oh * sh + ky * dh) - pt;
+                                    let in_row = iy * in_w + ix0;
+                                    let k_row = ky * kw;
+                                    for kx in 0..kw {
+                                        acc += in_plane[in_row + kx * dw] * w_kern[k_row + kx];
+                                    }
+                                }
+                                *slot = acc;
+                            }
                         }
                         // Right border
                         for (ow, slot) in row_out
@@ -1333,7 +1622,7 @@ where
     let auto_pad = node.attr_str("auto_pad").unwrap_or("NOTSET");
     let ceil_mode = node.attr_int("ceil_mode").unwrap_or(0) != 0;
 
-    let [pt, pl, mut pb, mut pr] = compute_auto_pads(
+    let [pt, pl, pb, pr] = compute_auto_pads(
         auto_pad,
         [in_h, in_w],
         [kh, kw],
@@ -1367,76 +1656,123 @@ where
         if out_w > 1 && (out_w - 1) * sw >= in_w + pl {
             out_w -= 1;
         }
-        let need_h = (out_h - 1) * sh + eff_kh;
-        let need_w = (out_w - 1) * sw + eff_kw;
-        pb += need_h.saturating_sub(in_h + pt + pb);
-        pr += need_w.saturating_sub(in_w + pl + pr);
     }
 
-    // Fast path: square kernel/stride/dilation with symmetric padding -> Coeus `PoolOps::max_pool2d`.
-    if kh == kw && sh == sw && dh == dw {
-        let (x_eff, pool_pad) = if pt != pb || pl != pr || pt != pl {
-            let padded = pad(
-                &x_c,
-                &[(0, 0), (0, 0), (pt, pb), (pl, pr)],
-                f32::NEG_INFINITY,
-            )
-            .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            (padded, 0usize)
-        } else {
-            (x_c, pt)
-        };
-        let mut out = Tensor::zeros_on([batch, channels, out_h, out_w], backend)
-            .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-        {
-            let (out_buf, out_layout) = out
-                .storage_mut_and_layout()
-                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            backend
-                .max_pool2d(
-                    x_eff.storage(),
-                    x_eff.layout(),
-                    kh,
-                    sh,
-                    pool_pad,
-                    dh,
-                    out_buf,
-                    out_layout,
-                )
-                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-        }
-        return Ok(vec![OnnxValue::Float(out)]);
-    }
+    // Direct allocation-free 2-D MaxPool over contiguous NCHW storage (handles asymmetric padding,
+    // ceil_mode, arbitrary rectangular kernels/strides/dilations without intermediate pad tensors
+    // or threadpool dispatch overhead).
+    let src = x_c.storage().as_slice();
+    let in_hw = in_h * in_w;
+    let out_hw = out_h * out_w;
+    let mut dst = vec![f32::NEG_INFINITY; batch * channels * out_hw];
+    let interior_y_start = pt.div_ceil(sh).min(out_h);
+    let interior_y_end = if in_h + pt >= eff_kh {
+        (((in_h + pt - eff_kh) / sh) + 1).min(out_h)
+    } else {
+        0
+    };
+    let interior_x_start = pl.div_ceil(sw).min(out_w);
+    let interior_x_end = if in_w + pl >= eff_kw {
+        (((in_w + pl - eff_kw) / sw) + 1).min(out_w)
+    } else {
+        0
+    };
 
-    // General rectangular MaxPool fallback.
-    let src = x_c
-        .to_vec_on(backend)
-        .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    let mut dst = vec![f32::NEG_INFINITY; batch * channels * out_h * out_w];
-    for n in 0..batch {
-        for c in 0..channels {
-            let base_in = (n * channels + c) * in_h * in_w;
-            let base_out = (n * channels + c) * out_h * out_w;
-            for oh in 0..out_h {
-                for ow in 0..out_w {
+    if kh == 2 && kw == 2 && sh == 2 && sw == 2 && dh == 1 && dw == 1 && pt == 0 && pl == 0 {
+        for nc in 0..batch * channels {
+            let in_plane = &src[nc * in_hw..(nc + 1) * in_hw];
+            let out_plane = &mut dst[nc * out_hw..(nc + 1) * out_hw];
+            for oh in 0..interior_y_end {
+                let r0 = &in_plane[(oh * 2) * in_w..];
+                let r1 = &in_plane[(oh * 2 + 1) * in_w..];
+                let row_out = &mut out_plane[oh * out_w..(oh + 1) * out_w];
+                for (ow, slot) in row_out.iter_mut().enumerate().take(interior_x_end) {
+                    let ix = ow * 2;
+                    let a = r0[ix].max(r0[ix + 1]);
+                    let b = r1[ix].max(r1[ix + 1]);
+                    *slot = a.max(b);
+                }
+                for (ow, slot) in row_out.iter_mut().enumerate().skip(interior_x_end) {
+                    let ix = ow * 2;
                     let mut best = f32::NEG_INFINITY;
-                    for ky in 0..kh {
-                        let iy = (oh * sh + ky * dh) as isize - pt as isize;
-                        if iy < 0 || iy >= in_h as isize {
-                            continue;
+                    if ix < in_w {
+                        best = best.max(r0[ix]).max(r1[ix]);
+                    }
+                    if ix + 1 < in_w {
+                        best = best.max(r0[ix + 1]).max(r1[ix + 1]);
+                    }
+                    *slot = best;
+                }
+            }
+            for oh in interior_y_end..out_h {
+                let row_out = &mut out_plane[oh * out_w..(oh + 1) * out_w];
+                let iy0 = oh * 2;
+                let iy1 = iy0 + 1;
+                for (ow, slot) in row_out.iter_mut().enumerate() {
+                    let ix = ow * 2;
+                    let mut best = f32::NEG_INFINITY;
+                    if iy0 < in_h {
+                        let r0 = &in_plane[iy0 * in_w..];
+                        if ix < in_w {
+                            best = best.max(r0[ix]);
                         }
-                        for kx in 0..kw {
-                            let ix = (ow * sw + kx * dw) as isize - pl as isize;
-                            if ix < 0 || ix >= in_w as isize {
+                        if ix + 1 < in_w {
+                            best = best.max(r0[ix + 1]);
+                        }
+                    }
+                    if iy1 < in_h {
+                        let r1 = &in_plane[iy1 * in_w..];
+                        if ix < in_w {
+                            best = best.max(r1[ix]);
+                        }
+                        if ix + 1 < in_w {
+                            best = best.max(r1[ix + 1]);
+                        }
+                    }
+                    *slot = best;
+                }
+            }
+        }
+    } else {
+        for nc in 0..batch * channels {
+            let in_plane = &src[nc * in_hw..(nc + 1) * in_hw];
+            let out_plane = &mut dst[nc * out_hw..(nc + 1) * out_hw];
+            for oh in 0..out_h {
+                let row_out = &mut out_plane[oh * out_w..(oh + 1) * out_w];
+                let y_in = oh >= interior_y_start && oh < interior_y_end;
+                for (ow, slot) in row_out.iter_mut().enumerate() {
+                    let mut best = f32::NEG_INFINITY;
+                    if y_in && ow >= interior_x_start && ow < interior_x_end {
+                        let ix0 = ow * sw - pl;
+                        for ky in 0..kh {
+                            let in_row = ((oh * sh + ky * dh) - pt) * in_w + ix0;
+                            for kx in 0..kw {
+                                let v = in_plane[in_row + kx * dw];
+                                if v > best {
+                                    best = v;
+                                }
+                            }
+                        }
+                    } else {
+                        for ky in 0..kh {
+                            let iy = (oh * sh + ky * dh) as isize - pt as isize;
+                            if iy < 0 || iy >= in_h as isize {
                                 continue;
                             }
-                            let v = src[base_in + iy as usize * in_w + ix as usize];
-                            if v > best {
-                                best = v;
+                            let in_row = iy as usize * in_w;
+                            for kx in 0..kw {
+                                let ix = (ow * sw + kx * dw) as isize - pl as isize;
+                                if ix < 0 || ix >= in_w as isize {
+                                    continue;
+                                }
+                                let v = in_plane[in_row + ix as usize];
+                                if v > best {
+                                    best = v;
+                                }
                             }
                         }
                     }
-                    dst[base_out + oh * out_w + ow] = best;
+                    *slot = best;
                 }
             }
         }
@@ -1912,6 +2248,48 @@ where
         let after = pads_raw[rank + d].max(0) as usize;
         pairs.push((before, after));
     }
+    // Fast 4-D NCHW constant-pad using bulk `copy_from_slice` instead of per-element N-D indexing.
+    if rank == 4 {
+        let xs = x_c.shape();
+        let (n, c, h, w) = (xs[0], xs[1], xs[2], xs[3]);
+        let (pn0, pn1) = pairs[0];
+        let (pc0, pc1) = pairs[1];
+        let (ph0, ph1) = pairs[2];
+        let (pw0, pw1) = pairs[3];
+        let on = n + pn0 + pn1;
+        let oc = c + pc0 + pc1;
+        let oh = h + ph0 + ph1;
+        let ow = w + pw0 + pw1;
+        let src = x_c.storage().as_slice();
+        let mut dst = vec![fill; on * oc * oh * ow];
+        if ph0 == 0 && ph1 == 0 && pw0 == 0 && pw1 == 0 {
+            let chw = c * h * w;
+            let ochw = oc * h * w;
+            let hw = h * w;
+            for bi in 0..n {
+                let dst_off = (bi + pn0) * ochw + pc0 * hw;
+                dst[dst_off..dst_off + chw].copy_from_slice(&src[bi * chw..(bi + 1) * chw]);
+            }
+        } else {
+            let in_hw = h * w;
+            let out_hw = oh * ow;
+            for bi in 0..n {
+                for ci in 0..c {
+                    let src_plane = &src[(bi * c + ci) * in_hw..(bi * c + ci + 1) * in_hw];
+                    let dst_plane = &mut dst[((bi + pn0) * oc + (ci + pc0)) * out_hw
+                        ..((bi + pn0) * oc + (ci + pc0) + 1) * out_hw];
+                    for y in 0..h {
+                        let d_off = (y + ph0) * ow + pw0;
+                        dst_plane[d_off..d_off + w].copy_from_slice(&src_plane[y * w..(y + 1) * w]);
+                    }
+                }
+            }
+        }
+        let out = Tensor::from_slice_on([on, oc, oh, ow], &dst, backend)
+            .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+        return Ok(vec![OnnxValue::Float(out)]);
+    }
+
     let out = pad(&x_c, &pairs, fill).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
     Ok(vec![OnnxValue::Float(out)])
 }
@@ -2138,6 +2516,36 @@ where
             )));
         }
     };
+    if matches!(mode, ResizeMode::Nearest) {
+        let (batch, channels) = (xs[0], xs[1]);
+        let src = x_c.storage().as_slice();
+        let in_hw = in_h * in_w;
+        let out_hw = out_h * out_w;
+        let mut dst = vec![0.0_f32; batch * channels * out_hw];
+        let sy = in_h as f64 / out_h as f64;
+        let sx = in_w as f64 / out_w as f64;
+        let src_y: Vec<usize> = (0..out_h)
+            .map(|oy| ((oy as f64 * sy).floor() as usize).min(in_h - 1))
+            .collect();
+        let src_x: Vec<usize> = (0..out_w)
+            .map(|ox| ((ox as f64 * sx).floor() as usize).min(in_w - 1))
+            .collect();
+        for nc in 0..batch * channels {
+            let in_plane = &src[nc * in_hw..(nc + 1) * in_hw];
+            let out_plane = &mut dst[nc * out_hw..(nc + 1) * out_hw];
+            for (oy, &iy) in src_y.iter().enumerate() {
+                let in_row = &in_plane[iy * in_w..(iy + 1) * in_w];
+                let out_row = &mut out_plane[oy * out_w..(oy + 1) * out_w];
+                for (slot, &ix) in out_row.iter_mut().zip(src_x.iter()) {
+                    *slot = in_row[ix];
+                }
+            }
+        }
+        let out = Tensor::from_slice_on([batch, channels, out_h, out_w], &dst, backend)
+            .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+        return Ok(vec![OnnxValue::Float(out)]);
+    }
+
     let out =
         resize_2d(&x_c, out_h, out_w, mode).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
     Ok(vec![OnnxValue::Float(out)])
@@ -2866,5 +3274,150 @@ mod tests {
         // Window (0,0) covers 3x3=9 ones; (0,1) covers 3x2=6; (1,0) covers 2x3=6; (1,1) covers 2x2=4.
         let y_dw_v = y_dw[0].1.to_f32_vec(&backend).unwrap();
         assert_eq!(y_dw_v, vec![9.5, 6.5, 6.5, 4.5, 8.5, 5.5, 5.5, 3.5]);
+    }
+
+    #[test]
+    fn fast_conv_gemm_im2col_pad_maxpool_resize_match_reference() {
+        let backend = SequentialBackend;
+
+        // 1. Pointwise 1x1 Conv2d (batch=2, c_in=3, c_out=5 -> exercises 4-row + 1-row tail,
+        //    spatial=9x9=81 -> exercises NB=64 + NR=16 + rem=1 tail) with bias.
+        let (batch, c_in, c_out, h, w) = (2usize, 3, 5, 9, 9);
+        let x_data: Vec<f32> = (0..batch * c_in * h * w)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.25)
+            .collect();
+        let w_data: Vec<f32> = (0..c_out * c_in)
+            .map(|i| ((i % 7) as f32 - 3.0) * 0.5)
+            .collect();
+        let b_data: Vec<f32> = vec![0.1, -0.2, 0.3, -0.4, 0.5];
+        let pw_bytes = build_single_node_model(
+            pb_node("Conv", &["x", "w", "b"], &["y"], &[]),
+            &[
+                pb_tensor_f32("w", &[c_out as u64, c_in as u64, 1, 1], &w_data),
+                pb_tensor_f32("b", &[c_out as u64], &b_data),
+            ],
+            &["x"],
+            &["y"],
+        );
+        let pw_m = OnnxModel::<SequentialBackend>::from_bytes_with_limits(
+            &pw_bytes,
+            ParseLimits::default(),
+            &backend,
+        )
+        .unwrap();
+        let x_t = Tensor::from_slice_on([batch, c_in, h, w], &x_data, &backend).unwrap();
+        let y_pw = pw_m.run(&[("x", OnnxValue::Float(x_t))], &backend).unwrap()[0]
+            .1
+            .to_f32_vec(&backend)
+            .unwrap();
+        let hw = h * w;
+        for n in 0..batch {
+            for oc in 0..c_out {
+                for p in 0..hw {
+                    let mut ref_v = b_data[oc];
+                    for ic in 0..c_in {
+                        ref_v += w_data[oc * c_in + ic] * x_data[(n * c_in + ic) * hw + p];
+                    }
+                    let got = y_pw[(n * c_out + oc) * hw + p];
+                    assert!(
+                        (got - ref_v).abs() < 1e-5,
+                        "1x1 conv mismatch at ({n},{oc},{p}): got {got} vs ref {ref_v}"
+                    );
+                }
+            }
+        }
+
+        // 2. General group=1 3x3 Conv2d with stride=[2,2], dilation=[1,2], asymmetric pads=[1,0,0,1].
+        let (in_h, in_w) = (5usize, 6usize);
+        let x2_data: Vec<f32> = (0..2 * in_h * in_w).map(|i| (i as f32) * 0.1).collect();
+        let w2_data: Vec<f32> = (0..3 * 2 * 9)
+            .map(|i| ((i % 5) as f32 - 2.0) * 0.25)
+            .collect();
+        let b2_data = vec![1.0_f32, -1.0, 0.5];
+        let conv2_bytes = build_single_node_model(
+            pb_node(
+                "Conv",
+                &["x", "w", "b"],
+                &["y"],
+                &[
+                    pb_attr_ints("strides", &[2, 2]),
+                    pb_attr_ints("dilations", &[1, 2]),
+                    pb_attr_ints("pads", &[1, 0, 0, 1]),
+                ],
+            ),
+            &[
+                pb_tensor_f32("w", &[3, 2, 3, 3], &w2_data),
+                pb_tensor_f32("b", &[3], &b2_data),
+            ],
+            &["x"],
+            &["y"],
+        );
+        let conv2_m = OnnxModel::<SequentialBackend>::from_bytes_with_limits(
+            &conv2_bytes,
+            ParseLimits::default(),
+            &backend,
+        )
+        .unwrap();
+        let x2_t = Tensor::from_slice_on([1, 2, in_h, in_w], &x2_data, &backend).unwrap();
+        let y2_val = conv2_m
+            .run(&[("x", OnnxValue::Float(x2_t))], &backend)
+            .unwrap();
+        // out_h = (5 + 1 + 0 - 3)/2 + 1 = 2, eff_kw = 2*(3-1)+1 = 5, out_w = (6 + 0 + 1 - 5)/2 + 1 = 2
+        assert_eq!(y2_val[0].1.shape(), &[1, 3, 2, 2]);
+        let y2 = y2_val[0].1.to_f32_vec(&backend).unwrap();
+        for oc in 0..3 {
+            for oh in 0..2 {
+                for ow in 0..2 {
+                    let mut acc = b2_data[oc];
+                    for ic in 0..2 {
+                        for ky in 0..3 {
+                            let iy = (oh * 2 + ky) as isize - 1;
+                            if iy < 0 || iy >= in_h as isize {
+                                continue;
+                            }
+                            for kx in 0..3 {
+                                let ix = (ow * 2 + kx * 2) as isize;
+                                if ix < 0 || ix >= in_w as isize {
+                                    continue;
+                                }
+                                acc += x2_data[ic * in_h * in_w + iy as usize * in_w + ix as usize]
+                                    * w2_data[(oc * 2 + ic) * 9 + ky * 3 + kx];
+                            }
+                        }
+                    }
+                    let got = y2[oc * 4 + oh * 2 + ow];
+                    assert!(
+                        (got - acc).abs() < 1e-5,
+                        "3x3 im2col conv mismatch at ({oc},{oh},{ow}): got {got} vs ref {acc}"
+                    );
+                }
+            }
+        }
+
+        // 3. 4-D channel Pad fast path (like BlazeBlock skip connections) + spatial Pad fast path.
+        let pad_bytes = build_single_node_model(
+            pb_node("Pad", &["x", "pads"], &["y"], &[]),
+            &[pb_tensor_i64("pads", &[8], &[0, 0, 1, 0, 0, 1, 0, 1])],
+            &["x"],
+            &["y"],
+        );
+        let pad_m = OnnxModel::<SequentialBackend>::from_bytes_with_limits(
+            &pad_bytes,
+            ParseLimits::default(),
+            &backend,
+        )
+        .unwrap();
+        let xp = Tensor::from_slice_on([1, 1, 2, 2], &[1.0_f32, 2.0, 3.0, 4.0], &backend).unwrap();
+        let yp = pad_m.run(&[("x", OnnxValue::Float(xp))], &backend).unwrap();
+        assert_eq!(yp[0].1.shape(), &[1, 2, 3, 3]);
+        let ypv = yp[0].1.to_f32_vec(&backend).unwrap();
+        // Channel 0: top row zeros, then [1,2,0], [3,4,0]; Channel 1: all zeros.
+        assert_eq!(
+            ypv,
+            vec![
+                0.0, 0.0, 0.0, 1.0, 2.0, 0.0, 3.0, 4.0, 0.0, // ch 0
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // ch 1
+            ]
+        );
     }
 }
