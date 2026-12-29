@@ -384,3 +384,126 @@ fn sparse_mod_preserves_loop0_pretrained_parity_on_rezero_init() {
         "expected non-zero grad on mod_routers[0].weight"
     );
 }
+
+#[test]
+fn router_warmup_full_sequence_kl_supervises_prompt_tokens() {
+    let mut base = CausalLmConfig::tiny_scratch(259);
+    base.num_hidden_layers = 4;
+    base.num_attention_heads = 4;
+    base.num_key_value_heads = 2;
+    base.head_dim = 16;
+    base.hidden_size = 64;
+    base.intermediate_size = 128;
+    let teacher = CausalLm::<f32, MoiraiBackend>::new(base.clone(), 29).expect("teacher");
+    let looped_cfg = LoopedConfig {
+        base,
+        prelude_layers: 1,
+        core_blocks: 1,
+        num_loops: 2,
+        coda_layers: 1,
+        shared_kv_across_loops: true,
+        use_prelude_injection: true,
+        log_length_scale_alpha: 0.1,
+        rope_table_cap: 256,
+        mol: crate::looped::MolConfig {
+            target_avg_loops: 1.5,
+            ..crate::looped::MolConfig::default()
+        },
+        mod_cfg: crate::looped::ModConfig::default(),
+        moh: Some(MixtureOfHeadsConfig::kv_grouped(2, 1, 1)),
+        moe: None,
+        moe_upcycle: MoeUpcycleStrategy::ReZeroShared,
+    };
+    let mut student = LoopedCausalLm::<f32, MoiraiBackend>::from_causal_lm(
+        &teacher,
+        looped_cfg,
+        LoopInitStrategy::StridedFirst,
+        0,
+        7,
+    )
+    .expect("student");
+    let seq = [1usize, 5, 12, 3, 9];
+    let n = seq.len() - 1;
+    let k = 4usize;
+    let mut top_ids = Vec::with_capacity(n * k);
+    let mut top_lps = Vec::with_capacity(n * k);
+    for pos in 0..n {
+        for j in 0..k {
+            top_ids.push((pos * 7 + j * 3 + 2) as u32);
+            top_lps.push(-0.5 * (j as f32) - 0.1);
+        }
+        // Normalize logprobs over top-k slots.
+        let base_idx = pos * k;
+        let m = top_lps[base_idx..base_idx + k]
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        let lse = m + top_lps[base_idx..base_idx + k]
+            .iter()
+            .map(|&v| (v - m).exp())
+            .sum::<f32>()
+            .ln();
+        for lp in &mut top_lps[base_idx..base_idx + k] {
+            *lp -= lse;
+        }
+    }
+    // Even with ALL assistant_mask entries false, full-sequence teacher-KL must run
+    // (NOT fall back to CE and NOT skip kd_var).
+    let sample = LoopedDistillSample {
+        input_ids: seq[..n].to_vec(),
+        target_ids: seq[1..].to_vec(),
+        assistant_mask: vec![false; n],
+        teacher_top_ids: Some(top_ids),
+        teacher_top_logprobs: Some(top_lps),
+        top_k: k,
+        anchor_top_ids: None,
+        anchor_top_logprobs: None,
+        anchor_top_k: 0,
+    };
+    let cfg = RouterOracleConfig {
+        warmup_steps: 4,
+        soft_to_sparse: true,
+        oracle_weight: 0.0,
+        kd_weight: 1.0,
+        warmup_lr: 5e-3,
+        ..RouterOracleConfig::default()
+    };
+    let hist = run_router_oracle_warmup(&mut student, &[sample], &cfg, true).expect("warmup");
+    assert_eq!(hist.len(), 4);
+    assert!(hist.iter().all(|m| !m.used_ce_fallback));
+    assert!(
+        hist.iter().all(|m| m.kd_loss.is_finite() && m.kd_loss > 0.0),
+        "expected finite positive full-sequence teacher KL even when assistant_mask is all false: {hist:?}"
+    );
+
+    // Malformed top-K metadata must return Err cleanly (never panic) and still restore model state.
+    let bad = LoopedDistillSample {
+        input_ids: seq[..n].to_vec(),
+        target_ids: seq[1..].to_vec(),
+        assistant_mask: vec![true; n],
+        teacher_top_ids: Some(vec![1, 2]),
+        teacher_top_logprobs: Some(vec![-0.5, -0.5]),
+        top_k: k,
+        anchor_top_ids: None,
+        anchor_top_logprobs: None,
+        anchor_top_k: 0,
+    };
+    assert!(run_router_oracle_warmup(&mut student, &[bad], &cfg, true).is_err());
+    assert!(
+        (student.prelude[0]
+            .moh_gate
+            .as_ref()
+            .expect("moh")
+            .router
+            .config
+            .soft_to_sparse_alpha
+            - 1.0)
+            .abs()
+            < 1e-12,
+        "soft_to_sparse_alpha must be restored to 1.0 on early error"
+    );
+    assert!(
+        student.loop_adapters[0][0].residual_scale.grad.is_some(),
+        "loop_adapters must be restored even on early error"
+    );
+}

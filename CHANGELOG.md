@@ -7,6 +7,24 @@
 - `[patch]` `coeus-spatial` uses `gaia-cartesian` 0.6.1 and its Aequitas 0.14. The crate has not been published, so it stays at 0.1.0. `coeus_ops::spatial` re-exports it, so a caller that passes it a grid or a length needs those versions too.
 - `[minor]` `coeus-spatial`: errors are a `KernelError` instead of text. `arrival` and `seed_distance` take and return `Option` where they used two different large numbers for "none". `Measure`, `Operation` and `Samples` are `#[non_exhaustive]`. `coeus_ops::spatial::SpatialError::Invalid` holds a `KernelError`. `redistance_sample` returns the centre value unchanged where it has no neighbour to use, instead of 3.4e38.
 
+## [0.41.0] - 2026-12-29 - Cycle 25: Identity-Preserving `MoH` Soft-to-Sparse Scaling, Full-Sequence Teacher-KL Warmup, Separate Routing LR Group & Post-Distill Retention Telemetry
+
+### Added
+
+- `coeus-nn`: Fixed `MohHeadGate::compute_head_weights` `soft_to_sparse` attention attenuation (`crates/coeus-nn/src/attention/moh/mod.rs`) by applying exact dense-preserving `soft_scale = (1 - alpha) * (R / K) + alpha` strictly for `RouterScoreKind::Softmax` + `norm_topk_prob` (and matching `single_token_head_weights` for both `route_by_kv_group` and `per_query_head` modes, zero extra ops at `alpha = 1.0`, leaving `Sigmoid` and ReZero `routed_scale = 0.0` untouched).
+- `coeus-llm`: Upgraded `run_router_oracle_warmup` (`distill/router_oracle.rs`) to compute sparse teacher top-K KL over **all sequence positions** (`chunk_mask = None`, keeping `assistant_mask` for CE fallback), added upfront `(teacher_top_ids, teacher_top_logprobs, top_k)` validation mirroring `LoopedDistillTrainer`, and guaranteed `set_soft_to_sparse_alpha(1.0)` + `restore_after_router_warmup` run even on early `Err`.
+- `coeus-llm`: Added SemVer-safe `LoopedDistillTrainer::new_with_projectors_and_routing_lr_mult` (`looped.rs`) with dedicated `routing_and_scales` zero-weight-decay parameter group (`moh`, `moe.router`, `moe.routed_scale`, `loop_adapters`, `mol_halting_gates`, `mod_routers`, `model.nar_mask_embed`, `.lora_`), `scheduler_base_lr` ratio preservation, overflow checks, and fixed SwiGLU `gate_proj` weight decay classification.
+- `coeus-llm`: Added `--routing-lr-mult` CLI flag (default `1.0`), accurate Stage 1b `trainable=... / ...` accounting (including `nar_mask_embed`), and post-distill `Post-distill retention: KL=... (delta=...) NLL=...` telemetry when `--retention-eval` is enabled (`teacher_opt` kept alive across Stage 1 and freed before Stage 2 GRPO / quantized Metal export).
+
+### Validation (Real `Qwen/Qwen3-0.6B`, Apple M4 Max, Non-Leaked v7 Corpus `max_jaccard=0.280`)
+
+- **Bench 4 (`2+4×3+2` Full-4D `q4-q8` linear router, `B=8`)**: AR **`2,105.2 agg tok/s`** (`3.80 ms/step`, **+4.8%** vs C24 `2,009.4`), `Jacobi K=8` `271.0 tok/s`, `steady_misses=+0, pool_misses=+0`.
+- **Bench 1 (`0+28×2+0`, `--freeze-backbone`, `MoH 4+2=75%`, `moe top-1`, `trainable=178.1M/774.2M=23.0%`, `lr=2e-4, mult=5.0, distill=288`)**: `Pre-warmup KL=1.79270 -> Post-warmup KL=0.76150 (-1.03120) -> Post-distill KL=0.99158 (NLL 4.71 -> 2.79)`. AR `1/6` (`73.2 tok/s`, closed `<think>\n\n</think>` 6/6, `dot` pass), `DiffusionExact K=4` `1/6` (`57.9 tok/s`, `exact_parity=5/6`).
+- **Bench 2 (`0+28×2+0`, matched C24 arch `MoH 4+3=87.5%`, `moe top-2`, `--freeze-backbone`, `trainable=179.9M/776.0M=23.2%`, `lr=1e-4, mult=2.0, distill=192`)**: `Pre-warmup KL=0.89465 -> Post-warmup KL=0.36339 (-0.53126, -14.5% vs C24 0.42486) -> Post-distill KL=0.50754 (NLL 4.36 -> 3.29)`. AR `0/6` (`51.8 tok/s`), `DiffusionExact K=4` `0/6` (`43.3 tok/s`, **`exact_parity=6/6`**).
+- **Bench 3 (matched C24 arch, `--freeze-backbone`, `lr=5e-5, mult=3.0, distill=288`)**: `Pre-warmup KL=0.89465 -> Post-warmup KL=0.36339 -> Post-distill KL=0.47603 (NLL 4.36 -> 3.35)`. AR `1/6` (`50.5 tok/s`, `dot` pass), `DiffusionExact K=4` `1/6` (`38.0 tok/s`, `exact_parity=5/6`).
+- **Bench 5 (controlled A/B vs C24 Bench B, exact C24 flags, unfrozen `trainable=620.4M/776.0M=79.9%`, `lr=2.5e-5, distill=288`)**: `Pre-warmup KL=0.89465 -> Post-warmup KL=0.44191 (-0.45274) -> Post-distill KL=2.17171 (delta=+1.27706, NLL 4.63 -> 1.98)`. AR **`5/6`** (`51.9 tok/s`, `avg_loops=1.37`, clean `Z = ρ * c` and no `"thermal inertial cavitation"`), `DiffusionExact K=4` **`5/6`** (**`exact_parity=6/6`**, **`57.7 mean tok/s`**, peak **`65.4`**, `mean_tok/step=1.29`, `mean_accept=54.7%`; only miss was `MI` omitting keyword `"cavitation"`).
+- **Key finding**: `--freeze-backbone` kept `Post-distill KL` **4.6× lower** than unfrozen (`0.476` vs `2.172`), while demonstrating that the `176M` newly-initialized `ReZeroShared` routed experts (`4×512`) still overfit 48 records (`~73K params/token`) at `lr=5e-5..2e-4` and must be frozen or heavily regularized alongside `kd_w=0.25` in Cycle 26.
+
 ## [0.40.0] - 2026-12-28 - Cycle 24: Repetition Elimination via Leakage-Free NAR Masking, Smooth Unlikelihood Loss & Parallel-Locking Guard
 
 ### Added

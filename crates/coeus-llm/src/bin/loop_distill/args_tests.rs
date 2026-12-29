@@ -499,3 +499,24 @@ fn parse_loop_distill_accepts_diffusion_exact_nar_mode() {
     .expect("not help");
     assert_eq!(alias.nar_mode, super::args::NarCliMode::DiffusionExact);
 }
+
+#[test]
+fn parse_loop_distill_routing_lr_mult_and_validation() {
+    let default = parse_loop_distill_args(&to_vec(&["--scratch"]))
+        .expect("default")
+        .expect("not help");
+    assert!((default.routing_lr_mult - 1.0).abs() < 1e-12);
+
+    let custom = parse_loop_distill_args(&to_vec(&["--scratch", "--routing-lr-mult", "5.0"]))
+        .expect("valid routing-lr-mult")
+        .expect("not help");
+    assert!((custom.routing_lr_mult - 5.0).abs() < 1e-12);
+
+    for bad in ["0", "-1.5", "NaN", "inf"] {
+        assert!(
+            parse_loop_distill_args(&to_vec(&["--scratch", "--routing-lr-mult", bad]))
+                .expect_err(&format!("invalid routing-lr-mult '{bad}' must fail"))
+                .contains("> 0")
+        );
+    }
+}

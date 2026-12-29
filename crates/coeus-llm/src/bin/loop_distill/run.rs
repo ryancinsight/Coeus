@@ -171,7 +171,7 @@ where
         + 'static,
 {
     let quant_eval = args.dtype.is_quant();
-    let (teacher_opt, tokenizer, base_cfg) = if args.scratch {
+    let (mut teacher_opt, tokenizer, base_cfg) = if args.scratch {
         let tok = ByteTokenizer;
         let mut cfg = CausalLmConfig::tiny_scratch(tok.vocab_size());
         if quant_eval {
@@ -503,7 +503,7 @@ where
         None,
     )?;
     if !args.retention_eval {
-        drop(teacher_opt);
+        teacher_opt = None;
         super::router_warmup::maybe_run_router_warmup(args, &mut model, &prepared)?;
     } else {
         super::router_warmup::maybe_run_router_warmup(args, &mut model, &prepared)?;
@@ -517,7 +517,9 @@ where
                 pre_kl,
             )?;
         }
-        drop(teacher_opt);
+        // Opt-in `--retention-eval` keeps `teacher_opt` (~2.4 GiB f32 for Qwen3-0.6B)
+        // alive across Stage 1 so `Post-distill retention` can be measured before freeing
+        // teacher GPU memory ahead of Stage 2 GRPO and quantized Metal export/eval.
     }
     if preserve_zero_d2h {
         model.freeze_sparse_incompatible_adapters()?;
@@ -547,14 +549,15 @@ where
         };
 
         write_line(&format!(
-            "--- Stage 1: Distillation ({} samples, ce={:.2}, kd={:.2}, anchor_kl={:.2}, hid={:.2}, freeze_bb={}, warmup={}) ---",
+            "--- Stage 1: Distillation ({} samples, ce={:.2}, kd={:.2}, anchor_kl={:.2}, hid={:.2}, freeze_bb={}, warmup={}, routing_lr_mult={:.2}) ---",
             prepared.len(),
             eff_ce_w,
             eff_kd_w,
             eff_anchor_w,
             eff_hid_w,
             args.freeze_backbone,
-            args.adapter_warmup_steps
+            args.adapter_warmup_steps,
+            args.routing_lr_mult,
         ))
         .map_err(|e| e.to_string())?;
 
@@ -567,6 +570,8 @@ where
         let mut global_step = 0usize;
         if warmup > 0 {
             model.freeze_core_for_adapter_stage()?;
+            // Stage 1a adapter warmup intentionally uses `args.lr * 3.0` with default mult 1.0
+            // to avoid compounding `3 * routing_lr_mult`.
             let mut wt = LoopedDistillTrainer::new_with_projectors(
                 &model,
                 args.lr * 3.0,
@@ -639,11 +644,31 @@ where
                 ))
                 .map_err(|e| e.to_string())?;
             }
+            let mask_embed_params = model
+                .nar_mask_embed
+                .as_ref()
+                .map_or(0, |(_, v)| v.tensor.numel());
+            let total_model_params = stats.looped_params + mask_embed_params;
+            let trainable_params: usize = model
+                .trainable_named_parameters()
+                .iter()
+                .map(|p| p.var.tensor.numel())
+                .sum();
+            let trainable_pct = if total_model_params > 0 {
+                100.0 * (trainable_params as f64) / (total_model_params as f64)
+            } else {
+                0.0
+            };
+            write_line(&format!(
+                "  Stage 1b trainable={} / {} ({:.1}%), routing_lr_mult={:.2}",
+                trainable_params, total_model_params, trainable_pct, args.routing_lr_mult
+            ))
+            .map_err(|e| e.to_string())?;
             let stage1b_projs = match carried_projs {
                 Some(p) => Some(p),
                 None => make_projs(eff_hid_w)?,
             };
-            let mut trainer = LoopedDistillTrainer::new_with_projectors(
+            let mut trainer = LoopedDistillTrainer::new_with_projectors_and_routing_lr_mult(
                 &model,
                 args.lr,
                 0.0,
@@ -653,6 +678,7 @@ where
                 loss_cfg,
                 eff_hid_w,
                 stage1b_projs,
+                args.routing_lr_mult,
             )?;
             trainer.set_unlikelihood(args.unlikelihood_weight, args.unlikelihood_window)?;
             for local in 0..remaining {
@@ -689,6 +715,18 @@ where
             }
         }
     }
+
+    if args.retention_eval && args.distill_steps > 0 {
+        let _ = super::router_warmup::maybe_eval_retention(
+            args,
+            teacher_opt.as_ref(),
+            &model,
+            &prepared,
+            "Post-distill",
+            pre_kl,
+        )?;
+    }
+    drop(teacher_opt);
 
     // Stage 2: GRPO verifiable-reward RL.
     run_loop_distill_grpo_stage(

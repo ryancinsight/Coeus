@@ -359,79 +359,136 @@ where
     let steps = cfg.warmup_steps;
     let mut history = Vec::with_capacity(steps);
 
-    for step in 0..steps {
-        let alpha = if cfg.soft_to_sparse {
-            if steps <= 1 {
-                1.0
+    let loop_res: Result<(), String> = (|| {
+        for step in 0..steps {
+            let alpha = if cfg.soft_to_sparse {
+                if steps <= 1 {
+                    1.0
+                } else {
+                    let ramp_steps = ((steps * 3) / 4).max(1);
+                    ((step as f64) / (ramp_steps as f64)).min(1.0)
+                }
             } else {
-                let ramp_steps = ((steps * 3) / 4).max(1);
-                ((step as f64) / (ramp_steps as f64)).min(1.0)
+                1.0
+            };
+            model.set_soft_to_sparse_alpha(alpha);
+            let sample = &samples[step % samples.len()];
+            let seq = sample.input_ids.len();
+            if seq == 0 || sample.target_ids.len() != seq || sample.assistant_mask.len() != seq {
+                return Err(
+                    "RouterOracle warmup sample length mismatch or empty sequence".to_owned(),
+                );
             }
-        } else {
-            1.0
-        };
-        model.set_soft_to_sparse_alpha(alpha);
-        let sample = &samples[step % samples.len()];
-        let seq = sample.input_ids.len();
-        if seq == 0 || sample.target_ids.len() != seq || sample.assistant_mask.len() != seq {
-            return Err("RouterOracle warmup sample length mismatch or empty sequence".to_owned());
-        }
-        opt.zero_grad().map_err(|e| e.to_string())?;
-
-        let masked_targets: Vec<usize> = sample
-            .target_ids
-            .iter()
-            .zip(sample.assistant_mask.iter())
-            .map(|(&t, &m)| if m { t } else { usize::MAX })
-            .collect();
-        let total_active = sample.assistant_mask.iter().filter(|&&m| m).count();
-
-        let mut inner_err: Option<String> = None;
-        let used_ce_fallback = sample.teacher_top_ids.is_none()
-            || sample.teacher_top_logprobs.is_none()
-            || sample.top_k == 0;
-        let batch_res = backend.with_batch(|_| {
-            let step_res: Result<_, String> = (|| {
-                let aux = model.forward_with_hidden_taps_and_aux(&sample.input_ids, 1, 0, None)?;
-                let d_model = aux.hidden.tensor.shape()[2];
-                let mut kd_var: Option<Var<f32, B>> = None;
-
-                if total_active > 0 && cfg.kd_weight > 0.0 {
-                    let active_f64 = <f64 as FloatElement>::from_count(total_active);
-                    let mut c0 = 0usize;
-                    while c0 < seq {
-                        let c1 = (c0 + chunk_toks).min(seq);
-                        let chunk_mask = &sample.assistant_mask[c0..c1];
-                        let chunk_active = chunk_mask.iter().filter(|&&m| m).count();
-                        if chunk_active == 0 {
-                            c0 = c1;
-                            continue;
+            if cfg.kd_weight > 0.0 {
+                match (&sample.teacher_top_ids, &sample.teacher_top_logprobs) {
+                    (Some(ids), Some(lps)) if sample.top_k > 0 => {
+                        if sample.top_k > vocab {
+                            return Err(format!(
+                                "sparse teacher top_k ({}) exceeds vocab_size ({vocab})",
+                                sample.top_k
+                            ));
                         }
-                        let clen = c1 - c0;
-                        let frac = <f64 as FloatElement>::from_count(chunk_active) / active_f64;
-                        let h_chunk =
-                            coeus_autograd::slice(&aux.hidden, &[(0, 1), (c0, c1), (0, d_model)])
-                                .map_err(|e| e.to_string())?;
-                        let h_2d = coeus_autograd::reshape(&h_chunk, [clen, d_model])
-                            .map_err(|e| e.to_string())?;
-                        let logits_chunk =
-                            model.project_lm_head(&h_2d).map_err(|e| e.to_string())?;
+                        let expected = seq
+                            .checked_mul(sample.top_k)
+                            .ok_or_else(|| "seq * top_k overflows usize".to_owned())?;
+                        if ids.len() != expected || lps.len() != expected {
+                            return Err(format!(
+                                "sparse teacher top-K length mismatch: expected {expected} (seq={seq}, top_k={}), got ids={} logprobs={}",
+                                sample.top_k,
+                                ids.len(),
+                                lps.len()
+                            ));
+                        }
+                    }
+                    (Some(ids), Some(lps)) if !ids.is_empty() || !lps.is_empty() => {
+                        return Err(
+                            "sparse teacher top_k must be > 0 when teacher_top_ids/logprobs are non-empty"
+                                .to_owned(),
+                        );
+                    }
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(
+                            "sparse teacher_top_ids and teacher_top_logprobs must both be Some or both None"
+                                .to_owned(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            opt.zero_grad().map_err(|e| e.to_string())?;
 
-                        let raw = if let (Some(ref t_ids), Some(ref t_lps)) =
-                            (&sample.teacher_top_ids, &sample.teacher_top_logprobs)
-                        {
-                            if sample.top_k > 0 {
-                                let k = sample.top_k;
-                                distillation_kl_loss_sparse_topk(
-                                    &logits_chunk,
-                                    &t_ids[c0 * k..c1 * k],
-                                    &t_lps[c0 * k..c1 * k],
-                                    k,
-                                    temp,
-                                    DivergenceKind::ForwardKl,
-                                    Some(chunk_mask),
-                                )
-                                .map_err(|e| e.to_string())?
+            let masked_targets: Vec<usize> = sample
+                .target_ids
+                .iter()
+                .zip(sample.assistant_mask.iter())
+                .map(|(&t, &m)| if m { t } else { usize::MAX })
+                .collect();
+            let total_active = sample.assistant_mask.iter().filter(|&&m| m).count();
+
+            let mut inner_err: Option<String> = None;
+            let used_ce_fallback = sample.teacher_top_ids.is_none()
+                || sample.teacher_top_logprobs.is_none()
+                || sample.top_k == 0;
+            let batch_res = backend.with_batch(|_| {
+                let step_res: Result<_, String> = (|| {
+                    let aux =
+                        model.forward_with_hidden_taps_and_aux(&sample.input_ids, 1, 0, None)?;
+                    let d_model = aux.hidden.tensor.shape()[2];
+                    let mut kd_var: Option<Var<f32, B>> = None;
+
+                    if cfg.kd_weight > 0.0 && (!used_ce_fallback || total_active > 0) {
+                        let denom = if used_ce_fallback { total_active } else { seq };
+                        let denom_f64 = <f64 as FloatElement>::from_count(denom);
+                        let mut c0 = 0usize;
+                        while c0 < seq {
+                            let c1 = (c0 + chunk_toks).min(seq);
+                            let chunk_mask = &sample.assistant_mask[c0..c1];
+                            let chunk_active = if used_ce_fallback {
+                                chunk_mask.iter().filter(|&&m| m).count()
+                            } else {
+                                c1 - c0
+                            };
+                            if chunk_active == 0 {
+                                c0 = c1;
+                                continue;
+                            }
+                            let clen = c1 - c0;
+                            let frac = <f64 as FloatElement>::from_count(chunk_active) / denom_f64;
+                            let h_chunk = coeus_autograd::slice(
+                                &aux.hidden,
+                                &[(0, 1), (c0, c1), (0, d_model)],
+                            )
+                            .map_err(|e| e.to_string())?;
+                            let h_2d = coeus_autograd::reshape(&h_chunk, [clen, d_model])
+                                .map_err(|e| e.to_string())?;
+                            let logits_chunk =
+                                model.project_lm_head(&h_2d).map_err(|e| e.to_string())?;
+
+                            let raw = if let (Some(ref t_ids), Some(ref t_lps)) =
+                                (&sample.teacher_top_ids, &sample.teacher_top_logprobs)
+                            {
+                                if sample.top_k > 0 {
+                                    let k = sample.top_k;
+                                    // Full-sequence teacher-KL supervises both prompt/prefill and
+                                    // assistant positions for MoH/MoE/MoL/MoD routing.
+                                    distillation_kl_loss_sparse_topk(
+                                        &logits_chunk,
+                                        &t_ids[c0 * k..c1 * k],
+                                        &t_lps[c0 * k..c1 * k],
+                                        k,
+                                        temp,
+                                        DivergenceKind::ForwardKl,
+                                        None,
+                                    )
+                                    .map_err(|e| e.to_string())?
+                                } else {
+                                    masked_cross_entropy_loss(
+                                        &logits_chunk,
+                                        &masked_targets[c0..c1],
+                                        usize::MAX,
+                                    )
+                                    .map_err(|e| e.to_string())?
+                                }
                             } else {
                                 masked_cross_entropy_loss(
                                     &logits_chunk,
@@ -439,112 +496,110 @@ where
                                     usize::MAX,
                                 )
                                 .map_err(|e| e.to_string())?
-                            }
-                        } else {
-                            masked_cross_entropy_loss(
-                                &logits_chunk,
-                                &masked_targets[c0..c1],
-                                usize::MAX,
-                            )
-                            .map_err(|e| e.to_string())?
-                        };
-                        let w = scalar_var(cfg.kd_weight * frac, &backend)?;
-                        let scaled = coeus_autograd::mul(&raw, &w).map_err(|e| e.to_string())?;
-                        add_opt_loss(&mut kd_var, scaled)?;
-                        c0 = c1;
+                            };
+                            let w = scalar_var(cfg.kd_weight * frac, &backend)?;
+                            let scaled =
+                                coeus_autograd::mul(&raw, &w).map_err(|e| e.to_string())?;
+                            add_opt_loss(&mut kd_var, scaled)?;
+                            c0 = c1;
+                        }
+                    }
+
+                    let mut oracle_var: Option<Var<f32, B>> = None;
+                    if cfg.oracle_weight > 0.0 {
+                        let mut aux_sum: Option<Var<f32, B>> = None;
+                        for term in [
+                            aux.mol_budget_loss,
+                            aux.mod_aux_loss,
+                            aux.moh_aux_loss,
+                            aux.moe_aux_loss,
+                            aux.router_z_loss,
+                        ] {
+                            add_opt_loss(&mut aux_sum, term)?;
+                        }
+                        if let Some(s) = aux_sum {
+                            let ow = scalar_var(cfg.oracle_weight, &backend)?;
+                            let scaled = coeus_autograd::mul(&s, &ow).map_err(|e| e.to_string())?;
+                            oracle_var = Some(scaled);
+                        }
+                    }
+
+                    let kd_v = match kd_var {
+                        Some(ref v) => scalar_value(v)?,
+                        None => 0.0,
+                    };
+                    let oracle_v = match oracle_var {
+                        Some(ref v) => scalar_value(v)?,
+                        None => 0.0,
+                    };
+                    let mut total_var: Option<Var<f32, B>> = None;
+                    if let Some(kv) = kd_var {
+                        add_opt_loss(&mut total_var, kv)?;
+                    }
+                    if let Some(ov) = oracle_var {
+                        add_opt_loss(&mut total_var, ov)?;
+                    }
+                    let loss_var =
+                        total_var.ok_or_else(|| "no warmup loss terms active".to_owned())?;
+                    let total_v = scalar_value(&loss_var)?;
+                    loss_var.backward().map_err(|e| e.to_string())?;
+                    Ok((
+                        total_v,
+                        kd_v,
+                        oracle_v,
+                        aux.moh_slot_loads,
+                        aux.moe_slot_loads,
+                    ))
+                })();
+                match step_res {
+                    Ok(v) => Ok(Some(v)),
+                    Err(e) => {
+                        inner_err = Some(e);
+                        Ok(None)
                     }
                 }
+            });
+            let (total_val, kd_val, oracle_val, moh_loads, moe_loads) = match (inner_err, batch_res)
+            {
+                (Some(err), _) => return Err(err),
+                (None, Err(e)) => return Err(e.to_string()),
+                (None, Ok(Some(v))) => v,
+                (None, Ok(None)) => {
+                    return Err("router warmup batch returned no result".to_owned());
+                }
+            };
 
-                let mut oracle_var: Option<Var<f32, B>> = None;
-                if cfg.oracle_weight > 0.0 {
-                    let mut aux_sum: Option<Var<f32, B>> = None;
-                    for term in [
-                        aux.mol_budget_loss,
-                        aux.mod_aux_loss,
-                        aux.moh_aux_loss,
-                        aux.moe_aux_loss,
-                        aux.router_z_loss,
-                    ] {
-                        add_opt_loss(&mut aux_sum, term)?;
-                    }
-                    if let Some(s) = aux_sum {
-                        let ow = scalar_var(cfg.oracle_weight, &backend)?;
-                        let scaled = coeus_autograd::mul(&s, &ow).map_err(|e| e.to_string())?;
-                        oracle_var = Some(scaled);
-                    }
-                }
-
-                let kd_v = match kd_var {
-                    Some(ref v) => scalar_value(v)?,
-                    None => 0.0,
-                };
-                let oracle_v = match oracle_var {
-                    Some(ref v) => scalar_value(v)?,
-                    None => 0.0,
-                };
-                let mut total_var: Option<Var<f32, B>> = None;
-                if let Some(kv) = kd_var {
-                    add_opt_loss(&mut total_var, kv)?;
-                }
-                if let Some(ov) = oracle_var {
-                    add_opt_loss(&mut total_var, ov)?;
-                }
-                let loss_var = total_var.ok_or_else(|| "no warmup loss terms active".to_owned())?;
-                let total_v = scalar_value(&loss_var)?;
-                loss_var.backward().map_err(|e| e.to_string())?;
-                Ok((
-                    total_v,
-                    kd_v,
-                    oracle_v,
-                    aux.moh_slot_loads,
-                    aux.moe_slot_loads,
-                ))
-            })();
-            match step_res {
-                Ok(v) => Ok(Some(v)),
-                Err(e) => {
-                    inner_err = Some(e);
-                    Ok(None)
-                }
-            }
-        });
-        let (total_val, kd_val, oracle_val, moh_loads, moe_loads) = match (inner_err, batch_res) {
-            (Some(err), _) => return Err(err),
-            (None, Err(e)) => return Err(e.to_string()),
-            (None, Ok(Some(v))) => v,
-            (None, Ok(None)) => {
-                return Err("router warmup batch returned no result".to_owned());
-            }
-        };
-
-        let grad_norm_t = opt
-            .clip_grad_norm(cfg.max_grad_norm as f32)
-            .map_err(|e| e.to_string())?;
-        let gnorm = f32::to_f64(grad_norm_t);
-        if gnorm.is_finite() {
-            let mut live_vars = model.trainable_vars_mut();
-            if live_vars.len() != param_count {
-                return Err(format!(
-                    "router warmup trainable param mismatch: model={}, opt={param_count}",
-                    live_vars.len()
-                ));
-            }
-            opt.step_external(&mut live_vars)
+            let grad_norm_t = opt
+                .clip_grad_norm(cfg.max_grad_norm as f32)
                 .map_err(|e| e.to_string())?;
+            let gnorm = f32::to_f64(grad_norm_t);
+            if gnorm.is_finite() {
+                let mut live_vars = model.trainable_vars_mut();
+                if live_vars.len() != param_count {
+                    return Err(format!(
+                        "router warmup trainable param mismatch: model={}, opt={param_count}",
+                        live_vars.len()
+                    ));
+                }
+                opt.step_external(&mut live_vars)
+                    .map_err(|e| e.to_string())?;
+            }
+            model.update_load_balance_biases(&moh_loads, &moe_loads);
+            history.push(RouterOracleStepMetrics {
+                total_loss: total_val,
+                kd_loss: kd_val,
+                used_ce_fallback,
+                oracle_loss: oracle_val,
+                soft_alpha: alpha,
+                grad_norm: gnorm,
+            });
         }
-        model.update_load_balance_biases(&moh_loads, &moe_loads);
-        history.push(RouterOracleStepMetrics {
-            total_loss: total_val,
-            kd_loss: kd_val,
-            used_ce_fallback,
-            oracle_loss: oracle_val,
-            soft_alpha: alpha,
-            grad_norm: gnorm,
-        });
-    }
+        Ok(())
+    })();
 
     model.set_soft_to_sparse_alpha(1.0);
     model.restore_after_router_warmup(keep_backbone_frozen)?;
+    loop_res?;
     Ok(history)
 }
 

@@ -23,7 +23,7 @@ pub use layer::{
 };
 
 use crate::module::ModuleError;
-use crate::routing::{RouterConfig, RouterStabilityMetrics, SparseRouter};
+use crate::routing::{RouterConfig, RouterScoreKind, RouterStabilityMetrics, SparseRouter};
 use coeus_autograd::{Parameter, Var};
 use coeus_core::{BackendError, Float, FloatElement, MoiraiBackend, NumericElement};
 use coeus_tensor::Tensor;
@@ -444,10 +444,33 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         let backend = B::default();
 
         let dec = self.router.route(x)?;
-        let scaled_routed = coeus_autograd::mul(&dec.weights, &self.routed_scale)?;
         let shared_slots = self.config.num_shared_heads;
         let routed_slots = self.config.router.num_slots;
         let total_slots = shared_slots + routed_slots;
+        let alpha = self.router.config.soft_to_sparse_alpha;
+        let soft_scale = if self.router.config.score_kind == RouterScoreKind::Softmax
+            && self.router.config.norm_topk_prob
+            && alpha < 1.0 - 1e-12
+            && routed_slots > self.config.top_k_routed
+            && self.config.top_k_routed > 0
+        {
+            (1.0 - alpha)
+                * (<f64 as FloatElement>::from_count(routed_slots)
+                    / <f64 as FloatElement>::from_count(self.config.top_k_routed))
+                + alpha
+        } else {
+            1.0
+        };
+        let base_scaled = coeus_autograd::mul(&dec.weights, &self.routed_scale)?;
+        let scaled_routed = if (soft_scale - 1.0).abs() > 1e-12 {
+            let ss_v = Var::new(
+                Tensor::full_on([1], <T as FloatElement>::from_f64(soft_scale), &backend)?,
+                false,
+            )?;
+            coeus_autograd::mul(&base_scaled, &ss_v)?
+        } else {
+            base_scaled
+        };
 
         // Place routed slots into `[shared_slots..total_slots]` via constant matmul
         // and add fixed shared weights into `[0..shared_slots]` (universal autograd
@@ -514,7 +537,8 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                             let g = shared_slots + slot;
                             active_kv_groups.push(g);
                             for r in 0..n_rep {
-                                single_token_head_weights[g * n_rep + r] = wt * r_scale;
+                                single_token_head_weights[g * n_rep + r] =
+                                    wt * r_scale * soft_scale;
                             }
                         }
                     }
@@ -544,7 +568,7 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                         let wt = <T as NumericElement>::to_f64(w_val);
                         if wt.abs() > 1e-12 {
                             let h = shared_slots + slot;
-                            single_token_head_weights[h] = wt * r_scale;
+                            single_token_head_weights[h] = wt * r_scale * soft_scale;
                             kv_seen[h / n_rep] = true;
                         }
                     }

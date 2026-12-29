@@ -15,7 +15,7 @@ pub(crate) enum NarCliMode {
     DiffusionExact,
 }
 
-pub(crate) const LOOP_DISTILL_USAGE: &str = "loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--dtype f32|q4|q4-q8|q8] [--batch-size <1..=8>] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--init strided|average|middle] [--shared-kv | --no-shared-kv] [--no-mol] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--mod-decode-threshold 0.5] [--sparse-mol] [--sparse-mod] [--moh] [--moh-shared <n>] [--moh-top-k <k>] [--moh-per-head] [--moh-rezero] [--moh-routed-window <w>] [--moe] [--moe-experts <n>] [--moe-top-k <k>] [--moe-shared <n>] [--moe-inter <d>] [--moe-upcycle rezero|split|clustered] [--router-mlp-hidden <r>] [--router-oracle-weight <w>] [--router-warmup-steps <n>] [--router-warmup-lr <lr>] [--soft-to-sparse] [--retention-eval] [--replay <jsonl>] [--distill-steps 24] [--adapter-warmup-steps 0] [--freeze-backbone] [--ce-weight 0.5] [--kd-weight 0.5] [--anchor-kl 0.0] [--hidden-weight 0.5] [--unlikelihood-weight 0.0] [--unlikelihood-window 32] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--nar-mode none|jacobi|block-diffusion|diffusion-exact] [--nar-block-size <2..=8>] [--nar-confidence <f32>] [--nar-mask-prob <f32>] [--nar-mask-token-id <id>] [--nar-refinement-steps <n>] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain|llama3]";
+pub(crate) const LOOP_DISTILL_USAGE: &str = "loop-distill [--model-dir <dir> | --scratch] [--device cpu|metal] [--dtype f32|q4|q4-q8|q8] [--batch-size <1..=8>] [--prelude 2] [--core-blocks 4] [--loops 6] [--coda 2] [--init strided|average|middle] [--shared-kv | --no-shared-kv] [--no-mol] [--lora-rank 8] [--mol-target 3.5] [--mol-exit-threshold 0.85] [--mod-capacity 0.5] [--mod-decode-threshold 0.5] [--sparse-mol] [--sparse-mod] [--moh] [--moh-shared <n>] [--moh-top-k <k>] [--moh-per-head] [--moh-rezero] [--moh-routed-window <w>] [--moe] [--moe-experts <n>] [--moe-top-k <k>] [--moe-shared <n>] [--moe-inter <d>] [--moe-upcycle rezero|split|clustered] [--router-mlp-hidden <r>] [--router-oracle-weight <w>] [--router-warmup-steps <n>] [--router-warmup-lr <lr>] [--soft-to-sparse] [--retention-eval] [--replay <jsonl>] [--distill-steps 24] [--adapter-warmup-steps 0] [--freeze-backbone] [--ce-weight 0.5] [--kd-weight 0.5] [--anchor-kl 0.0] [--hidden-weight 0.5] [--unlikelihood-weight 0.0] [--unlikelihood-window 32] [--grpo-steps 4] [--group-size 2] [--lr 3e-4] [--routing-lr-mult 1.0] [--nar-mode none|jacobi|block-diffusion|diffusion-exact] [--nar-block-size <2..=8>] [--nar-confidence <f32>] [--nar-mask-prob <f32>] [--nar-mask-token-id <id>] [--nar-refinement-steps <n>] [--eval-answers] [--prompt <text>] [--max-new-tokens 256] [--template chatml|plain|llama3]";
 
 #[derive(Debug, Clone)]
 pub(crate) struct LoopDistillArgs {
@@ -69,6 +69,7 @@ pub(crate) struct LoopDistillArgs {
     pub(crate) grpo_steps: usize,
     pub(crate) group_size: usize,
     pub(crate) lr: f64,
+    pub(crate) routing_lr_mult: f64,
     pub(crate) eval_answers: bool,
     pub(crate) prompt: String,
     pub(crate) max_new_tokens: Option<usize>,
@@ -172,6 +173,7 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
     let mut grpo_steps = None;
     let mut group_size = None;
     let mut lr = None;
+    let mut routing_lr_mult = None;
     let mut eval_answers = false;
     let mut prompt = None;
     let mut max_new_tokens = None;
@@ -499,6 +501,14 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
                     flag,
                 )?;
             }
+            "--routing-lr-mult" => {
+                let raw = take_flag_value(args, &mut i, flag, inline)?;
+                set_once(
+                    &mut routing_lr_mult,
+                    parse_f64_with(raw, flag, "> 0", |v| v > 0.0)?,
+                    flag,
+                )?;
+            }
             "--prompt" => {
                 set_once(
                     &mut prompt,
@@ -678,6 +688,7 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
         grpo_steps: grpo_steps.unwrap_or(4),
         group_size: group_size.unwrap_or(2),
         lr: lr.unwrap_or(3e-4),
+        routing_lr_mult: routing_lr_mult.unwrap_or(1.0),
         eval_answers,
         prompt: prompt.unwrap_or_else(|| {
             "State the formula for specific acoustic impedance Z in terms of density and sound speed, and give its SI unit."
