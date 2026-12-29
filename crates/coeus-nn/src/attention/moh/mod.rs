@@ -54,8 +54,14 @@ pub struct MixtureOfHeadsConfig {
     /// `routed_window_size` is `Some`.
     pub routed_sink_tokens: usize,
     /// Number of leading transformer blocks kept dense (without MoH routing).
+    ///
+    /// Callers such as `LoopedCausalLm` enforce
+    /// `skip_first_layers + skip_last_layers < total_blocks`.
     pub skip_first_layers: usize,
     /// Number of trailing transformer blocks kept dense (without MoH routing).
+    ///
+    /// Callers such as `LoopedCausalLm` enforce
+    /// `skip_first_layers + skip_last_layers < total_blocks`.
     pub skip_last_layers: usize,
 }
 

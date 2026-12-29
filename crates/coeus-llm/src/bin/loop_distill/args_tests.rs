@@ -588,4 +588,24 @@ fn parse_loop_distill_moh_skip_first_and_last() {
 
     assert!(parse_loop_distill_args(&to_vec(&["--scratch", "--moh-skip-first", "-1"])).is_err());
     assert!(parse_loop_distill_args(&to_vec(&["--scratch", "--moh-skip-last", "abc"])).is_err());
+    assert!(parse_loop_distill_args(&to_vec(&[
+        "--scratch",
+        "--moh-skip-first",
+        "1",
+        "--moh-skip-first=2"
+    ]))
+    .is_err());
+    let zero_skip = parse_loop_distill_args(&to_vec(&[
+        "--scratch",
+        "--moh-skip-first",
+        "0",
+        "--moh-skip-last",
+        "0",
+    ]))
+    .expect("zero skip")
+    .expect("not help");
+    assert!(
+        !zero_skip.moh_enabled,
+        "0 skip must not implicitly enable MoH"
+    );
 }

@@ -1390,13 +1390,24 @@ fn metal_mixed_dense_boundary_and_interior_moh_parity_and_zero_steady_misses() {
         }
     }
 
+    let prompt: Vec<usize> = vec![3, 7, 11, 13, 17, 19, 23, 29];
+    let vocab = cpu_model.config.base.vocab_size;
+    let (ref_all, _) = cpu_model.forward_logits_and_aux(&prompt, 1).unwrap();
+    let ref_slice = ref_all.tensor.as_slice();
+    let ref_last = ref_slice[(prompt.len() - 1) * vocab..prompt.len() * vocab].to_vec();
+
     let m_q = LoopedQ4FusedMetalLm::from_looped_causal_lm_with_scheme(
         &cpu_model,
         QuantScheme::Q4MixedQ8,
         false,
     )
     .unwrap();
-    let prompt: Vec<usize> = vec![3, 7, 11, 13, 17, 19, 23, 29];
+    let got_last = m_q.forward_last_logits_f32(&prompt).unwrap();
+    let cos = cosine_sim(&ref_last, &got_last);
+    assert!(
+        cos > 0.90,
+        "mixed dense-boundary + interior-MoH CPU vs Metal Q4-Q8 parity failed: cos={cos:.6}"
+    );
     let gen_cfg = GenerationConfig {
         max_new_tokens: 12,
         temperature: 0.0,

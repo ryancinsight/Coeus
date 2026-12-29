@@ -372,13 +372,19 @@ pub(crate) fn parse_loop_distill_args(args: &[String]) -> Result<Option<LoopDist
             }
             "--moh-skip-first" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
-                moh_enabled = true;
-                set_once(&mut moh_skip_first, parse_usize_flag(raw, flag)?, flag)?;
+                let n = parse_usize_flag(raw, flag)?;
+                if n > 0 {
+                    moh_enabled = true;
+                }
+                set_once(&mut moh_skip_first, n, flag)?;
             }
             "--moh-skip-last" => {
                 let raw = take_flag_value(args, &mut i, flag, inline)?;
-                moh_enabled = true;
-                set_once(&mut moh_skip_last, parse_usize_flag(raw, flag)?, flag)?;
+                let n = parse_usize_flag(raw, flag)?;
+                if n > 0 {
+                    moh_enabled = true;
+                }
+                set_once(&mut moh_skip_last, n, flag)?;
             }
             "--moe" => {
                 reject_inline_value(inline, flag)?;
