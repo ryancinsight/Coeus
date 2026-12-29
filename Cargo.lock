@@ -571,6 +571,7 @@ dependencies = [
  "coeus-ops",
  "coeus-optim",
  "coeus-tensor",
+ "consus-onnx",
  "criterion",
  "eunomia",
  "leto-ops",
@@ -717,6 +718,11 @@ dependencies = [
  "thiserror",
  "tracing",
 ]
+
+[[package]]
+name = "consus-onnx"
+version = "0.5.0"
+source = "git+https://github.com/ryancinsight/consus.git#cc32b75d39264044874eb7de01fd60eaa22d73bb"
 
 [[package]]
 name = "core_detect"
@@ -923,9 +929,9 @@ dependencies = [
 
 [[package]]
 name = "gaia-cartesian"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b1be2f4bef42464374670331aa3a64331b25b5b4a7c62002d05bb967317151e"
+checksum = "481a5a65ccc447bff52aa8d1b6f10932fba7c756fb1b2c70df1b3602353aa630"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -2860,9 +2866,9 @@ dependencies = [
 
 [[package]]
 name = "tyche-core"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "518ac28a446cb5195576c3fa2c87a90589e0b954ec32023bf7df9557832bbb7e"
+checksum = "c4bc1ce8f6e06a8263b6379805182e3fe7440b09b681ef4d65a7e47053acddda"
 dependencies = [
  "eunomia",
 ]

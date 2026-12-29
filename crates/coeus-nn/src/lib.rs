@@ -49,6 +49,9 @@ pub mod module;
 pub mod moe;
 /// Normalization layers (LayerNorm, BatchNorm, GroupNorm, etc.).
 pub mod normalization;
+/// Pure-Rust ONNX inference graph executor backed by `consus-onnx` and `coeus-ops`.
+#[cfg(feature = "onnx")]
+pub mod onnx;
 /// Learnable parameter wrapper.
 /// Pooling layers (max, average, global).
 pub mod pool;
