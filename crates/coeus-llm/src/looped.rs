@@ -3879,12 +3879,15 @@ impl<
     /// Temporarily zeroes `ce_weight`, `kd_weight`, `hidden_weight`, and
     /// `unlikelihood_weight`, sets `anchor_kl_weight = anchor_weight`, runs
     /// [`Self::train_step`], and unconditionally restores all five loss weights
-    /// even if the step returns `Err`.
+    /// on `Ok`, `Err`, and panic unwind paths. Note that router auxiliary losses
+    /// (`mol`/`mod`/`moh`/`moe`/`z`) and DeepSeek-V3 dynamic `load_balance_biases`
+    /// remain active so routing stays balanced on non-reinforced distributions.
     ///
     /// # Errors
     ///
     /// Returns an error string if `anchor_weight` is non-finite or `<= 0.0`, if
-    /// sparse anchor targets are missing, or if the underlying step fails.
+    /// sparse anchor targets are missing, if no non-EOS masked position is active,
+    /// or if the underlying step fails.
     pub fn train_anchor_only_step(
         &mut self,
         model: &mut LoopedCausalLm<T, B>,
@@ -3905,6 +3908,20 @@ impl<
                     .to_owned(),
             );
         }
+        let has_non_eos_active = sample
+            .assistant_mask
+            .iter()
+            .zip(sample.target_ids.iter())
+            .any(|(&m, &t)| {
+                m && model.config.base.eos_token_id != Some(t)
+                    && !model.config.base.eos_token_ids.contains(&t)
+            });
+        if !has_non_eos_active {
+            return Err(
+                "train_anchor_only_step requires at least one non-EOS active position in assistant_mask"
+                    .to_owned(),
+            );
+        }
         let saved_ce = self.loss_cfg.ce_weight;
         let saved_kd = self.loss_cfg.kd_weight;
         let saved_anchor = self.loss_cfg.anchor_kl_weight;
@@ -3915,13 +3932,18 @@ impl<
         self.loss_cfg.anchor_kl_weight = anchor_weight;
         self.hidden_weight = 0.0;
         self.unlikelihood_weight = 0.0;
-        let res = self.train_step(model, sample, None, None, None);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.train_step(model, sample, None, None, None)
+        }));
         self.loss_cfg.ce_weight = saved_ce;
         self.loss_cfg.kd_weight = saved_kd;
         self.loss_cfg.anchor_kl_weight = saved_anchor;
         self.hidden_weight = saved_hidden;
         self.unlikelihood_weight = saved_ul;
-        res
+        match outcome {
+            Ok(res) => res,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 
     /// Execute one Stage-1 distillation optimizer step on `sample` with optional
@@ -5267,6 +5289,35 @@ mod tests {
                 "routing param matching '{required}' must remain trainable: {names:?}"
             );
         }
+
+        // Router warmup must preserve frozen `moe.routed_experts` when restoring.
+        let sample = LoopedDistillSample {
+            input_ids: vec![1, 2, 3, 4],
+            target_ids: vec![2, 3, 4, 5],
+            assistant_mask: vec![true, true, true, true],
+            teacher_top_ids: None,
+            teacher_top_logprobs: None,
+            top_k: 0,
+            anchor_top_ids: None,
+            anchor_top_logprobs: None,
+            anchor_top_k: 0,
+        };
+        let wcfg = crate::distill::RouterOracleConfig {
+            warmup_steps: 1,
+            kd_weight: 0.0,
+            ..crate::distill::RouterOracleConfig::default()
+        };
+        crate::distill::run_router_oracle_warmup(&mut model, &[sample], &wcfg, true)
+            .expect("router warmup preserves pure-routing freeze");
+        let after_names: Vec<String> = model
+            .trainable_named_parameters()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert!(
+            !after_names.iter().any(|n| n.contains(".moe.experts.")),
+            "router warmup must not unfreeze moe.routed_experts: {after_names:?}"
+        );
     }
 
     #[test]
@@ -5362,6 +5413,18 @@ mod tests {
         assert!((trainer.loss_cfg.anchor_kl_weight - 0.15).abs() < 1e-12);
         assert!((trainer.hidden_weight - 0.25).abs() < 1e-12);
         assert!((trainer.unlikelihood_weight - 0.2).abs() < 1e-12);
+
+        // Zero non-EOS active positions must fail without stepping or mutating weights.
+        let eos_only = LoopedDistillSample {
+            assistant_mask: vec![false, false, false],
+            anchor_top_ids: Some(vec![0, 1, 1, 2, 2, 3]),
+            anchor_top_logprobs: Some(vec![-0.5, -1.0, -0.5, -1.0, -0.5, -1.0]),
+            anchor_top_k: k,
+            ..good_sample.clone()
+        };
+        assert!(trainer
+            .train_anchor_only_step(&mut model, &eos_only, 0.8)
+            .is_err());
 
         // Mismatched anchor lengths fail inside train_step AND still restore weights.
         let mismatched = LoopedDistillSample {

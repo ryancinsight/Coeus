@@ -329,10 +329,48 @@ where
     if cfg.warmup_steps == 0 || samples.is_empty() {
         return Ok(Vec::new());
     }
+    let prior_routed_grad: Vec<Vec<bool>> = model
+        .prelude
+        .iter()
+        .chain(model.core.iter())
+        .chain(model.coda.iter())
+        .map(|blk| {
+            blk.moe
+                .as_ref()
+                .map(|m| {
+                    m.routed_experts
+                        .iter()
+                        .map(|e| e.gate_proj.weight.grad.is_some())
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    let restore_routed_grad = |m: &mut LoopedCausalLm<f32, B>| -> Result<(), String> {
+        for (blk, flags) in m
+            .prelude
+            .iter_mut()
+            .chain(m.core.iter_mut())
+            .chain(m.coda.iter_mut())
+            .zip(prior_routed_grad.iter())
+        {
+            if let Some(ref mut moe) = blk.moe {
+                for (exp, &was_req) in moe.routed_experts.iter_mut().zip(flags.iter()) {
+                    if !was_req {
+                        exp.set_requires_grad(false)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
     model.freeze_for_router_warmup()?;
     let params = model.trainable_named_parameters();
     if params.is_empty() {
         model.restore_after_router_warmup(keep_backbone_frozen)?;
+        if keep_backbone_frozen {
+            restore_routed_grad(model)?;
+        }
         return Ok(Vec::new());
     }
     let backend = B::default();
@@ -599,6 +637,9 @@ where
 
     model.set_soft_to_sparse_alpha(1.0);
     model.restore_after_router_warmup(keep_backbone_frozen)?;
+    if keep_backbone_frozen {
+        restore_routed_grad(model)?;
+    }
     loop_res?;
     Ok(history)
 }

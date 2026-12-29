@@ -497,19 +497,28 @@ where
 
     let mut non_reinforced_seqs: Vec<Vec<usize>> = Vec::new();
     let mut general_anchor_samples: Vec<LoopedDistillSample> = Vec::new();
-    if args.retention_eval || (args.general_anchor_every > 0 && args.distill_steps > 0) {
+    let need_nr_anchors = args.general_anchor_every > 0 && args.distill_steps > 0;
+    if need_nr_anchors && teacher_opt.is_none() {
+        write_line("WARNING: --general-anchor-every ignored because no teacher model is loaded")
+            .map_err(|e| e.to_string())?;
+    }
+    if args.retention_eval || need_nr_anchors {
         let nr_turns = coeus_llm::continual::non_reinforced_retention_calibration_turns();
-        let need_nr_anchors = args.general_anchor_every > 0 && args.distill_steps > 0;
-        for turns in &nr_turns {
+        // When anchor-KL interleaving is active, partition `nr_turns` into disjoint
+        // even-indexed anchor turns and odd-indexed held-out KL-eval turns so the
+        // `retention (non-reinforced)` metric is never trained on.
+        for (idx, turns) in nr_turns.iter().enumerate() {
             let enc = resolved_template.encode_conversation(turns, &tokenizer);
             let len = enc.input_ids.len().min(128);
             if len < 2 {
                 continue;
             }
-            if args.retention_eval {
+            let use_for_anchor = need_nr_anchors && idx.is_multiple_of(2);
+            let use_for_eval = args.retention_eval && (!need_nr_anchors || !idx.is_multiple_of(2));
+            if use_for_eval {
                 non_reinforced_seqs.push(enc.input_ids[..len].to_vec());
             }
-            if need_nr_anchors {
+            if use_for_anchor {
                 if let Some(ref teacher) = teacher_opt {
                     let input_ids = enc.input_ids[..len].to_vec();
                     let target_ids = enc.target_ids[..len].to_vec();
@@ -539,6 +548,14 @@ where
                     }
                 }
             }
+        }
+        if need_nr_anchors {
+            write_line(&format!(
+                "Non-reinforced calibration split: {} anchor-interleaving turns, {} disjoint held-out KL-eval turns",
+                general_anchor_samples.len(),
+                non_reinforced_seqs.len()
+            ))
+            .map_err(|e| e.to_string())?;
         }
     }
 

@@ -391,6 +391,11 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
                     o_sq += val * val;
                 }
             }
+            if !o_sq.is_finite() {
+                return Err(format!(
+                    "MohHeadGate::from_gqa_weights encountered non-finite o_proj weight in slot {s}"
+                ));
+            }
             log_energies.push((o_sq.sqrt() + 1e-6).ln());
         }
         // Normalize logit amplitude across linear and MLP routers so step-0

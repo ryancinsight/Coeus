@@ -546,8 +546,15 @@ impl<
             ));
         }
         let n_rep = n_heads / n_kv;
-        let q_dim = n_heads * d_head;
-        let kv_dim = n_kv * d_head;
+        let q_dim = n_heads
+            .checked_mul(d_head)
+            .ok_or_else(|| "GQA q_dim overflows usize".to_owned())?;
+        let kv_dim = n_kv
+            .checked_mul(d_head)
+            .ok_or_else(|| "GQA kv_dim overflows usize".to_owned())?;
+        let q_grp = n_rep
+            .checked_mul(d_head)
+            .ok_or_else(|| "GQA q_grp overflows usize".to_owned())?;
         let q_sh = self.self_attn.q_proj.weight.tensor.shape().to_vec();
         let k_sh = self.self_attn.k_proj.weight.tensor.shape().to_vec();
         let v_sh = self.self_attn.v_proj.weight.tensor.shape().to_vec();
@@ -562,6 +569,31 @@ impl<
             return Err(format!(
                 "GQA projection shape mismatch: q={q_sh:?}, k={k_sh:?}, v={v_sh:?}, o={o_sh:?}"
             ));
+        }
+        // Validate all optional bias shapes up front so errors never leave partial mutations.
+        if let Some(ref b) = self.self_attn.q_proj.bias {
+            if b.tensor.shape() != [q_dim] {
+                return Err(format!(
+                    "q_proj bias shape mismatch: expected [{q_dim}], got {:?}",
+                    b.tensor.shape()
+                ));
+            }
+        }
+        if let Some(ref b) = self.self_attn.k_proj.bias {
+            if b.tensor.shape() != [kv_dim] {
+                return Err(format!(
+                    "k_proj bias shape mismatch: expected [{kv_dim}], got {:?}",
+                    b.tensor.shape()
+                ));
+            }
+        }
+        if let Some(ref b) = self.self_attn.v_proj.bias {
+            if b.tensor.shape() != [kv_dim] {
+                return Err(format!(
+                    "v_proj bias shape mismatch: expected [{kv_dim}], got {:?}",
+                    b.tensor.shape()
+                ));
+            }
         }
 
         let v_w = self
@@ -578,20 +610,18 @@ impl<
             .tensor
             .to_vec()
             .map_err(|e| e.to_string())?;
-        let q_grp = n_rep * d_head;
 
         let mut scores = Vec::with_capacity(n_kv);
         for g in 0..n_kv {
             let v_start = g * d_head * d_model;
             let v_end = (g + 1) * d_head * d_model;
-            let v_frob = v_w[v_start..v_end]
+            let v_sq: f64 = v_w[v_start..v_end]
                 .iter()
                 .map(|&x| {
                     let fx = <T as coeus_core::NumericElement>::to_f64(x);
                     fx * fx
                 })
-                .sum::<f64>()
-                .sqrt();
+                .sum();
             let c_start = g * q_grp;
             let c_end = (g + 1) * q_grp;
             let mut o_sq = 0.0_f64;
@@ -602,8 +632,13 @@ impl<
                     o_sq += fx * fx;
                 }
             }
-            let s = o_sq.sqrt() * v_frob;
-            scores.push(if s.is_finite() { s } else { 0.0 });
+            let s = o_sq.sqrt() * v_sq.sqrt();
+            if !v_sq.is_finite() || !o_sq.is_finite() || !s.is_finite() {
+                return Err(format!(
+                    "non-finite GQA weight norm in KV group {g} (v_sq={v_sq}, o_sq={o_sq})"
+                ));
+            }
+            scores.push(s);
         }
 
         let mut perm: Vec<usize> = (0..n_kv).collect();
@@ -613,57 +648,52 @@ impl<
         }
 
         let backend = B::default();
-        let permute_rows = |var: &mut Var<T, B>, rows_per_group: usize| -> Result<(), String> {
-            let sh = var.tensor.shape().to_vec();
-            let cols = sh[1];
-            let src = var.tensor.to_vec().map_err(|e| e.to_string())?;
-            let chunk = rows_per_group * cols;
-            let mut dst = Vec::with_capacity(src.len());
-            for &old_g in &perm {
-                dst.extend_from_slice(&src[old_g * chunk..(old_g + 1) * chunk]);
-            }
-            let req_grad = var.grad.is_some();
-            *var = Var::new(
-                Tensor::from_slice_on(sh, &dst, &backend).map_err(|e| e.to_string())?,
-                req_grad,
-            )
-            .map_err(|e| e.to_string())?;
-            Ok(())
-        };
-        let permute_bias = |bias: &mut Option<Var<T, B>>,
-                            elems_per_group: usize|
-         -> Result<(), String> {
-            if let Some(ref mut b) = bias {
-                let src = b.tensor.to_vec().map_err(|e| e.to_string())?;
-                let expected = n_kv * elems_per_group;
-                if src.len() != expected {
-                    return Err(format!(
-                        "GQA bias length mismatch: expected {expected}, got {}",
-                        src.len()
-                    ));
-                }
+        let build_permuted_rows =
+            |var: &Var<T, B>, rows_per_group: usize| -> Result<Var<T, B>, String> {
+                let sh = var.tensor.shape().to_vec();
+                let cols = sh[1];
+                let src = var.tensor.to_vec().map_err(|e| e.to_string())?;
+                let chunk = rows_per_group * cols;
                 let mut dst = Vec::with_capacity(src.len());
                 for &old_g in &perm {
-                    dst.extend_from_slice(
-                        &src[old_g * elems_per_group..(old_g + 1) * elems_per_group],
-                    );
+                    dst.extend_from_slice(&src[old_g * chunk..(old_g + 1) * chunk]);
                 }
-                let req_grad = b.grad.is_some();
-                *b = Var::new(
+                let req_grad = var.grad.is_some();
+                Var::new(
+                    Tensor::from_slice_on(sh, &dst, &backend).map_err(|e| e.to_string())?,
+                    req_grad,
+                )
+                .map_err(|e| e.to_string())
+            };
+        let build_permuted_bias = |bias: &Option<Var<T, B>>,
+                                   elems_per_group: usize|
+         -> Result<Option<Var<T, B>>, String> {
+            let Some(ref b) = bias else {
+                return Ok(None);
+            };
+            let src = b.tensor.to_vec().map_err(|e| e.to_string())?;
+            let expected = n_kv * elems_per_group;
+            let mut dst = Vec::with_capacity(src.len());
+            for &old_g in &perm {
+                dst.extend_from_slice(&src[old_g * elems_per_group..(old_g + 1) * elems_per_group]);
+            }
+            let req_grad = b.grad.is_some();
+            Ok(Some(
+                Var::new(
                     Tensor::from_slice_on([expected], &dst, &backend).map_err(|e| e.to_string())?,
                     req_grad,
                 )
-                .map_err(|e| e.to_string())?;
-            }
-            Ok(())
+                .map_err(|e| e.to_string())?,
+            ))
         };
 
-        permute_rows(&mut self.self_attn.q_proj.weight, q_grp)?;
-        permute_bias(&mut self.self_attn.q_proj.bias, q_grp)?;
-        permute_rows(&mut self.self_attn.k_proj.weight, d_head)?;
-        permute_bias(&mut self.self_attn.k_proj.bias, d_head)?;
-        permute_rows(&mut self.self_attn.v_proj.weight, d_head)?;
-        permute_bias(&mut self.self_attn.v_proj.bias, d_head)?;
+        // Build all replacement Vars before mutating `self.self_attn` (error atomicity).
+        let new_q_w = build_permuted_rows(&self.self_attn.q_proj.weight, q_grp)?;
+        let new_q_b = build_permuted_bias(&self.self_attn.q_proj.bias, q_grp)?;
+        let new_k_w = build_permuted_rows(&self.self_attn.k_proj.weight, d_head)?;
+        let new_k_b = build_permuted_bias(&self.self_attn.k_proj.bias, d_head)?;
+        let new_v_w = build_permuted_rows(&self.self_attn.v_proj.weight, d_head)?;
+        let new_v_b = build_permuted_bias(&self.self_attn.v_proj.bias, d_head)?;
 
         // Permute columns of `o_proj.weight` (`[d_model, q_dim]`); `o_proj.bias` stays untouched.
         let mut o_dst = Vec::with_capacity(o_w.len());
@@ -676,11 +706,19 @@ impl<
             }
         }
         let o_req_grad = self.self_attn.o_proj.weight.grad.is_some();
-        self.self_attn.o_proj.weight = Var::new(
+        let new_o_w = Var::new(
             Tensor::from_slice_on([d_model, q_dim], &o_dst, &backend).map_err(|e| e.to_string())?,
             o_req_grad,
         )
         .map_err(|e| e.to_string())?;
+
+        self.self_attn.q_proj.weight = new_q_w;
+        self.self_attn.q_proj.bias = new_q_b;
+        self.self_attn.k_proj.weight = new_k_w;
+        self.self_attn.k_proj.bias = new_k_b;
+        self.self_attn.v_proj.weight = new_v_w;
+        self.self_attn.v_proj.bias = new_v_b;
+        self.self_attn.o_proj.weight = new_o_w;
 
         Ok(perm)
     }
