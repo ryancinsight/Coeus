@@ -39,25 +39,27 @@ requested adjoint. BatchNorm coverage uses training mode. The separate
 [eval-mode detachment](https://github.com/ryancinsight/Coeus/issues/729)
 occurs in the NN wrapper before it calls autograd.
 
-### Local verification of coeus-autograd 0.41.1
+### Local verification of coeus-autograd 0.42.1
 
-With only the test changes applied to `da2534e`, `cargo nextest run --locked
--p coeus-autograd --test autograd_ops --no-fail-fast` passed 280 of 287
-tests. The four analytic cases, two gradchecks and the tracking test for
+With only the test changes applied to each of `da2534e` and
+[0.42.0 at 1ba1951](https://github.com/ryancinsight/Coeus/commit/1ba195129d93b1c3d2cb8d5cf01ce22af9d0337e),
+`cargo nextest run --locked -p coeus-autograd --test autograd_ops --no-fail-fast`
+passed 280 of 287 tests. The four analytic cases, two gradchecks and the tracking test for
 losses failed. The patch passes all 287 with identical inputs and assertions.
 
 On macOS arm64 with Rust 1.97.0, `cargo nextest run --locked -p coeus-autograd
--p coeus-nn --run-ignored all` passed 850 tests and the same command with
-`--features coeus-autograd/physical-units` passed 867. Both modes passed
-all-target Clippy and warning-denied docs. Doctests passed 26 and 31
+-p coeus-nn --run-ignored all` passed 851 tests and the same command with
+`--features coeus-autograd/physical-units` passed 868. Both modes passed
+workspace all-target Clippy and warning-denied docs. Doctests passed 26 and 31
 respectively, with two ignored NN examples per mode. Formatting, lockfile
-validation and the all-feature patch API comparison against `da2534e` passed.
+validation and the all-feature patch API comparison against `1ba1951` passed.
 
 The locally built Python extension passed 80-digit decimal reference
 checks for both BCE entry points and KL, including chained targets and
-repeated backward calls. This is CPU evidence. No accelerator or hosted
-run is claimed. A fresh registry consumer could not resolve the unreleased
-`coeus-autograd = "=0.41.1"`.
+repeated backward calls. These local results cover CPU execution.
+[PR #826](https://github.com/ryancinsight/Coeus/pull/826) tracks hosted checks.
+A fresh registry consumer could not resolve the unreleased
+`coeus-autograd = "=0.42.1"`.
 
 ## Huber target gradient
 

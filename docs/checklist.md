@@ -1,10 +1,10 @@
 # Coeus release sprint checklist
 
-**Autograd patch target 0.41.1 · Closure · Input tracking [patch]**
+**Autograd patch target 0.42.1 · Closure · Input tracking [patch]**
 
 - [x] [patch] Audit the differentiable operands of multi-input operations
   after [#762](https://github.com/ryancinsight/Coeus/issues/762). Reproduce
-  the BCE and KL omissions on `da2534e` and check their target derivatives
+  the BCE and KL omissions on `da2534e` and `1ba1951`. Check target derivatives
   against [analytic values and central differences](../gap_audit.md#autograd-input-tracking).
 
 **Active development sprint v0.17.10 · Closure · Dist and FFT packages [patch]**

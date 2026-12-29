@@ -15,9 +15,10 @@ pub(crate) fn maybe_eval_retention<B>(
     teacher_opt: Option<&CausalLm<f32, B>>,
     model: &LoopedCausalLm<f32, B>,
     prepared: &[PreparedSample<B>],
+    non_reinforced_seqs: &[Vec<usize>],
     label: &str,
-    prev_kl: Option<f64>,
-) -> Result<Option<f64>, String>
+    prev_kl: Option<(f64, Option<f64>)>,
+) -> Result<Option<(f64, Option<f64>)>, String>
 where
     B: coeus_ops::BackendOps<f32>
         + coeus_nn::SdpAttentionDispatch<f32>
@@ -48,23 +49,45 @@ where
         })
         .collect();
     let m = evaluate_retention_vs_teacher(teacher, model, &cal_seqs)?;
-    if let Some(p) = prev_kl {
+    if let Some((p_dom, _)) = prev_kl {
         write_line(&format!(
-            "{label} retention: KL={:.5} (delta={:+.5}) NLL={:.5} tokens={}",
+            "{label} retention (in-domain): KL={:.5} (delta={:+.5}) NLL={:.5} tokens={}",
             m.mean_kl,
-            m.mean_kl - p,
+            m.mean_kl - p_dom,
             m.mean_nll,
             m.tokens
         ))
         .map_err(|e| e.to_string())?;
     } else {
         write_line(&format!(
-            "{label} retention: KL={:.5} NLL={:.5} tokens={}",
+            "{label} retention (in-domain): KL={:.5} NLL={:.5} tokens={}",
             m.mean_kl, m.mean_nll, m.tokens
         ))
         .map_err(|e| e.to_string())?;
     }
-    Ok(Some(m.mean_kl))
+    let nr_kl = if non_reinforced_seqs.is_empty() {
+        None
+    } else {
+        let nr = evaluate_retention_vs_teacher(teacher, model, non_reinforced_seqs)?;
+        if let Some((_, Some(p_nr))) = prev_kl {
+            write_line(&format!(
+                "{label} retention (non-reinforced): KL={:.5} (delta={:+.5}) NLL={:.5} tokens={}",
+                nr.mean_kl,
+                nr.mean_kl - p_nr,
+                nr.mean_nll,
+                nr.tokens
+            ))
+            .map_err(|e| e.to_string())?;
+        } else {
+            write_line(&format!(
+                "{label} retention (non-reinforced): KL={:.5} NLL={:.5} tokens={}",
+                nr.mean_kl, nr.mean_nll, nr.tokens
+            ))
+            .map_err(|e| e.to_string())?;
+        }
+        Some(nr.mean_kl)
+    };
+    Ok(Some((m.mean_kl, nr_kl)))
 }
 
 pub(crate) fn resolve_router_warmup_lr(args: &LoopDistillArgs) -> f64 {
@@ -113,7 +136,12 @@ where
         wcfg.warmup_steps, wcfg.kd_weight, wcfg.oracle_weight, wcfg.soft_to_sparse, wcfg.warmup_lr
     ))
     .map_err(|e| e.to_string())?;
-    let hist = run_router_oracle_warmup(model, &samples, &wcfg, args.freeze_backbone)?;
+    let hist = run_router_oracle_warmup(
+        model,
+        &samples,
+        &wcfg,
+        args.freeze_backbone || args.freeze_routed_experts,
+    )?;
     for (i, m) in hist.iter().enumerate() {
         let step = i + 1;
         if step == 1 || step == hist.len() || step.is_multiple_of(4) {

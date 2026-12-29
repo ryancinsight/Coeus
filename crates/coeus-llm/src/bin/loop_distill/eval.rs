@@ -141,58 +141,70 @@ where
         + Default
         + 'static,
 {
-    let suite = AnswerEvalSuite::atlas_default();
-    let mut passed_count = 0usize;
-    let mut sum_tok_s = 0.0_f64;
-    let mut sum_loops = 0.0_f64;
-    let mut sum_skip = 0.0_f64;
-    write_line(&format!("--- {label} eval-answers (f32) ---")).map_err(|e| e.to_string())?;
-    for probe in &suite.probes {
-        let cap = if scratch {
-            16
-        } else {
-            max_new_tokens_override.unwrap_or(probe.max_new_tokens)
-        };
-        let (p_ids, g_cfg) =
-            prepare_generate_inputs(tokenizer, &probe.prompt, cap, 0.0, 1.0, template);
-        let g = model.generate_with_metrics(&p_ids, &g_cfg, 256)?;
-        let txt = tokenizer.decode(&g.token_ids);
-        let (passed, _final_ans, failures) =
-            coeus_llm::continual::eval::score_answer_probe(probe, &txt);
-        if passed {
-            passed_count += 1;
-        }
-        sum_tok_s += g.tok_per_sec;
-        sum_loops += g.avg_loops_per_token;
-        sum_skip += g.mod_tokens_skipped_pct;
-        let status = if passed { "PASS" } else { "FAIL" };
-        let detail = if passed {
-            String::new()
-        } else {
-            format!(" | why: {}", failures.join("; "))
-        };
+    let suites = [
+        ("domain", AnswerEvalSuite::atlas_default()),
+        ("non-reinforced", AnswerEvalSuite::general_retention()),
+    ];
+    let mut domain_passed = 0usize;
+    for (suite_name, suite) in &suites {
+        let mut passed_count = 0usize;
+        let mut sum_tok_s = 0.0_f64;
+        let mut sum_loops = 0.0_f64;
+        let mut sum_skip = 0.0_f64;
         write_line(&format!(
-            "  [{status}] {} ({:?}) | {:.1} tok/s | loops={:.2} hist={:?} mod_skip={:.1}%{detail}\n    output: {:?}",
-            probe.id,
-            probe.domain,
-            g.tok_per_sec,
-            g.avg_loops_per_token,
-            g.loop_exit_histogram,
-            g.mod_tokens_skipped_pct,
-            txt
+            "--- {label} eval-answers [{suite_name}] (f32) ---"
         ))
         .map_err(|e| e.to_string())?;
+        for probe in &suite.probes {
+            let cap = if scratch {
+                16
+            } else {
+                max_new_tokens_override.unwrap_or(probe.max_new_tokens)
+            };
+            let (p_ids, g_cfg) =
+                prepare_generate_inputs(tokenizer, &probe.prompt, cap, 0.0, 1.0, template);
+            let g = model.generate_with_metrics(&p_ids, &g_cfg, 256)?;
+            let txt = tokenizer.decode(&g.token_ids);
+            let (passed, _final_ans, failures) =
+                coeus_llm::continual::eval::score_answer_probe(probe, &txt);
+            if passed {
+                passed_count += 1;
+            }
+            sum_tok_s += g.tok_per_sec;
+            sum_loops += g.avg_loops_per_token;
+            sum_skip += g.mod_tokens_skipped_pct;
+            let status = if passed { "PASS" } else { "FAIL" };
+            let detail = if passed {
+                String::new()
+            } else {
+                format!(" | why: {}", failures.join("; "))
+            };
+            write_line(&format!(
+                "  [{status}] {} ({:?}) | {:.1} tok/s | loops={:.2} hist={:?} mod_skip={:.1}%{detail}\n    output: {:?}",
+                probe.id,
+                probe.domain,
+                g.tok_per_sec,
+                g.avg_loops_per_token,
+                g.loop_exit_histogram,
+                g.mod_tokens_skipped_pct,
+                txt
+            ))
+            .map_err(|e| e.to_string())?;
+        }
+        let n = suite.probes.len().max(1) as f64;
+        write_line(&format!(
+            "{label} eval-answers [{suite_name}] (f32): {passed_count}/{} | mean_tok/s={:.1} mean_loops={:.2} mean_mod_skip={:.1}%",
+            suite.probes.len(),
+            sum_tok_s / n,
+            sum_loops / n,
+            sum_skip / n
+        ))
+        .map_err(|e| e.to_string())?;
+        if *suite_name == "domain" {
+            domain_passed = passed_count;
+        }
     }
-    let n = suite.probes.len().max(1) as f64;
-    write_line(&format!(
-        "{label} eval-answers (f32): {passed_count}/{} | mean_tok/s={:.1} mean_loops={:.2} mean_mod_skip={:.1}%",
-        suite.probes.len(),
-        sum_tok_s / n,
-        sum_loops / n,
-        sum_skip / n
-    ))
-    .map_err(|e| e.to_string())?;
-    Ok(passed_count)
+    Ok(domain_passed)
 }
 
 #[cfg(feature = "metal")]
@@ -273,57 +285,62 @@ where
     }
 
     if eval_answers {
-        let suite = AnswerEvalSuite::atlas_default();
-        let mut passed_count = 0usize;
-        let mut sum_tok_s = 0.0_f64;
-        let mut sum_loops = 0.0_f64;
-        write_line(&format!(
-            "--- {label} eval-answers ({dtype_label}, LoopedQ4FusedMetalLm) ---"
-        ))
-        .map_err(|e| e.to_string())?;
-        for probe in &suite.probes {
-            let cap = if scratch {
-                16
-            } else {
-                max_new_tokens_override.unwrap_or(probe.max_new_tokens)
-            };
-            let (p_ids, g_cfg) =
-                prepare_generate_inputs(tokenizer, &probe.prompt, cap, 0.0, 1.0, template);
-            let g = q_model.generate_with_metrics(&p_ids, &g_cfg)?;
-            let txt = tokenizer.decode(&g.generation.tokens);
-            let (passed, _final_ans, failures) =
-                coeus_llm::continual::eval::score_answer_probe(probe, &txt);
-            if passed {
-                passed_count += 1;
-            }
-            sum_tok_s += g.generation.tok_per_sec;
-            sum_loops += g.avg_loops_per_token;
-            let status = if passed { "PASS" } else { "FAIL" };
-            let detail = if passed {
-                String::new()
-            } else {
-                format!(" | why: {}", failures.join("; "))
-            };
+        let suites = [
+            ("domain", AnswerEvalSuite::atlas_default()),
+            ("non-reinforced", AnswerEvalSuite::general_retention()),
+        ];
+        for (suite_name, suite) in &suites {
+            let mut passed_count = 0usize;
+            let mut sum_tok_s = 0.0_f64;
+            let mut sum_loops = 0.0_f64;
             write_line(&format!(
-                "  [{status}] {} ({:?}) | {:.1} tok/s | tokens={} loops={:.2} hist={:?}{detail}\n    output: {:?}",
-                probe.id,
-                probe.domain,
-                g.generation.tok_per_sec,
-                g.generation.tokens.len(),
-                g.avg_loops_per_token,
-                g.loop_exit_histogram,
-                txt
+                "--- {label} eval-answers [{suite_name}] ({dtype_label}, LoopedQ4FusedMetalLm) ---"
+            ))
+            .map_err(|e| e.to_string())?;
+            for probe in &suite.probes {
+                let cap = if scratch {
+                    16
+                } else {
+                    max_new_tokens_override.unwrap_or(probe.max_new_tokens)
+                };
+                let (p_ids, g_cfg) =
+                    prepare_generate_inputs(tokenizer, &probe.prompt, cap, 0.0, 1.0, template);
+                let g = q_model.generate_with_metrics(&p_ids, &g_cfg)?;
+                let txt = tokenizer.decode(&g.generation.tokens);
+                let (passed, _final_ans, failures) =
+                    coeus_llm::continual::eval::score_answer_probe(probe, &txt);
+                if passed {
+                    passed_count += 1;
+                }
+                sum_tok_s += g.generation.tok_per_sec;
+                sum_loops += g.avg_loops_per_token;
+                let status = if passed { "PASS" } else { "FAIL" };
+                let detail = if passed {
+                    String::new()
+                } else {
+                    format!(" | why: {}", failures.join("; "))
+                };
+                write_line(&format!(
+                    "  [{status}] {} ({:?}) | {:.1} tok/s | tokens={} loops={:.2} hist={:?}{detail}\n    output: {:?}",
+                    probe.id,
+                    probe.domain,
+                    g.generation.tok_per_sec,
+                    g.generation.tokens.len(),
+                    g.avg_loops_per_token,
+                    g.loop_exit_histogram,
+                    txt
+                ))
+                .map_err(|e| e.to_string())?;
+            }
+            let n = suite.probes.len().max(1) as f64;
+            write_line(&format!(
+                "{label} eval-answers [{suite_name}] ({dtype_label}): {passed_count}/{} | mean_tok/s={:.1} mean_loops={:.2}",
+                suite.probes.len(),
+                sum_tok_s / n,
+                sum_loops / n
             ))
             .map_err(|e| e.to_string())?;
         }
-        let n = suite.probes.len().max(1) as f64;
-        write_line(&format!(
-            "{label} eval-answers ({dtype_label}): {passed_count}/{} | mean_tok/s={:.1} mean_loops={:.2}",
-            suite.probes.len(),
-            sum_tok_s / n,
-            sum_loops / n
-        ))
-        .map_err(|e| e.to_string())?;
     }
 
     if let Some((nc, verified_diffusion)) = nar_spec {
@@ -361,89 +378,94 @@ where
         ))
         .map_err(|e| e.to_string())?;
         if eval_answers {
-            let suite = AnswerEvalSuite::atlas_default();
-            let mut nar_passed = 0usize;
-            let mut sum_tps = 0.0_f64;
-            let mut sum_tok_step = 0.0_f64;
-            let mut sum_accept = 0.0_f64;
-            let mut exact_parity = 0usize;
-            write_line(&format!(
-                "--- {label} eval-answers NAR ({mode_lbl}, K={}, {dtype_label}) ---",
-                nc.block_size
-            ))
-            .map_err(|e| e.to_string())?;
-            for probe in &suite.probes {
-                let cap = if scratch {
-                    16
-                } else {
-                    max_new_tokens_override.unwrap_or(probe.max_new_tokens)
-                };
-                let (p_ids, g_cfg) =
-                    prepare_generate_inputs(tokenizer, &probe.prompt, cap, 0.0, 1.0, template);
-                let ar_ref = if is_exact_mode {
-                    Some(q_model.generate_with_metrics(&p_ids, &g_cfg)?)
-                } else {
-                    None
-                };
-                let g = run_nar(&p_ids, &g_cfg)?;
-                if let Some(ref ar) = ar_ref {
-                    if ar.generation.tokens == g.generation.tokens {
-                        exact_parity += 1;
-                    }
-                }
-                let txt = tokenizer.decode(&g.generation.tokens);
-                let (passed, _final_ans, failures) =
-                    coeus_llm::continual::eval::score_answer_probe(probe, &txt);
-                if passed {
-                    nar_passed += 1;
-                }
-                sum_tps += g.generation.tok_per_sec;
-                sum_tok_step += g.mean_tokens_per_step;
-                sum_accept += g.acceptance_rate;
-                let status = if passed { "PASS" } else { "FAIL" };
-                let detail = if passed {
-                    String::new()
-                } else {
-                    format!(" | why: {}", failures.join("; "))
-                };
-                let parity_tag = ar_ref
-                    .as_ref()
-                    .map(|ar| {
-                        if ar.generation.tokens == g.generation.tokens {
-                            " | parity=EXACT"
-                        } else {
-                            " | parity=DIFF"
-                        }
-                    })
-                    .unwrap_or("");
+            let suites = [
+                ("domain", AnswerEvalSuite::atlas_default()),
+                ("non-reinforced", AnswerEvalSuite::general_retention()),
+            ];
+            for (suite_name, suite) in &suites {
+                let mut nar_passed = 0usize;
+                let mut sum_tps = 0.0_f64;
+                let mut sum_tok_step = 0.0_f64;
+                let mut sum_accept = 0.0_f64;
+                let mut exact_parity = 0usize;
                 write_line(&format!(
-                    "  [{status}] {} ({:?}) | {:.1} tok/s | tokens={} steps={} tok/step={:.2} accept={:.1}%{parity_tag}{detail}\n    output: {:?}",
-                    probe.id,
-                    probe.domain,
-                    g.generation.tok_per_sec,
-                    g.generation.tokens.len(),
-                    g.block_steps,
-                    g.mean_tokens_per_step,
-                    g.acceptance_rate * 100.0,
-                    txt
+                    "--- {label} eval-answers [{suite_name}] NAR ({mode_lbl}, K={}, {dtype_label}) ---",
+                    nc.block_size
+                ))
+                .map_err(|e| e.to_string())?;
+                for probe in &suite.probes {
+                    let cap = if scratch {
+                        16
+                    } else {
+                        max_new_tokens_override.unwrap_or(probe.max_new_tokens)
+                    };
+                    let (p_ids, g_cfg) =
+                        prepare_generate_inputs(tokenizer, &probe.prompt, cap, 0.0, 1.0, template);
+                    let ar_ref = if is_exact_mode {
+                        Some(q_model.generate_with_metrics(&p_ids, &g_cfg)?)
+                    } else {
+                        None
+                    };
+                    let g = run_nar(&p_ids, &g_cfg)?;
+                    if let Some(ref ar) = ar_ref {
+                        if ar.generation.tokens == g.generation.tokens {
+                            exact_parity += 1;
+                        }
+                    }
+                    let txt = tokenizer.decode(&g.generation.tokens);
+                    let (passed, _final_ans, failures) =
+                        coeus_llm::continual::eval::score_answer_probe(probe, &txt);
+                    if passed {
+                        nar_passed += 1;
+                    }
+                    sum_tps += g.generation.tok_per_sec;
+                    sum_tok_step += g.mean_tokens_per_step;
+                    sum_accept += g.acceptance_rate;
+                    let status = if passed { "PASS" } else { "FAIL" };
+                    let detail = if passed {
+                        String::new()
+                    } else {
+                        format!(" | why: {}", failures.join("; "))
+                    };
+                    let parity_tag = ar_ref
+                        .as_ref()
+                        .map(|ar| {
+                            if ar.generation.tokens == g.generation.tokens {
+                                " | parity=EXACT"
+                            } else {
+                                " | parity=DIFF"
+                            }
+                        })
+                        .unwrap_or("");
+                    write_line(&format!(
+                        "  [{status}] {} ({:?}) | {:.1} tok/s | tokens={} steps={} tok/step={:.2} accept={:.1}%{parity_tag}{detail}\n    output: {:?}",
+                        probe.id,
+                        probe.domain,
+                        g.generation.tok_per_sec,
+                        g.generation.tokens.len(),
+                        g.block_steps,
+                        g.mean_tokens_per_step,
+                        g.acceptance_rate * 100.0,
+                        txt
+                    ))
+                    .map_err(|e| e.to_string())?;
+                }
+                let n = suite.probes.len().max(1) as f64;
+                let parity_summary = if is_exact_mode {
+                    format!(" exact_parity={exact_parity}/{}", suite.probes.len())
+                } else {
+                    String::new()
+                };
+                write_line(&format!(
+                    "{label} eval-answers [{suite_name}] NAR ({mode_lbl}, K={}, {dtype_label}): {nar_passed}/{} | mean_tok/s={:.1} mean_tok/step={:.2} mean_accept={:.1}%{parity_summary}",
+                    nc.block_size,
+                    suite.probes.len(),
+                    sum_tps / n,
+                    sum_tok_step / n,
+                    (sum_accept / n) * 100.0,
                 ))
                 .map_err(|e| e.to_string())?;
             }
-            let n = suite.probes.len().max(1) as f64;
-            let parity_summary = if is_exact_mode {
-                format!(" exact_parity={exact_parity}/{}", suite.probes.len())
-            } else {
-                String::new()
-            };
-            write_line(&format!(
-                "{label} eval-answers NAR ({mode_lbl}, K={}, {dtype_label}): {nar_passed}/{} | mean_tok/s={:.1} mean_tok/step={:.2} mean_accept={:.1}%{parity_summary}",
-                nc.block_size,
-                suite.probes.len(),
-                sum_tps / n,
-                sum_tok_step / n,
-                (sum_accept / n) * 100.0,
-            ))
-            .map_err(|e| e.to_string())?;
         }
     }
 
