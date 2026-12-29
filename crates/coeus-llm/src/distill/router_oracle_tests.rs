@@ -438,12 +438,11 @@ fn router_warmup_full_sequence_kl_supervises_prompt_tokens() {
             .iter()
             .copied()
             .fold(f32::NEG_INFINITY, f32::max);
-        let lse = m
-            + top_lps[base_idx..base_idx + k]
-                .iter()
-                .map(|&v| (v - m).exp())
-                .sum::<f32>()
-                .ln();
+        let lse = m + top_lps[base_idx..base_idx + k]
+            .iter()
+            .map(|&v| (v - m).exp())
+            .sum::<f32>()
+            .ln();
         for lp in &mut top_lps[base_idx..base_idx + k] {
             *lp -= lse;
         }
@@ -475,5 +474,36 @@ fn router_warmup_full_sequence_kl_supervises_prompt_tokens() {
     assert!(
         hist.iter().all(|m| m.kd_loss.is_finite() && m.kd_loss > 0.0),
         "expected finite positive full-sequence teacher KL even when assistant_mask is all false: {hist:?}"
+    );
+
+    // Malformed top-K metadata must return Err cleanly (never panic) and still restore model state.
+    let bad = LoopedDistillSample {
+        input_ids: seq[..n].to_vec(),
+        target_ids: seq[1..].to_vec(),
+        assistant_mask: vec![true; n],
+        teacher_top_ids: Some(vec![1, 2]),
+        teacher_top_logprobs: Some(vec![-0.5, -0.5]),
+        top_k: k,
+        anchor_top_ids: None,
+        anchor_top_logprobs: None,
+        anchor_top_k: 0,
+    };
+    assert!(run_router_oracle_warmup(&mut student, &[bad], &cfg, true).is_err());
+    assert!(
+        (student.prelude[0]
+            .moh_gate
+            .as_ref()
+            .expect("moh")
+            .router
+            .config
+            .soft_to_sparse_alpha
+            - 1.0)
+            .abs()
+            < 1e-12,
+        "soft_to_sparse_alpha must be restored to 1.0 on early error"
+    );
+    assert!(
+        student.loop_adapters[0][0].residual_scale.grad.is_some(),
+        "loop_adapters must be restored even on early error"
     );
 }

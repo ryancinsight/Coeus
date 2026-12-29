@@ -23,7 +23,7 @@ pub use layer::{
 };
 
 use crate::module::ModuleError;
-use crate::routing::{RouterConfig, RouterStabilityMetrics, SparseRouter};
+use crate::routing::{RouterConfig, RouterScoreKind, RouterStabilityMetrics, SparseRouter};
 use coeus_autograd::{Parameter, Var};
 use coeus_core::{BackendError, Float, FloatElement, MoiraiBackend, NumericElement};
 use coeus_tensor::Tensor;
@@ -448,7 +448,8 @@ impl<T: Float + FloatElement + coeus_cpu::RealScalar, B: coeus_ops::BackendOps<T
         let routed_slots = self.config.router.num_slots;
         let total_slots = shared_slots + routed_slots;
         let alpha = self.router.config.soft_to_sparse_alpha;
-        let soft_scale = if self.router.config.norm_topk_prob
+        let soft_scale = if self.router.config.score_kind == RouterScoreKind::Softmax
+            && self.router.config.norm_topk_prob
             && alpha < 1.0 - 1e-12
             && routed_slots > self.config.top_k_routed
             && self.config.top_k_routed > 0

@@ -3703,9 +3703,20 @@ impl<
         projectors: Option<HiddenDistillProjectors<T, B>>,
         routing_lr_mult: f64,
     ) -> Result<Self, String> {
+        if !learning_rate.is_finite() || learning_rate < 0.0 {
+            return Err(format!(
+                "learning_rate must be finite and >= 0.0, got {learning_rate}"
+            ));
+        }
         if !routing_lr_mult.is_finite() || routing_lr_mult <= 0.0 {
             return Err(format!(
                 "routing_lr_mult must be finite and > 0.0, got {routing_lr_mult}"
+            ));
+        }
+        let routing_lr_f64 = learning_rate * routing_lr_mult;
+        if !routing_lr_f64.is_finite() {
+            return Err(format!(
+                "learning_rate * routing_lr_mult overflows to non-finite value ({learning_rate} * {routing_lr_mult})"
             ));
         }
         let mut all_params = model.trainable_named_parameters();
@@ -3734,7 +3745,6 @@ impl<
             }
         }
         let lr_t = <T as FloatElement>::from_f64(learning_rate);
-        let routing_lr_f64 = learning_rate * routing_lr_mult;
         let routing_lr_t = <T as FloatElement>::from_f64(routing_lr_f64);
         let wd_t = <T as FloatElement>::from_f64(weight_decay);
         let scheduler_base_lr = if !decay.is_empty() || !no_decay.is_empty() {
@@ -4854,8 +4864,20 @@ mod tests {
             .train_step(&mut model, &sample, None, None, None)
             .expect("train step");
 
-        assert_eq!(emb_before, model.embed_tokens.weight.tensor.to_vec().expect("emb1"));
-        assert_eq!(q_before, model.core[0].self_attn.q_proj.weight.tensor.to_vec().expect("q1"));
+        assert_eq!(
+            emb_before,
+            model.embed_tokens.weight.tensor.to_vec().expect("emb1")
+        );
+        assert_eq!(
+            q_before,
+            model.core[0]
+                .self_attn
+                .q_proj
+                .weight
+                .tensor
+                .to_vec()
+                .expect("q1")
+        );
         assert_eq!(
             sh_before,
             model.core[0].moe.as_ref().expect("moe").shared_experts[0]
@@ -4913,7 +4935,16 @@ mod tests {
         for bad in [0.0, -2.0, f64::NAN, f64::INFINITY] {
             assert!(
                 LoopedDistillTrainer::new_with_projectors_and_routing_lr_mult(
-                    &model, 1e-4, 0.01, 1.0, 1, 4, loss_cfg.clone(), 0.0, None, bad,
+                    &model,
+                    1e-4,
+                    0.01,
+                    1.0,
+                    1,
+                    4,
+                    loss_cfg.clone(),
+                    0.0,
+                    None,
+                    bad,
                 )
                 .is_err(),
                 "invalid routing_lr_mult={bad} must fail"
@@ -4922,7 +4953,16 @@ mod tests {
 
         // Case 1: routed_experts (decay) + routing_and_scales (5x lr, wd=0).
         let t_mixed = LoopedDistillTrainer::new_with_projectors_and_routing_lr_mult(
-            &model, 1e-4, 0.01, 1.0, 1, 4, loss_cfg.clone(), 0.0, None, 5.0,
+            &model,
+            1e-4,
+            0.01,
+            1.0,
+            1,
+            4,
+            loss_cfg.clone(),
+            0.0,
+            None,
+            5.0,
         )
         .expect("mixed trainer");
         let mut saw_base = false;

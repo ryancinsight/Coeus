@@ -174,11 +174,10 @@ fn moh_soft_to_sparse_alpha_zero_preserves_exact_dense_head_weights() {
     cfg.router.use_bias = true;
     cfg.router.soft_to_sparse_alpha = 0.0;
     let mut gate = MohHeadGate::<f32, MoiraiBackend>::new(16, 8, 4, cfg, 7).expect("gate");
-    gate.router.gate.weight = Var::new(Tensor::zeros_on([3, 16], &backend).expect("w"), true)
-        .expect("w var");
-    gate.router.gate.bias = Some(
-        Var::new(Tensor::zeros_on([3], &backend).expect("b"), true).expect("b var"),
-    );
+    gate.router.gate.weight =
+        Var::new(Tensor::zeros_on([3, 16], &backend).expect("w"), true).expect("w var");
+    gate.router.gate.bias =
+        Some(Var::new(Tensor::zeros_on([3], &backend).expect("b"), true).expect("b var"));
 
     let x_vals: Vec<f32> = (0..16).map(|i| (i as f32 - 7.5) * 0.1).collect();
     let x = Var::new(
@@ -207,7 +206,16 @@ fn moh_soft_to_sparse_alpha_zero_preserves_exact_dense_head_weights() {
     let hw_half = dec_half.head_weights.tensor.to_vec().expect("hw_half");
     // Shared group 0 stays 1.0; routed slots have total weight 0.5*1 + 0.5*3 = 2.0
     // -> top-1 = (0.5*1 + 0.5/3)*2 = 4/3, unselected = (0.5/3)*2 = 1/3.
-    let expected = [1.0_f32, 1.0, 4.0 / 3.0, 4.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0];
+    let expected = [
+        1.0_f32,
+        1.0,
+        4.0 / 3.0,
+        4.0 / 3.0,
+        1.0 / 3.0,
+        1.0 / 3.0,
+        1.0 / 3.0,
+        1.0 / 3.0,
+    ];
     for (h, (&got, &exp)) in hw_half.iter().zip(expected.iter()).enumerate() {
         assert!(
             (got - exp).abs() < 1e-5,
@@ -233,6 +241,69 @@ fn moh_soft_to_sparse_alpha_zero_preserves_exact_dense_head_weights() {
             (dec1.single_token_head_weights[h] - f64::from(exp)).abs() < 1e-5,
             "alpha=1.0 single-token head {h} expected {exp}, got {}",
             dec1.single_token_head_weights[h]
+        );
+    }
+
+    // Per-query-head with shared_slots=0 at alpha=0.0 preserves exact 1.0 per head.
+    let mut pq_cfg = MixtureOfHeadsConfig::per_query_head(4, 0, 1);
+    pq_cfg.router.use_bias = true;
+    pq_cfg.router.soft_to_sparse_alpha = 0.0;
+    let mut pq_gate = MohHeadGate::<f32, MoiraiBackend>::new(16, 4, 2, pq_cfg, 13).expect("pq");
+    pq_gate.router.gate.weight =
+        Var::new(Tensor::zeros_on([4, 16], &backend).expect("w"), true).expect("w var");
+    pq_gate.router.gate.bias =
+        Some(Var::new(Tensor::zeros_on([4], &backend).expect("b"), true).expect("b var"));
+    let dec_pq = pq_gate.compute_head_weights(&x).expect("pq alpha=0");
+    let hw_pq = dec_pq.head_weights.tensor.to_vec().expect("hw_pq");
+    for (h, &v) in hw_pq.iter().enumerate() {
+        assert!(
+            (v - 1.0).abs() < 1e-5,
+            "per-head shared=0 alpha=0 head {h} expected 1.0, got {v}"
+        );
+        assert!(
+            (dec_pq.single_token_head_weights[h] - 1.0).abs() < 1e-5,
+            "per-head shared=0 alpha=0 single-token head {h} expected 1.0, got {}",
+            dec_pq.single_token_head_weights[h]
+        );
+    }
+
+    // Sigmoid score_kind must NOT apply Softmax R/K soft_scale.
+    let mut sig_cfg = MixtureOfHeadsConfig::kv_grouped(4, 1, 1);
+    sig_cfg.router.score_kind = RouterScoreKind::Sigmoid;
+    sig_cfg.router.use_bias = true;
+    sig_cfg.router.soft_to_sparse_alpha = 0.0;
+    let mut sig_gate = MohHeadGate::<f32, MoiraiBackend>::new(16, 8, 4, sig_cfg, 19).expect("sig");
+    sig_gate.router.gate.weight =
+        Var::new(Tensor::zeros_on([3, 16], &backend).expect("w"), true).expect("w var");
+    sig_gate.router.gate.bias =
+        Some(Var::new(Tensor::zeros_on([3], &backend).expect("b"), true).expect("b var"));
+    let dec_sig = sig_gate.compute_head_weights(&x).expect("sig alpha=0");
+    let hw_sig = dec_sig.head_weights.tensor.to_vec().expect("hw_sig");
+    // Shared group 0 = 1.0; routed slots = sigmoid(0) * routed_scale(1.0) = 0.5 (NOT 1.5).
+    for h in 2..8 {
+        assert!(
+            (hw_sig[h] - 0.5).abs() < 1e-5,
+            "sigmoid alpha=0 head {h} expected 0.5, got {}",
+            hw_sig[h]
+        );
+        assert!(
+            (dec_sig.single_token_head_weights[h] - 0.5).abs() < 1e-5,
+            "sigmoid alpha=0 single-token head {h} expected 0.5, got {}",
+            dec_sig.single_token_head_weights[h]
+        );
+    }
+
+    // ReZero routed_scale=0.0 keeps routed heads strictly zero at alpha=0.0.
+    let mut rz_cfg = MixtureOfHeadsConfig::kv_grouped(4, 1, 1);
+    rz_cfg.routed_weight_scale = 0.0;
+    rz_cfg.router.soft_to_sparse_alpha = 0.0;
+    let rz_gate = MohHeadGate::<f32, MoiraiBackend>::new(16, 8, 4, rz_cfg, 23).expect("rz");
+    let dec_rz = rz_gate.compute_head_weights(&x).expect("rz alpha=0");
+    let hw_rz = dec_rz.head_weights.tensor.to_vec().expect("hw_rz");
+    for h in 2..8 {
+        assert!(
+            hw_rz[h].abs() < 1e-6 && dec_rz.single_token_head_weights[h].abs() < 1e-6,
+            "routed_scale=0.0 head {h} must stay 0.0"
         );
     }
 }
