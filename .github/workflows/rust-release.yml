@@ -1,6 +1,10 @@
 name: Crates.io Release
 
 on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 */2 * * *"
   release:
     types: [published]
   workflow_dispatch:
@@ -22,7 +26,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: crates-release-${{ github.event.release.tag_name || inputs.package || github.event_name }}
+  group: crates-release-${{ github.event.release.tag_name || inputs.package || 'coeus-cpu-cohort' }}
   cancel-in-progress: false
 
 jobs:
@@ -43,7 +47,7 @@ jobs:
           PACKAGE: ${{ inputs.package }}
           VERSION: ${{ inputs.version }}
           PUBLISH_SHA: ${{ inputs.publish_sha }}
-          MANUAL_COHORT: '{"coeus-core":"0.17.0","coeus-cpu":"0.44.0","coeus-tensor":"0.44.0","coeus-sparse":"0.44.0","coeus-ops":"0.44.0","coeus-autograd":"0.44.0","coeus-nn":"0.44.0","coeus-optim":"0.44.0"}'
+          MANUAL_COHORT: &cpu '{"coeus-core":"0.17.0","coeus-cpu":"0.44.0","coeus-tensor":"0.44.0","coeus-sparse":"0.44.0","coeus-ops":"0.44.0","coeus-autograd":"0.44.0","coeus-nn":"0.44.0","coeus-optim":"0.44.0"}'
         run: |
           set -euo pipefail
           mode=none
@@ -149,3 +153,127 @@ jobs:
       rust-toolchain: "1.95.0"
       dispatch-package: ${{ inputs.package }}
       dispatch-version: ${{ inputs.version }}
+
+  # Read-only selection. No registry credentials until the full batch passes.
+  automatic:
+    if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      stage: ${{ steps.select.outputs.stage }}
+      batch: ${{ steps.select.outputs.batch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: "1.95.0"
+      - id: select
+        env: &selection
+          CPU: *cpu
+          GH_TOKEN: ${{ github.token }}
+          CHECK_FILE: ${{ runner.temp }}/landed.json
+          RUSTUP_TOOLCHAIN: "1.95.0"
+        run: &select_batch |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" > "$CHECK_FILE"
+          python3 -B scripts/release_queue.py
+
+  check-registered:
+    needs: automatic
+    if: contains(fromJSON('["cpu","provider","devices"]'), needs.automatic.outputs.stage)
+    uses: ryancinsight/atlas/.github/workflows/crates-validate-pending.yml@ded5ffbd91e6ebef506ea6cbd0fe39af790ae063
+    permissions:
+      contents: read
+    with:
+      rust-toolchain: "1.95.0"
+      cohort-json: ${{ needs.automatic.outputs.batch }}
+
+  first-semver:
+    needs: automatic
+    if: needs.automatic.outputs.stage == 'bootstrap'
+    uses: ryancinsight/atlas/.github/workflows/semver-gate.yml@ded5ffbd91e6ebef506ea6cbd0fe39af790ae063
+    permissions:
+      contents: read
+    with:
+      release-gate: true
+      package: coeus-accelerator
+      rust-toolchain: "1.95.0"
+
+  check-first:
+    needs: [automatic, first-semver]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: "1.95.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: "1.95.0"
+      - name: Check actual floor, registry package and source
+        run: |
+          set -euo pipefail
+          rustc -V | grep '^rustc 1\.95\.0 '
+          cargo -V | grep '^cargo 1\.95\.0 '
+          cargo publish --locked --dry-run --registry crates-io -p coeus-accelerator
+          sha256sum target/package/coeus-accelerator-*.crate
+          tar -tf target/package/coeus-accelerator-*.crate
+
+  release-qualified:
+    needs: [automatic, check-registered, check-first]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && needs.automatic.result == 'success' &&
+      ((needs.automatic.outputs.stage == 'bootstrap' && needs.check-first.result == 'success') ||
+       (needs.automatic.outputs.stage != 'bootstrap' && needs.check-registered.result == 'success'))
+    environment: crates-io
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      checks: read
+      id-token: write
+    env:
+      RUSTUP_TOOLCHAIN: "1.95.0"
+      COHORT: ${{ needs.automatic.outputs.batch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: "1.95.0"
+      - id: recheck
+        env: *selection
+        run: *select_batch
+      - name: Require the identical qualified batch before authentication
+        env:
+          EXPECTED: ${{ needs.automatic.outputs.stage }}
+          ACTUAL: ${{ steps.recheck.outputs.stage }}
+          BATCH: ${{ steps.recheck.outputs.batch }}
+        run: |
+          test "$EXPECTED" = "$ACTUAL"
+          test "$BATCH" = "$COHORT"
+          rustc -V | grep '^rustc 1\.95\.0 '
+      - id: oidc
+        if: needs.automatic.outputs.stage != 'bootstrap'
+        uses: rust-lang/crates-io-auth-action@c6f97d42243bad5fab37ca0427f495c86d5b1a18
+      - name: Publish registered versions with OIDC
+        if: needs.automatic.outputs.stage != 'bootstrap'
+        run: python3 -B scripts/publish_cpu.py
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.oidc.outputs.token }}
+      - name: First accelerator upload only
+        if: needs.automatic.outputs.stage == 'bootstrap'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.COEUS_ACCELERATOR_BOOTSTRAP_TOKEN }}
+        run: |
+          test -n "$CARGO_REGISTRY_TOKEN" || { echo 'Missing first-upload credential' >&2; exit 1; }
+          python3 -B scripts/publish_cpu.py --first-accelerator

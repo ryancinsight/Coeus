@@ -32,7 +32,7 @@ class ReleaseRouteTests(unittest.TestCase):
         publish_sha: str = "", ref: str = "refs/heads/main",
     ) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
         raw_cohort, script = re.search(
-            r"^          MANUAL_COHORT: '([^']+)'\n"
+            r"^          MANUAL_COHORT: &cpu '([^']+)'\n"
             r"        run: \|\n((?:          [^\n]*\n)+)",
             WORKFLOW,
             re.MULTILINE,
@@ -117,7 +117,11 @@ class ReleaseRouteTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(route, {"mode": "none"})
         triggers = WORKFLOW.split("\non:\n")[1].split("\n\n", 1)[0]
-        self.assertNotRegex(triggers, r"(?m)^  (push|schedule|pull_request):")
+        self.assertIn("  push:\n    branches: [main]", triggers)
+        self.assertIn("  schedule:", triggers)
+        self.assertNotIn("  pull_request:", triggers)
+        self.assertIn("needs.check-registered.result == 'success'", WORKFLOW)
+        self.assertIn("needs.check-first.result == 'success'", WORKFLOW)
         self.assertFalse((ROOT / ".github" / "workflows" / "validate-cpu-cohort.yml").exists())
 
     def test_existing_individual_paths_keep_their_scope(self) -> None:
