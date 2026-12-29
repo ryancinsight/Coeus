@@ -310,7 +310,10 @@ impl Q4FusedMetalLm {
                 pos + chunk,
                 mode,
             )?;
-            if is_last && out_len > 0 {
+            if is_last {
+                if out_len == 0 {
+                    return Err("unexpected empty argmax output in speculative prefill".to_owned());
+                }
                 first_tok = ws.host_argmax_u32[0] as usize;
             }
             pos += chunk;

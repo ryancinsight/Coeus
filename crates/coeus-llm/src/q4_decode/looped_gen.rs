@@ -305,7 +305,7 @@ impl LoopedQ4FusedMetalLm {
         })
     }
 
-    /// Generate `B` (`1 <= B <= 8`) equal-length prompts in lockstep, sharing every
+    /// Generate `B` (`1 <= B <= 32`) equal-length prompts in lockstep, sharing every
     /// quantized weight read across all `B` sequences in a fused Metal command buffer.
     ///
     /// # Errors

@@ -552,6 +552,13 @@ fn metal_q4_batched_decode_b16_matches_b1_with_zero_steady_misses() {
         "batch=16 steady-state pool misses must be 0: {:?}",
         batched.telemetry
     );
+    // Verify API-level upper bound rejection (Q4_MAX_BATCH_SIZE = 32).
+    let mut too_many = Vec::with_capacity(33);
+    for i in 0..33 {
+        too_many.push(prompt_refs[i % prompt_refs.len()]);
+    }
+    assert!(q4.generate_batched_with_metrics(&too_many, &gen_cfg).is_err());
+
     // Verify token-for-token parity against batch=1 on representative streams.
     for idx in [0, 7, 15] {
         let single = q4
