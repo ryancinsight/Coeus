@@ -15,15 +15,6 @@ fn close(actual: f64, expected: f64, bound: f64) {
     );
 }
 
-fn trace() -> tracing::subscriber::DefaultGuard {
-    tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_test_writer()
-            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::FULL)
-            .finish(),
-    )
-}
-
 fn weighted<T: Float + FloatElement + leto_ops::RealScalar>(
     bound: f64,
     storage_unit: f64,
@@ -97,7 +88,7 @@ fn weighted<T: Float + FloatElement + leto_ops::RealScalar>(
 
 #[test]
 fn gammaln_native_and_reduced_cpu_gradients_use_nonunit_seed() {
-    let _trace = trace();
+    let _trace = super::trace();
     weighted::<f64>(
         128.0 * f64::EPSILON / 2.0,
         f64::EPSILON / 2.0,
@@ -128,7 +119,7 @@ fn gammaln_native_and_reduced_cpu_gradients_use_nonunit_seed() {
 
 #[test]
 fn gammaln_shared_accumulation_and_transposed_layout() {
-    let _trace = trace();
+    let _trace = super::trace();
     let arrange = tracing::info_span!("arrange").entered();
     let x = Var::new(
         Tensor::<f64, SequentialBackend>::from_slice([2, 2], &[0.5, 1.0, 2.0, -0.5]).unwrap(),
@@ -157,7 +148,7 @@ fn gammaln_shared_accumulation_and_transposed_layout() {
 
 #[test]
 fn gammaln_sliced_offset_and_broadcast_gradients() {
-    let _trace = trace();
+    let _trace = super::trace();
     let arrange = tracing::info_span!("arrange").entered();
     let x = Var::new(
         Tensor::<f64, SequentialBackend>::from_slice([2, 3], &[9.0, 0.5, 1.0, 9.0, 2.0, -0.5])
@@ -200,7 +191,7 @@ fn gammaln_sliced_offset_and_broadcast_gradients() {
 
 #[test]
 fn gammaln_scalar_and_empty_layouts() {
-    let _trace = trace();
+    let _trace = super::trace();
     let arrange = tracing::info_span!("arrange").entered();
     let scalar = Var::new(
         Tensor::<f64, SequentialBackend>::from_slice([], &[0.5]).unwrap(),

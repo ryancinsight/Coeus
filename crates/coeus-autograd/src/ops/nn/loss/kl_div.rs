@@ -50,15 +50,29 @@ impl<T: Float + coeus_core::FloatElement, B: coeus_ops::BackendOps<T> + Default>
         input_grads: &[Option<Arc<GradBuffer<T, B>>>],
     ) -> Result<(), B::Error> {
         let backend = B::default();
+        let scale = coeus_ops::mul(grad_out, &self.mean_scale, &backend)?;
         if let Some(Some(ref g)) = input_grads.first() {
             // d(loss)/d(input_i) = -target_i / N * grad_out
-            let scale = coeus_ops::mul(grad_out, &self.mean_scale, &backend)?;
             let d_input = coeus_ops::mul(
                 &coeus_ops::neg(&self.target_saved, &backend)?,
                 &scale,
                 &backend,
             )?;
             coeus_ops::add_assign(g.write(), &d_input, &backend)?;
+        }
+        if let Some(Some(g)) = input_grads.get(1) {
+            // For nonzero seeds retain log(0) in the product rule. For a
+            // zero seed the weighted loss is constant, so shift the log
+            // argument by one to keep it finite before multiplying by zero.
+            let zero = Tensor::zeros_on([1], &backend)?;
+            let zero_seed = coeus_ops::eq(grad_out, &zero, &backend)?;
+            let log_arg = coeus_ops::add(&self.target_saved, &zero_seed, &backend)?;
+            let log_p = coeus_ops::log(&log_arg, &backend)?;
+            let log_ratio = coeus_ops::sub(&log_p, &self.inputs[0].tensor, &backend)?;
+            let one = Tensor::full_on([1], T::ONE, &backend)?;
+            let slope = coeus_ops::add(&log_ratio, &one, &backend)?;
+            let d_target = coeus_ops::mul(&slope, &scale, &backend)?;
+            coeus_ops::add_assign(g.write(), &d_target, &backend)?;
         }
         Ok(())
     }
@@ -71,6 +85,11 @@ impl<T: Float + coeus_core::FloatElement, B: coeus_ops::BackendOps<T> + Default>
 /// term taken as `0` by convention (`0 * log(0) = 0`). The complete forward
 /// and backward computation stays on the selected provider; no input-sized
 /// host staging occurs.
+///
+/// Either input can request gradients. For positive `P` the target derivative
+/// is `(1 + log(P) - input) / N`. At zero mass and finite `input`, the right
+/// difference quotient `(log(h) - input) / N` tends to negative infinity.
+/// A zero upstream seed contributes zero even at this boundary.
 ///
 /// Returns a scalar Var (shape `[1]`).
 pub fn kl_divergence<T: coeus_core::FloatElement + Float, B: coeus_ops::BackendOps<T> + Default>(
@@ -104,7 +123,8 @@ pub fn kl_divergence<T: coeus_core::FloatElement + Float, B: coeus_ops::BackendO
     let term = coeus_ops::mul(&target.tensor, &diff, &backend)?;
     let loss = coeus_ops::mean_axis(&term.reshape([n]), 0, &backend)?;
 
-    let requires_grad = crate::grad_mode::should_track_var(input);
+    let requires_grad =
+        crate::grad_mode::should_track_var(input) || crate::grad_mode::should_track_var(target);
     let grad = if requires_grad {
         Some(Arc::new(GradBuffer::new(Tensor::zeros_on([1], &backend)?)))
     } else {
@@ -118,7 +138,7 @@ pub fn kl_divergence<T: coeus_core::FloatElement + Float, B: coeus_ops::BackendO
     let creator = grad.as_ref().cloned().map(|output_grad| {
         let node = KlDivLossNode {
             output_grad,
-            inputs: vec![input.clone()],
+            inputs: vec![input.clone(), target.clone()],
             target_saved: target.tensor.clone(),
             input_shape,
             n,

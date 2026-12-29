@@ -1,12 +1,73 @@
 # Coeus Gap Audit
 
+## Autograd input tracking
+
+[patch] The follow-up to [#762](https://github.com/ryancinsight/Coeus/issues/762)
+found two further omissions on [main at da2534e](https://github.com/ryancinsight/Coeus/commit/da2534e1b4b8d2163a6c721f83bb6f693c67e0ac).
+Both losses accepted a target variable but retained only its tensor. A
+frozen first input suppressed graph construction. Tracking both inputs
+created a node but still left every target gradient at zero.
+
+| Public call with only the target tracked | First target gradient on main | Analytic value |
+|---|---:|---:|
+| `binary_cross_entropy`, prediction 0 clamped to 1/8, four terms | 0 | log(7)/4 ≈ 0.4864775373 |
+| `kl_divergence`, P = 1/8, Q = 1/2, four terms, seed −2 | 0 | (log(4) − 1)/2 ≈ 0.1931471806 |
+
+For upstream seed `g` and `N` terms, the coefficient of the target in
+[BCE](crates/coeus-autograd/src/ops/nn/loss/bce.rs) is
+`g (log(1-q) - log(q)) / N` at clamped probability `q`. Sum these
+coefficients for each shared target. In [KL](crates/coeus-autograd/src/ops/nn/loss/kl_div.rs)
+the product rule gives `g (1 + log(P) - log(Q)) / N` for positive `P`.
+At zero mass and finite log Q the unscaled right derivative tends to
+negative infinity. The zero-seeded function is constant. The
+[public regressions](crates/coeus-autograd/tests/autograd/losses/targets.rs)
+exercise both cases and [central differences](crates/coeus-autograd/tests/autograd/gradcheck/losses/classification.rs)
+check both operands in binary32 and binary64 away from the boundaries.
+
+The [tracking tests](crates/coeus-autograd/tests/autograd/input_tracking.rs)
+cover 38 two-input and 12 three-input cases across arithmetic, contractions,
+losses, indexing, interpolation, scans, checkpointing, attention, convolution
+and normalization. Each of the 248 subsets checks recording, frozen leaves,
+`no_grad` and equality of each requested gradient with the fully tracked run.
+These comparisons detect lost dependencies. The analytic checks above
+independently establish the corrected derivatives.
+
+The source review followed direct gates, shared constructors and composed
+operations through their backward inputs. Discrete indices, class labels,
+mask decisions and teacher data supplied as tensors or slices have no
+requested adjoint. BatchNorm coverage uses training mode. The separate
+[eval-mode detachment](https://github.com/ryancinsight/Coeus/issues/729)
+occurs in the NN wrapper before it calls autograd.
+
+### Local verification of coeus-autograd 0.42.1
+
+With only the test changes applied to each of `da2534e` and
+[0.42.0 at 1ba1951](https://github.com/ryancinsight/Coeus/commit/1ba195129d93b1c3d2cb8d5cf01ce22af9d0337e),
+`cargo nextest run --locked -p coeus-autograd --test autograd_ops --no-fail-fast`
+passed 280 of 287 tests. The four analytic cases, two gradchecks and the tracking test for
+losses failed. The patch passes all 287 with identical inputs and assertions.
+
+On macOS arm64 with Rust 1.97.0, `cargo nextest run --locked -p coeus-autograd
+-p coeus-nn --run-ignored all` passed 851 tests and the same command with
+`--features coeus-autograd/physical-units` passed 868. Both modes passed
+workspace all-target Clippy and warning-denied docs. Doctests passed 26 and 31
+respectively, with two ignored NN examples per mode. Formatting, lockfile
+validation and the all-feature patch API comparison against `1ba1951` passed.
+
+The locally built Python extension passed 80-digit decimal reference
+checks for both BCE entry points and KL, including chained targets and
+repeated backward calls. These local results cover CPU execution.
+[PR #826](https://github.com/ryancinsight/Coeus/pull/826) tracks hosted checks.
+A fresh registry consumer could not resolve the unreleased
+`coeus-autograd = "=0.42.1"`.
+
 ## Huber target gradient
 
 [patch] [#762](https://github.com/ryancinsight/Coeus/issues/762) reproduces on
 [`c95ebbe`](https://github.com/ryancinsight/Coeus/commit/c95ebbeda94a07dcdeb8125607a6e69f7fcbcefd).
 With only the target tracked, `backward()` succeeded without a creator
-and left its gradient at `[0, 0, 0]`. The 0.16.1 candidate checks both
-inputs before recording the existing node.
+and left its gradient at `[0, 0, 0]`. [PR #771](https://github.com/ryancinsight/Coeus/pull/771)
+landed the two-input check in [dcc9840](https://github.com/ryancinsight/Coeus/commit/dcc984067a9daff54dadc2c8c181da8a2a0b213b).
 
 The [public regression](crates/coeus-autograd/tests/autograd/losses.rs)
 uses residuals `[0.5, -3, 3]` and δ = 1.5. The mean is 55/24. Differentiating

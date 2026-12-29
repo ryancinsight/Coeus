@@ -17,7 +17,7 @@ pub struct BinaryCrossEntropyNode<T: Scalar, B: coeus_ops::BackendOps<T> + Defau
     pub inputs: Vec<Var<T, B>>,
     /// Provider-resident clamped prediction values in `[eps, 1-eps]`.
     pub probs: Tensor<T, B>,
-    /// Provider-resident target values (0.0 or 1.0).
+    /// Provider-resident target probabilities.
     pub targets: Tensor<T, B>,
     /// Number of elements in the loss reduction.
     pub n: usize,
@@ -48,27 +48,38 @@ impl<T: Float + coeus_core::FloatElement, B: coeus_ops::BackendOps<T> + Default>
         input_grads: &[Option<Arc<GradBuffer<T, B>>>],
     ) -> Result<(), B::Error> {
         let backend = B::default();
+        let scale = coeus_ops::mul(grad_out, &self.mean_scale, &backend)?;
+        let ones = Tensor::full_on([1], T::ONE, &backend)?;
+        let one_minus_p = coeus_ops::sub(&ones, &self.probs, &backend)?;
         if let Some(Some(ref g)) = input_grads.first() {
             // d/dp = -(t/p - (1-t)/(1-p)) / n, all on-provider.
-            let scale = coeus_ops::mul(grad_out, &self.mean_scale, &backend)?;
-            let ones = Tensor::full_on([1], T::ONE, &backend)?;
             let inv_p = coeus_ops::div(&self.targets, &self.probs, &backend)?;
             let one_minus_t = coeus_ops::sub(&ones, &self.targets, &backend)?;
-            let one_minus_p = coeus_ops::sub(&ones, &self.probs, &backend)?;
             let inv_one_minus_p = coeus_ops::div(&one_minus_t, &one_minus_p, &backend)?;
             let diff = coeus_ops::sub(&inv_p, &inv_one_minus_p, &backend)?;
             let d_pred = coeus_ops::mul(&coeus_ops::neg(&diff, &backend)?, &scale, &backend)?;
             coeus_ops::add_assign(g.write(), &d_pred, &backend)?;
+        }
+        if let Some(Some(g)) = input_grads.get(1) {
+            // The loss is affine in t. Subtract logs to avoid forming a
+            // potentially overflowing ratio for small clamped probabilities.
+            let log_complement = coeus_ops::log(&one_minus_p, &backend)?;
+            let log_p = coeus_ops::log(&self.probs, &backend)?;
+            let coefficient = coeus_ops::sub(&log_complement, &log_p, &backend)?;
+            let d_target = coeus_ops::mul(&coefficient, &scale, &backend)?;
+            let reduced = crate::backward::reduce_broadcast(d_target, self.targets.shape());
+            coeus_ops::add_assign(g.write(), &reduced, &backend)?;
         }
         Ok(())
     }
 }
 
 /// Tracked Binary Cross-Entropy Loss.
-/// `pred`: `[N]` probabilities (clamped to `[eps, 1-eps]`), `target`: `[N]`
-/// float targets (0.0 or 1.0), `eps`: numerical stability clamp (e.g.
-/// `<T as coeus_core::FloatElement>::from_f64(1e-7)`). The complete forward and backward computation stays
-/// on the selected provider; no input-sized host staging occurs.
+///
+/// For each prediction clamped to `q` in `[eps, 1-eps]`, the mean loss
+/// contributes `(log(1-q) - log(q)) / N` to the derivative of its target
+/// probability. Contributions sum over broadcast target axes. Both inputs
+/// can independently request gradients on the selected provider.
 pub fn binary_cross_entropy<
     T: coeus_core::FloatElement + Float,
     B: coeus_ops::BackendOps<T> + Default,
@@ -106,7 +117,8 @@ pub fn binary_cross_entropy<
     let neg_term = coeus_ops::neg(&term, &backend)?;
     let loss = coeus_ops::mean_axis(&neg_term.reshape([n]), 0, &backend)?;
 
-    let requires_grad = crate::grad_mode::should_track_var(pred);
+    let requires_grad =
+        crate::grad_mode::should_track_var(pred) || crate::grad_mode::should_track_var(target);
     let grad = if requires_grad {
         Some(Arc::new(GradBuffer::new(Tensor::zeros_on([1], &backend)?)))
     } else {
@@ -120,7 +132,7 @@ pub fn binary_cross_entropy<
     let creator = grad.as_ref().cloned().map(|output_grad| {
         let node = BinaryCrossEntropyNode {
             output_grad,
-            inputs: vec![pred.clone()],
+            inputs: vec![pred.clone(), target.clone()],
             probs,
             targets: target.tensor.clone(),
             n,

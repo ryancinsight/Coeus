@@ -1,5 +1,12 @@
 # Coeus release sprint checklist
 
+**Autograd patch target 0.42.1 · Closure · Input tracking [patch]**
+
+- [x] [patch] Audit the differentiable operands of multi-input operations
+  after [#762](https://github.com/ryancinsight/Coeus/issues/762). Reproduce
+  the BCE and KL omissions on `da2534e` and `1ba1951`. Check target derivatives
+  against [analytic values and central differences](../gap_audit.md#autograd-input-tracking).
+
 **Active development sprint v0.17.10 · Closure · Dist and FFT packages [patch]**
 
 **v0.16.0 · Published and verified · eight Rust CPU packages**
@@ -65,7 +72,8 @@ CPU, tensor, sparse, ops, autograd, NN and optim. See the
 
 - [x] [patch] Reproduce [#762](https://github.com/ryancinsight/Coeus/issues/762)
   and verify the [0.16.1 Huber target gradient](../gap_audit.md#huber-target-gradient)
-  locally with a frozen prediction. Preserve `no_grad` behavior.
+  with a frozen prediction and `no_grad` coverage.
+  [Verified on main](https://github.com/ryancinsight/Coeus/issues/762#issuecomment-7887168553).
 - [x] [patch] Reproduce and fix Conv/ConvTranspose reload on the v0.16.0
   source candidate. Verify stored SGD-updated weights and bias, subsequent
   forward values and malformed inventory rejection across six CPU cases.

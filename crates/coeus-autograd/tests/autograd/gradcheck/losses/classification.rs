@@ -27,12 +27,12 @@ fn binary_cross_entropy_case<T: GradcheckScalar>() {
     // stay inside (0.1, 0.9), so neither log term approaches its singularity and
     // the derived tolerance holds.
     let pred = Sampler::probability(0.29).tensor::<T>(&PAIR_SHAPE);
-    let target = Sampler::probability(0.73).constant::<T>(&PAIR_SHAPE);
+    let target = Sampler::probability(0.73).tensor::<T>(&PAIR_SHAPE);
 
-    gradcheck(&[pred], |v| {
+    gradcheck(&[pred, target], |v| {
         binary_cross_entropy(
             &v[0],
-            &target,
+            &v[1],
             <T as coeus_core::FloatElement>::from_f64(1e-12),
         )
         .expect("invariant: test operation succeeds")
@@ -73,15 +73,13 @@ fn bce_with_logits_backward_matches_finite_differences() {
 }
 
 fn kl_divergence_case<T: GradcheckScalar>() {
-    // mean(target·(log target - input)) is linear in `input`, so the gradient is
-    // the constant -target/N. Linear is not trivial here: the check catches a
-    // missing 1/N, a sign error, or a gradient that accidentally depends on
-    // `input`.
+    // The input gradient is -target/N. Positive targets keep both sides
+    // of the central difference inside the domain of log(target).
     let log_q = Sampler::new(0.23, -2.5, -0.3).tensor::<T>(&PAIR_SHAPE);
-    let p = Sampler::positive(0.59).constant::<T>(&PAIR_SHAPE);
+    let p = Sampler::positive(0.59).tensor::<T>(&PAIR_SHAPE);
 
-    gradcheck(&[log_q], |v| {
-        kl_divergence(&v[0], &p).expect("invariant: test operation succeeds")
+    gradcheck(&[log_q, p], |v| {
+        kl_divergence(&v[0], &v[1]).expect("invariant: test operation succeeds")
     })
     .expect("kl_divergence backward must match central differences");
 }
