@@ -5185,7 +5185,14 @@ mod tests {
         assert!(blk.self_attn.k_proj.weight.grad.is_some());
         assert!(blk.self_attn.v_proj.weight.grad.is_some());
         assert!(blk.self_attn.o_proj.weight.grad.is_some());
-        assert!(blk.self_attn.q_proj.bias.as_ref().unwrap().grad.is_some());
+        assert!(blk
+            .self_attn
+            .q_proj
+            .bias
+            .as_ref()
+            .expect("q_proj bias")
+            .grad
+            .is_some());
 
         let after = blk
             .forward_with_mask(&x, &rope, 0, None, None)
