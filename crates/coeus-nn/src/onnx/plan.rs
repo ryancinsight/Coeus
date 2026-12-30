@@ -171,14 +171,34 @@ impl OnnxWorkspace {
 }
 
 #[derive(Clone)]
+pub(super) struct RawSubgraph {
+    pub(super) output_names: Vec<String>,
+    pub(super) statics: HashMap<String, HostVal>,
+    pub(super) nodes: Vec<RawNode>,
+}
+
+#[derive(Clone)]
 pub(super) enum OwnedAttr {
     Float(f32),
     Int(i64),
     String(String),
     Tensor(HostVal),
+    Graph(Arc<RawSubgraph>),
     Floats(Vec<f32>),
     Ints(Vec<i64>),
     Unknown,
+}
+
+#[derive(Clone)]
+pub(super) struct CompiledBranch {
+    pub(super) graph: CompiledGraph,
+    pub(super) capture_parent_slots: Vec<usize>,
+}
+
+#[derive(Clone)]
+pub(super) struct CompiledIfBranches {
+    pub(super) then_branch: CompiledBranch,
+    pub(super) else_branch: CompiledBranch,
 }
 
 #[derive(Clone)]
@@ -251,6 +271,7 @@ pub(super) struct CompiledNode {
     pub(super) outputs: Vec<Option<usize>>,
     pub(super) attrs: HashMap<String, OwnedAttr>,
     pub(super) conv: Option<ConvPlan>,
+    pub(super) if_branches: Option<Box<CompiledIfBranches>>,
 }
 
 impl CompiledNode {
@@ -410,6 +431,28 @@ pub(super) fn convert_attrs(
             AttributeValue::Int(v) => OwnedAttr::Int(*v),
             AttributeValue::Bytes(b) => OwnedAttr::String(String::from_utf8_lossy(b).into_owned()),
             AttributeValue::Tensor(t) => OwnedAttr::Tensor(decode_host_tensor(t)?),
+            AttributeValue::Graph(g) => {
+                let mut statics = HashMap::with_capacity(g.initializers.len());
+                for init in &g.initializers {
+                    statics.insert(init.name.to_owned(), decode_host_tensor(init)?);
+                }
+                let mut nodes = Vec::with_capacity(g.nodes.len());
+                for n in &g.nodes {
+                    nodes.push(RawNode {
+                        name: n.name.to_owned(),
+                        op: n.operation.to_owned(),
+                        inputs: n.inputs.iter().map(|&s| s.to_owned()).collect(),
+                        outputs: n.outputs.iter().map(|&s| s.to_owned()).collect(),
+                        attrs: convert_attrs(&n.attributes)?,
+                    });
+                }
+                let output_names = g.outputs.iter().map(|v| v.name.to_owned()).collect();
+                OwnedAttr::Graph(Arc::new(RawSubgraph {
+                    output_names,
+                    statics,
+                    nodes,
+                }))
+            }
             AttributeValue::Floats(v) => OwnedAttr::Floats(v.clone()),
             AttributeValue::Ints(v) => OwnedAttr::Ints(v.clone()),
             _ => OwnedAttr::Unknown,
@@ -714,8 +757,118 @@ fn try_fold_static_node(node: &RawNode, statics: &HashMap<String, HostVal>) -> O
                 shape: out_shape,
             })
         }
+        "Unsqueeze" => {
+            let x = statics.get(node.inputs.first()?)?;
+            let axes = if let Some(ax_name) = node.inputs.get(1).filter(|s| !s.is_empty()) {
+                statics.get(ax_name)?.to_i64_vec()
+            } else {
+                node.attr_ints("axes")?.to_vec()
+            };
+            let out_rank = x.shape().len() + axes.len();
+            let mut norm_axes = Vec::with_capacity(axes.len());
+            for a in axes {
+                norm_axes.push(super::normalize_axis(a, out_rank).ok()?);
+            }
+            norm_axes.sort_unstable();
+            if norm_axes.windows(2).any(|w| w[0] == w[1]) {
+                return None;
+            }
+            let mut new_shape = SmallShape::from_slice(x.shape());
+            for ax in norm_axes {
+                new_shape.insert(ax, 1);
+            }
+            Some(x.with_shape(new_shape))
+        }
+        "Squeeze" => {
+            let x = statics.get(node.inputs.first()?)?;
+            let shape = x.shape();
+            let axes_opt = if let Some(ax_name) = node.inputs.get(1).filter(|s| !s.is_empty()) {
+                Some(statics.get(ax_name)?.to_i64_vec())
+            } else {
+                node.attr_ints("axes").map(<[i64]>::to_vec)
+            };
+            let new_shape: SmallShape = if let Some(axes) = axes_opt {
+                let mut drop_set = vec![false; shape.len()];
+                for a in axes {
+                    let ax = super::normalize_axis(a, shape.len()).ok()?;
+                    if shape[ax] != 1 {
+                        return None;
+                    }
+                    drop_set[ax] = true;
+                }
+                shape
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &d)| (!drop_set[i]).then_some(d))
+                    .collect()
+            } else {
+                shape.iter().copied().filter(|&d| d != 1).collect()
+            };
+            let target = if new_shape.is_empty() && x.as_f32_slice().is_some() {
+                SmallVec::from_slice(&[1])
+            } else {
+                new_shape
+            };
+            Some(x.with_shape(target))
+        }
+        "Gather" => {
+            let HostVal::Int64 { data, shape } = statics.get(node.inputs.first()?)? else {
+                return None;
+            };
+            let idx_val = statics.get(node.inputs.get(1)?)?;
+            let axis =
+                super::normalize_axis(node.attr_int("axis").unwrap_or(0), shape.len()).ok()?;
+            let dim = shape[axis] as i64;
+            let indices = idx_val.to_i64_vec();
+            let mut out_shape = SmallShape::new();
+            out_shape.extend_from_slice(&shape[..axis]);
+            out_shape.extend_from_slice(idx_val.shape());
+            out_shape.extend_from_slice(&shape[axis + 1..]);
+            let outer: usize = shape[..axis].iter().product();
+            let inner: usize = shape[axis + 1..].iter().product();
+            let mut out = Vec::with_capacity(outer * indices.len() * inner);
+            for o in 0..outer {
+                for &raw in &indices {
+                    let j = if raw < 0 { raw + dim } else { raw };
+                    if j < 0 || j >= dim {
+                        return None;
+                    }
+                    let base = (o * shape[axis] + j as usize) * inner;
+                    out.extend_from_slice(&data[base..base + inner]);
+                }
+            }
+            Some(HostVal::Int64 {
+                data: out,
+                shape: out_shape,
+            })
+        }
         _ => None,
     }
+}
+
+fn collect_free_vars(sub: &RawSubgraph) -> Vec<String> {
+    let mut defined: std::collections::HashSet<&str> =
+        sub.statics.keys().map(String::as_str).collect();
+    let mut free: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for n in &sub.nodes {
+        for inp in &n.inputs {
+            if !inp.is_empty() && !defined.contains(inp.as_str()) && seen.insert(inp.clone()) {
+                free.push(inp.clone());
+            }
+        }
+        for out in &n.outputs {
+            if !out.is_empty() {
+                defined.insert(out.as_str());
+            }
+        }
+    }
+    for out in &sub.output_names {
+        if !out.is_empty() && !defined.contains(out.as_str()) && seen.insert(out.clone()) {
+            free.push(out.clone());
+        }
+    }
+    free
 }
 
 fn count_consumers(nodes: &[RawNode], output_names: &[String]) -> HashMap<String, usize> {
@@ -727,6 +880,15 @@ fn count_consumers(nodes: &[RawNode], output_names: &[String]) -> HashMap<String
         for inp in &n.inputs {
             if !inp.is_empty() {
                 *counts.entry(inp.clone()).or_insert(0) += 1;
+            }
+        }
+        if n.op == "If" {
+            for attr_key in ["then_branch", "else_branch"] {
+                if let Some(OwnedAttr::Graph(sub)) = n.attrs.get(attr_key) {
+                    for fv in collect_free_vars(sub) {
+                        *counts.entry(fv).or_insert(0) += 1;
+                    }
+                }
             }
         }
     }
@@ -1106,6 +1268,20 @@ pub(super) fn compile_graph(
                 }
             }
         }
+        if nodes[idx].op == "If" {
+            for attr_key in ["then_branch", "else_branch"] {
+                if let Some(OwnedAttr::Graph(sub)) = nodes[idx].attrs.get(attr_key) {
+                    for fv in collect_free_vars(sub) {
+                        if let Some(&p) = live_producer.get(fv.as_str()) {
+                            if !needed[p] {
+                                needed[p] = true;
+                                stack.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(ref res_name) = conv_residual_name[idx] {
             if let Some(&p) = live_producer.get(res_name.as_str()) {
                 if !needed[p] {
@@ -1227,6 +1403,43 @@ pub(super) fn compile_graph(
             None
         };
 
+        let if_branches = if n.op == "If" {
+            let mut compile_branch = |key: &str| -> OnnxResult<CompiledBranch> {
+                let Some(OwnedAttr::Graph(sub)) = n.attrs.get(key) else {
+                    return Err(OnnxError::InvalidGraph(format!(
+                        "If node '{}' missing '{key}' graph attribute",
+                        n.name
+                    )));
+                };
+                let free_names = collect_free_vars(sub);
+                let mut capture_parent_slots = Vec::with_capacity(free_names.len());
+                for fv in &free_names {
+                    capture_parent_slots.push(get_or_alloc(
+                        fv,
+                        &mut name_to_slot,
+                        &mut statics,
+                        &mut static_slots,
+                    ));
+                }
+                let graph = compile_graph(
+                    free_names,
+                    sub.output_names.clone(),
+                    sub.statics.clone(),
+                    sub.nodes.clone(),
+                )?;
+                Ok(CompiledBranch {
+                    graph,
+                    capture_parent_slots,
+                })
+            };
+            Some(Box::new(CompiledIfBranches {
+                then_branch: compile_branch("then_branch")?,
+                else_branch: compile_branch("else_branch")?,
+            }))
+        } else {
+            None
+        };
+
         compiled_nodes.push(CompiledNode {
             name: n.name.clone(),
             op: n.op.clone(),
@@ -1234,6 +1447,7 @@ pub(super) fn compile_graph(
             outputs,
             attrs: n.attrs.clone(),
             conv,
+            if_branches,
         });
     }
 
@@ -1267,6 +1481,16 @@ pub(super) fn compile_graph(
         if let Some(ref cp) = n.conv {
             if let Some(rs) = cp.residual_slot {
                 last_use[rs] = Some(ni);
+            }
+        }
+        if let Some(ref br) = n.if_branches {
+            for &cs in br
+                .then_branch
+                .capture_parent_slots
+                .iter()
+                .chain(br.else_branch.capture_parent_slots.iter())
+            {
+                last_use[cs] = Some(ni);
             }
         }
     }

@@ -8,6 +8,7 @@
 //! per-call activation allocations.
 
 mod kernels;
+mod ops_ext;
 mod plan;
 
 use std::sync::Arc;
@@ -256,38 +257,7 @@ where
         }
 
         let num_threads = backend.num_threads();
-        for (ni, node) in self.plan.nodes.iter().enumerate() {
-            let outs = execute_node(
-                node,
-                &self.plan.static_slots,
-                workspace,
-                backend,
-                num_threads,
-            )?;
-            if outs.len() != node.outputs.len() {
-                return Err(OnnxError::InvalidGraph(format!(
-                    "node '{}' ({}) produced {} outputs, expected {}",
-                    node.name,
-                    node.op,
-                    outs.len(),
-                    node.outputs.len()
-                )));
-            }
-            for (slot_opt, val) in node.outputs.iter().zip(outs) {
-                if let Some(slot) = slot_opt {
-                    if let Some(prev) = workspace.slots[*slot].replace(val) {
-                        workspace.pool.recycle(prev);
-                    }
-                } else {
-                    workspace.pool.recycle(val);
-                }
-            }
-            for &dead_slot in &self.plan.release_after[ni] {
-                if let Some(val) = workspace.slots[dead_slot].take() {
-                    workspace.pool.recycle(val);
-                }
-            }
-        }
+        execute_graph_nodes(&self.plan, workspace, backend, num_threads)?;
 
         let mut results = Vec::with_capacity(self.plan.output_names.len());
         for (name, &slot) in self
@@ -553,6 +523,45 @@ fn clamp_slice_bound(v: i64, dim: usize, step: i64) -> isize {
     }
 }
 
+pub(in crate::onnx) fn execute_graph_nodes<B>(
+    plan: &CompiledGraph,
+    workspace: &mut OnnxWorkspace,
+    backend: &B,
+    num_threads: usize,
+) -> OnnxResult<()>
+where
+    B: BackendOps<f32> + Backend + Default,
+    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
+{
+    for (ni, node) in plan.nodes.iter().enumerate() {
+        let outs = execute_node(node, &plan.static_slots, workspace, backend, num_threads)?;
+        if outs.len() != node.outputs.len() {
+            return Err(OnnxError::InvalidGraph(format!(
+                "node '{}' ({}) produced {} outputs, expected {}",
+                node.name,
+                node.op,
+                outs.len(),
+                node.outputs.len()
+            )));
+        }
+        for (slot_opt, val) in node.outputs.iter().zip(outs) {
+            if let Some(slot) = slot_opt {
+                if let Some(prev) = workspace.slots[*slot].replace(val) {
+                    workspace.pool.recycle(prev);
+                }
+            } else {
+                workspace.pool.recycle(val);
+            }
+        }
+        for &dead_slot in &plan.release_after[ni] {
+            if let Some(val) = workspace.slots[dead_slot].take() {
+                workspace.pool.recycle(val);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn execute_node<B>(
     node: &CompiledNode,
     statics: &[Option<HostVal>],
@@ -653,6 +662,34 @@ where
         "MatMul" => exec_matmul(node, statics, ws, num_threads),
         "Gemm" => exec_gemm(node, statics, ws, num_threads),
         "Softmax" => exec_softmax(node, statics, ws),
+        "LogSoftmax" => ops_ext::exec_log_softmax(node, statics, ws),
+        "Abs" | "Neg" | "Sqrt" | "Exp" | "Log" | "Sin" | "Cos" | "Erf" => {
+            ops_ext::exec_unary_math(node, statics, ws)
+        }
+        "Pow" => ops_ext::exec_pow(node, statics, ws),
+        "Equal" | "Greater" | "GreaterOrEqual" | "Less" | "LessOrEqual" => {
+            ops_ext::exec_compare(node, statics, ws)
+        }
+        "And" | "Or" => ops_ext::exec_logical_binary(node, statics, ws),
+        "Not" => ops_ext::exec_not(node, statics, ws),
+        "Where" => ops_ext::exec_where(node, statics, ws),
+        "ReduceSum" | "ReduceMean" | "ReduceMax" | "ReduceL2" => {
+            ops_ext::exec_reduce(node, statics, ws)
+        }
+        "InstanceNormalization" => ops_ext::exec_instance_norm(node, statics, ws),
+        "Gather" => ops_ext::exec_gather(node, statics, ws),
+        "GatherElements" => ops_ext::exec_gather_elements(node, statics, ws),
+        "GatherND" => ops_ext::exec_gather_nd(node, statics, ws),
+        "ScatterND" => ops_ext::exec_scatter_nd(node, statics, ws),
+        "Expand" => ops_ext::exec_expand(node, statics, ws),
+        "Split" => ops_ext::exec_split(node, statics, ws),
+        "Range" => ops_ext::exec_range(node, statics, ws),
+        "NonZero" => ops_ext::exec_nonzero(node, statics, ws),
+        "ArgMax" => ops_ext::exec_argmax(node, statics, ws),
+        "TopK" => ops_ext::exec_topk(node, statics, ws),
+        "GridSample" => ops_ext::exec_grid_sample(node, statics, ws),
+        "Einsum" => ops_ext::exec_einsum(node, statics, ws, num_threads),
+        "If" => ops_ext::exec_if(node, statics, ws, backend, num_threads),
         other => Err(OnnxError::UnsupportedOp(other.to_owned())),
     }
 }

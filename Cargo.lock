@@ -573,7 +573,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-nn"
-version = "0.45.0"
+version = "0.45.1"
 dependencies = [
  "coeus-autograd",
  "coeus-core",
@@ -732,8 +732,9 @@ dependencies = [
 
 [[package]]
 name = "consus-onnx"
-version = "0.5.0"
-source = "git+https://github.com/ryancinsight/consus.git#cc32b75d39264044874eb7de01fd60eaa22d73bb"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5bb23e71613c829eccc4d2c033663baf110fdbf9bc8aeb8ec7b86e9bb5d80e30"
 
 [[package]]
 name = "core_detect"
