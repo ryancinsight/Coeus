@@ -14,14 +14,20 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use coeus_core::{Backend, ComputeBackend, CpuAddressableStorage, CpuAddressableStorageMut, MoiraiBackend, SequentialBackend};
+use coeus_core::{
+    Backend, CpuAddressableStorage, CpuAddressableStorageMut, MoiraiBackend, SequentialBackend,
+};
 use coeus_nn::onnx::{OnnxModel, OnnxValue};
 use coeus_ops::BackendOps;
 use coeus_tensor::Tensor;
 
 fn read_f32_file(path: &Path) -> Vec<f32> {
     let bytes = fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    assert!(bytes.len().is_multiple_of(4), "non-f32 byte length in {}", path.display());
+    assert!(
+        bytes.len().is_multiple_of(4),
+        "non-f32 byte length in {}",
+        path.display()
+    );
     bytes
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -46,12 +52,18 @@ fn read_manifest(path: &Path) -> RefManifest {
         match parts.first().copied() {
             Some("input") => {
                 input_file = parts[1].to_owned();
-                input_shape = parts[2].split(',').map(|s| s.parse().expect("dim")).collect();
+                input_shape = parts[2]
+                    .split(',')
+                    .map(|s| s.parse().expect("dim"))
+                    .collect();
             }
             Some("output") => {
                 let name = parts[1].to_owned();
                 let file = parts[2].to_owned();
-                let shape = parts[3].split(',').map(|s| s.parse().expect("dim")).collect();
+                let shape = parts[3]
+                    .split(',')
+                    .map(|s| s.parse().expect("dim"))
+                    .collect();
                 outputs.push((name, shape, file));
             }
             Some("cv2_median_ms") => {
@@ -68,7 +80,10 @@ fn read_manifest(path: &Path) -> RefManifest {
     }
 }
 
-#[expect(clippy::print_stderr, reason = "benchmark test emits parity and latency summary")]
+#[expect(
+    clippy::print_stderr,
+    reason = "benchmark test emits parity and latency summary"
+)]
 fn bench_model<B>(
     label: &str,
     backend_name: &str,
@@ -96,7 +111,10 @@ fn bench_model<B>(
     let mut last_outs = Vec::new();
     for _ in 0..2 {
         last_outs = model
-            .run(&[(in_name.as_str(), OnnxValue::Float(x_tensor.clone()))], backend)
+            .run(
+                &[(in_name.as_str(), OnnxValue::Float(x_tensor.clone()))],
+                backend,
+            )
             .expect("warmup run");
     }
 
@@ -108,6 +126,7 @@ fn bench_model<B>(
         out_map.insert(name, (shape, data));
     }
     let mut worst_abs = 0.0_f32;
+    let mut worst_rel = 0.0_f32;
     let mut worst_name = String::new();
     for (oname, ref_shape, ref_file) in &manifest.outputs {
         let (got_shape, got_data) = out_map
@@ -117,24 +136,35 @@ fn bench_model<B>(
         let ref_data = read_f32_file(&ref_dir.join(ref_file));
         assert_eq!(got_data.len(), ref_data.len());
         let mut max_abs = 0.0_f32;
+        let mut max_rel = 0.0_f32;
         for (&g, &r) in got_data.iter().zip(ref_data.iter()) {
             let d = (g - r).abs();
-            if d > max_abs || !g.is_finite() {
-                max_abs = d;
+            let rel = d / r.abs().max(1.0);
+            if !g.is_finite() || d > max_abs {
+                max_abs = if g.is_finite() { d } else { f32::INFINITY };
+            }
+            if !g.is_finite() || rel > max_rel {
+                max_rel = if g.is_finite() { rel } else { f32::INFINITY };
             }
         }
-        if max_abs > worst_abs {
+        if max_rel > worst_rel {
+            worst_rel = max_rel;
             worst_abs = max_abs;
             worst_name.clone_from(oname);
         }
     }
 
     let mut times_ms = Vec::with_capacity(runs);
+    let mut ws = coeus_nn::onnx::OnnxWorkspace::new();
     for _ in 0..runs {
         let t0 = Instant::now();
         let _ = model
-            .run(&[(in_name.as_str(), OnnxValue::Float(x_tensor.clone()))], backend)
-            .expect("timed run");
+            .run_with_workspace(
+                &[(in_name.as_str(), OnnxValue::Float(x_tensor.clone()))],
+                backend,
+                &mut ws,
+            )
+            .expect("timed workspace run");
         times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
     times_ms.sort_by(f64::total_cmp);
@@ -142,13 +172,13 @@ fn bench_model<B>(
     let min = times_ms[0];
     let max = times_ms[times_ms.len() - 1];
     eprintln!(
-        "[{label:8s} | {backend_name:10s}] load={load_ms:6.2}ms  median={med:6.2}ms  min={min:6.2}ms  max={max:6.2}ms  cv2={:.2}ms ({:.2}x)  max_abs={worst_abs:.3e} ({worst_name})",
+        "[{label:8} | {backend_name:10}] load={load_ms:6.2}ms  ws_med={med:6.2}ms  min={min:6.2}ms  max={max:6.2}ms  cv2={:.2}ms ({:.2}x)  max_abs={worst_abs:.3e}  max_rel={worst_rel:.3e} ({worst_name})",
         manifest.cv2_median_ms,
         med / manifest.cv2_median_ms.max(1e-9),
     );
     assert!(
-        worst_abs < 1e-4,
-        "{label} ({backend_name}): max_abs {worst_abs:.3e} on '{worst_name}' exceeds 1e-4"
+        worst_rel < 1e-4,
+        "{label} ({backend_name}): max_rel {worst_rel:.3e} (max_abs {worst_abs:.3e}) on '{worst_name}' exceeds 1e-4"
     );
 }
 

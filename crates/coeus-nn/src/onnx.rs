@@ -1,23 +1,36 @@
-//! Pure-Rust ONNX inference graph executor backed by `consus-onnx` and `coeus-ops`.
+//! Pure-Rust ONNX inference graph executor backed by `consus-onnx`, compiled graph fusion,
+//! hardware SIMD microkernels (`NEON` / `AVX2+FMA`), and `moirai` data-parallel dispatch.
 //!
-//! Decodes ONNX `ModelProto` bytes once via `consus_onnx::parse_executable_model` into an
-//! owned `OnnxModel` and executes topological forward inference on any `coeus_ops::BackendOps` CPU
-//! backend (`MoiraiBackend`, `SequentialBackend`) using `coeus-tensor` and `coeus-ops` kernels.
+//! Decodes ONNX `ModelProto` bytes once via `consus_onnx::parse_executable_model`, runs load-time
+//! constant folding, dead-code elimination, `Conv+BatchNorm` folding, `Pad+Conv` fusion,
+//! `Conv[+Add][+Relu|PRelu|Clip]` epilogue fusion, and pre-packs `group == 1` weights into
+//! register-blocked `A` panels. Repeated inference can reuse an [`crate::onnx::OnnxWorkspace`] to avoid
+//! per-call activation allocations.
 
-use std::collections::HashMap;
+mod kernels;
+mod plan;
+
+use std::sync::Arc;
 
 use coeus_core::{
     Backend, ComputeBackend, CpuAddressableStorage, CpuAddressableStorageMut, MoiraiBackend,
 };
-use coeus_ops::{
-    add, broadcast_to, cat, div, leaky_relu, matmul, mul, pad, resize_2d, sigmoid, sub, tanh,
-    BackendOps, ConvolutionForward, ResizeMode,
-};
+use coeus_ops::{leaky_relu, resize_2d, tanh, BackendOps, ResizeMode};
 use coeus_tensor::Tensor;
-use consus_onnx::{
-    parse_executable_model, AttributeValue, ElementType, ParseError, ParseLimits, TensorData,
-};
+use consus_onnx::{parse_executable_model, ElementType, ParseError, ParseLimits};
+use smallvec::SmallVec;
 use thiserror::Error;
+
+use kernels::{
+    apply_act_scalar, binary_same_shape, conv3x3_s2_group1_fused, dwconv3x3_fused, gemm_f32_fused,
+    im2col_2d_nchw, max_pool2x2_s2, pack_a_panels, transpose_nchw_to_nhwc, FusedActivation,
+};
+use plan::{
+    compile_graph, convert_attrs, decode_host_tensor, CompiledGraph, CompiledNode, HostVal,
+    RawNode, SmallShape,
+};
+
+pub use plan::OnnxWorkspace;
 
 /// Failure while loading or executing an ONNX model on Coeus.
 #[derive(Debug, Error)]
@@ -39,7 +52,7 @@ pub enum OnnxError {
 /// Result alias for ONNX model loading and execution.
 pub type OnnxResult<T> = Result<T, OnnxError>;
 
-/// Runtime tensor value flowing between ONNX graph nodes.
+/// Runtime tensor value flowing across the public ONNX boundary.
 #[derive(Clone)]
 pub enum OnnxValue<B: ComputeBackend = MoiraiBackend> {
     /// 32-bit floating-point Coeus tensor.
@@ -89,7 +102,7 @@ impl<B: ComputeBackend> OnnxValue<B> {
         }
     }
 
-    /// Extract integer values as `Vec<i64>` (supports `Int64`, or rounds `Float`/`Float64` if needed).
+    /// Extract integer values as `Vec<i64>` (supports `Int64`, or truncates `Float`/`Float64`).
     pub fn to_i64_vec(&self, backend: &B) -> OnnxResult<Vec<i64>>
     where
         B::DeviceBuffer<f32>: CpuAddressableStorage<f32>,
@@ -121,166 +134,11 @@ impl<B: ComputeBackend> OnnxValue<B> {
     }
 }
 
-#[derive(Clone)]
-enum OwnedAttr<B: ComputeBackend> {
-    Float(f32),
-    Int(i64),
-    String(String),
-    Tensor(OnnxValue<B>),
-    Floats(Vec<f32>),
-    Ints(Vec<i64>),
-    Unknown,
-}
-
-#[derive(Clone)]
-struct OwnedNode<B: ComputeBackend> {
-    name: String,
-    op: String,
-    inputs: Vec<String>,
-    outputs: Vec<String>,
-    attrs: HashMap<String, OwnedAttr<B>>,
-}
-
-impl<B: ComputeBackend> OwnedNode<B> {
-    fn attr_int(&self, key: &str) -> Option<i64> {
-        match self.attrs.get(key) {
-            Some(OwnedAttr::Int(v)) => Some(*v),
-            _ => None,
-        }
-    }
-
-    fn attr_float(&self, key: &str) -> Option<f32> {
-        match self.attrs.get(key) {
-            Some(OwnedAttr::Float(v)) => Some(*v),
-            _ => None,
-        }
-    }
-
-    fn attr_str(&self, key: &str) -> Option<&str> {
-        match self.attrs.get(key) {
-            Some(OwnedAttr::String(s)) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    fn attr_ints(&self, key: &str) -> Option<&[i64]> {
-        match self.attrs.get(key) {
-            Some(OwnedAttr::Ints(v)) => Some(v.as_slice()),
-            _ => None,
-        }
-    }
-}
-
-/// Owned, pre-decoded ONNX inference model executable on Coeus tensors.
+/// Owned, compiled, pre-packed ONNX inference model executable on Coeus CPU backends.
 #[derive(Clone)]
 pub struct OnnxModel<B: ComputeBackend = MoiraiBackend> {
-    input_names: Vec<String>,
-    output_names: Vec<String>,
-    initializers: HashMap<String, OnnxValue<B>>,
-    nodes: Vec<OwnedNode<B>>,
-}
-
-fn decode_tensor_data<B>(td: &TensorData<'_>, backend: &B) -> OnnxResult<OnnxValue<B>>
-where
-    B: ComputeBackend,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    let shape: Vec<usize> = td
-        .dimensions
-        .iter()
-        .map(|&d| {
-            usize::try_from(d)
-                .map_err(|_| OnnxError::InvalidGraph(format!("dimension overflow: {d}")))
-        })
-        .collect::<OnnxResult<_>>()?;
-    let expected: usize = shape
-        .iter()
-        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-        .ok_or_else(|| OnnxError::InvalidGraph("tensor element count overflow".into()))?;
-
-    match td.element_type {
-        ElementType::Float => {
-            let data = td.to_f32_vec().ok_or_else(|| {
-                OnnxError::InvalidGraph(format!("malformed Float tensor '{}'", td.name))
-            })?;
-            if data.len() != expected {
-                return Err(OnnxError::InvalidGraph(format!(
-                    "Float tensor '{}' length {} != expected {}",
-                    td.name,
-                    data.len(),
-                    expected
-                )));
-            }
-            let tensor_shape = if shape.is_empty() { vec![1] } else { shape };
-            let t = Tensor::from_slice_on(tensor_shape, &data, backend)
-                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            Ok(OnnxValue::Float(t))
-        }
-        ElementType::Int64 | ElementType::Int32 => {
-            let data = td.to_i64_vec().ok_or_else(|| {
-                OnnxError::InvalidGraph(format!("malformed Int tensor '{}'", td.name))
-            })?;
-            if data.len() != expected {
-                return Err(OnnxError::InvalidGraph(format!(
-                    "Int tensor '{}' length {} != expected {}",
-                    td.name,
-                    data.len(),
-                    expected
-                )));
-            }
-            Ok(OnnxValue::Int64 { data, shape })
-        }
-        ElementType::Double => {
-            let data = td.to_f64_vec().ok_or_else(|| {
-                OnnxError::InvalidGraph(format!("malformed Double tensor '{}'", td.name))
-            })?;
-            if data.len() != expected {
-                return Err(OnnxError::InvalidGraph(format!(
-                    "Double tensor '{}' length {} != expected {}",
-                    td.name,
-                    data.len(),
-                    expected
-                )));
-            }
-            Ok(OnnxValue::Float64 { data, shape })
-        }
-        ElementType::Uint8 => {
-            let data: Vec<i64> = if !td.raw_data.is_empty() {
-                td.raw_data.iter().map(|&b| i64::from(b)).collect()
-            } else {
-                td.int32_data.iter().map(|&v| i64::from(v)).collect()
-            };
-            if data.len() != expected {
-                return Err(OnnxError::InvalidGraph(format!(
-                    "Uint8 tensor '{}' length {} != expected {}",
-                    td.name,
-                    data.len(),
-                    expected
-                )));
-            }
-            Ok(OnnxValue::Int64 { data, shape })
-        }
-        ElementType::Bool => {
-            let data: Vec<i64> = if !td.raw_data.is_empty() {
-                td.raw_data.iter().map(|&b| i64::from(b != 0)).collect()
-            } else {
-                td.int32_data.iter().map(|&v| i64::from(v != 0)).collect()
-            };
-            if data.len() != expected {
-                return Err(OnnxError::InvalidGraph(format!(
-                    "Bool tensor '{}' length {} != expected {}",
-                    td.name,
-                    data.len(),
-                    expected
-                )));
-            }
-            Ok(OnnxValue::Int64 { data, shape })
-        }
-        other => Err(OnnxError::InvalidGraph(format!(
-            "unsupported tensor element type {other:?} for '{}'",
-            td.name
-        ))),
-    }
+    plan: CompiledGraph,
+    _backend: std::marker::PhantomData<B>,
 }
 
 impl<B> OnnxModel<B>
@@ -288,76 +146,66 @@ where
     B: BackendOps<f32> + Backend + Default,
     B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
 {
-    /// Parse an ONNX model byte buffer via `consus-onnx` and materialize weights on `B::default()`.
+    /// Parse and compile an ONNX model byte buffer via `consus-onnx` using default limits.
     pub fn from_bytes(bytes: &[u8]) -> OnnxResult<Self> {
         Self::from_bytes_with_limits(bytes, ParseLimits::default(), &B::default())
     }
 
-    /// Parse an ONNX model byte buffer with explicit resource limits and backend instance.
+    /// Parse and compile an ONNX model byte buffer with explicit resource limits.
     pub fn from_bytes_with_limits(
         bytes: &[u8],
         limits: ParseLimits,
-        backend: &B,
+        _backend: &B,
     ) -> OnnxResult<Self> {
         let doc = parse_executable_model(bytes, limits)?;
-        let mut initializers = HashMap::with_capacity(doc.initializers.len());
+        let mut statics = std::collections::HashMap::with_capacity(doc.initializers.len());
         for init in &doc.initializers {
-            let val = decode_tensor_data(init, backend)?;
-            initializers.insert(init.name.to_owned(), val);
+            let val = decode_host_tensor(init)?;
+            statics.insert(init.name.to_owned(), val);
         }
 
         let input_names: Vec<String> = doc
             .inputs
             .iter()
-            .filter(|v| !initializers.contains_key(v.name))
+            .filter(|v| !statics.contains_key(v.name))
             .map(|v| v.name.to_owned())
             .collect();
         let output_names: Vec<String> = doc.outputs.iter().map(|v| v.name.to_owned()).collect();
 
-        let mut nodes = Vec::with_capacity(doc.nodes.len());
+        let mut raw_nodes = Vec::with_capacity(doc.nodes.len());
         for node in &doc.nodes {
-            let mut attrs = HashMap::with_capacity(node.attributes.len());
-            for attr in &node.attributes {
-                let owned = match &attr.value {
-                    AttributeValue::Float(v) => OwnedAttr::Float(*v),
-                    AttributeValue::Int(v) => OwnedAttr::Int(*v),
-                    AttributeValue::Bytes(b) => {
-                        OwnedAttr::String(String::from_utf8_lossy(b).into_owned())
-                    }
-                    AttributeValue::Tensor(t) => OwnedAttr::Tensor(decode_tensor_data(t, backend)?),
-                    AttributeValue::Floats(v) => OwnedAttr::Floats(v.clone()),
-                    AttributeValue::Ints(v) => OwnedAttr::Ints(v.clone()),
-                    _ => OwnedAttr::Unknown,
-                };
-                attrs.insert(attr.name.to_owned(), owned);
-            }
-            nodes.push(OwnedNode {
+            raw_nodes.push(RawNode {
                 name: node.name.to_owned(),
                 op: node.operation.to_owned(),
                 inputs: node.inputs.iter().map(|&s| s.to_owned()).collect(),
                 outputs: node.outputs.iter().map(|&s| s.to_owned()).collect(),
-                attrs,
+                attrs: convert_attrs(&node.attributes)?,
             });
         }
 
+        let plan = compile_graph(input_names, output_names, statics, raw_nodes)?;
         Ok(Self {
-            input_names,
-            output_names,
-            initializers,
-            nodes,
+            plan,
+            _backend: std::marker::PhantomData,
         })
     }
 
     /// Declared graph input names (excluding static initializers).
     #[must_use]
     pub fn input_names(&self) -> &[String] {
-        &self.input_names
+        &self.plan.input_names
     }
 
     /// Declared graph output names in model order.
     #[must_use]
     pub fn output_names(&self) -> &[String] {
-        &self.output_names
+        &self.plan.output_names
+    }
+
+    /// Number of executable nodes remaining after constant folding, dead-code elimination, and op fusion.
+    #[must_use]
+    pub fn compiled_node_count(&self) -> usize {
+        self.plan.nodes.len()
     }
 
     /// Execute a forward pass given named input tensors and return declared outputs in order.
@@ -366,17 +214,56 @@ where
         inputs: &[(&str, OnnxValue<B>)],
         backend: &B,
     ) -> OnnxResult<Vec<(String, OnnxValue<B>)>> {
-        let mut env: HashMap<&str, OnnxValue<B>> =
-            HashMap::with_capacity(self.initializers.len() + self.nodes.len());
-        for (k, v) in &self.initializers {
-            env.insert(k.as_str(), v.clone());
-        }
+        let mut ws = OnnxWorkspace::new();
+        self.run_with_workspace(inputs, backend, &mut ws)
+    }
+
+    /// Execute a forward pass reusing `workspace` activation and scratch buffers.
+    pub fn run_with_workspace(
+        &self,
+        inputs: &[(&str, OnnxValue<B>)],
+        backend: &B,
+        workspace: &mut OnnxWorkspace,
+    ) -> OnnxResult<Vec<(String, OnnxValue<B>)>> {
+        workspace.prepare_slots(self.plan.num_slots);
+
         for (name, val) in inputs {
-            env.insert(name, val.clone());
+            if let Some(pos) = self.plan.input_names.iter().position(|n| n == name) {
+                let slot = self.plan.input_slots[pos];
+                let host = match val {
+                    OnnxValue::Float(t) => {
+                        let data = t
+                            .to_vec_on(backend)
+                            .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+                        let mut buf = workspace.pool.take_f32_overwrite(data.len());
+                        buf.copy_from_slice(&data);
+                        HostVal::Float {
+                            data: buf,
+                            shape: SmallVec::from_slice(t.shape()),
+                        }
+                    }
+                    OnnxValue::Int64 { data, shape } => HostVal::Int64 {
+                        data: data.clone(),
+                        shape: SmallVec::from_slice(shape),
+                    },
+                    OnnxValue::Float64 { data, shape } => HostVal::Float64 {
+                        data: data.clone(),
+                        shape: SmallVec::from_slice(shape),
+                    },
+                };
+                workspace.slots[slot] = Some(host);
+            }
         }
 
-        for node in &self.nodes {
-            let outs = execute_node(node, &env, backend)?;
+        let num_threads = backend.num_threads();
+        for (ni, node) in self.plan.nodes.iter().enumerate() {
+            let outs = execute_node(
+                node,
+                &self.plan.static_slots,
+                workspace,
+                backend,
+                num_threads,
+            )?;
             if outs.len() != node.outputs.len() {
                 return Err(OnnxError::InvalidGraph(format!(
                     "node '{}' ({}) produced {} outputs, expected {}",
@@ -386,90 +273,137 @@ where
                     node.outputs.len()
                 )));
             }
-            for (out_name, val) in node.outputs.iter().zip(outs) {
-                if !out_name.is_empty() {
-                    env.insert(out_name.as_str(), val);
+            for (slot_opt, val) in node.outputs.iter().zip(outs) {
+                if let Some(slot) = slot_opt {
+                    if let Some(prev) = workspace.slots[*slot].replace(val) {
+                        workspace.pool.recycle(prev);
+                    }
+                } else {
+                    workspace.pool.recycle(val);
+                }
+            }
+            for &dead_slot in &self.plan.release_after[ni] {
+                if let Some(val) = workspace.slots[dead_slot].take() {
+                    workspace.pool.recycle(val);
                 }
             }
         }
 
-        let mut results = Vec::with_capacity(self.output_names.len());
-        for name in &self.output_names {
-            let val = env.remove(name.as_str()).ok_or_else(|| {
-                OnnxError::InvalidGraph(format!("missing declared graph output '{name}'"))
-            })?;
-            results.push((name.clone(), val));
+        let mut results = Vec::with_capacity(self.plan.output_names.len());
+        for (name, &slot) in self
+            .plan
+            .output_names
+            .iter()
+            .zip(self.plan.output_slots.iter())
+        {
+            let val = if let Some(v) = workspace.slots[slot].take() {
+                v
+            } else if let Some(sv) = self.plan.static_slots[slot].as_ref() {
+                sv.clone()
+            } else {
+                return Err(OnnxError::InvalidGraph(format!(
+                    "missing declared graph output '{name}'"
+                )));
+            };
+            let out_val = match val {
+                HostVal::Float { data, shape } => {
+                    let t_shape: &[usize] = if shape.is_empty() { &[1] } else { &shape };
+                    let t = Tensor::from_slice_on(t_shape, &data, backend)
+                        .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+                    workspace.pool.recycle(HostVal::Float { data, shape });
+                    OnnxValue::Float(t)
+                }
+                HostVal::ConstFloat { data, shape } => {
+                    let t_shape: &[usize] = if shape.is_empty() { &[1] } else { &shape };
+                    let t = Tensor::from_slice_on(t_shape, &data, backend)
+                        .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+                    OnnxValue::Float(t)
+                }
+                HostVal::Int64 { data, shape } => OnnxValue::Int64 {
+                    data,
+                    shape: shape.to_vec(),
+                },
+                HostVal::Float64 { data, shape } => OnnxValue::Float64 {
+                    data,
+                    shape: shape.to_vec(),
+                },
+            };
+            results.push((name.clone(), out_val));
         }
         Ok(results)
     }
 
     /// Convenience single-input `f32` inference returning declared outputs in order.
     pub fn run_single_f32(&self, input: Tensor<f32, B>) -> OnnxResult<Vec<(String, OnnxValue<B>)>> {
+        let mut ws = OnnxWorkspace::new();
+        self.run_single_f32_with_workspace(input, &B::default(), &mut ws)
+    }
+
+    /// Convenience single-input `f32` inference reusing `workspace`.
+    pub fn run_single_f32_with_workspace(
+        &self,
+        input: Tensor<f32, B>,
+        backend: &B,
+        workspace: &mut OnnxWorkspace,
+    ) -> OnnxResult<Vec<(String, OnnxValue<B>)>> {
         let first_in = self
+            .plan
             .input_names
             .first()
             .ok_or_else(|| OnnxError::InvalidGraph("model has no graph inputs".into()))?;
-        self.run(
+        self.run_with_workspace(
             &[(first_in.as_str(), OnnxValue::Float(input))],
-            &B::default(),
+            backend,
+            workspace,
         )
     }
 }
 
-fn ensure_contiguous<B>(t: &Tensor<f32, B>, backend: &B) -> OnnxResult<Tensor<f32, B>>
-where
-    B: ComputeBackend,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    if t.layout().is_contiguous()
-        && t.layout().offset() == 0
-        && t.storage().as_slice().len() == t.layout().numel()
-    {
-        Ok(t.clone())
-    } else {
-        let v = t
-            .to_vec_on(backend)
-            .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-        Tensor::from_slice_on(t.shape(), &v, backend)
-            .map_err(|e| OnnxError::Backend(format!("{e:?}")))
-    }
+#[inline]
+fn get_slot<'a>(
+    statics: &'a [Option<HostVal>],
+    dyn_slots: &'a [Option<HostVal>],
+    slot: usize,
+) -> Option<&'a HostVal> {
+    dyn_slots
+        .get(slot)
+        .and_then(Option::as_ref)
+        .or_else(|| statics.get(slot).and_then(Option::as_ref))
 }
 
-fn get_input<'a, B: ComputeBackend>(
-    node: &OwnedNode<B>,
+fn get_input<'a>(
+    node: &CompiledNode,
     idx: usize,
-    env: &'a HashMap<&str, OnnxValue<B>>,
-) -> OnnxResult<&'a OnnxValue<B>> {
-    let name = node.inputs.get(idx).ok_or_else(|| {
+    statics: &'a [Option<HostVal>],
+    dyn_slots: &'a [Option<HostVal>],
+) -> OnnxResult<&'a HostVal> {
+    let slot = node.inputs.get(idx).copied().flatten().ok_or_else(|| {
         OnnxError::InvalidGraph(format!(
             "node '{}' ({}) missing input #{idx}",
             node.name, node.op
         ))
     })?;
-    env.get(name.as_str()).ok_or_else(|| {
+    get_slot(statics, dyn_slots, slot).ok_or_else(|| {
         OnnxError::InvalidGraph(format!(
-            "node '{}' ({}) references undefined input '{name}'",
+            "node '{}' ({}) references undefined input slot {slot}",
             node.name, node.op
         ))
     })
 }
 
-fn get_opt_input<'a, B: ComputeBackend>(
-    node: &OwnedNode<B>,
+fn get_opt_input<'a>(
+    node: &CompiledNode,
     idx: usize,
-    env: &'a HashMap<&str, OnnxValue<B>>,
-) -> Option<&'a OnnxValue<B>> {
-    let name = node.inputs.get(idx)?;
-    if name.is_empty() {
-        None
-    } else {
-        env.get(name.as_str())
-    }
+    statics: &'a [Option<HostVal>],
+    dyn_slots: &'a [Option<HostVal>],
+) -> Option<&'a HostVal> {
+    let slot = node.inputs.get(idx).copied().flatten()?;
+    get_slot(statics, dyn_slots, slot)
 }
 
-fn broadcast_shapes(a: &[usize], b: &[usize]) -> OnnxResult<Vec<usize>> {
+fn broadcast_shapes(a: &[usize], b: &[usize]) -> OnnxResult<SmallShape> {
     let nd = a.len().max(b.len());
-    let mut out = vec![1usize; nd];
+    let mut out: SmallShape = SmallVec::from_elem(1usize, nd);
     for i in 0..nd {
         let da = if i + a.len() >= nd {
             a[i + a.len() - nd]
@@ -496,48 +430,6 @@ fn broadcast_shapes(a: &[usize], b: &[usize]) -> OnnxResult<Vec<usize>> {
     Ok(out)
 }
 
-fn promote_and_broadcast<B>(
-    t: &Tensor<f32, B>,
-    target: &[usize],
-    backend: &B,
-) -> OnnxResult<Tensor<f32, B>>
-where
-    B: BackendOps<f32> + Default,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    if t.shape() == target {
-        return Ok(t.clone());
-    }
-    let mut cur = ensure_contiguous(t, backend)?;
-    while cur.ndim() < target.len() {
-        cur = cur.unsqueeze(0);
-    }
-    if cur.shape() == target {
-        return Ok(cur);
-    }
-    let b =
-        broadcast_to(&cur, target, backend).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    ensure_contiguous(&b, backend)
-}
-
-fn broadcast_pair<B>(
-    a: &Tensor<f32, B>,
-    b: &Tensor<f32, B>,
-    backend: &B,
-) -> OnnxResult<(Tensor<f32, B>, Tensor<f32, B>)>
-where
-    B: BackendOps<f32> + Default,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    if a.shape() == b.shape() {
-        return Ok((a.clone(), b.clone()));
-    }
-    let target = broadcast_shapes(a.shape(), b.shape())?;
-    let a_b = promote_and_broadcast(a, &target, backend)?;
-    let b_b = promote_and_broadcast(b, &target, backend)?;
-    Ok((a_b, b_b))
-}
-
 fn normalize_axis(axis: i64, rank: usize) -> OnnxResult<usize> {
     let r = rank as i64;
     let a = if axis < 0 { axis + r } else { axis };
@@ -547,424 +439,6 @@ fn normalize_axis(axis: i64, rank: usize) -> OnnxResult<usize> {
         )));
     }
     Ok(a as usize)
-}
-
-fn execute_node<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
-    backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: BackendOps<f32> + Backend + Default,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    match node.op.as_str() {
-        "Identity" => Ok(vec![get_input(node, 0, env)?.clone()]),
-        "Constant" => exec_constant(node, backend),
-        "ConstantOfShape" => exec_constant_of_shape(node, env, backend),
-        "Shape" => {
-            let x = get_input(node, 0, env)?;
-            let data: Vec<i64> = x.shape().iter().map(|&d| d as i64).collect();
-            let len = data.len();
-            Ok(vec![OnnxValue::Int64 {
-                data,
-                shape: vec![len],
-            }])
-        }
-        "Cast" => exec_cast(node, env, backend),
-        "Relu" => {
-            let x = get_input(node, 0, env)?
-                .as_float()
-                .ok_or_else(|| OnnxError::InvalidGraph("Relu expects Float input".into()))?;
-            let x_c = ensure_contiguous(x, backend)?;
-            let src = x_c.storage().as_slice();
-            let mut dst = vec![0.0_f32; src.len()];
-            for (d, &v) in dst.iter_mut().zip(src.iter()) {
-                // Preserve NaN per ONNX/IEEE semantics (`NaN <= 0.0` is false -> returns `NaN`).
-                *d = if v <= 0.0 { 0.0 } else { v };
-            }
-            let y = Tensor::from_slice_on(x_c.shape(), &dst, backend)
-                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            Ok(vec![OnnxValue::Float(y)])
-        }
-        "Sigmoid" => {
-            let x = get_input(node, 0, env)?
-                .as_float()
-                .ok_or_else(|| OnnxError::InvalidGraph("Sigmoid expects Float input".into()))?;
-            let y = sigmoid(x, backend).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            Ok(vec![OnnxValue::Float(y)])
-        }
-        "Tanh" => {
-            let x = get_input(node, 0, env)?
-                .as_float()
-                .ok_or_else(|| OnnxError::InvalidGraph("Tanh expects Float input".into()))?;
-            let y = tanh(x, backend).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            Ok(vec![OnnxValue::Float(y)])
-        }
-        "LeakyRelu" => {
-            let x = get_input(node, 0, env)?
-                .as_float()
-                .ok_or_else(|| OnnxError::InvalidGraph("LeakyRelu expects Float input".into()))?;
-            let alpha = f64::from(node.attr_float("alpha").unwrap_or(0.01));
-            let y =
-                leaky_relu(x, backend, alpha).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            Ok(vec![OnnxValue::Float(y)])
-        }
-        "PRelu" => exec_prelu(node, env, backend),
-        "Clip" => exec_clip(node, env, backend),
-        "Add" | "Sub" | "Mul" | "Div" => exec_binary(node, env, backend),
-        "Conv" => exec_conv2d(node, env, backend),
-        "MaxPool" => exec_max_pool2d(node, env, backend),
-        "AveragePool" => exec_avg_pool2d(node, env, backend),
-        "GlobalAveragePool" => exec_global_avg_pool2d(node, env, backend),
-        "BatchNormalization" => exec_batch_norm(node, env, backend),
-        "Reshape" => exec_reshape(node, env, backend),
-        "Transpose" => exec_transpose(node, env, backend),
-        "Concat" => exec_concat(node, env, backend),
-        "Pad" => exec_pad(node, env, backend),
-        "Slice" => exec_slice(node, env, backend),
-        "Resize" => exec_resize(node, env, backend),
-        "Flatten" => exec_flatten(node, env, backend),
-        "Squeeze" => exec_squeeze(node, env, backend),
-        "Unsqueeze" => exec_unsqueeze(node, env, backend),
-        "MatMul" => exec_matmul(node, env, backend),
-        "Gemm" => exec_gemm(node, env, backend),
-        "Softmax" => exec_softmax(node, env, backend),
-        other => Err(OnnxError::UnsupportedOp(other.to_owned())),
-    }
-}
-
-fn exec_constant<B>(node: &OwnedNode<B>, backend: &B) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: ComputeBackend,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    if let Some(OwnedAttr::Tensor(v)) = node.attrs.get("value") {
-        return Ok(vec![v.clone()]);
-    }
-    if let Some(OwnedAttr::Float(f)) = node.attrs.get("value_float") {
-        let t = Tensor::from_slice_on([1], &[*f], backend)
-            .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-        return Ok(vec![OnnxValue::Float(t)]);
-    }
-    if let Some(OwnedAttr::Int(i)) = node.attrs.get("value_int") {
-        return Ok(vec![OnnxValue::Int64 {
-            data: vec![*i],
-            shape: vec![],
-        }]);
-    }
-    if let Some(OwnedAttr::Floats(fs)) = node.attrs.get("value_floats") {
-        let t = Tensor::from_slice_on([fs.len()], fs, backend)
-            .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-        return Ok(vec![OnnxValue::Float(t)]);
-    }
-    if let Some(OwnedAttr::Ints(is)) = node.attrs.get("value_ints") {
-        return Ok(vec![OnnxValue::Int64 {
-            data: is.clone(),
-            shape: vec![is.len()],
-        }]);
-    }
-    Err(OnnxError::InvalidGraph(format!(
-        "Constant node '{}' missing supported value attribute",
-        node.name
-    )))
-}
-
-fn exec_constant_of_shape<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
-    backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: ComputeBackend,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    let shape_i64 = get_input(node, 0, env)?.to_i64_vec(backend)?;
-    let shape: Vec<usize> = shape_i64
-        .iter()
-        .map(|&d| {
-            usize::try_from(d)
-                .map_err(|_| OnnxError::InvalidGraph(format!("negative ConstantOfShape dim {d}")))
-        })
-        .collect::<OnnxResult<_>>()?;
-    let n: usize = shape
-        .iter()
-        .try_fold(1usize, |a, &b| a.checked_mul(b))
-        .ok_or_else(|| OnnxError::InvalidGraph("ConstantOfShape overflow".into()))?;
-
-    match node.attrs.get("value") {
-        Some(OwnedAttr::Tensor(OnnxValue::Int64 { data, .. })) => {
-            let fill = data.first().copied().unwrap_or(0);
-            Ok(vec![OnnxValue::Int64 {
-                data: vec![fill; n],
-                shape,
-            }])
-        }
-        Some(OwnedAttr::Tensor(OnnxValue::Float(t))) => {
-            let vals = t
-                .to_vec_on(backend)
-                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            let fill = vals.first().copied().unwrap_or(0.0);
-            let out_shape = if shape.is_empty() { vec![1] } else { shape };
-            let out = Tensor::from_slice_on(out_shape, &vec![fill; n.max(1)], backend)
-                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            Ok(vec![OnnxValue::Float(out)])
-        }
-        Some(OwnedAttr::Tensor(OnnxValue::Float64 { data, .. })) => {
-            let fill = data.first().copied().unwrap_or(0.0);
-            Ok(vec![OnnxValue::Float64 {
-                data: vec![fill; n],
-                shape,
-            }])
-        }
-        _ => {
-            // Default ONNX ConstantOfShape fills Float32 zeros.
-            let out_shape = if shape.is_empty() { vec![1] } else { shape };
-            let out = Tensor::from_slice_on(out_shape, &vec![0.0_f32; n.max(1)], backend)
-                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            Ok(vec![OnnxValue::Float(out)])
-        }
-    }
-}
-
-fn exec_cast<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
-    backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: ComputeBackend,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    let x = get_input(node, 0, env)?;
-    let to_code = node
-        .attr_int("to")
-        .ok_or_else(|| OnnxError::InvalidGraph("Cast missing 'to' attribute".into()))?;
-    let to = ElementType::from(to_code as i32);
-    let shape = x.shape().to_vec();
-    match to {
-        ElementType::Float => {
-            let data = x.to_f32_vec(backend)?;
-            let t_shape = if shape.is_empty() { vec![1] } else { shape };
-            let t = Tensor::from_slice_on(t_shape, &data, backend)
-                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            Ok(vec![OnnxValue::Float(t)])
-        }
-        ElementType::Int64 | ElementType::Int32 | ElementType::Uint8 | ElementType::Bool => {
-            let data = x.to_i64_vec(backend)?;
-            Ok(vec![OnnxValue::Int64 { data, shape }])
-        }
-        ElementType::Double => {
-            let f = x.to_f32_vec(backend)?;
-            Ok(vec![OnnxValue::Float64 {
-                data: f.into_iter().map(f64::from).collect(),
-                shape,
-            }])
-        }
-        other => Err(OnnxError::InvalidGraph(format!(
-            "unsupported Cast target {other:?}"
-        ))),
-    }
-}
-
-fn exec_prelu<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
-    backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: BackendOps<f32> + Default,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    let x = get_input(node, 0, env)?
-        .as_float()
-        .ok_or_else(|| OnnxError::InvalidGraph("PRelu X must be Float".into()))?;
-    let slope = get_input(node, 1, env)?
-        .as_float()
-        .ok_or_else(|| OnnxError::InvalidGraph("PRelu slope must be Float".into()))?;
-    let x_c = ensure_contiguous(x, backend)?;
-    let s_c = ensure_contiguous(slope, backend)?;
-    let xs = x_c.shape();
-    let ss = s_c.shape();
-    let x_buf = x_c.storage().as_slice();
-    let s_buf = s_c.storage().as_slice();
-
-    // Fast path for standard NCHW per-channel slope (`[C, 1, 1]` or `[1, C, 1, 1]` or `[C]`):
-    // single allocation, single cache-friendly pass (eliminates 6 intermediate tensor allocations).
-    if xs.len() == 4 {
-        let (batch, channels, spatial) = (xs[0], xs[1], xs[2] * xs[3]);
-        let is_channel_slope = (ss == [channels, 1, 1])
-            || (ss == [1, channels, 1, 1])
-            || (ss.len() == 1 && ss[0] == channels && spatial == 1);
-        if is_channel_slope {
-            let mut out = vec![0.0_f32; x_buf.len()];
-            for n in 0..batch {
-                for (c, &sc) in s_buf.iter().enumerate() {
-                    let base = (n * channels + c) * spatial;
-                    let src = &x_buf[base..base + spatial];
-                    let dst = &mut out[base..base + spatial];
-                    for (d, &v) in dst.iter_mut().zip(src.iter()) {
-                        *d = if v >= 0.0 { v } else { v * sc };
-                    }
-                }
-            }
-            let t = Tensor::from_slice_on(xs, &out, backend)
-                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            return Ok(vec![OnnxValue::Float(t)]);
-        }
-    }
-
-    // General NumPy-broadcast PRelu fallback.
-    let (x_b, s_b) = broadcast_pair(&x_c, &s_c, backend)?;
-    let xb = x_b.storage().as_slice();
-    let sb = s_b.storage().as_slice();
-    let out: Vec<f32> = xb
-        .iter()
-        .zip(sb.iter())
-        .map(|(&v, &s)| if v >= 0.0 { v } else { v * s })
-        .collect();
-    let t = Tensor::from_slice_on(x_b.shape(), &out, backend)
-        .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    Ok(vec![OnnxValue::Float(t)])
-}
-
-fn exec_clip<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
-    backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: ComputeBackend,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    let x = get_input(node, 0, env)?
-        .as_float()
-        .ok_or_else(|| OnnxError::InvalidGraph("Clip X must be Float".into()))?;
-    let min_v = if let Some(m) = get_opt_input(node, 1, env) {
-        m.to_f32_vec(backend)?
-            .first()
-            .copied()
-            .unwrap_or(f32::NEG_INFINITY)
-    } else {
-        node.attr_float("min").unwrap_or(f32::NEG_INFINITY)
-    };
-    let max_v = if let Some(m) = get_opt_input(node, 2, env) {
-        m.to_f32_vec(backend)?
-            .first()
-            .copied()
-            .unwrap_or(f32::INFINITY)
-    } else {
-        node.attr_float("max").unwrap_or(f32::INFINITY)
-    };
-    let mut vals = x
-        .to_vec_on(backend)
-        .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    for v in &mut vals {
-        // ONNX Clip semantics: min(max(x, min_v), max_v); never panics even if min_v > max_v or NaN.
-        if *v < min_v {
-            *v = min_v;
-        }
-        if *v > max_v {
-            *v = max_v;
-        }
-    }
-    let out = Tensor::from_slice_on(x.shape(), &vals, backend)
-        .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    Ok(vec![OnnxValue::Float(out)])
-}
-
-fn exec_binary<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
-    backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: BackendOps<f32> + Default,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    let a = get_input(node, 0, env)?;
-    let b = get_input(node, 1, env)?;
-    match (a, b) {
-        (OnnxValue::Float(ta), OnnxValue::Float(tb)) => {
-            let (ba, bb) = broadcast_pair(ta, tb, backend)?;
-            let out = match node.op.as_str() {
-                "Add" => add(&ba, &bb, backend),
-                "Sub" => sub(&ba, &bb, backend),
-                "Mul" => mul(&ba, &bb, backend),
-                "Div" => div(&ba, &bb, backend),
-                _ => unreachable!(),
-            }
-            .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            Ok(vec![OnnxValue::Float(out)])
-        }
-        (
-            OnnxValue::Int64 {
-                data: da,
-                shape: sa,
-            },
-            OnnxValue::Int64 {
-                data: db,
-                shape: sb,
-            },
-        ) => {
-            let out_shape = broadcast_shapes(sa, sb)?;
-            let n: usize = out_shape.iter().product();
-            let mut out = Vec::with_capacity(n);
-            let nd = out_shape.len();
-            let mut strides_a = vec![0usize; nd];
-            let mut strides_b = vec![0usize; nd];
-            let mut st = 1usize;
-            for i in (0..sa.len()).rev() {
-                let d = sa[i];
-                strides_a[nd - sa.len() + i] = if d == 1 { 0 } else { st };
-                st *= d;
-            }
-            st = 1;
-            for i in (0..sb.len()).rev() {
-                let d = sb[i];
-                strides_b[nd - sb.len() + i] = if d == 1 { 0 } else { st };
-                st *= d;
-            }
-            for linear in 0..n {
-                let mut rem = linear;
-                let mut ia = 0usize;
-                let mut ib = 0usize;
-                for axis in (0..nd).rev() {
-                    let dim = out_shape[axis];
-                    let coord = rem % dim;
-                    rem /= dim;
-                    ia += coord * strides_a[axis];
-                    ib += coord * strides_b[axis];
-                }
-                let va = da[ia];
-                let vb = db[ib];
-                let res = match node.op.as_str() {
-                    "Add" => va.wrapping_add(vb),
-                    "Sub" => va.wrapping_sub(vb),
-                    "Mul" => va.wrapping_mul(vb),
-                    "Div" => {
-                        if vb == 0 {
-                            return Err(OnnxError::InvalidGraph("Int64 division by zero".into()));
-                        }
-                        if va == i64::MIN && vb == -1 {
-                            return Err(OnnxError::InvalidGraph("Int64 division overflow".into()));
-                        }
-                        va / vb
-                    }
-                    _ => unreachable!(),
-                };
-                out.push(res);
-            }
-            Ok(vec![OnnxValue::Int64 {
-                data: out,
-                shape: out_shape,
-            }])
-        }
-        _ => Err(OnnxError::InvalidGraph(format!(
-            "mismatched operand types for {}",
-            node.op
-        ))),
-    }
 }
 
 fn compute_auto_pads(
@@ -1015,978 +489,6 @@ fn compute_auto_pads(
             }
         }
     }
-}
-
-/// Cache- and register-blocked single-thread `f32` GEMM with fused per-row bias:
-/// `c[m, n] = bias[m] + sum_k a[m, k] * b[k, n]`.
-///
-/// Uses a `4x16` register microkernel (16 SIMD vectors of 4 `f32`s — zero register spills on
-/// AArch64 NEON and AVX2) over `NB = 64` column panels so `B` stays cache-resident across output
-/// channels with zero heap allocations and zero threadpool wake-up stalls on small CNN layers.
-fn gemm_f32_bias(
-    m_dim: usize,
-    k_dim: usize,
-    n_dim: usize,
-    a: &[f32],
-    b: &[f32],
-    bias: Option<&[f32]>,
-    c: &mut [f32],
-) {
-    debug_assert_eq!(a.len(), m_dim * k_dim);
-    debug_assert_eq!(b.len(), k_dim * n_dim);
-    debug_assert_eq!(c.len(), m_dim * n_dim);
-
-    const NB: usize = 64;
-    const NR: usize = 16;
-
-    let mut j_blk = 0;
-    while j_blk < n_dim {
-        let j_blk_end = (j_blk + NB).min(n_dim);
-        let mut m = 0;
-        while m + 4 <= m_dim {
-            let a0 = &a[m * k_dim..(m + 1) * k_dim];
-            let a1 = &a[(m + 1) * k_dim..(m + 2) * k_dim];
-            let a2 = &a[(m + 2) * k_dim..(m + 3) * k_dim];
-            let a3 = &a[(m + 3) * k_dim..(m + 4) * k_dim];
-            let (b0, b1, b2, b3) = match bias {
-                Some(bs) => (bs[m], bs[m + 1], bs[m + 2], bs[m + 3]),
-                None => (0.0, 0.0, 0.0, 0.0),
-            };
-            let mut j = j_blk;
-            while j + NR <= j_blk_end {
-                let mut c0 = [b0; NR];
-                let mut c1 = [b1; NR];
-                let mut c2 = [b2; NR];
-                let mut c3 = [b3; NR];
-                for k in 0..k_dim {
-                    let av0 = a0[k];
-                    let av1 = a1[k];
-                    let av2 = a2[k];
-                    let av3 = a3[k];
-                    let b_row = &b[k * n_dim + j..k * n_dim + j + NR];
-                    for lane in 0..NR {
-                        let bv = b_row[lane];
-                        c0[lane] += av0 * bv;
-                        c1[lane] += av1 * bv;
-                        c2[lane] += av2 * bv;
-                        c3[lane] += av3 * bv;
-                    }
-                }
-                c[m * n_dim + j..m * n_dim + j + NR].copy_from_slice(&c0);
-                c[(m + 1) * n_dim + j..(m + 1) * n_dim + j + NR].copy_from_slice(&c1);
-                c[(m + 2) * n_dim + j..(m + 2) * n_dim + j + NR].copy_from_slice(&c2);
-                c[(m + 3) * n_dim + j..(m + 3) * n_dim + j + NR].copy_from_slice(&c3);
-                j += NR;
-            }
-            let rem = j_blk_end - j;
-            if rem > 0 {
-                let mut c0 = [b0; NR];
-                let mut c1 = [b1; NR];
-                let mut c2 = [b2; NR];
-                let mut c3 = [b3; NR];
-                for k in 0..k_dim {
-                    let av0 = a0[k];
-                    let av1 = a1[k];
-                    let av2 = a2[k];
-                    let av3 = a3[k];
-                    let b_row = &b[k * n_dim + j..k * n_dim + j + rem];
-                    for lane in 0..rem {
-                        let bv = b_row[lane];
-                        c0[lane] += av0 * bv;
-                        c1[lane] += av1 * bv;
-                        c2[lane] += av2 * bv;
-                        c3[lane] += av3 * bv;
-                    }
-                }
-                c[m * n_dim + j..m * n_dim + j + rem].copy_from_slice(&c0[..rem]);
-                c[(m + 1) * n_dim + j..(m + 1) * n_dim + j + rem].copy_from_slice(&c1[..rem]);
-                c[(m + 2) * n_dim + j..(m + 2) * n_dim + j + rem].copy_from_slice(&c2[..rem]);
-                c[(m + 3) * n_dim + j..(m + 3) * n_dim + j + rem].copy_from_slice(&c3[..rem]);
-            }
-            m += 4;
-        }
-        while m < m_dim {
-            let a0 = &a[m * k_dim..(m + 1) * k_dim];
-            let b0 = bias.map_or(0.0, |bs| bs[m]);
-            let mut j = j_blk;
-            while j + NR <= j_blk_end {
-                let mut c0 = [b0; NR];
-                for k in 0..k_dim {
-                    let av0 = a0[k];
-                    let b_row = &b[k * n_dim + j..k * n_dim + j + NR];
-                    for lane in 0..NR {
-                        c0[lane] += av0 * b_row[lane];
-                    }
-                }
-                c[m * n_dim + j..m * n_dim + j + NR].copy_from_slice(&c0);
-                j += NR;
-            }
-            let rem = j_blk_end - j;
-            if rem > 0 {
-                let mut c0 = [b0; NR];
-                for k in 0..k_dim {
-                    let av0 = a0[k];
-                    let b_row = &b[k * n_dim + j..k * n_dim + j + rem];
-                    for lane in 0..rem {
-                        c0[lane] += av0 * b_row[lane];
-                    }
-                }
-                c[m * n_dim + j..m * n_dim + j + rem].copy_from_slice(&c0[..rem]);
-            }
-            m += 1;
-        }
-        j_blk = j_blk_end;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn im2col_2d_nchw(
-    x_n: &[f32],
-    c_in: usize,
-    in_h: usize,
-    in_w: usize,
-    kh: usize,
-    kw: usize,
-    sh: usize,
-    sw: usize,
-    dh: usize,
-    dw: usize,
-    pt: usize,
-    pl: usize,
-    out_h: usize,
-    out_w: usize,
-    col: &mut [f32],
-) {
-    let in_hw = in_h * in_w;
-    let out_hw = out_h * out_w;
-    let k_hw = kh * kw;
-    for ic in 0..c_in {
-        let in_plane = &x_n[ic * in_hw..(ic + 1) * in_hw];
-        let col_c_base = ic * k_hw * out_hw;
-        for ky in 0..kh {
-            let ky_d = ky * dh;
-            for kx in 0..kw {
-                let kx_d = kx * dw;
-                let col_k_base = col_c_base + (ky * kw + kx) * out_hw;
-                if sw == 1 {
-                    let ow_start = pl.saturating_sub(kx_d).min(out_w);
-                    let ow_end = (in_w + pl).saturating_sub(kx_d).min(out_w);
-                    if ow_start >= ow_end {
-                        continue;
-                    }
-                    let ix_start = ow_start + kx_d - pl;
-                    let len = ow_end - ow_start;
-                    for oh in 0..out_h {
-                        let iy = (oh * sh + ky_d) as isize - pt as isize;
-                        if iy >= 0 && iy < in_h as isize {
-                            let in_off = iy as usize * in_w + ix_start;
-                            let col_off = col_k_base + oh * out_w + ow_start;
-                            col[col_off..col_off + len]
-                                .copy_from_slice(&in_plane[in_off..in_off + len]);
-                        }
-                    }
-                } else {
-                    let ow_start = pl.saturating_sub(kx_d).div_ceil(sw).min(out_w);
-                    let ix_limit = (in_w + pl).saturating_sub(kx_d);
-                    let ow_end = if ix_limit == 0 {
-                        0
-                    } else {
-                        ix_limit.div_ceil(sw).min(out_w)
-                    };
-                    if ow_start >= ow_end {
-                        continue;
-                    }
-                    for oh in 0..out_h {
-                        let iy = (oh * sh + ky_d) as isize - pt as isize;
-                        if iy >= 0 && iy < in_h as isize {
-                            let in_row = &in_plane[iy as usize * in_w..];
-                            let col_row = &mut col[col_k_base + oh * out_w..];
-                            for ow in ow_start..ow_end {
-                                col_row[ow] = in_row[ow * sw + kx_d - pl];
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn exec_conv2d<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
-    backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: BackendOps<f32> + Default,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    let x_raw = get_input(node, 0, env)?
-        .as_float()
-        .ok_or_else(|| OnnxError::InvalidGraph("Conv X must be Float".into()))?;
-    let w_raw = get_input(node, 1, env)?
-        .as_float()
-        .ok_or_else(|| OnnxError::InvalidGraph("Conv W must be Float".into()))?;
-    let b_raw = get_opt_input(node, 2, env)
-        .map(|v| {
-            v.as_float()
-                .ok_or_else(|| OnnxError::InvalidGraph("Conv bias must be Float".into()))
-        })
-        .transpose()?;
-
-    let x_c = ensure_contiguous(x_raw, backend)?;
-    let w_c = ensure_contiguous(w_raw, backend)?;
-    let b_c = b_raw.map(|b| ensure_contiguous(b, backend)).transpose()?;
-
-    let xs = x_c.shape();
-    let ws = w_c.shape();
-    if xs.len() != 4 || ws.len() != 4 {
-        return Err(OnnxError::InvalidGraph(format!(
-            "Conv expects 4D NCHW input & weight, got {xs:?} and {ws:?}"
-        )));
-    }
-    let (batch, c_in, in_h, in_w) = (xs[0], xs[1], xs[2], xs[3]);
-    let (c_out, c_in_per_group, kh, kw) = (ws[0], ws[1], ws[2], ws[3]);
-    if kh == 0 || kw == 0 {
-        return Err(OnnxError::InvalidGraph(format!(
-            "Conv kernel spatial dimensions must be > 0, got [{kh}, {kw}]"
-        )));
-    }
-    let group = node.attr_int("group").unwrap_or(1).max(1) as usize;
-    if c_in != c_in_per_group * group || !c_out.is_multiple_of(group) {
-        return Err(OnnxError::InvalidGraph(format!(
-            "Conv group mismatch: c_in={c_in}, c_out={c_out}, group={group}, w_c_in={c_in_per_group}"
-        )));
-    }
-    let strides = node.attr_ints("strides").unwrap_or(&[1, 1]);
-    let dilations = node.attr_ints("dilations").unwrap_or(&[1, 1]);
-    let explicit_pads = node.attr_ints("pads").unwrap_or(&[0, 0, 0, 0]);
-    let auto_pad = node.attr_str("auto_pad").unwrap_or("NOTSET");
-
-    let sh = strides.first().copied().unwrap_or(1).max(1) as usize;
-    let sw = strides.get(1).copied().unwrap_or(sh as i64).max(1) as usize;
-    let dh = dilations.first().copied().unwrap_or(1).max(1) as usize;
-    let dw = dilations.get(1).copied().unwrap_or(dh as i64).max(1) as usize;
-    let [pt, pl, pb, pr] = compute_auto_pads(
-        auto_pad,
-        [in_h, in_w],
-        [kh, kw],
-        [sh, sw],
-        [dh, dw],
-        explicit_pads,
-    );
-
-    let k_eff_h = dh * (kh - 1) + 1;
-    let k_eff_w = dw * (kw - 1) + 1;
-    let out_h = (in_h + pt + pb)
-        .checked_sub(k_eff_h)
-        .ok_or_else(|| OnnxError::InvalidGraph("Conv kernel taller than padded input".into()))?
-        / sh
-        + 1;
-    let out_w = (in_w + pl + pr)
-        .checked_sub(k_eff_w)
-        .ok_or_else(|| OnnxError::InvalidGraph("Conv kernel wider than padded input".into()))?
-        / sw
-        + 1;
-    let b_slice = b_c.as_ref().map(|b| b.storage().as_slice());
-    if let Some(bs) = b_slice {
-        if bs.len() != c_out {
-            return Err(OnnxError::InvalidGraph(format!(
-                "Conv bias length {} != c_out {c_out}",
-                bs.len()
-            )));
-        }
-    }
-    let in_hw = in_h * in_w;
-    let out_hw = out_h * out_w;
-    let k_hw = kh * kw;
-
-    if group == 1 {
-        let k_dim = c_in * k_hw;
-        let x_slice = x_c.storage().as_slice();
-        let w_slice = w_c.storage().as_slice();
-
-        // Fast path 1: pointwise 1x1 convolution with unit stride and zero padding reduces
-        // directly to register-blocked `W [c_out, c_in] @ X [c_in, H*W] + bias` with zero im2col.
-        if kh == 1 && kw == 1 && sh == 1 && sw == 1 && pt == 0 && pb == 0 && pl == 0 && pr == 0 {
-            let mut out = Tensor::zeros_on([batch, c_out, out_h, out_w], backend)
-                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            {
-                let (out_buf, _) = out
-                    .storage_mut_and_layout()
-                    .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-                let out_slice = out_buf
-                    .as_mut_slice()
-                    .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-                for n in 0..batch {
-                    gemm_f32_bias(
-                        c_out,
-                        c_in,
-                        out_hw,
-                        w_slice,
-                        &x_slice[n * c_in * in_hw..(n + 1) * c_in * in_hw],
-                        b_slice,
-                        &mut out_slice[n * c_out * out_hw..(n + 1) * c_out * out_hw],
-                    );
-                }
-            }
-            return Ok(vec![OnnxValue::Float(out)]);
-        }
-
-        // Fast path 2: im2col + register-blocked GEMM with fused bias for general 2-D
-        // `group == 1` convolutions (handles asymmetric pads, strides, and dilations directly).
-        const MAX_IM2COL_ELEMS: usize = 32_000_000;
-        if k_dim
-            .checked_mul(out_hw)
-            .is_some_and(|n| n > 0 && n <= MAX_IM2COL_ELEMS)
-        {
-            let mut col = vec![0.0_f32; k_dim * out_hw];
-            let mut out = Tensor::zeros_on([batch, c_out, out_h, out_w], backend)
-                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            {
-                let (out_buf, _) = out
-                    .storage_mut_and_layout()
-                    .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-                let out_slice = out_buf
-                    .as_mut_slice()
-                    .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-                for n in 0..batch {
-                    if n > 0 {
-                        col.fill(0.0);
-                    }
-                    im2col_2d_nchw(
-                        &x_slice[n * c_in * in_hw..(n + 1) * c_in * in_hw],
-                        c_in,
-                        in_h,
-                        in_w,
-                        kh,
-                        kw,
-                        sh,
-                        sw,
-                        dh,
-                        dw,
-                        pt,
-                        pl,
-                        out_h,
-                        out_w,
-                        &mut col,
-                    );
-                    gemm_f32_bias(
-                        c_out,
-                        k_dim,
-                        out_hw,
-                        w_slice,
-                        &col,
-                        b_slice,
-                        &mut out_slice[n * c_out * out_hw..(n + 1) * c_out * out_hw],
-                    );
-                }
-            }
-            return Ok(vec![OnnxValue::Float(out)]);
-        }
-
-        // Large-activation fallback: zero-im2col direct convolution via `BackendOps::convolution_forward`.
-        let (x_eff, conv_pad) = if pt != pb || pl != pr {
-            let padded = pad(&x_c, &[(0, 0), (0, 0), (pt, pb), (pl, pr)], 0.0)
-                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            (padded, [0usize, 0usize])
-        } else {
-            (x_c, [pt, pl])
-        };
-
-        let mut out = Tensor::zeros_on([batch, c_out, out_h, out_w], backend)
-            .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-        {
-            let (out_buf, out_layout) = out
-                .storage_mut_and_layout()
-                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            backend
-                .convolution_forward::<4, 2>(
-                    ConvolutionForward {
-                        input: x_eff.storage(),
-                        input_layout: x_eff.layout(),
-                        weight: w_c.storage(),
-                        weight_layout: w_c.layout(),
-                        bias: b_c.as_ref().map(Tensor::storage),
-                        output: out_buf,
-                        output_layout: out_layout,
-                    },
-                    [sh, sw],
-                    conv_pad,
-                    [dh, dw],
-                )
-                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-        }
-        return Ok(vec![OnnxValue::Float(out)]);
-    }
-
-    // Fused allocation-free depthwise & grouped 2-D convolution (handles arbitrary asymmetric pads
-    // directly without per-group slicing, padding copies, or `cat` concatenation).
-    let x_slice = x_c.storage().as_slice();
-    let w_slice = w_c.storage().as_slice();
-    let c_out_g = c_out / group;
-    let mut dst = vec![0.0_f32; batch * c_out * out_hw];
-
-    if c_in_per_group == 1 {
-        // Fast depthwise (and depthwise-multiplier) kernel with zero-check interior loop.
-        let interior_y_start = pt.div_ceil(sh).min(out_h);
-        let interior_y_end = if in_h + pt >= k_eff_h {
-            (((in_h + pt - k_eff_h) / sh) + 1).min(out_h)
-        } else {
-            0
-        };
-        let interior_x_start = pl.div_ceil(sw).min(out_w);
-        let interior_x_end = if in_w + pl >= k_eff_w {
-            (((in_w + pl - k_eff_w) / sw) + 1).min(out_w)
-        } else {
-            0
-        };
-        for n in 0..batch {
-            for oc in 0..c_out {
-                let ic = oc / c_out_g;
-                let in_plane = &x_slice[(n * c_in + ic) * in_hw..(n * c_in + ic + 1) * in_hw];
-                let w_kern = &w_slice[oc * k_hw..(oc + 1) * k_hw];
-                let out_plane = &mut dst[(n * c_out + oc) * out_hw..(n * c_out + oc + 1) * out_hw];
-                let bias_v = b_slice.map_or(0.0_f32, |bs| bs[oc]);
-
-                for oh in 0..out_h {
-                    let row_out = &mut out_plane[oh * out_w..(oh + 1) * out_w];
-                    let y_is_interior = oh >= interior_y_start && oh < interior_y_end;
-                    if y_is_interior && interior_x_start < interior_x_end {
-                        // Left border
-                        for (ow, slot) in row_out[..interior_x_start].iter_mut().enumerate() {
-                            let mut acc = bias_v;
-                            for ky in 0..kh {
-                                let iy = (oh * sh + ky * dh) - pt;
-                                let in_row = iy * in_w;
-                                let k_row = ky * kw;
-                                for kx in 0..kw {
-                                    let ix = (ow * sw + kx * dw) as isize - pl as isize;
-                                    if ix >= 0 && ix < in_w as isize {
-                                        acc += in_plane[in_row + ix as usize] * w_kern[k_row + kx];
-                                    }
-                                }
-                            }
-                            *slot = acc;
-                        }
-                        // Interior: zero bounds checks, vectorizable
-                        if sw == 1 {
-                            let interior_dst = &mut row_out[interior_x_start..interior_x_end];
-                            interior_dst.fill(bias_v);
-                            let interior_len = interior_dst.len();
-                            for ky in 0..kh {
-                                let iy = (oh * sh + ky * dh) - pt;
-                                let in_row = iy * in_w;
-                                let k_row = ky * kw;
-                                for kx in 0..kw {
-                                    let w = w_kern[k_row + kx];
-                                    let ix_start = interior_x_start + kx * dw - pl;
-                                    let src = &in_plane
-                                        [in_row + ix_start..in_row + ix_start + interior_len];
-                                    for (dst, &v) in interior_dst.iter_mut().zip(src.iter()) {
-                                        *dst += v * w;
-                                    }
-                                }
-                            }
-                        } else {
-                            for (ow, slot) in row_out
-                                .iter_mut()
-                                .enumerate()
-                                .take(interior_x_end)
-                                .skip(interior_x_start)
-                            {
-                                let mut acc = bias_v;
-                                let ix0 = ow * sw - pl;
-                                for ky in 0..kh {
-                                    let iy = (oh * sh + ky * dh) - pt;
-                                    let in_row = iy * in_w + ix0;
-                                    let k_row = ky * kw;
-                                    for kx in 0..kw {
-                                        acc += in_plane[in_row + kx * dw] * w_kern[k_row + kx];
-                                    }
-                                }
-                                *slot = acc;
-                            }
-                        }
-                        // Right border
-                        for (ow, slot) in row_out
-                            .iter_mut()
-                            .enumerate()
-                            .take(out_w)
-                            .skip(interior_x_end)
-                        {
-                            let mut acc = bias_v;
-                            for ky in 0..kh {
-                                let iy = (oh * sh + ky * dh) - pt;
-                                let in_row = iy * in_w;
-                                let k_row = ky * kw;
-                                for kx in 0..kw {
-                                    let ix = (ow * sw + kx * dw) as isize - pl as isize;
-                                    if ix >= 0 && ix < in_w as isize {
-                                        acc += in_plane[in_row + ix as usize] * w_kern[k_row + kx];
-                                    }
-                                }
-                            }
-                            *slot = acc;
-                        }
-                    } else {
-                        for (ow, slot) in row_out.iter_mut().enumerate() {
-                            let mut acc = bias_v;
-                            for ky in 0..kh {
-                                let iy = (oh * sh + ky * dh) as isize - pt as isize;
-                                if iy < 0 || iy >= in_h as isize {
-                                    continue;
-                                }
-                                let in_row = iy as usize * in_w;
-                                let k_row = ky * kw;
-                                for kx in 0..kw {
-                                    let ix = (ow * sw + kx * dw) as isize - pl as isize;
-                                    if ix >= 0 && ix < in_w as isize {
-                                        acc += in_plane[in_row + ix as usize] * w_kern[k_row + kx];
-                                    }
-                                }
-                            }
-                            *slot = acc;
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        // General grouped 2-D convolution (`group > 1`, `c_in_per_group > 1`).
-        for n in 0..batch {
-            for g in 0..group {
-                let ic_base = g * c_in_per_group;
-                let oc_base = g * c_out_g;
-                for oc_local in 0..c_out_g {
-                    let oc = oc_base + oc_local;
-                    let bias_v = b_slice.map_or(0.0_f32, |bs| bs[oc]);
-                    let out_plane =
-                        &mut dst[(n * c_out + oc) * out_hw..(n * c_out + oc + 1) * out_hw];
-                    for oh in 0..out_h {
-                        for ow in 0..out_w {
-                            let mut acc = bias_v;
-                            for ic_local in 0..c_in_per_group {
-                                let ic = ic_base + ic_local;
-                                let in_plane =
-                                    &x_slice[(n * c_in + ic) * in_hw..(n * c_in + ic + 1) * in_hw];
-                                let w_base = (oc * c_in_per_group + ic_local) * k_hw;
-                                for ky in 0..kh {
-                                    let iy = (oh * sh + ky * dh) as isize - pt as isize;
-                                    if iy < 0 || iy >= in_h as isize {
-                                        continue;
-                                    }
-                                    let in_row = iy as usize * in_w;
-                                    let k_row = w_base + ky * kw;
-                                    for kx in 0..kw {
-                                        let ix = (ow * sw + kx * dw) as isize - pl as isize;
-                                        if ix >= 0 && ix < in_w as isize {
-                                            acc += in_plane[in_row + ix as usize]
-                                                * w_slice[k_row + kx];
-                                        }
-                                    }
-                                }
-                            }
-                            out_plane[oh * out_w + ow] = acc;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let out = Tensor::from_slice_on([batch, c_out, out_h, out_w], &dst, backend)
-        .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    Ok(vec![OnnxValue::Float(out)])
-}
-
-fn exec_max_pool2d<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
-    backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: BackendOps<f32> + Default,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    let x_raw = get_input(node, 0, env)?
-        .as_float()
-        .ok_or_else(|| OnnxError::InvalidGraph("MaxPool X must be Float".into()))?;
-    let x_c = ensure_contiguous(x_raw, backend)?;
-    let xs = x_c.shape();
-    if xs.len() != 4 {
-        return Err(OnnxError::InvalidGraph(format!(
-            "MaxPool expects 4D NCHW input, got {xs:?}"
-        )));
-    }
-    let (batch, channels, in_h, in_w) = (xs[0], xs[1], xs[2], xs[3]);
-    let kshape = node
-        .attr_ints("kernel_shape")
-        .filter(|k| !k.is_empty())
-        .ok_or_else(|| OnnxError::InvalidGraph("MaxPool missing kernel_shape".into()))?;
-    let kh = kshape[0].max(1) as usize;
-    let kw = kshape.get(1).copied().unwrap_or(kh as i64).max(1) as usize;
-    let strides = node.attr_ints("strides").unwrap_or(&[1, 1]);
-    let sh = strides.first().copied().unwrap_or(1).max(1) as usize;
-    let sw = strides.get(1).copied().unwrap_or(sh as i64).max(1) as usize;
-    let dilations = node.attr_ints("dilations").unwrap_or(&[1, 1]);
-    let dh = dilations.first().copied().unwrap_or(1).max(1) as usize;
-    let dw = dilations.get(1).copied().unwrap_or(dh as i64).max(1) as usize;
-    let explicit_pads = node.attr_ints("pads").unwrap_or(&[0, 0, 0, 0]);
-    let auto_pad = node.attr_str("auto_pad").unwrap_or("NOTSET");
-    let ceil_mode = node.attr_int("ceil_mode").unwrap_or(0) != 0;
-
-    let [pt, pl, pb, pr] = compute_auto_pads(
-        auto_pad,
-        [in_h, in_w],
-        [kh, kw],
-        [sh, sw],
-        [dh, dw],
-        explicit_pads,
-    );
-    let eff_kh = dh * (kh - 1) + 1;
-    let eff_kw = dw * (kw - 1) + 1;
-    let span_h = (in_h + pt + pb)
-        .checked_sub(eff_kh)
-        .ok_or_else(|| OnnxError::InvalidGraph("MaxPool kernel taller than padded input".into()))?;
-    let span_w = (in_w + pl + pr)
-        .checked_sub(eff_kw)
-        .ok_or_else(|| OnnxError::InvalidGraph("MaxPool kernel wider than padded input".into()))?;
-    let mut out_h = if ceil_mode {
-        span_h.div_ceil(sh) + 1
-    } else {
-        span_h / sh + 1
-    };
-    let mut out_w = if ceil_mode {
-        span_w.div_ceil(sw) + 1
-    } else {
-        span_w / sw + 1
-    };
-    if ceil_mode {
-        // ONNX/PyTorch ceil_mode: drop trailing windows starting strictly inside bottom/right padding.
-        while out_h > 1 && (out_h - 1) * sh >= in_h + pt {
-            out_h -= 1;
-        }
-        while out_w > 1 && (out_w - 1) * sw >= in_w + pl {
-            out_w -= 1;
-        }
-    }
-
-    // Direct allocation-free 2-D MaxPool over contiguous NCHW storage (handles asymmetric padding,
-    // ceil_mode, arbitrary rectangular kernels/strides/dilations without intermediate pad tensors
-    // or threadpool dispatch overhead).
-    let src = x_c.storage().as_slice();
-    let in_hw = in_h * in_w;
-    let out_hw = out_h * out_w;
-    let mut dst = vec![f32::NEG_INFINITY; batch * channels * out_hw];
-    let interior_y_start = pt.div_ceil(sh).min(out_h);
-    let interior_y_end = if in_h + pt >= eff_kh {
-        (((in_h + pt - eff_kh) / sh) + 1).min(out_h)
-    } else {
-        0
-    };
-    let interior_x_start = pl.div_ceil(sw).min(out_w);
-    let interior_x_end = if in_w + pl >= eff_kw {
-        (((in_w + pl - eff_kw) / sw) + 1).min(out_w)
-    } else {
-        0
-    };
-
-    if kh == 2 && kw == 2 && sh == 2 && sw == 2 && dh == 1 && dw == 1 && pt == 0 && pl == 0 {
-        for nc in 0..batch * channels {
-            let in_plane = &src[nc * in_hw..(nc + 1) * in_hw];
-            let out_plane = &mut dst[nc * out_hw..(nc + 1) * out_hw];
-            for oh in 0..interior_y_end {
-                let r0 = &in_plane[(oh * 2) * in_w..];
-                let r1 = &in_plane[(oh * 2 + 1) * in_w..];
-                let row_out = &mut out_plane[oh * out_w..(oh + 1) * out_w];
-                for (ow, slot) in row_out.iter_mut().enumerate().take(interior_x_end) {
-                    let ix = ow * 2;
-                    let a = r0[ix].max(r0[ix + 1]);
-                    let b = r1[ix].max(r1[ix + 1]);
-                    *slot = a.max(b);
-                }
-                for (ow, slot) in row_out.iter_mut().enumerate().skip(interior_x_end) {
-                    let ix = ow * 2;
-                    let mut best = f32::NEG_INFINITY;
-                    if ix < in_w {
-                        best = best.max(r0[ix]).max(r1[ix]);
-                    }
-                    if ix + 1 < in_w {
-                        best = best.max(r0[ix + 1]).max(r1[ix + 1]);
-                    }
-                    *slot = best;
-                }
-            }
-            for oh in interior_y_end..out_h {
-                let row_out = &mut out_plane[oh * out_w..(oh + 1) * out_w];
-                let iy0 = oh * 2;
-                let iy1 = iy0 + 1;
-                for (ow, slot) in row_out.iter_mut().enumerate() {
-                    let ix = ow * 2;
-                    let mut best = f32::NEG_INFINITY;
-                    if iy0 < in_h {
-                        let r0 = &in_plane[iy0 * in_w..];
-                        if ix < in_w {
-                            best = best.max(r0[ix]);
-                        }
-                        if ix + 1 < in_w {
-                            best = best.max(r0[ix + 1]);
-                        }
-                    }
-                    if iy1 < in_h {
-                        let r1 = &in_plane[iy1 * in_w..];
-                        if ix < in_w {
-                            best = best.max(r1[ix]);
-                        }
-                        if ix + 1 < in_w {
-                            best = best.max(r1[ix + 1]);
-                        }
-                    }
-                    *slot = best;
-                }
-            }
-        }
-    } else {
-        for nc in 0..batch * channels {
-            let in_plane = &src[nc * in_hw..(nc + 1) * in_hw];
-            let out_plane = &mut dst[nc * out_hw..(nc + 1) * out_hw];
-            for oh in 0..out_h {
-                let row_out = &mut out_plane[oh * out_w..(oh + 1) * out_w];
-                let y_in = oh >= interior_y_start && oh < interior_y_end;
-                for (ow, slot) in row_out.iter_mut().enumerate() {
-                    let mut best = f32::NEG_INFINITY;
-                    if y_in && ow >= interior_x_start && ow < interior_x_end {
-                        let ix0 = ow * sw - pl;
-                        for ky in 0..kh {
-                            let in_row = ((oh * sh + ky * dh) - pt) * in_w + ix0;
-                            for kx in 0..kw {
-                                let v = in_plane[in_row + kx * dw];
-                                if v > best {
-                                    best = v;
-                                }
-                            }
-                        }
-                    } else {
-                        for ky in 0..kh {
-                            let iy = (oh * sh + ky * dh) as isize - pt as isize;
-                            if iy < 0 || iy >= in_h as isize {
-                                continue;
-                            }
-                            let in_row = iy as usize * in_w;
-                            for kx in 0..kw {
-                                let ix = (ow * sw + kx * dw) as isize - pl as isize;
-                                if ix < 0 || ix >= in_w as isize {
-                                    continue;
-                                }
-                                let v = in_plane[in_row + ix as usize];
-                                if v > best {
-                                    best = v;
-                                }
-                            }
-                        }
-                    }
-                    *slot = best;
-                }
-            }
-        }
-    }
-    let out = Tensor::from_slice_on([batch, channels, out_h, out_w], &dst, backend)
-        .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    Ok(vec![OnnxValue::Float(out)])
-}
-
-fn exec_avg_pool2d<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
-    backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: BackendOps<f32> + Default,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    let x_raw = get_input(node, 0, env)?
-        .as_float()
-        .ok_or_else(|| OnnxError::InvalidGraph("AveragePool X must be Float".into()))?;
-    let x_c = ensure_contiguous(x_raw, backend)?;
-    let xs = x_c.shape();
-    if xs.len() != 4 {
-        return Err(OnnxError::InvalidGraph(format!(
-            "AveragePool expects 4D NCHW input, got {xs:?}"
-        )));
-    }
-    let (batch, channels, in_h, in_w) = (xs[0], xs[1], xs[2], xs[3]);
-    let kshape = node
-        .attr_ints("kernel_shape")
-        .filter(|k| !k.is_empty())
-        .ok_or_else(|| OnnxError::InvalidGraph("AveragePool missing kernel_shape".into()))?;
-    let kh = kshape[0].max(1) as usize;
-    let kw = kshape.get(1).copied().unwrap_or(kh as i64).max(1) as usize;
-    let strides = node.attr_ints("strides").unwrap_or(&[1, 1]);
-    let sh = strides.first().copied().unwrap_or(1).max(1) as usize;
-    let sw = strides.get(1).copied().unwrap_or(sh as i64).max(1) as usize;
-    let explicit_pads = node.attr_ints("pads").unwrap_or(&[0, 0, 0, 0]);
-    let auto_pad = node.attr_str("auto_pad").unwrap_or("NOTSET");
-    let count_include_pad = node.attr_int("count_include_pad").unwrap_or(0) != 0;
-    let ceil_mode = node.attr_int("ceil_mode").unwrap_or(0) != 0;
-    let [pt, pl, pb, pr] = compute_auto_pads(
-        auto_pad,
-        [in_h, in_w],
-        [kh, kw],
-        [sh, sw],
-        [1, 1],
-        explicit_pads,
-    );
-    let span_h = (in_h + pt + pb).checked_sub(kh).ok_or_else(|| {
-        OnnxError::InvalidGraph("AveragePool kernel taller than padded input".into())
-    })?;
-    let span_w = (in_w + pl + pr).checked_sub(kw).ok_or_else(|| {
-        OnnxError::InvalidGraph("AveragePool kernel wider than padded input".into())
-    })?;
-    let mut out_h = if ceil_mode {
-        span_h.div_ceil(sh) + 1
-    } else {
-        span_h / sh + 1
-    };
-    let mut out_w = if ceil_mode {
-        span_w.div_ceil(sw) + 1
-    } else {
-        span_w / sw + 1
-    };
-    if ceil_mode {
-        while out_h > 1 && (out_h - 1) * sh >= in_h + pt {
-            out_h -= 1;
-        }
-        while out_w > 1 && (out_w - 1) * sw >= in_w + pl {
-            out_w -= 1;
-        }
-    }
-
-    let src = x_c
-        .to_vec_on(backend)
-        .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    let mut dst = vec![0.0_f32; batch * channels * out_h * out_w];
-    for n in 0..batch {
-        for c in 0..channels {
-            let base_in = (n * channels + c) * in_h * in_w;
-            let base_out = (n * channels + c) * out_h * out_w;
-            for oh in 0..out_h {
-                for ow in 0..out_w {
-                    let mut sum = 0.0_f32;
-                    let mut count = 0usize;
-                    for ky in 0..kh {
-                        let iy = (oh * sh + ky) as isize - pt as isize;
-                        for kx in 0..kw {
-                            let ix = (ow * sw + kx) as isize - pl as isize;
-                            if iy >= 0 && iy < in_h as isize && ix >= 0 && ix < in_w as isize {
-                                sum += src[base_in + iy as usize * in_w + ix as usize];
-                                count += 1;
-                            } else if count_include_pad {
-                                count += 1;
-                            }
-                        }
-                    }
-                    dst[base_out + oh * out_w + ow] =
-                        if count > 0 { sum / count as f32 } else { 0.0 };
-                }
-            }
-        }
-    }
-    let out = Tensor::from_slice_on([batch, channels, out_h, out_w], &dst, backend)
-        .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    Ok(vec![OnnxValue::Float(out)])
-}
-
-fn exec_global_avg_pool2d<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
-    backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: ComputeBackend,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    let x = get_input(node, 0, env)?
-        .as_float()
-        .ok_or_else(|| OnnxError::InvalidGraph("GlobalAveragePool X must be Float".into()))?;
-    let xs = x.shape();
-    if xs.len() != 4 {
-        return Err(OnnxError::InvalidGraph(
-            "GlobalAveragePool expects 4D NCHW input".into(),
-        ));
-    }
-    let (batch, channels, h, w) = (xs[0], xs[1], xs[2], xs[3]);
-    let src = x
-        .to_vec_on(backend)
-        .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    let area = (h * w).max(1) as f32;
-    let mut dst = vec![0.0_f32; batch * channels];
-    for (nc, slot) in dst.iter_mut().enumerate() {
-        let base = nc * h * w;
-        let sum: f32 = src[base..base + h * w].iter().copied().sum();
-        *slot = sum / area;
-    }
-    let out = Tensor::from_slice_on([batch, channels, 1, 1], &dst, backend)
-        .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    Ok(vec![OnnxValue::Float(out)])
-}
-
-fn exec_batch_norm<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
-    backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: ComputeBackend,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    let x = get_input(node, 0, env)?
-        .as_float()
-        .ok_or_else(|| OnnxError::InvalidGraph("BatchNormalization X must be Float".into()))?;
-    let scale = get_input(node, 1, env)?.to_f32_vec(backend)?;
-    let bias = get_input(node, 2, env)?.to_f32_vec(backend)?;
-    let mean = get_input(node, 3, env)?.to_f32_vec(backend)?;
-    let var = get_input(node, 4, env)?.to_f32_vec(backend)?;
-    let eps = node.attr_float("epsilon").unwrap_or(1e-5);
-    let xs = x.shape();
-    if xs.len() < 2 {
-        return Err(OnnxError::InvalidGraph(
-            "BatchNormalization requires rank >= 2".into(),
-        ));
-    }
-    let batch = xs[0];
-    let channels = xs[1];
-    if scale.len() != channels
-        || bias.len() != channels
-        || mean.len() != channels
-        || var.len() != channels
-    {
-        return Err(OnnxError::InvalidGraph(format!(
-            "BatchNormalization parameter lengths (scale={}, bias={}, mean={}, var={}) must match channels={channels}",
-            scale.len(),
-            bias.len(),
-            mean.len(),
-            var.len()
-        )));
-    }
-    let spatial: usize = xs[2..].iter().product();
-    let mut vals = x
-        .to_vec_on(backend)
-        .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    for n in 0..batch {
-        for c in 0..channels {
-            let denom = (var[c] + eps).max(0.0).sqrt();
-            let inv_std = if denom > 0.0 { scale[c] / denom } else { 0.0 };
-            let offset = bias[c] - mean[c] * inv_std;
-            let base = (n * channels + c) * spatial;
-            for v in &mut vals[base..base + spatial] {
-                *v = *v * inv_std + offset;
-            }
-        }
-    }
-    let out = Tensor::from_slice_on(xs, &vals, backend)
-        .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    Ok(vec![OnnxValue::Float(out)])
 }
 
 fn resolve_reshape_dims(
@@ -2041,51 +543,1301 @@ fn resolve_reshape_dims(
     Ok(out)
 }
 
-fn exec_reshape<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
-    backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: ComputeBackend,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    let x = get_input(node, 0, env)?;
-    let shape_spec = get_input(node, 1, env)?.to_i64_vec(backend)?;
-    let allowzero = node.attr_int("allowzero").unwrap_or(0) != 0;
-    let new_shape = resolve_reshape_dims(x.shape(), &shape_spec, allowzero)?;
-    match x {
-        OnnxValue::Float(t) => {
-            let c = ensure_contiguous(t, backend)?;
-            let target = if new_shape.is_empty() {
-                vec![1]
-            } else {
-                new_shape
-            };
-            Ok(vec![OnnxValue::Float(c.reshape(target))])
-        }
-        OnnxValue::Int64 { data, .. } => Ok(vec![OnnxValue::Int64 {
-            data: data.clone(),
-            shape: new_shape,
-        }]),
-        OnnxValue::Float64 { data, .. } => Ok(vec![OnnxValue::Float64 {
-            data: data.clone(),
-            shape: new_shape,
-        }]),
+fn clamp_slice_bound(v: i64, dim: usize, step: i64) -> isize {
+    let d = dim as i64;
+    let shifted = if v < 0 { v + d } else { v };
+    if step > 0 {
+        shifted.clamp(0, d) as isize
+    } else {
+        shifted.clamp(-1, d - 1) as isize
     }
 }
 
-fn exec_transpose<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
+fn execute_node<B>(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
     backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
+    num_threads: usize,
+) -> OnnxResult<Vec<HostVal>>
 where
-    B: ComputeBackend,
+    B: BackendOps<f32> + Backend + Default,
     B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
 {
-    let x = get_input(node, 0, env)?;
-    let rank = x.shape().len();
+    match node.op.as_str() {
+        "Identity" => Ok(vec![get_input(node, 0, statics, &ws.slots)?.clone()]),
+        "Constant" => exec_constant(node),
+        "ConstantOfShape" => exec_constant_of_shape(node, statics, ws),
+        "Shape" => {
+            let x = get_input(node, 0, statics, &ws.slots)?;
+            let data: Vec<i64> = x.shape().iter().map(|&d| d as i64).collect();
+            let len = data.len();
+            Ok(vec![HostVal::Int64 {
+                data,
+                shape: SmallVec::from_slice(&[len]),
+            }])
+        }
+        "Cast" => exec_cast(node, statics, ws),
+        "Relu" => {
+            let x = get_input(node, 0, statics, &ws.slots)?;
+            let src = x
+                .as_f32_slice()
+                .ok_or_else(|| OnnxError::InvalidGraph("Relu expects Float input".into()))?;
+            let shape = SmallShape::from_slice(x.shape());
+            let mut dst = ws.pool.take_f32_overwrite(src.len());
+            for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                // Preserve NaN per ONNX/IEEE semantics (`NaN <= 0.0` is false -> returns `NaN`).
+                *d = if v <= 0.0 { 0.0 } else { v };
+            }
+            Ok(vec![HostVal::Float { data: dst, shape }])
+        }
+        "Sigmoid" => {
+            let x = get_input(node, 0, statics, &ws.slots)?;
+            let src = x
+                .as_f32_slice()
+                .ok_or_else(|| OnnxError::InvalidGraph("Sigmoid expects Float input".into()))?;
+            let shape = SmallShape::from_slice(x.shape());
+            let mut dst = ws.pool.take_f32_overwrite(src.len());
+            for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                *d = 1.0 / (1.0 + (-v).exp());
+            }
+            Ok(vec![HostVal::Float { data: dst, shape }])
+        }
+        "Tanh" => {
+            let x = get_input(node, 0, statics, &ws.slots)?;
+            let src = x
+                .as_f32_slice()
+                .ok_or_else(|| OnnxError::InvalidGraph("Tanh expects Float input".into()))?;
+            let shape = SmallShape::from_slice(x.shape());
+            let t = Tensor::from_slice_on(shape.as_slice(), src, backend)
+                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+            let y = tanh(&t, backend).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+            let out = y
+                .to_vec_on(backend)
+                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+            Ok(vec![HostVal::Float { data: out, shape }])
+        }
+        "LeakyRelu" => {
+            let x = get_input(node, 0, statics, &ws.slots)?;
+            let src = x
+                .as_f32_slice()
+                .ok_or_else(|| OnnxError::InvalidGraph("LeakyRelu expects Float input".into()))?;
+            let shape = SmallShape::from_slice(x.shape());
+            let alpha = f64::from(node.attr_float("alpha").unwrap_or(0.01));
+            let t = Tensor::from_slice_on(shape.as_slice(), src, backend)
+                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+            let y =
+                leaky_relu(&t, backend, alpha).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+            let out = y
+                .to_vec_on(backend)
+                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+            Ok(vec![HostVal::Float { data: out, shape }])
+        }
+        "PRelu" => exec_prelu(node, statics, ws),
+        "Clip" => exec_clip(node, statics, ws),
+        "Add" | "Sub" | "Mul" | "Div" => exec_binary(node, statics, ws),
+        "Conv" => exec_conv2d(node, statics, ws, num_threads),
+        "MaxPool" => exec_max_pool2d(node, statics, ws, num_threads),
+        "AveragePool" => exec_avg_pool2d(node, statics, ws),
+        "GlobalAveragePool" => exec_global_avg_pool2d(node, statics, ws),
+        "BatchNormalization" => exec_batch_norm(node, statics, ws),
+        "Reshape" => exec_reshape(node, statics, ws),
+        "Transpose" => exec_transpose(node, statics, ws),
+        "Concat" => exec_concat(node, statics, ws),
+        "Pad" => exec_pad(node, statics, ws),
+        "Slice" => exec_slice(node, statics, ws),
+        "Resize" => exec_resize(node, statics, ws, backend),
+        "Flatten" => exec_flatten(node, statics, ws),
+        "Squeeze" => exec_squeeze(node, statics, ws),
+        "Unsqueeze" => exec_unsqueeze(node, statics, ws),
+        "MatMul" => exec_matmul(node, statics, ws, num_threads),
+        "Gemm" => exec_gemm(node, statics, ws, num_threads),
+        "Softmax" => exec_softmax(node, statics, ws),
+        other => Err(OnnxError::UnsupportedOp(other.to_owned())),
+    }
+}
+
+fn exec_constant(node: &CompiledNode) -> OnnxResult<Vec<HostVal>> {
+    use plan::OwnedAttr;
+    if let Some(OwnedAttr::Tensor(v)) = node.attrs.get("value") {
+        return Ok(vec![v.clone()]);
+    }
+    if let Some(OwnedAttr::Float(f)) = node.attrs.get("value_float") {
+        return Ok(vec![HostVal::ConstFloat {
+            data: Arc::from([*f]),
+            shape: SmallVec::from_slice(&[1]),
+        }]);
+    }
+    if let Some(OwnedAttr::Int(i)) = node.attrs.get("value_int") {
+        return Ok(vec![HostVal::Int64 {
+            data: vec![*i],
+            shape: SmallVec::new(),
+        }]);
+    }
+    if let Some(OwnedAttr::Floats(fs)) = node.attrs.get("value_floats") {
+        return Ok(vec![HostVal::ConstFloat {
+            data: Arc::from(fs.as_slice()),
+            shape: SmallVec::from_slice(&[fs.len()]),
+        }]);
+    }
+    if let Some(OwnedAttr::Ints(is)) = node.attrs.get("value_ints") {
+        return Ok(vec![HostVal::Int64 {
+            data: is.clone(),
+            shape: SmallVec::from_slice(&[is.len()]),
+        }]);
+    }
+    Err(OnnxError::InvalidGraph(format!(
+        "Constant node '{}' missing supported value attribute",
+        node.name
+    )))
+}
+
+fn exec_constant_of_shape(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
+) -> OnnxResult<Vec<HostVal>> {
+    use plan::OwnedAttr;
+    let shape_i64 = get_input(node, 0, statics, &ws.slots)?.to_i64_vec();
+    let mut shape = SmallShape::with_capacity(shape_i64.len());
+    for d in shape_i64 {
+        shape.push(
+            usize::try_from(d).map_err(|_| {
+                OnnxError::InvalidGraph(format!("negative ConstantOfShape dim {d}"))
+            })?,
+        );
+    }
+    let n: usize = shape
+        .iter()
+        .try_fold(1usize, |a, &b| a.checked_mul(b))
+        .ok_or_else(|| OnnxError::InvalidGraph("ConstantOfShape overflow".into()))?;
+    match node.attrs.get("value") {
+        Some(OwnedAttr::Tensor(HostVal::Int64 { data, .. })) => {
+            let fill = data.first().copied().unwrap_or(0);
+            Ok(vec![HostVal::Int64 {
+                data: vec![fill; n],
+                shape,
+            }])
+        }
+        Some(OwnedAttr::Tensor(v @ (HostVal::ConstFloat { .. } | HostVal::Float { .. }))) => {
+            let fill = v
+                .as_f32_slice()
+                .and_then(|s| s.first())
+                .copied()
+                .unwrap_or(0.0);
+            let out_shape = if shape.is_empty() {
+                SmallVec::from_slice(&[1])
+            } else {
+                shape
+            };
+            let data = ws.pool.take_f32_filled(n.max(1), fill);
+            Ok(vec![HostVal::Float {
+                data,
+                shape: out_shape,
+            }])
+        }
+        Some(OwnedAttr::Tensor(HostVal::Float64 { data, .. })) => {
+            let fill = data.first().copied().unwrap_or(0.0);
+            Ok(vec![HostVal::Float64 {
+                data: vec![fill; n],
+                shape,
+            }])
+        }
+        _ => {
+            let out_shape = if shape.is_empty() {
+                SmallVec::from_slice(&[1])
+            } else {
+                shape
+            };
+            let data = ws.pool.take_f32_filled(n.max(1), 0.0);
+            Ok(vec![HostVal::Float {
+                data,
+                shape: out_shape,
+            }])
+        }
+    }
+}
+
+fn exec_cast(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
+) -> OnnxResult<Vec<HostVal>> {
+    let x = get_input(node, 0, statics, &ws.slots)?;
+    let to_code = node
+        .attr_int("to")
+        .ok_or_else(|| OnnxError::InvalidGraph("Cast missing 'to' attribute".into()))?;
+    let to = ElementType::from(to_code as i32);
+    let shape = SmallShape::from_slice(x.shape());
+    match to {
+        ElementType::Float => {
+            let data = x.to_f32_vec();
+            let t_shape = if shape.is_empty() {
+                SmallVec::from_slice(&[1])
+            } else {
+                shape
+            };
+            Ok(vec![HostVal::Float {
+                data,
+                shape: t_shape,
+            }])
+        }
+        ElementType::Int64 | ElementType::Int32 | ElementType::Uint8 | ElementType::Bool => {
+            Ok(vec![HostVal::Int64 {
+                data: x.to_i64_vec(),
+                shape,
+            }])
+        }
+        ElementType::Double => {
+            let f = x.to_f32_vec();
+            Ok(vec![HostVal::Float64 {
+                data: f.into_iter().map(f64::from).collect(),
+                shape,
+            }])
+        }
+        other => Err(OnnxError::InvalidGraph(format!(
+            "unsupported Cast target {other:?}"
+        ))),
+    }
+}
+
+fn exec_prelu(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
+) -> OnnxResult<Vec<HostVal>> {
+    let x = get_input(node, 0, statics, &ws.slots)?;
+    let slope = get_input(node, 1, statics, &ws.slots)?;
+    let x_buf = x
+        .as_f32_slice()
+        .ok_or_else(|| OnnxError::InvalidGraph("PRelu X must be Float".into()))?;
+    let s_buf = slope
+        .as_f32_slice()
+        .ok_or_else(|| OnnxError::InvalidGraph("PRelu slope must be Float".into()))?;
+    let xs = x.shape();
+    let ss = slope.shape();
+    let shape = SmallShape::from_slice(xs);
+
+    if xs.len() == 4 {
+        let (batch, channels, spatial) = (xs[0], xs[1], xs[2] * xs[3]);
+        let is_channel_slope = (ss == [channels, 1, 1])
+            || (ss == [1, channels, 1, 1])
+            || (ss.len() == 1 && ss[0] == channels && spatial == 1);
+        if is_channel_slope {
+            let mut out = ws.pool.take_f32_overwrite(x_buf.len());
+            for n in 0..batch {
+                for (c, &sc) in s_buf.iter().enumerate() {
+                    let base = (n * channels + c) * spatial;
+                    let src = &x_buf[base..base + spatial];
+                    let dst = &mut out[base..base + spatial];
+                    for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                        *d = if v >= 0.0 { v } else { v * sc };
+                    }
+                }
+            }
+            return Ok(vec![HostVal::Float { data: out, shape }]);
+        }
+    }
+
+    let out_shape = broadcast_shapes(xs, ss)?;
+    let mut out = ws.pool.take_f32_overwrite(out_shape.iter().product());
+    binary_broadcast_f32_into(x_buf, xs, s_buf, ss, &out_shape, &mut out, |v, s| {
+        if v >= 0.0 {
+            v
+        } else {
+            v * s
+        }
+    });
+    Ok(vec![HostVal::Float {
+        data: out,
+        shape: out_shape,
+    }])
+}
+
+fn exec_clip(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
+) -> OnnxResult<Vec<HostVal>> {
+    let x = get_input(node, 0, statics, &ws.slots)?;
+    let src = x
+        .as_f32_slice()
+        .ok_or_else(|| OnnxError::InvalidGraph("Clip X must be Float".into()))?;
+    let shape = SmallShape::from_slice(x.shape());
+    let min_v = if let Some(m) = get_opt_input(node, 1, statics, &ws.slots) {
+        m.to_f32_vec().first().copied().unwrap_or(f32::NEG_INFINITY)
+    } else {
+        node.attr_float("min").unwrap_or(f32::NEG_INFINITY)
+    };
+    let max_v = if let Some(m) = get_opt_input(node, 2, statics, &ws.slots) {
+        m.to_f32_vec().first().copied().unwrap_or(f32::INFINITY)
+    } else {
+        node.attr_float("max").unwrap_or(f32::INFINITY)
+    };
+    let mut dst = ws.pool.take_f32_overwrite(src.len());
+    for (d, &v) in dst.iter_mut().zip(src.iter()) {
+        let mut r = v;
+        if r < min_v {
+            r = min_v;
+        }
+        if r > max_v {
+            r = max_v;
+        }
+        *d = r;
+    }
+    Ok(vec![HostVal::Float { data: dst, shape }])
+}
+
+fn binary_broadcast_f32_into<F>(
+    a: &[f32],
+    sa: &[usize],
+    b: &[f32],
+    sb: &[usize],
+    out_shape: &[usize],
+    out: &mut [f32],
+    f: F,
+) where
+    F: Fn(f32, f32) -> f32,
+{
+    let nd = out_shape.len();
+    let mut strides_a = [0usize; 8];
+    let mut strides_b = [0usize; 8];
+    if nd <= 8 {
+        let mut st = 1usize;
+        for i in (0..sa.len()).rev() {
+            let d = sa[i];
+            strides_a[nd - sa.len() + i] = if d == 1 { 0 } else { st };
+            st *= d;
+        }
+        st = 1;
+        for i in (0..sb.len()).rev() {
+            let d = sb[i];
+            strides_b[nd - sb.len() + i] = if d == 1 { 0 } else { st };
+            st *= d;
+        }
+        for (linear, slot) in out.iter_mut().enumerate() {
+            let mut rem = linear;
+            let mut ia = 0usize;
+            let mut ib = 0usize;
+            for axis in (0..nd).rev() {
+                let dim = out_shape[axis];
+                let coord = rem % dim;
+                rem /= dim;
+                ia += coord * strides_a[axis];
+                ib += coord * strides_b[axis];
+            }
+            *slot = f(a[ia], b[ib]);
+        }
+        return;
+    }
+    let mut sa_v = vec![0usize; nd];
+    let mut sb_v = vec![0usize; nd];
+    let mut st = 1usize;
+    for i in (0..sa.len()).rev() {
+        let d = sa[i];
+        sa_v[nd - sa.len() + i] = if d == 1 { 0 } else { st };
+        st *= d;
+    }
+    st = 1;
+    for i in (0..sb.len()).rev() {
+        let d = sb[i];
+        sb_v[nd - sb.len() + i] = if d == 1 { 0 } else { st };
+        st *= d;
+    }
+    for (linear, slot) in out.iter_mut().enumerate() {
+        let mut rem = linear;
+        let mut ia = 0usize;
+        let mut ib = 0usize;
+        for axis in (0..nd).rev() {
+            let dim = out_shape[axis];
+            let coord = rem % dim;
+            rem /= dim;
+            ia += coord * sa_v[axis];
+            ib += coord * sb_v[axis];
+        }
+        *slot = f(a[ia], b[ib]);
+    }
+}
+
+fn exec_binary(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
+) -> OnnxResult<Vec<HostVal>> {
+    let a = get_input(node, 0, statics, &ws.slots)?;
+    let b = get_input(node, 1, statics, &ws.slots)?;
+    match (a.as_f32_slice(), b.as_f32_slice()) {
+        (Some(ta), Some(tb)) => {
+            let sa = a.shape();
+            let sb = b.shape();
+            if sa == sb {
+                let mut out = ws.pool.take_f32_overwrite(ta.len());
+                binary_same_shape(node.op.as_str(), ta, tb, &mut out);
+                return Ok(vec![HostVal::Float {
+                    data: out,
+                    shape: SmallShape::from_slice(sa),
+                }]);
+            }
+            let out_shape = broadcast_shapes(sa, sb)?;
+            let mut out = ws.pool.take_f32_overwrite(out_shape.iter().product());
+            match node.op.as_str() {
+                "Add" => {
+                    binary_broadcast_f32_into(ta, sa, tb, sb, &out_shape, &mut out, |x, y| x + y)
+                }
+                "Sub" => {
+                    binary_broadcast_f32_into(ta, sa, tb, sb, &out_shape, &mut out, |x, y| x - y)
+                }
+                "Mul" => {
+                    binary_broadcast_f32_into(ta, sa, tb, sb, &out_shape, &mut out, |x, y| x * y)
+                }
+                "Div" => {
+                    binary_broadcast_f32_into(ta, sa, tb, sb, &out_shape, &mut out, |x, y| x / y)
+                }
+                _ => unreachable!(),
+            }
+            Ok(vec![HostVal::Float {
+                data: out,
+                shape: out_shape,
+            }])
+        }
+        _ => match (a, b) {
+            (
+                HostVal::Int64 {
+                    data: da,
+                    shape: sa,
+                },
+                HostVal::Int64 {
+                    data: db,
+                    shape: sb,
+                },
+            ) => {
+                let out_shape = broadcast_shapes(sa, sb)?;
+                let n: usize = out_shape.iter().product();
+                let mut out = Vec::with_capacity(n);
+                let nd = out_shape.len();
+                let mut strides_a = vec![0usize; nd];
+                let mut strides_b = vec![0usize; nd];
+                let mut st = 1usize;
+                for i in (0..sa.len()).rev() {
+                    let d = sa[i];
+                    strides_a[nd - sa.len() + i] = if d == 1 { 0 } else { st };
+                    st *= d;
+                }
+                st = 1;
+                for i in (0..sb.len()).rev() {
+                    let d = sb[i];
+                    strides_b[nd - sb.len() + i] = if d == 1 { 0 } else { st };
+                    st *= d;
+                }
+                for linear in 0..n {
+                    let mut rem = linear;
+                    let mut ia = 0usize;
+                    let mut ib = 0usize;
+                    for axis in (0..nd).rev() {
+                        let dim = out_shape[axis];
+                        let coord = rem % dim;
+                        rem /= dim;
+                        ia += coord * strides_a[axis];
+                        ib += coord * strides_b[axis];
+                    }
+                    let va = da[ia];
+                    let vb = db[ib];
+                    let res = match node.op.as_str() {
+                        "Add" => va.wrapping_add(vb),
+                        "Sub" => va.wrapping_sub(vb),
+                        "Mul" => va.wrapping_mul(vb),
+                        "Div" => {
+                            if vb == 0 {
+                                return Err(OnnxError::InvalidGraph(
+                                    "Int64 division by zero".into(),
+                                ));
+                            }
+                            if va == i64::MIN && vb == -1 {
+                                return Err(OnnxError::InvalidGraph(
+                                    "Int64 division overflow".into(),
+                                ));
+                            }
+                            va / vb
+                        }
+                        _ => unreachable!(),
+                    };
+                    out.push(res);
+                }
+                Ok(vec![HostVal::Int64 {
+                    data: out,
+                    shape: out_shape,
+                }])
+            }
+            _ => Err(OnnxError::InvalidGraph(format!(
+                "mismatched operand types for {}",
+                node.op
+            ))),
+        },
+    }
+}
+
+fn exec_conv2d(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
+    num_threads: usize,
+) -> OnnxResult<Vec<HostVal>> {
+    let cp = node
+        .conv
+        .as_ref()
+        .ok_or_else(|| OnnxError::InvalidGraph("missing compiled ConvPlan".into()))?;
+    let x_val = get_input(node, 0, statics, &ws.slots)?;
+    let x_slice = x_val
+        .as_f32_slice()
+        .ok_or_else(|| OnnxError::InvalidGraph("Conv X must be Float".into()))?;
+    let xs = x_val.shape();
+    if xs.len() != 4 {
+        return Err(OnnxError::InvalidGraph(format!(
+            "Conv expects 4D NCHW input, got {xs:?}"
+        )));
+    }
+
+    let dyn_w_val = if cp.static_w.is_none() {
+        Some(get_input(node, 1, statics, &ws.slots)?)
+    } else {
+        None
+    };
+    let (w_slice, ws_shape): (&[f32], [usize; 4]) = if let Some((ref w_arc, shape)) = cp.static_w {
+        (w_arc.as_ref(), shape)
+    } else {
+        let wv = dyn_w_val.expect("checked above");
+        let wsh = wv.shape();
+        if wsh.len() != 4 {
+            return Err(OnnxError::InvalidGraph(format!(
+                "Conv expects 4D weight, got {wsh:?}"
+            )));
+        }
+        let wsl = wv
+            .as_f32_slice()
+            .ok_or_else(|| OnnxError::InvalidGraph("Conv W must be Float".into()))?;
+        (wsl, [wsh[0], wsh[1], wsh[2], wsh[3]])
+    };
+
+    let dyn_b_val = if cp.static_bias.is_none() {
+        get_opt_input(node, 2, statics, &ws.slots)
+    } else {
+        None
+    };
+    let b_slice: Option<&[f32]> = if let Some(ref b_arc) = cp.static_bias {
+        Some(b_arc.as_ref())
+    } else if let Some(bv) = dyn_b_val {
+        Some(
+            bv.as_f32_slice()
+                .ok_or_else(|| OnnxError::InvalidGraph("Conv bias must be Float".into()))?,
+        )
+    } else {
+        None
+    };
+
+    let (batch, c_in, in_h, in_w) = (xs[0], xs[1], xs[2], xs[3]);
+    let (c_out, c_in_per_group, kh, kw) = (ws_shape[0], ws_shape[1], ws_shape[2], ws_shape[3]);
+    if kh == 0 || kw == 0 {
+        return Err(OnnxError::InvalidGraph(format!(
+            "Conv kernel spatial dimensions must be > 0, got [{kh}, {kw}]"
+        )));
+    }
+    let group = cp.group;
+    if c_in != c_in_per_group * group || !c_out.is_multiple_of(group) {
+        return Err(OnnxError::InvalidGraph(format!(
+            "Conv group mismatch: c_in={c_in}, c_out={c_out}, group={group}, w_c_in={c_in_per_group}"
+        )));
+    }
+    if let Some(bs) = b_slice {
+        if bs.len() != c_out {
+            return Err(OnnxError::InvalidGraph(format!(
+                "Conv bias length {} != c_out {c_out}",
+                bs.len()
+            )));
+        }
+    }
+
+    let [mut pt, mut pl, mut pb, mut pr] = compute_auto_pads(
+        &cp.auto_pad,
+        [in_h, in_w],
+        [kh, kw],
+        [cp.sh, cp.sw],
+        [cp.dh, cp.dw],
+        if cp.has_explicit_pads {
+            &cp.explicit_pads
+        } else {
+            &[0, 0, 0, 0]
+        },
+    );
+    pt += cp.extra_pads[0];
+    pl += cp.extra_pads[1];
+    pb += cp.extra_pads[2];
+    pr += cp.extra_pads[3];
+
+    let k_eff_h = cp.dh * (kh - 1) + 1;
+    let k_eff_w = cp.dw * (kw - 1) + 1;
+    let out_h = (in_h + pt + pb)
+        .checked_sub(k_eff_h)
+        .ok_or_else(|| OnnxError::InvalidGraph("Conv kernel taller than padded input".into()))?
+        / cp.sh
+        + 1;
+    let out_w = (in_w + pl + pr)
+        .checked_sub(k_eff_w)
+        .ok_or_else(|| OnnxError::InvalidGraph("Conv kernel wider than padded input".into()))?
+        / cp.sw
+        + 1;
+    let out_shape = SmallShape::from_slice(&[batch, c_out, out_h, out_w]);
+    let in_hw = in_h * in_w;
+    let out_hw = out_h * out_w;
+    let k_hw = kh * kw;
+    let out_len = batch * c_out * out_hw;
+
+    // Resolve fused residual input if shape matches `[batch, c_out, out_h, out_w]`.
+    let res_val = cp
+        .residual_slot
+        .and_then(|rs| get_slot(statics, &ws.slots, rs));
+    let (fused_res_slice, deferred_add) = match res_val {
+        Some(rv) => match rv.as_f32_slice() {
+            Some(rsl) if rv.shape() == out_shape.as_slice() => (Some(rsl), None),
+            Some(rsl) => (None, Some((rsl, rv.shape()))),
+            None => {
+                return Err(OnnxError::InvalidGraph(
+                    "fused Conv+Add residual must be Float".into(),
+                ))
+            }
+        },
+        None => (None, None),
+    };
+    let no_act = FusedActivation::None;
+    let inline_act = if deferred_add.is_some() {
+        &no_act
+    } else {
+        &cp.act
+    };
+
+    let mut dst = ws.pool.take_f32_overwrite(out_len);
+
+    if group == 1 {
+        // Fast path 0: direct `3x3 stride=2 group=1` (zero `im2col`, zero `pack_b`, RGB NEON stem).
+        if kh == 3 && kw == 3 && cp.sh == 2 && cp.sw == 2 && cp.dh == 1 && cp.dw == 1 && c_in == 3 {
+            conv3x3_s2_group1_fused(
+                x_slice,
+                w_slice,
+                b_slice,
+                fused_res_slice,
+                inline_act,
+                batch,
+                c_in,
+                c_out,
+                in_h,
+                in_w,
+                pt,
+                pl,
+                out_h,
+                out_w,
+                &mut dst,
+                num_threads,
+            );
+        } else {
+            let k_dim = c_in * k_hw;
+            let dyn_packed;
+            let a_packed: &[f32] = if let Some(ref p) = cp.packed_w {
+                p.as_ref()
+            } else {
+                dyn_packed = pack_a_panels(w_slice, c_out, k_dim);
+                &dyn_packed
+            };
+
+            if kh == 1
+                && kw == 1
+                && cp.sh == 1
+                && cp.sw == 1
+                && pt == 0
+                && pb == 0
+                && pl == 0
+                && pr == 0
+            {
+                for n in 0..batch {
+                    let res_n =
+                        fused_res_slice.map(|r| &r[n * c_out * out_hw..(n + 1) * c_out * out_hw]);
+                    gemm_f32_fused(
+                        c_out,
+                        c_in,
+                        out_hw,
+                        a_packed,
+                        &x_slice[n * c_in * in_hw..(n + 1) * c_in * in_hw],
+                        b_slice,
+                        res_n,
+                        inline_act,
+                        &mut dst[n * c_out * out_hw..(n + 1) * c_out * out_hw],
+                        &mut ws.pool.packed_b,
+                        num_threads,
+                    );
+                }
+            } else {
+                let col_len = k_dim * out_hw;
+                if ws.pool.im2col.len() < col_len {
+                    ws.pool.im2col.resize(col_len, 0.0);
+                }
+                for n in 0..batch {
+                    let col_slice = &mut ws.pool.im2col[..col_len];
+                    im2col_2d_nchw(
+                        &x_slice[n * c_in * in_hw..(n + 1) * c_in * in_hw],
+                        c_in,
+                        in_h,
+                        in_w,
+                        kh,
+                        kw,
+                        cp.sh,
+                        cp.sw,
+                        cp.dh,
+                        cp.dw,
+                        pt,
+                        pl,
+                        pb,
+                        pr,
+                        out_h,
+                        out_w,
+                        col_slice,
+                        num_threads,
+                    );
+                    let res_n =
+                        fused_res_slice.map(|r| &r[n * c_out * out_hw..(n + 1) * c_out * out_hw]);
+                    gemm_f32_fused(
+                        c_out,
+                        k_dim,
+                        out_hw,
+                        a_packed,
+                        col_slice,
+                        b_slice,
+                        res_n,
+                        inline_act,
+                        &mut dst[n * c_out * out_hw..(n + 1) * c_out * out_hw],
+                        &mut ws.pool.packed_b,
+                        num_threads,
+                    );
+                }
+            }
+        }
+    } else if c_in_per_group == 1
+        && kh == 3
+        && kw == 3
+        && cp.dh == 1
+        && cp.dw == 1
+        && cp.sh == cp.sw
+        && (cp.sh == 1 || cp.sh == 2)
+        && c_out == group
+    {
+        dwconv3x3_fused(
+            x_slice,
+            w_slice,
+            b_slice,
+            fused_res_slice,
+            inline_act,
+            batch,
+            c_out,
+            in_h,
+            in_w,
+            cp.sh,
+            pt,
+            pl,
+            out_h,
+            out_w,
+            &mut dst,
+            num_threads,
+        );
+    } else if c_in_per_group == 1 {
+        let c_out_g = c_out / group;
+        for n in 0..batch {
+            for oc in 0..c_out {
+                let ic = oc / c_out_g;
+                let in_plane = &x_slice[(n * c_in + ic) * in_hw..(n * c_in + ic + 1) * in_hw];
+                let w_kern = &w_slice[oc * k_hw..(oc + 1) * k_hw];
+                let out_plane = &mut dst[(n * c_out + oc) * out_hw..(n * c_out + oc + 1) * out_hw];
+                let res_plane = fused_res_slice
+                    .map(|r| &r[(n * c_out + oc) * out_hw..(n * c_out + oc + 1) * out_hw]);
+                let bias_v = b_slice.map_or(0.0_f32, |bs| bs[oc]);
+                for oh in 0..out_h {
+                    let row_out = &mut out_plane[oh * out_w..(oh + 1) * out_w];
+                    let res_row = res_plane.map(|r| &r[oh * out_w..(oh + 1) * out_w]);
+                    for (ow, slot) in row_out.iter_mut().enumerate() {
+                        let mut acc = bias_v;
+                        for ky in 0..kh {
+                            let iy = (oh * cp.sh + ky * cp.dh) as isize - pt as isize;
+                            if iy < 0 || iy >= in_h as isize {
+                                continue;
+                            }
+                            let in_row = iy as usize * in_w;
+                            let k_row = ky * kw;
+                            for kx in 0..kw {
+                                let ix = (ow * cp.sw + kx * cp.dw) as isize - pl as isize;
+                                if ix >= 0 && ix < in_w as isize {
+                                    acc = in_plane[in_row + ix as usize]
+                                        .mul_add(w_kern[k_row + kx], acc);
+                                }
+                            }
+                        }
+                        if let Some(rr) = res_row {
+                            acc += rr[ow];
+                        }
+                        *slot = apply_act_scalar(acc, inline_act, oc);
+                    }
+                }
+            }
+        }
+    } else {
+        let c_out_g = c_out / group;
+        for n in 0..batch {
+            for g in 0..group {
+                let ic_base = g * c_in_per_group;
+                let oc_base = g * c_out_g;
+                for oc_local in 0..c_out_g {
+                    let oc = oc_base + oc_local;
+                    let bias_v = b_slice.map_or(0.0_f32, |bs| bs[oc]);
+                    let out_plane =
+                        &mut dst[(n * c_out + oc) * out_hw..(n * c_out + oc + 1) * out_hw];
+                    let res_plane = fused_res_slice
+                        .map(|r| &r[(n * c_out + oc) * out_hw..(n * c_out + oc + 1) * out_hw]);
+                    for oh in 0..out_h {
+                        for ow in 0..out_w {
+                            let mut acc = bias_v;
+                            for ic_local in 0..c_in_per_group {
+                                let ic = ic_base + ic_local;
+                                let in_plane =
+                                    &x_slice[(n * c_in + ic) * in_hw..(n * c_in + ic + 1) * in_hw];
+                                let w_base = (oc * c_in_per_group + ic_local) * k_hw;
+                                for ky in 0..kh {
+                                    let iy = (oh * cp.sh + ky * cp.dh) as isize - pt as isize;
+                                    if iy < 0 || iy >= in_h as isize {
+                                        continue;
+                                    }
+                                    let in_row = iy as usize * in_w;
+                                    let k_row = w_base + ky * kw;
+                                    for kx in 0..kw {
+                                        let ix = (ow * cp.sw + kx * cp.dw) as isize - pl as isize;
+                                        if ix >= 0 && ix < in_w as isize {
+                                            acc = in_plane[in_row + ix as usize]
+                                                .mul_add(w_slice[k_row + kx], acc);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(rp) = res_plane {
+                                acc += rp[oh * out_w + ow];
+                            }
+                            out_plane[oh * out_w + ow] = apply_act_scalar(acc, inline_act, oc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((rsl, rsh)) = deferred_add {
+        let final_shape = broadcast_shapes(&out_shape, rsh)?;
+        let mut out = ws.pool.take_f32_overwrite(final_shape.iter().product());
+        binary_broadcast_f32_into(
+            &dst,
+            &out_shape,
+            rsl,
+            rsh,
+            &final_shape,
+            &mut out,
+            |a, b| a + b,
+        );
+        ws.pool.recycle(HostVal::Float {
+            data: dst,
+            shape: out_shape,
+        });
+        if !matches!(cp.act, FusedActivation::None) && final_shape.len() == 4 {
+            let (fb, fc, fh, fw) = (
+                final_shape[0],
+                final_shape[1],
+                final_shape[2],
+                final_shape[3],
+            );
+            let fhw = fh * fw;
+            for n in 0..fb {
+                for ch in 0..fc {
+                    let base = (n * fc + ch) * fhw;
+                    for v in &mut out[base..base + fhw] {
+                        *v = apply_act_scalar(*v, &cp.act, ch);
+                    }
+                }
+            }
+        }
+        return Ok(vec![HostVal::Float {
+            data: out,
+            shape: final_shape,
+        }]);
+    }
+
+    Ok(vec![HostVal::Float {
+        data: dst,
+        shape: out_shape,
+    }])
+}
+
+fn exec_max_pool2d(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
+    num_threads: usize,
+) -> OnnxResult<Vec<HostVal>> {
+    let x_val = get_input(node, 0, statics, &ws.slots)?;
+    let src = x_val
+        .as_f32_slice()
+        .ok_or_else(|| OnnxError::InvalidGraph("MaxPool X must be Float".into()))?;
+    let xs = x_val.shape();
+    if xs.len() != 4 {
+        return Err(OnnxError::InvalidGraph(format!(
+            "MaxPool expects 4D NCHW input, got {xs:?}"
+        )));
+    }
+    let (batch, channels, in_h, in_w) = (xs[0], xs[1], xs[2], xs[3]);
+    let kshape = node
+        .attr_ints("kernel_shape")
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| OnnxError::InvalidGraph("MaxPool missing kernel_shape".into()))?;
+    let kh = kshape[0].max(1) as usize;
+    let kw = kshape.get(1).copied().unwrap_or(kh as i64).max(1) as usize;
+    let strides = node.attr_ints("strides").unwrap_or(&[1, 1]);
+    let sh = strides.first().copied().unwrap_or(1).max(1) as usize;
+    let sw = strides.get(1).copied().unwrap_or(sh as i64).max(1) as usize;
+    let dilations = node.attr_ints("dilations").unwrap_or(&[1, 1]);
+    let dh = dilations.first().copied().unwrap_or(1).max(1) as usize;
+    let dw = dilations.get(1).copied().unwrap_or(dh as i64).max(1) as usize;
+    let explicit_pads = node.attr_ints("pads").unwrap_or(&[0, 0, 0, 0]);
+    let auto_pad = node.attr_str("auto_pad").unwrap_or("NOTSET");
+    let ceil_mode = node.attr_int("ceil_mode").unwrap_or(0) != 0;
+
+    let [pt, pl, pb, pr] = compute_auto_pads(
+        auto_pad,
+        [in_h, in_w],
+        [kh, kw],
+        [sh, sw],
+        [dh, dw],
+        explicit_pads,
+    );
+    let eff_kh = dh * (kh - 1) + 1;
+    let eff_kw = dw * (kw - 1) + 1;
+    let span_h = (in_h + pt + pb)
+        .checked_sub(eff_kh)
+        .ok_or_else(|| OnnxError::InvalidGraph("MaxPool kernel taller than padded input".into()))?;
+    let span_w = (in_w + pl + pr)
+        .checked_sub(eff_kw)
+        .ok_or_else(|| OnnxError::InvalidGraph("MaxPool kernel wider than padded input".into()))?;
+    let mut out_h = if ceil_mode {
+        span_h.div_ceil(sh) + 1
+    } else {
+        span_h / sh + 1
+    };
+    let mut out_w = if ceil_mode {
+        span_w.div_ceil(sw) + 1
+    } else {
+        span_w / sw + 1
+    };
+    if ceil_mode {
+        while out_h > 1 && (out_h - 1) * sh >= in_h + pt {
+            out_h -= 1;
+        }
+        while out_w > 1 && (out_w - 1) * sw >= in_w + pl {
+            out_w -= 1;
+        }
+    }
+
+    let in_hw = in_h * in_w;
+    let out_hw = out_h * out_w;
+    let mut dst = ws.pool.take_f32_overwrite(batch * channels * out_hw);
+
+    if kh == 2 && kw == 2 && sh == 2 && sw == 2 && dh == 1 && dw == 1 && pt == 0 && pl == 0 {
+        max_pool2x2_s2(
+            src,
+            batch,
+            channels,
+            in_h,
+            in_w,
+            out_h,
+            out_w,
+            &mut dst,
+            num_threads,
+        );
+    } else {
+        let interior_y_start = pt.div_ceil(sh).min(out_h);
+        let interior_y_end = if in_h + pt >= eff_kh {
+            (((in_h + pt - eff_kh) / sh) + 1).min(out_h)
+        } else {
+            0
+        };
+        let interior_x_start = pl.div_ceil(sw).min(out_w);
+        let interior_x_end = if in_w + pl >= eff_kw {
+            (((in_w + pl - eff_kw) / sw) + 1).min(out_w)
+        } else {
+            0
+        };
+        for nc in 0..batch * channels {
+            let in_plane = &src[nc * in_hw..(nc + 1) * in_hw];
+            let out_plane = &mut dst[nc * out_hw..(nc + 1) * out_hw];
+            for oh in 0..out_h {
+                let row_out = &mut out_plane[oh * out_w..(oh + 1) * out_w];
+                let y_in = oh >= interior_y_start && oh < interior_y_end;
+                for (ow, slot) in row_out.iter_mut().enumerate() {
+                    let mut best = f32::NEG_INFINITY;
+                    if y_in && ow >= interior_x_start && ow < interior_x_end {
+                        let ix0 = ow * sw - pl;
+                        for ky in 0..kh {
+                            let in_row = ((oh * sh + ky * dh) - pt) * in_w + ix0;
+                            for kx in 0..kw {
+                                let v = in_plane[in_row + kx * dw];
+                                if v > best {
+                                    best = v;
+                                }
+                            }
+                        }
+                    } else {
+                        for ky in 0..kh {
+                            let iy = (oh * sh + ky * dh) as isize - pt as isize;
+                            if iy < 0 || iy >= in_h as isize {
+                                continue;
+                            }
+                            let in_row = iy as usize * in_w;
+                            for kx in 0..kw {
+                                let ix = (ow * sw + kx * dw) as isize - pl as isize;
+                                if ix < 0 || ix >= in_w as isize {
+                                    continue;
+                                }
+                                let v = in_plane[in_row + ix as usize];
+                                if v > best {
+                                    best = v;
+                                }
+                            }
+                        }
+                    }
+                    *slot = best;
+                }
+            }
+        }
+    }
+
+    Ok(vec![HostVal::Float {
+        data: dst,
+        shape: SmallShape::from_slice(&[batch, channels, out_h, out_w]),
+    }])
+}
+
+fn exec_avg_pool2d(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
+) -> OnnxResult<Vec<HostVal>> {
+    let x_val = get_input(node, 0, statics, &ws.slots)?;
+    let src = x_val
+        .as_f32_slice()
+        .ok_or_else(|| OnnxError::InvalidGraph("AveragePool X must be Float".into()))?;
+    let xs = x_val.shape();
+    if xs.len() != 4 {
+        return Err(OnnxError::InvalidGraph(format!(
+            "AveragePool expects 4D NCHW input, got {xs:?}"
+        )));
+    }
+    let (batch, channels, in_h, in_w) = (xs[0], xs[1], xs[2], xs[3]);
+    let kshape = node
+        .attr_ints("kernel_shape")
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| OnnxError::InvalidGraph("AveragePool missing kernel_shape".into()))?;
+    let kh = kshape[0].max(1) as usize;
+    let kw = kshape.get(1).copied().unwrap_or(kh as i64).max(1) as usize;
+    let strides = node.attr_ints("strides").unwrap_or(&[1, 1]);
+    let sh = strides.first().copied().unwrap_or(1).max(1) as usize;
+    let sw = strides.get(1).copied().unwrap_or(sh as i64).max(1) as usize;
+    let explicit_pads = node.attr_ints("pads").unwrap_or(&[0, 0, 0, 0]);
+    let auto_pad = node.attr_str("auto_pad").unwrap_or("NOTSET");
+    let count_include_pad = node.attr_int("count_include_pad").unwrap_or(0) != 0;
+    let ceil_mode = node.attr_int("ceil_mode").unwrap_or(0) != 0;
+    let [pt, pl, pb, pr] = compute_auto_pads(
+        auto_pad,
+        [in_h, in_w],
+        [kh, kw],
+        [sh, sw],
+        [1, 1],
+        explicit_pads,
+    );
+    let span_h = (in_h + pt + pb).checked_sub(kh).ok_or_else(|| {
+        OnnxError::InvalidGraph("AveragePool kernel taller than padded input".into())
+    })?;
+    let span_w = (in_w + pl + pr).checked_sub(kw).ok_or_else(|| {
+        OnnxError::InvalidGraph("AveragePool kernel wider than padded input".into())
+    })?;
+    let mut out_h = if ceil_mode {
+        span_h.div_ceil(sh) + 1
+    } else {
+        span_h / sh + 1
+    };
+    let mut out_w = if ceil_mode {
+        span_w.div_ceil(sw) + 1
+    } else {
+        span_w / sw + 1
+    };
+    if ceil_mode {
+        while out_h > 1 && (out_h - 1) * sh >= in_h + pt {
+            out_h -= 1;
+        }
+        while out_w > 1 && (out_w - 1) * sw >= in_w + pl {
+            out_w -= 1;
+        }
+    }
+
+    let mut dst = ws.pool.take_f32_overwrite(batch * channels * out_h * out_w);
+    for n in 0..batch {
+        for c in 0..channels {
+            let base_in = (n * channels + c) * in_h * in_w;
+            let base_out = (n * channels + c) * out_h * out_w;
+            for oh in 0..out_h {
+                for ow in 0..out_w {
+                    let mut sum = 0.0_f32;
+                    let mut count = 0usize;
+                    for ky in 0..kh {
+                        let iy = (oh * sh + ky) as isize - pt as isize;
+                        for kx in 0..kw {
+                            let ix = (ow * sw + kx) as isize - pl as isize;
+                            if iy >= 0 && iy < in_h as isize && ix >= 0 && ix < in_w as isize {
+                                sum += src[base_in + iy as usize * in_w + ix as usize];
+                                count += 1;
+                            } else if count_include_pad {
+                                count += 1;
+                            }
+                        }
+                    }
+                    dst[base_out + oh * out_w + ow] =
+                        if count > 0 { sum / count as f32 } else { 0.0 };
+                }
+            }
+        }
+    }
+    Ok(vec![HostVal::Float {
+        data: dst,
+        shape: SmallShape::from_slice(&[batch, channels, out_h, out_w]),
+    }])
+}
+
+fn exec_global_avg_pool2d(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
+) -> OnnxResult<Vec<HostVal>> {
+    let x_val = get_input(node, 0, statics, &ws.slots)?;
+    let src = x_val
+        .as_f32_slice()
+        .ok_or_else(|| OnnxError::InvalidGraph("GlobalAveragePool X must be Float".into()))?;
+    let xs = x_val.shape();
+    if xs.len() != 4 {
+        return Err(OnnxError::InvalidGraph(
+            "GlobalAveragePool expects 4D NCHW input".into(),
+        ));
+    }
+    let (batch, channels, h, w) = (xs[0], xs[1], xs[2], xs[3]);
+    let area = (h * w).max(1) as f32;
+    let mut dst = ws.pool.take_f32_overwrite(batch * channels);
+    for (nc, slot) in dst.iter_mut().enumerate() {
+        let base = nc * h * w;
+        let sum: f32 = src[base..base + h * w].iter().copied().sum();
+        *slot = sum / area;
+    }
+    Ok(vec![HostVal::Float {
+        data: dst,
+        shape: SmallShape::from_slice(&[batch, channels, 1, 1]),
+    }])
+}
+
+fn exec_batch_norm(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
+) -> OnnxResult<Vec<HostVal>> {
+    let x_val = get_input(node, 0, statics, &ws.slots)?;
+    let src = x_val
+        .as_f32_slice()
+        .ok_or_else(|| OnnxError::InvalidGraph("BatchNormalization X must be Float".into()))?;
+    let scale = get_input(node, 1, statics, &ws.slots)?.to_f32_vec();
+    let bias = get_input(node, 2, statics, &ws.slots)?.to_f32_vec();
+    let mean = get_input(node, 3, statics, &ws.slots)?.to_f32_vec();
+    let var = get_input(node, 4, statics, &ws.slots)?.to_f32_vec();
+    let eps = node.attr_float("epsilon").unwrap_or(1e-5);
+    let xs = x_val.shape();
+    if xs.len() < 2 {
+        return Err(OnnxError::InvalidGraph(
+            "BatchNormalization requires rank >= 2".into(),
+        ));
+    }
+    let batch = xs[0];
+    let channels = xs[1];
+    if scale.len() != channels
+        || bias.len() != channels
+        || mean.len() != channels
+        || var.len() != channels
+    {
+        return Err(OnnxError::InvalidGraph(format!(
+            "BatchNormalization parameter lengths (scale={}, bias={}, mean={}, var={}) must match channels={channels}",
+            scale.len(),
+            bias.len(),
+            mean.len(),
+            var.len()
+        )));
+    }
+    let spatial: usize = xs[2..].iter().product();
+    let mut vals = ws.pool.take_f32_overwrite(src.len());
+    for n in 0..batch {
+        for c in 0..channels {
+            let denom = (var[c] + eps).max(0.0).sqrt();
+            let inv_std = if denom > 0.0 { scale[c] / denom } else { 0.0 };
+            let offset = bias[c] - mean[c] * inv_std;
+            let base = (n * channels + c) * spatial;
+            for (d, &v) in vals[base..base + spatial]
+                .iter_mut()
+                .zip(&src[base..base + spatial])
+            {
+                *d = v * inv_std + offset;
+            }
+        }
+    }
+    Ok(vec![HostVal::Float {
+        data: vals,
+        shape: SmallShape::from_slice(xs),
+    }])
+}
+
+fn exec_reshape(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
+) -> OnnxResult<Vec<HostVal>> {
+    let x = get_input(node, 0, statics, &ws.slots)?;
+    let shape_spec = get_input(node, 1, statics, &ws.slots)?.to_i64_vec();
+    let allowzero = node.attr_int("allowzero").unwrap_or(0) != 0;
+    let new_shape = resolve_reshape_dims(x.shape(), &shape_spec, allowzero)?;
+    let target = if new_shape.is_empty() && x.as_f32_slice().is_some() {
+        SmallVec::from_slice(&[1])
+    } else {
+        SmallVec::from_vec(new_shape)
+    };
+    if let Some(src) = x.as_f32_slice() {
+        let mut dst = ws.pool.take_f32_overwrite(src.len());
+        dst.copy_from_slice(src);
+        return Ok(vec![HostVal::Float {
+            data: dst,
+            shape: target,
+        }]);
+    }
+    Ok(vec![x.with_shape(target)])
+}
+
+fn exec_transpose(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
+) -> OnnxResult<Vec<HostVal>> {
+    let x = get_input(node, 0, statics, &ws.slots)?;
+    let shape = x.shape();
+    let rank = shape.len();
     let perm: Vec<usize> = if let Some(p) = node.attr_ints("perm") {
         if p.len() != rank {
             return Err(OnnxError::InvalidGraph(format!(
@@ -2110,14 +1862,35 @@ where
     } else {
         (0..rank).rev().collect()
     };
-    match x {
-        OnnxValue::Float(t) => {
-            let p = t.permute(&perm);
-            let c = ensure_contiguous(&p, backend)?;
-            Ok(vec![OnnxValue::Float(c)])
+
+    let out_shape: SmallShape = perm.iter().map(|&a| shape[a]).collect();
+    if let Some(src) = x.as_f32_slice() {
+        let mut dst = ws.pool.take_f32_overwrite(src.len());
+        if rank == 4 && perm == [0, 2, 3, 1] {
+            transpose_nchw_to_nhwc(src, shape[0], shape[1], shape[2], shape[3], &mut dst);
+        } else {
+            let mut in_strides = vec![1usize; rank];
+            for i in (0..rank.saturating_sub(1)).rev() {
+                in_strides[i] = in_strides[i + 1] * shape[i + 1];
+            }
+            for (linear, slot) in dst.iter_mut().enumerate() {
+                let mut rem = linear;
+                let mut src_idx = 0usize;
+                for out_axis in (0..rank).rev() {
+                    let coord = rem % out_shape[out_axis];
+                    rem /= out_shape[out_axis];
+                    src_idx += coord * in_strides[perm[out_axis]];
+                }
+                *slot = src[src_idx];
+            }
         }
-        OnnxValue::Int64 { data, shape } => {
-            let out_shape: Vec<usize> = perm.iter().map(|&a| shape[a]).collect();
+        return Ok(vec![HostVal::Float {
+            data: dst,
+            shape: out_shape,
+        }]);
+    }
+    match x {
+        HostVal::Int64 { data, .. } => {
             let mut in_strides = vec![1usize; rank];
             for i in (0..rank.saturating_sub(1)).rev() {
                 in_strides[i] = in_strides[i + 1] * shape[i + 1];
@@ -2134,53 +1907,78 @@ where
                 }
                 *slot = data[src_idx];
             }
-            Ok(vec![OnnxValue::Int64 {
+            Ok(vec![HostVal::Int64 {
                 data: out,
                 shape: out_shape,
             }])
         }
-        OnnxValue::Float64 { .. } => Err(OnnxError::InvalidGraph(
+        _ => Err(OnnxError::InvalidGraph(
             "Transpose on Float64 not implemented".into(),
         )),
     }
 }
 
-fn exec_concat<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
-    backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: ComputeBackend + Default,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
+fn exec_concat(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
+) -> OnnxResult<Vec<HostVal>> {
     if node.inputs.is_empty() {
         return Err(OnnxError::InvalidGraph("Concat has zero inputs".into()));
     }
-    let first = get_input(node, 0, env)?;
+    let first = get_input(node, 0, statics, &ws.slots)?;
     let axis_raw = node
         .attr_int("axis")
         .ok_or_else(|| OnnxError::InvalidGraph("Concat missing axis".into()))?;
     let axis = normalize_axis(axis_raw, first.shape().len())?;
-    match first {
-        OnnxValue::Float(_) => {
-            let mut tensors = Vec::with_capacity(node.inputs.len());
-            for i in 0..node.inputs.len() {
-                let t = get_input(node, i, env)?
-                    .as_float()
-                    .ok_or_else(|| OnnxError::InvalidGraph("Concat mixed types".into()))?;
-                tensors.push(ensure_contiguous(t, backend)?);
+    if first.as_f32_slice().is_some() {
+        let mut out_shape = SmallShape::from_slice(first.shape());
+        out_shape[axis] = 0;
+        let mut slices = Vec::with_capacity(node.inputs.len());
+        for i in 0..node.inputs.len() {
+            let v = get_input(node, i, statics, &ws.slots)?;
+            let sl = v
+                .as_f32_slice()
+                .ok_or_else(|| OnnxError::InvalidGraph("Concat mixed types".into()))?;
+            let sh = v.shape();
+            if sh.len() != out_shape.len()
+                || sh
+                    .iter()
+                    .enumerate()
+                    .any(|(d, &dim)| d != axis && dim != out_shape[d])
+            {
+                return Err(OnnxError::InvalidGraph(format!(
+                    "Concat input #{i} shape {sh:?} incompatible with {out_shape:?} along axis {axis}"
+                )));
             }
-            let refs: Vec<&Tensor<f32, B>> = tensors.iter().collect();
-            let out = cat(&refs, axis).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            Ok(vec![OnnxValue::Float(out)])
+            out_shape[axis] += sh[axis];
+            slices.push((sl, sh[axis]));
         }
-        OnnxValue::Int64 { .. } => {
+        let outer: usize = out_shape[..axis].iter().product();
+        let inner: usize = out_shape[axis + 1..].iter().product();
+        let total: usize = out_shape.iter().product();
+        let mut out = ws.pool.take_f32_overwrite(total);
+        let mut cursor = 0usize;
+        for o in 0..outer {
+            for &(data, dim) in &slices {
+                let chunk = dim * inner;
+                let start = o * chunk;
+                out[cursor..cursor + chunk].copy_from_slice(&data[start..start + chunk]);
+                cursor += chunk;
+            }
+        }
+        return Ok(vec![HostVal::Float {
+            data: out,
+            shape: out_shape,
+        }]);
+    }
+    match first {
+        HostVal::Int64 { .. } => {
             let mut vals = Vec::with_capacity(node.inputs.len());
-            let mut out_shape = first.shape().to_vec();
+            let mut out_shape = SmallShape::from_slice(first.shape());
             out_shape[axis] = 0;
             for i in 0..node.inputs.len() {
-                let OnnxValue::Int64 { data, shape } = get_input(node, i, env)? else {
+                let HostVal::Int64 { data, shape } = get_input(node, i, statics, &ws.slots)? else {
                     return Err(OnnxError::InvalidGraph("Concat mixed types".into()));
                 };
                 if shape.len() != out_shape.len()
@@ -2206,33 +2004,30 @@ where
                     out.extend_from_slice(&data[start..start + chunk]);
                 }
             }
-            Ok(vec![OnnxValue::Int64 {
+            Ok(vec![HostVal::Int64 {
                 data: out,
                 shape: out_shape,
             }])
         }
-        OnnxValue::Float64 { .. } => Err(OnnxError::InvalidGraph(
+        _ => Err(OnnxError::InvalidGraph(
             "Concat on Float64 not implemented".into(),
         )),
     }
 }
 
-fn exec_pad<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
-    backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: ComputeBackend + Default,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    let x = get_input(node, 0, env)?
-        .as_float()
+fn exec_pad(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
+) -> OnnxResult<Vec<HostVal>> {
+    let x = get_input(node, 0, statics, &ws.slots)?;
+    let src = x
+        .as_f32_slice()
         .ok_or_else(|| OnnxError::InvalidGraph("Pad X must be Float".into()))?;
-    let x_c = ensure_contiguous(x, backend)?;
-    let rank = x_c.ndim();
+    let xs = x.shape();
+    let rank = xs.len();
     let pads_raw = if node.inputs.len() >= 2 {
-        get_input(node, 1, env)?.to_i64_vec(backend)?
+        get_input(node, 1, statics, &ws.slots)?.to_i64_vec()
     } else if let Some(p) = node.attr_ints("pads") {
         p.to_vec()
     } else {
@@ -2251,12 +2046,13 @@ where
             "unsupported Pad mode '{mode}'"
         )));
     }
-    let fill = if let Some(cv) = get_opt_input(node, 2, env) {
-        cv.to_f32_vec(backend)?.first().copied().unwrap_or(0.0)
+    let fill = if let Some(cv) = get_opt_input(node, 2, statics, &ws.slots) {
+        cv.to_f32_vec().first().copied().unwrap_or(0.0)
     } else {
         node.attr_float("value").unwrap_or(0.0)
     };
     let mut pairs = Vec::with_capacity(rank);
+    let mut out_shape = SmallShape::with_capacity(rank);
     for d in 0..rank {
         let before = usize::try_from(pads_raw[d]).map_err(|_| {
             OnnxError::InvalidGraph(format!(
@@ -2270,39 +2066,28 @@ where
                 pads_raw[rank + d]
             ))
         })?;
+        let dim = xs[d]
+            .checked_add(before)
+            .and_then(|v| v.checked_add(after))
+            .ok_or_else(|| OnnxError::InvalidGraph("Pad output dimension overflow".into()))?;
         pairs.push((before, after));
+        out_shape.push(dim);
     }
-    // Fast 4-D NCHW constant-pad using bulk `copy_from_slice` instead of per-element N-D indexing.
+    let total = out_shape
+        .iter()
+        .try_fold(1usize, |a, &b| a.checked_mul(b))
+        .ok_or_else(|| OnnxError::InvalidGraph("Pad output element count overflow".into()))?;
+    let mut dst = ws.pool.take_f32_filled(total, fill);
+
     if rank == 4 {
-        let xs = x_c.shape();
         let (n, c, h, w) = (xs[0], xs[1], xs[2], xs[3]);
-        let (pn0, pn1) = pairs[0];
-        let (pc0, pc1) = pairs[1];
+        let (pn0, _) = pairs[0];
+        let (pc0, _) = pairs[1];
         let (ph0, ph1) = pairs[2];
         let (pw0, pw1) = pairs[3];
-        let on = n
-            .checked_add(pn0)
-            .and_then(|v| v.checked_add(pn1))
-            .ok_or_else(|| OnnxError::InvalidGraph("Pad output batch overflow".into()))?;
-        let oc = c
-            .checked_add(pc0)
-            .and_then(|v| v.checked_add(pc1))
-            .ok_or_else(|| OnnxError::InvalidGraph("Pad output channel overflow".into()))?;
-        let oh = h
-            .checked_add(ph0)
-            .and_then(|v| v.checked_add(ph1))
-            .ok_or_else(|| OnnxError::InvalidGraph("Pad output height overflow".into()))?;
-        let ow = w
-            .checked_add(pw0)
-            .and_then(|v| v.checked_add(pw1))
-            .ok_or_else(|| OnnxError::InvalidGraph("Pad output width overflow".into()))?;
-        let total = on
-            .checked_mul(oc)
-            .and_then(|v| v.checked_mul(oh))
-            .and_then(|v| v.checked_mul(ow))
-            .ok_or_else(|| OnnxError::InvalidGraph("Pad output element count overflow".into()))?;
-        let src = x_c.storage().as_slice();
-        let mut dst = vec![fill; total];
+        let oc = out_shape[1];
+        let oh = out_shape[2];
+        let ow = out_shape[3];
         if ph0 == 0 && ph1 == 0 && pw0 == 0 && pw1 == 0 {
             let chw = c * h * w;
             let ochw = oc * h * w;
@@ -2326,48 +2111,52 @@ where
                 }
             }
         }
-        let out = Tensor::from_slice_on([on, oc, oh, ow], &dst, backend)
-            .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-        return Ok(vec![OnnxValue::Float(out)]);
+        return Ok(vec![HostVal::Float {
+            data: dst,
+            shape: out_shape,
+        }]);
     }
 
-    let out = pad(&x_c, &pairs, fill).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    Ok(vec![OnnxValue::Float(out)])
-}
-
-fn clamp_slice_bound(v: i64, dim: usize, step: i64) -> isize {
-    let d = dim as i64;
-    let shifted = if v < 0 { v + d } else { v };
-    if step > 0 {
-        shifted.clamp(0, d) as isize
-    } else {
-        shifted.clamp(-1, d - 1) as isize
+    // General N-D constant pad.
+    let mut out_strides = vec![1usize; rank];
+    for i in (0..rank.saturating_sub(1)).rev() {
+        out_strides[i] = out_strides[i + 1] * out_shape[i + 1];
     }
+    for (linear, &v) in src.iter().enumerate() {
+        let mut rem = linear;
+        let mut dst_idx = 0usize;
+        for ax in (0..rank).rev() {
+            let coord = rem % xs[ax];
+            rem /= xs[ax];
+            dst_idx += (coord + pairs[ax].0) * out_strides[ax];
+        }
+        dst[dst_idx] = v;
+    }
+    Ok(vec![HostVal::Float {
+        data: dst,
+        shape: out_shape,
+    }])
 }
 
-fn exec_slice<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
-    backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: ComputeBackend,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    let x = get_input(node, 0, env)?;
+fn exec_slice(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
+) -> OnnxResult<Vec<HostVal>> {
+    let x = get_input(node, 0, statics, &ws.slots)?;
     let shape = x.shape();
     let rank = shape.len();
 
     let (starts, ends, axes, steps) = if node.inputs.len() >= 3 {
-        let starts = get_input(node, 1, env)?.to_i64_vec(backend)?;
-        let ends = get_input(node, 2, env)?.to_i64_vec(backend)?;
-        let axes = if let Some(a) = get_opt_input(node, 3, env) {
-            a.to_i64_vec(backend)?
+        let starts = get_input(node, 1, statics, &ws.slots)?.to_i64_vec();
+        let ends = get_input(node, 2, statics, &ws.slots)?.to_i64_vec();
+        let axes = if let Some(a) = get_opt_input(node, 3, statics, &ws.slots) {
+            a.to_i64_vec()
         } else {
             (0..starts.len() as i64).collect()
         };
-        let steps = if let Some(s) = get_opt_input(node, 4, env) {
-            s.to_i64_vec(backend)?
+        let steps = if let Some(s) = get_opt_input(node, 4, statics, &ws.slots) {
+            s.to_i64_vec()
         } else {
             vec![1i64; starts.len()]
         };
@@ -2418,20 +2207,7 @@ where
         per_axis[ax] = (s, e, st as isize);
     }
 
-    // Fast path for non-empty unit-step float tensor slices via Coeus `Tensor::slice`.
-    if let OnnxValue::Float(t) = x {
-        if per_axis.iter().all(|&(s, e, st)| st == 1 && e > s) {
-            let ranges: Vec<(usize, usize)> = per_axis
-                .iter()
-                .map(|&(s, e, _)| (s as usize, e as usize))
-                .collect();
-            let sliced = t.slice(&ranges);
-            let c = ensure_contiguous(&sliced, backend)?;
-            return Ok(vec![OnnxValue::Float(c)]);
-        }
-    }
-
-    let out_shape: Vec<usize> = per_axis
+    let out_shape: SmallShape = per_axis
         .iter()
         .map(|&(s, e, st)| {
             if st > 0 {
@@ -2453,29 +2229,27 @@ where
     }
     let total: usize = out_shape.iter().product();
 
-    match x {
-        OnnxValue::Float(t) => {
-            let src = t
-                .to_vec_on(backend)
-                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            let mut dst = Vec::with_capacity(total);
-            for linear in 0..total {
-                let mut rem = linear;
-                let mut src_idx = 0usize;
-                for ax in (0..rank).rev() {
-                    let coord = rem % out_shape[ax];
-                    rem /= out_shape[ax];
-                    let (s, _, st) = per_axis[ax];
-                    let in_coord = (s + (coord as isize) * st) as usize;
-                    src_idx += in_coord * in_strides[ax];
-                }
-                dst.push(src[src_idx]);
+    if let Some(src) = x.as_f32_slice() {
+        let mut dst = ws.pool.take_f32_overwrite(total);
+        for (linear, slot) in dst.iter_mut().enumerate() {
+            let mut rem = linear;
+            let mut src_idx = 0usize;
+            for ax in (0..rank).rev() {
+                let coord = rem % out_shape[ax];
+                rem /= out_shape[ax];
+                let (s, _, st) = per_axis[ax];
+                let in_coord = (s + (coord as isize) * st) as usize;
+                src_idx += in_coord * in_strides[ax];
             }
-            let out = Tensor::from_slice_on(out_shape, &dst, backend)
-                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            Ok(vec![OnnxValue::Float(out)])
+            *slot = src[src_idx];
         }
-        OnnxValue::Int64 { data, .. } => {
+        return Ok(vec![HostVal::Float {
+            data: dst,
+            shape: out_shape,
+        }]);
+    }
+    match x {
+        HostVal::Int64 { data, .. } => {
             let mut dst = Vec::with_capacity(total);
             for linear in 0..total {
                 let mut rem = linear;
@@ -2489,31 +2263,32 @@ where
                 }
                 dst.push(data[src_idx]);
             }
-            Ok(vec![OnnxValue::Int64 {
+            Ok(vec![HostVal::Int64 {
                 data: dst,
                 shape: out_shape,
             }])
         }
-        OnnxValue::Float64 { .. } => Err(OnnxError::InvalidGraph(
+        _ => Err(OnnxError::InvalidGraph(
             "Slice on Float64 not implemented".into(),
         )),
     }
 }
 
 fn exec_resize<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
     backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
+) -> OnnxResult<Vec<HostVal>>
 where
-    B: ComputeBackend + Backend + Default,
+    B: BackendOps<f32> + Backend + Default,
     B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
 {
-    let x = get_input(node, 0, env)?
-        .as_float()
+    let x = get_input(node, 0, statics, &ws.slots)?;
+    let src = x
+        .as_f32_slice()
         .ok_or_else(|| OnnxError::InvalidGraph("Resize X must be Float".into()))?;
-    let x_c = ensure_contiguous(x, backend)?;
-    let xs = x_c.shape();
+    let xs = x.shape();
     if xs.len() != 4 {
         return Err(OnnxError::InvalidGraph(format!(
             "Resize expects 4D NCHW tensor, got {xs:?}"
@@ -2525,8 +2300,10 @@ where
             "Resize input spatial dimensions must be > 0, got {xs:?}"
         )));
     }
-    let (out_h, out_w, scale_h, scale_w) = if let Some(sizes_val) = get_opt_input(node, 3, env) {
-        let sizes = sizes_val.to_i64_vec(backend)?;
+    let (out_h, out_w, scale_h, scale_w) = if let Some(sizes_val) =
+        get_opt_input(node, 3, statics, &ws.slots)
+    {
+        let sizes = sizes_val.to_i64_vec();
         if sizes.len() != 4 {
             return Err(OnnxError::InvalidGraph(format!(
                 "Resize sizes must have length 4, got {sizes:?}"
@@ -2534,9 +2311,9 @@ where
         }
         if sizes[0] != batch as i64 || sizes[1] != channels as i64 {
             return Err(OnnxError::InvalidGraph(format!(
-                "Resize only supports spatial resizing; sizes[0..2]={:?} != input [{batch}, {channels}]",
-                &sizes[..2]
-            )));
+                    "Resize only supports spatial resizing; sizes[0..2]={:?} != input [{batch}, {channels}]",
+                    &sizes[..2]
+                )));
         }
         if sizes[2] <= 0 || sizes[3] <= 0 {
             return Err(OnnxError::InvalidGraph(format!(
@@ -2546,8 +2323,8 @@ where
         let oh = sizes[2] as usize;
         let ow = sizes[3] as usize;
         (oh, ow, oh as f64 / in_h as f64, ow as f64 / in_w as f64)
-    } else if let Some(scales_val) = get_opt_input(node, 2, env) {
-        let scales = scales_val.to_f32_vec(backend)?;
+    } else if let Some(scales_val) = get_opt_input(node, 2, statics, &ws.slots) {
+        let scales = scales_val.to_f32_vec();
         if scales.len() != 4 {
             return Err(OnnxError::InvalidGraph(format!(
                 "Resize scales must have length 4, got {scales:?}"
@@ -2637,10 +2414,9 @@ where
         };
         let src_y = map_axis(in_h, out_h, scale_h)?;
         let src_x = map_axis(in_w, out_w, scale_w)?;
-        let src = x_c.storage().as_slice();
         let in_hw = in_h * in_w;
         let out_hw = out_h * out_w;
-        let mut dst = vec![0.0_f32; batch * channels * out_hw];
+        let mut dst = ws.pool.take_f32_overwrite(batch * channels * out_hw);
         for nc in 0..batch * channels {
             let in_plane = &src[nc * in_hw..(nc + 1) * in_hw];
             let out_plane = &mut dst[nc * out_hw..(nc + 1) * out_hw];
@@ -2652,30 +2428,35 @@ where
                 }
             }
         }
-        let out = Tensor::from_slice_on([batch, channels, out_h, out_w], &dst, backend)
-            .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-        return Ok(vec![OnnxValue::Float(out)]);
+        return Ok(vec![HostVal::Float {
+            data: dst,
+            shape: SmallShape::from_slice(&[batch, channels, out_h, out_w]),
+        }]);
     }
 
+    let t = Tensor::from_slice_on(xs, src, backend)
+        .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
     let out =
-        resize_2d(&x_c, out_h, out_w, mode).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    Ok(vec![OnnxValue::Float(out)])
+        resize_2d(&t, out_h, out_w, mode).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+    let data = out
+        .to_vec_on(backend)
+        .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+    Ok(vec![HostVal::Float {
+        data,
+        shape: SmallShape::from_slice(&[batch, channels, out_h, out_w]),
+    }])
 }
 
-fn exec_flatten<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
-    backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: ComputeBackend,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    let x = get_input(node, 0, env)?
-        .as_float()
+fn exec_flatten(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
+) -> OnnxResult<Vec<HostVal>> {
+    let x = get_input(node, 0, statics, &ws.slots)?;
+    let src = x
+        .as_f32_slice()
         .ok_or_else(|| OnnxError::InvalidGraph("Flatten expects Float".into()))?;
-    let c = ensure_contiguous(x, backend)?;
-    let shape = c.shape();
+    let shape = x.shape();
     let axis_raw = node.attr_int("axis").unwrap_or(1);
     let r = shape.len() as i64;
     let axis = if axis_raw < 0 { axis_raw + r } else { axis_raw };
@@ -2688,26 +2469,27 @@ where
     let ax = axis as usize;
     let d0: usize = shape[..ax].iter().product();
     let d1: usize = shape[ax..].iter().product();
-    Ok(vec![OnnxValue::Float(c.reshape([d0, d1]))])
+    let mut dst = ws.pool.take_f32_overwrite(src.len());
+    dst.copy_from_slice(src);
+    Ok(vec![HostVal::Float {
+        data: dst,
+        shape: SmallShape::from_slice(&[d0, d1]),
+    }])
 }
 
-fn exec_squeeze<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
-    backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: ComputeBackend,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    let x = get_input(node, 0, env)?;
+fn exec_squeeze(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
+) -> OnnxResult<Vec<HostVal>> {
+    let x = get_input(node, 0, statics, &ws.slots)?;
     let shape = x.shape();
-    let axes_opt = if let Some(a) = get_opt_input(node, 1, env) {
-        Some(a.to_i64_vec(backend)?)
+    let axes_opt = if let Some(a) = get_opt_input(node, 1, statics, &ws.slots) {
+        Some(a.to_i64_vec())
     } else {
         node.attr_ints("axes").map(<[i64]>::to_vec)
     };
-    let new_shape: Vec<usize> = if let Some(axes) = axes_opt {
+    let new_shape: SmallShape = if let Some(axes) = axes_opt {
         let mut drop_set = vec![false; shape.len()];
         for a in axes {
             let ax = normalize_axis(a, shape.len())?;
@@ -2732,39 +2514,30 @@ where
     } else {
         shape.iter().copied().filter(|&d| d != 1).collect()
     };
-    match x {
-        OnnxValue::Float(t) => {
-            let c = ensure_contiguous(t, backend)?;
-            let target = if new_shape.is_empty() {
-                vec![1]
-            } else {
-                new_shape
-            };
-            Ok(vec![OnnxValue::Float(c.reshape(target))])
-        }
-        OnnxValue::Int64 { data, .. } => Ok(vec![OnnxValue::Int64 {
-            data: data.clone(),
-            shape: new_shape,
-        }]),
-        OnnxValue::Float64 { data, .. } => Ok(vec![OnnxValue::Float64 {
-            data: data.clone(),
-            shape: new_shape,
-        }]),
+    let target = if new_shape.is_empty() && x.as_f32_slice().is_some() {
+        SmallVec::from_slice(&[1])
+    } else {
+        new_shape
+    };
+    if let Some(src) = x.as_f32_slice() {
+        let mut dst = ws.pool.take_f32_overwrite(src.len());
+        dst.copy_from_slice(src);
+        return Ok(vec![HostVal::Float {
+            data: dst,
+            shape: target,
+        }]);
     }
+    Ok(vec![x.with_shape(target)])
 }
 
-fn exec_unsqueeze<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
-    backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: ComputeBackend,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    let x = get_input(node, 0, env)?;
-    let axes = if let Some(a) = get_opt_input(node, 1, env) {
-        a.to_i64_vec(backend)?
+fn exec_unsqueeze(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
+) -> OnnxResult<Vec<HostVal>> {
+    let x = get_input(node, 0, statics, &ws.slots)?;
+    let axes = if let Some(a) = get_opt_input(node, 1, statics, &ws.slots) {
+        a.to_i64_vec()
     } else if let Some(a) = node.attr_ints("axes") {
         a.to_vec()
     } else {
@@ -2781,121 +2554,230 @@ where
             "Unsqueeze contains duplicate axes in {axes:?}"
         )));
     }
-    let mut new_shape = x.shape().to_vec();
+    let mut new_shape = SmallShape::from_slice(x.shape());
     for ax in norm_axes {
         new_shape.insert(ax, 1);
     }
-    match x {
-        OnnxValue::Float(t) => {
-            let c = ensure_contiguous(t, backend)?;
-            Ok(vec![OnnxValue::Float(c.reshape(new_shape))])
-        }
-        OnnxValue::Int64 { data, .. } => Ok(vec![OnnxValue::Int64 {
-            data: data.clone(),
+    if let Some(src) = x.as_f32_slice() {
+        let mut dst = ws.pool.take_f32_overwrite(src.len());
+        dst.copy_from_slice(src);
+        return Ok(vec![HostVal::Float {
+            data: dst,
             shape: new_shape,
-        }]),
-        OnnxValue::Float64 { data, .. } => Ok(vec![OnnxValue::Float64 {
-            data: data.clone(),
-            shape: new_shape,
-        }]),
+        }]);
     }
+    Ok(vec![x.with_shape(new_shape)])
 }
 
-fn exec_matmul<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
-    backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: BackendOps<f32> + Default,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    let a = get_input(node, 0, env)?
-        .as_float()
+fn exec_matmul(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
+    num_threads: usize,
+) -> OnnxResult<Vec<HostVal>> {
+    let a_val = get_input(node, 0, statics, &ws.slots)?;
+    let b_val = get_input(node, 1, statics, &ws.slots)?;
+    let a = a_val
+        .as_f32_slice()
         .ok_or_else(|| OnnxError::InvalidGraph("MatMul A must be Float".into()))?;
-    let b = get_input(node, 1, env)?
-        .as_float()
+    let b = b_val
+        .as_f32_slice()
         .ok_or_else(|| OnnxError::InvalidGraph("MatMul B must be Float".into()))?;
-    let out = matmul(a, b, backend).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    Ok(vec![OnnxValue::Float(out)])
+    let sa = a_val.shape();
+    let sb = b_val.shape();
+    if sa.len() == 2 && sb.len() == 2 {
+        let (m, k1) = (sa[0], sa[1]);
+        let (k2, n) = (sb[0], sb[1]);
+        if k1 != k2 {
+            return Err(OnnxError::InvalidGraph(format!(
+                "MatMul shape mismatch: {sa:?} vs {sb:?}"
+            )));
+        }
+        let a_packed = pack_a_panels(a, m, k1);
+        let mut dst = ws.pool.take_f32_overwrite(m * n);
+        gemm_f32_fused(
+            m,
+            k1,
+            n,
+            &a_packed,
+            b,
+            None,
+            None,
+            &FusedActivation::None,
+            &mut dst,
+            &mut ws.pool.packed_b,
+            num_threads,
+        );
+        return Ok(vec![HostVal::Float {
+            data: dst,
+            shape: SmallShape::from_slice(&[m, n]),
+        }]);
+    }
+    // General batched MatMul fallback.
+    if sa.len() < 2 || sb.len() < 2 {
+        return Err(OnnxError::InvalidGraph(format!(
+            "MatMul expects rank >= 2, got {sa:?} and {sb:?}"
+        )));
+    }
+    let m = sa[sa.len() - 2];
+    let k = sa[sa.len() - 1];
+    let k2 = sb[sb.len() - 2];
+    let n = sb[sb.len() - 1];
+    if k != k2 {
+        return Err(OnnxError::InvalidGraph(format!(
+            "MatMul shape mismatch: {sa:?} vs {sb:?}"
+        )));
+    }
+    let batch_shape = broadcast_shapes(&sa[..sa.len() - 2], &sb[..sb.len() - 2])?;
+    let batches: usize = batch_shape.iter().product();
+    let mut out_shape = batch_shape.clone();
+    out_shape.push(m);
+    out_shape.push(n);
+    let mut dst = ws.pool.take_f32_overwrite(batches * m * n);
+    let a_batch_sz = m * k;
+    let b_batch_sz = k * n;
+    let a_batches = a.len() / a_batch_sz.max(1);
+    let b_batches = b.len() / b_batch_sz.max(1);
+    for bi in 0..batches {
+        let a_off = if a_batches == 1 { 0 } else { bi * a_batch_sz };
+        let b_off = if b_batches == 1 { 0 } else { bi * b_batch_sz };
+        let ap = pack_a_panels(&a[a_off..a_off + a_batch_sz], m, k);
+        gemm_f32_fused(
+            m,
+            k,
+            n,
+            &ap,
+            &b[b_off..b_off + b_batch_sz],
+            None,
+            None,
+            &FusedActivation::None,
+            &mut dst[bi * m * n..(bi + 1) * m * n],
+            &mut ws.pool.packed_b,
+            num_threads,
+        );
+    }
+    Ok(vec![HostVal::Float {
+        data: dst,
+        shape: out_shape,
+    }])
 }
 
-fn exec_gemm<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
-    backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: BackendOps<f32> + Default,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    let a_raw = get_input(node, 0, env)?
-        .as_float()
+fn transpose_2d(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let mut out = vec![0.0_f32; rows * cols];
+    for r in 0..rows {
+        for c in 0..cols {
+            out[c * rows + r] = src[r * cols + c];
+        }
+    }
+    out
+}
+
+fn exec_gemm(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
+    num_threads: usize,
+) -> OnnxResult<Vec<HostVal>> {
+    let a_val = get_input(node, 0, statics, &ws.slots)?;
+    let b_val = get_input(node, 1, statics, &ws.slots)?;
+    let a_raw = a_val
+        .as_f32_slice()
         .ok_or_else(|| OnnxError::InvalidGraph("Gemm A must be Float".into()))?;
-    let b_raw = get_input(node, 1, env)?
-        .as_float()
+    let b_raw = b_val
+        .as_f32_slice()
         .ok_or_else(|| OnnxError::InvalidGraph("Gemm B must be Float".into()))?;
+    let sa = a_val.shape();
+    let sb = b_val.shape();
+    if sa.len() != 2 || sb.len() != 2 {
+        return Err(OnnxError::InvalidGraph(format!(
+            "Gemm expects 2D matrices, got {sa:?} and {sb:?}"
+        )));
+    }
     let trans_a = node.attr_int("transA").unwrap_or(0) != 0;
     let trans_b = node.attr_int("transB").unwrap_or(0) != 0;
     let alpha = node.attr_float("alpha").unwrap_or(1.0);
     let beta = node.attr_float("beta").unwrap_or(1.0);
 
-    let a = if trans_a {
-        ensure_contiguous(&a_raw.t(), backend)?
+    let a_owned;
+    let (a, m, k) = if trans_a {
+        a_owned = transpose_2d(a_raw, sa[0], sa[1]);
+        (a_owned.as_slice(), sa[1], sa[0])
     } else {
-        ensure_contiguous(a_raw, backend)?
+        (a_raw, sa[0], sa[1])
     };
-    let b = if trans_b {
-        ensure_contiguous(&b_raw.t(), backend)?
+    let b_owned;
+    let (b, kb, n) = if trans_b {
+        b_owned = transpose_2d(b_raw, sb[0], sb[1]);
+        (b_owned.as_slice(), sb[1], sb[0])
     } else {
-        ensure_contiguous(b_raw, backend)?
+        (b_raw, sb[0], sb[1])
     };
-    let mut prod = matmul(&a, &b, backend).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+    if k != kb {
+        return Err(OnnxError::InvalidGraph(format!(
+            "Gemm inner dim mismatch: {k} != {kb}"
+        )));
+    }
+    let ap = pack_a_panels(a, m, k);
+    let mut prod = ws.pool.take_f32_overwrite(m * n);
+    gemm_f32_fused(
+        m,
+        k,
+        n,
+        &ap,
+        b,
+        None,
+        None,
+        &FusedActivation::None,
+        &mut prod,
+        &mut ws.pool.packed_b,
+        num_threads,
+    );
     if (alpha - 1.0).abs() > 1e-12 {
-        let sc = Tensor::from_slice_on([1], &[alpha], backend)
-            .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-        let (p, s) = broadcast_pair(&prod, &sc, backend)?;
-        prod = mul(&p, &s, backend).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+        for v in &mut prod {
+            *v *= alpha;
+        }
     }
-    if let Some(c_val) = get_opt_input(node, 2, env) {
+    if let Some(c_val) = get_opt_input(node, 2, statics, &ws.slots) {
         let c = c_val
-            .as_float()
+            .as_f32_slice()
             .ok_or_else(|| OnnxError::InvalidGraph("Gemm C must be Float".into()))?;
-        let c_scaled = if (beta - 1.0).abs() > 1e-12 {
-            let sc = Tensor::from_slice_on([1], &[beta], backend)
-                .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-            let (cv, s) = broadcast_pair(c, &sc, backend)?;
-            mul(&cv, &s, backend).map_err(|e| OnnxError::Backend(format!("{e:?}")))?
-        } else {
-            c.clone()
-        };
-        let (p, cv) = broadcast_pair(&prod, &c_scaled, backend)?;
-        prod = add(&p, &cv, backend).map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
+        let cs = c_val.shape();
+        let prod_shape = [m, n];
+        let out_shape = broadcast_shapes(&prod_shape, cs)?;
+        let mut out = ws.pool.take_f32_overwrite(out_shape.iter().product());
+        binary_broadcast_f32_into(&prod, &prod_shape, c, cs, &out_shape, &mut out, |p, cv| {
+            p + beta * cv
+        });
+        ws.pool.recycle(HostVal::Float {
+            data: prod,
+            shape: SmallShape::from_slice(&prod_shape),
+        });
+        return Ok(vec![HostVal::Float {
+            data: out,
+            shape: out_shape,
+        }]);
     }
-    Ok(vec![OnnxValue::Float(prod)])
+    Ok(vec![HostVal::Float {
+        data: prod,
+        shape: SmallShape::from_slice(&[m, n]),
+    }])
 }
 
-fn exec_softmax<B>(
-    node: &OwnedNode<B>,
-    env: &HashMap<&str, OnnxValue<B>>,
-    backend: &B,
-) -> OnnxResult<Vec<OnnxValue<B>>>
-where
-    B: ComputeBackend,
-    B::DeviceBuffer<f32>: CpuAddressableStorage<f32> + CpuAddressableStorageMut<f32>,
-{
-    let x = get_input(node, 0, env)?
-        .as_float()
+fn exec_softmax(
+    node: &CompiledNode,
+    statics: &[Option<HostVal>],
+    ws: &mut OnnxWorkspace,
+) -> OnnxResult<Vec<HostVal>> {
+    let x = get_input(node, 0, statics, &ws.slots)?;
+    let src = x
+        .as_f32_slice()
         .ok_or_else(|| OnnxError::InvalidGraph("Softmax X must be Float".into()))?;
     let shape = x.shape();
     let axis = normalize_axis(node.attr_int("axis").unwrap_or(-1), shape.len())?;
     let outer: usize = shape[..axis].iter().product();
     let dim = shape[axis];
     let inner: usize = shape[axis + 1..].iter().product();
-    let src = x
-        .to_vec_on(backend)
-        .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    let mut dst = vec![0.0_f32; src.len()];
+    let mut dst = ws.pool.take_f32_overwrite(src.len());
     for o in 0..outer {
         for i in 0..inner {
             let mut max_v = f32::NEG_INFINITY;
@@ -2917,9 +2799,10 @@ where
             }
         }
     }
-    let out = Tensor::from_slice_on(shape, &dst, backend)
-        .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-    Ok(vec![OnnxValue::Float(out)])
+    Ok(vec![HostVal::Float {
+        data: dst,
+        shape: SmallShape::from_slice(shape),
+    }])
 }
 
 #[cfg(test)]
@@ -2986,12 +2869,20 @@ mod tests {
         a
     }
 
+    fn pb_attr_float(name: &str, v: f32) -> Vec<u8> {
+        let mut a = pb_bytes(1, name.as_bytes());
+        a.extend(pb_key(2, 5));
+        a.extend_from_slice(&v.to_le_bytes());
+        a.extend(pb_varint(20, 1));
+        a
+    }
+
     fn pb_tensor_f32(name: &str, dims: &[u64], vals: &[f32]) -> Vec<u8> {
         let mut t = Vec::new();
         for &d in dims {
             t.extend(pb_varint(1, d));
         }
-        t.extend(pb_varint(2, 1)); // FLOAT
+        t.extend(pb_varint(2, 1));
         if !name.is_empty() {
             t.extend(pb_bytes(8, name.as_bytes()));
         }
@@ -3008,7 +2899,7 @@ mod tests {
         for &d in dims {
             t.extend(pb_varint(1, d));
         }
-        t.extend(pb_varint(2, 7)); // INT64
+        t.extend(pb_varint(2, 7));
         if !name.is_empty() {
             t.extend(pb_bytes(8, name.as_bytes()));
         }
@@ -3040,137 +2931,6 @@ mod tests {
         n
     }
 
-    #[test]
-    fn executes_conv_grouped_prelu_maxpool_resize_pad_slice_concat_reshape_transpose() {
-        // Depthwise Conv2d (group=2, asymmetric pad) -> PRelu (rank-3 slope [2,1,1])
-        // -> MaxPool (2x2) -> Resize (nearest 2x) -> Pad -> Slice -> Transpose -> Reshape
-        let dw_w = pb_tensor_f32("dw_w", &[2, 1, 1, 1], &[2.0, -1.0]);
-        let dw_b = pb_tensor_f32("dw_b", &[2], &[0.5, -0.5]);
-        let slope = pb_tensor_f32("slope", &[2, 1, 1], &[0.25, 0.5]);
-        let scales = pb_tensor_f32("scales", &[4], &[1.0, 1.0, 2.0, 2.0]);
-        let pads = pb_tensor_i64("pads", &[8], &[0, 0, 0, 0, 0, 0, 1, 1]);
-        let starts = pb_tensor_i64("starts", &[2], &[0, 0]);
-        let ends = pb_tensor_i64("ends", &[2], &[4, 4]);
-        let axes = pb_tensor_i64("axes", &[2], &[2, 3]);
-        let out_shape = pb_tensor_i64("out_shape", &[2], &[1, -1]);
-
-        let n_conv = pb_node(
-            "Conv",
-            &["x", "dw_w", "dw_b"],
-            &["c1"],
-            &[
-                pb_attr_int("group", 2),
-                pb_attr_ints("strides", &[1, 1]),
-                pb_attr_ints("pads", &[0, 0, 0, 0]),
-            ],
-        );
-        let n_prelu = pb_node("PRelu", &["c1", "slope"], &["p1"], &[]);
-        let n_pool = pb_node(
-            "MaxPool",
-            &["p1"],
-            &["m1"],
-            &[
-                pb_attr_ints("kernel_shape", &[2, 2]),
-                pb_attr_ints("strides", &[2, 2]),
-                pb_attr_ints("pads", &[0, 0, 0, 0]),
-            ],
-        );
-        let n_resize = pb_node(
-            "Resize",
-            &["m1", "", "scales"],
-            &["r1"],
-            &[pb_attr_str("mode", "nearest")],
-        );
-        let n_pad = pb_node(
-            "Pad",
-            &["r1", "pads"],
-            &["pd1"],
-            &[pb_attr_str("mode", "constant")],
-        );
-        let n_slice = pb_node("Slice", &["pd1", "starts", "ends", "axes"], &["s1"], &[]);
-        let n_trans = pb_node(
-            "Transpose",
-            &["s1"],
-            &["t1"],
-            &[pb_attr_ints("perm", &[0, 2, 3, 1])],
-        );
-        let n_reshape = pb_node("Reshape", &["t1", "out_shape"], &["y"], &[]);
-
-        let mut graph = Vec::new();
-        for n in [
-            &n_conv, &n_prelu, &n_pool, &n_resize, &n_pad, &n_slice, &n_trans, &n_reshape,
-        ] {
-            graph.extend(pb_bytes(1, n));
-        }
-        graph.extend(pb_bytes(2, b"test_cnn"));
-        for init in [
-            &dw_w, &dw_b, &slope, &scales, &pads, &starts, &ends, &axes, &out_shape,
-        ] {
-            graph.extend(pb_bytes(5, init));
-        }
-        graph.extend(pb_bytes(11, &pb_value_info("x")));
-        graph.extend(pb_bytes(12, &pb_value_info("y")));
-
-        let mut model_bytes = pb_varint(1, 8);
-        model_bytes.extend(pb_bytes(7, &graph));
-
-        let backend = SequentialBackend::new();
-        let model = OnnxModel::<SequentialBackend>::from_bytes_with_limits(
-            &model_bytes,
-            ParseLimits::default(),
-            &backend,
-        )
-        .unwrap();
-        // Input [1, 2, 4, 4]: channel 0 = +1.0, channel 1 = +2.0
-        let mut x_data = vec![1.0_f32; 16];
-        x_data.extend(vec![2.0_f32; 16]);
-        let x = Tensor::from_slice_on([1, 2, 4, 4], &x_data, &backend).unwrap();
-        let outs = model.run(&[("x", OnnxValue::Float(x))], &backend).unwrap();
-        assert_eq!(outs.len(), 1);
-        assert_eq!(outs[0].0, "y");
-        let y = outs[0].1.to_f32_vec(&backend).unwrap();
-        assert_eq!(outs[0].1.shape(), &[1, 32]);
-        // Channel 0: 1*2 + 0.5 = 2.5 (PRelu positive -> 2.5)
-        // Channel 1: 2*(-1) - 0.5 = -2.5 (PRelu negative * 0.5 -> -1.25)
-        // After Transpose [0, 2, 3, 1], elements alternate [2.5, -1.25, 2.5, -1.25, ...]
-        for pair in y.chunks_exact(2) {
-            assert!((pair[0] - 2.5).abs() < 1e-6);
-            assert!((pair[1] - (-1.25)).abs() < 1e-6);
-        }
-    }
-
-    #[test]
-    fn rejects_unsupported_operator_cleanly() {
-        let n = pb_node("NonExistentOp", &["x"], &["y"], &[]);
-        let mut graph = pb_bytes(1, &n);
-        graph.extend(pb_bytes(11, &pb_value_info("x")));
-        graph.extend(pb_bytes(12, &pb_value_info("y")));
-        let mut model_bytes = pb_varint(1, 8);
-        model_bytes.extend(pb_bytes(7, &graph));
-
-        let backend = SequentialBackend::new();
-        let model = OnnxModel::<SequentialBackend>::from_bytes_with_limits(
-            &model_bytes,
-            ParseLimits::default(),
-            &backend,
-        )
-        .unwrap();
-        let x = Tensor::from_slice_on([1], &[1.0_f32], &backend).unwrap();
-        let err = model
-            .run(&[("x", OnnxValue::Float(x))], &backend)
-            .err()
-            .unwrap();
-        assert!(matches!(err, OnnxError::UnsupportedOp(op) if op == "NonExistentOp"));
-    }
-
-    fn pb_attr_float(name: &str, v: f32) -> Vec<u8> {
-        let mut a = pb_bytes(1, name.as_bytes());
-        a.extend(pb_key(2, 5));
-        a.extend_from_slice(&v.to_le_bytes());
-        a.extend(pb_varint(20, 1));
-        a
-    }
-
     fn build_single_node_model(
         node: Vec<u8>,
         inits: &[Vec<u8>],
@@ -3192,11 +2952,139 @@ mod tests {
         model_bytes
     }
 
+    fn build_graph_model(
+        nodes: &[Vec<u8>],
+        inits: &[Vec<u8>],
+        inputs: &[&str],
+        outputs: &[&str],
+    ) -> Vec<u8> {
+        let mut graph = Vec::new();
+        for n in nodes {
+            graph.extend(pb_bytes(1, n));
+        }
+        for init in inits {
+            graph.extend(pb_bytes(5, init));
+        }
+        for &inp in inputs {
+            graph.extend(pb_bytes(11, &pb_value_info(inp)));
+        }
+        for &out in outputs {
+            graph.extend(pb_bytes(12, &pb_value_info(out)));
+        }
+        let mut model_bytes = pb_varint(1, 8);
+        model_bytes.extend(pb_bytes(7, &graph));
+        model_bytes
+    }
+
+    #[test]
+    fn executes_conv_grouped_prelu_maxpool_resize_pad_slice_concat_reshape_transpose() {
+        let dw_w = pb_tensor_f32("dw_w", &[2, 1, 1, 1], &[2.0, -1.0]);
+        let dw_b = pb_tensor_f32("dw_b", &[2], &[0.5, -0.5]);
+        let slope = pb_tensor_f32("slope", &[2, 1, 1], &[0.25, 0.5]);
+        let scales = pb_tensor_f32("scales", &[4], &[1.0, 1.0, 2.0, 2.0]);
+        let pads = pb_tensor_i64("pads", &[8], &[0, 0, 0, 0, 0, 0, 1, 1]);
+        let starts = pb_tensor_i64("starts", &[2], &[0, 0]);
+        let ends = pb_tensor_i64("ends", &[2], &[4, 4]);
+        let axes = pb_tensor_i64("axes", &[2], &[2, 3]);
+        let out_shape = pb_tensor_i64("out_shape", &[2], &[1, -1]);
+
+        let nodes = vec![
+            pb_node(
+                "Conv",
+                &["x", "dw_w", "dw_b"],
+                &["c1"],
+                &[
+                    pb_attr_int("group", 2),
+                    pb_attr_ints("strides", &[1, 1]),
+                    pb_attr_ints("pads", &[0, 0, 0, 0]),
+                ],
+            ),
+            pb_node("PRelu", &["c1", "slope"], &["p1"], &[]),
+            pb_node(
+                "MaxPool",
+                &["p1"],
+                &["m1"],
+                &[
+                    pb_attr_ints("kernel_shape", &[2, 2]),
+                    pb_attr_ints("strides", &[2, 2]),
+                    pb_attr_ints("pads", &[0, 0, 0, 0]),
+                ],
+            ),
+            pb_node(
+                "Resize",
+                &["m1", "", "scales"],
+                &["r1"],
+                &[pb_attr_str("mode", "nearest")],
+            ),
+            pb_node(
+                "Pad",
+                &["r1", "pads"],
+                &["pd1"],
+                &[pb_attr_str("mode", "constant")],
+            ),
+            pb_node("Slice", &["pd1", "starts", "ends", "axes"], &["s1"], &[]),
+            pb_node(
+                "Transpose",
+                &["s1"],
+                &["t1"],
+                &[pb_attr_ints("perm", &[0, 2, 3, 1])],
+            ),
+            pb_node("Reshape", &["t1", "out_shape"], &["y"], &[]),
+        ];
+        let inits = vec![
+            dw_w, dw_b, slope, scales, pads, starts, ends, axes, out_shape,
+        ];
+        let model_bytes = build_graph_model(&nodes, &inits, &["x"], &["y"]);
+
+        let backend = SequentialBackend::new();
+        let model = OnnxModel::<SequentialBackend>::from_bytes_with_limits(
+            &model_bytes,
+            ParseLimits::default(),
+            &backend,
+        )
+        .unwrap();
+        let mut x_data = vec![1.0_f32; 16];
+        x_data.extend(vec![2.0_f32; 16]);
+        let x = Tensor::from_slice_on([1, 2, 4, 4], &x_data, &backend).unwrap();
+        let outs = model.run(&[("x", OnnxValue::Float(x))], &backend).unwrap();
+        assert_eq!(outs.len(), 1);
+        assert_eq!(outs[0].0, "y");
+        let y = outs[0].1.to_f32_vec(&backend).unwrap();
+        assert_eq!(outs[0].1.shape(), &[1, 32]);
+        for pair in y.chunks_exact(2) {
+            assert!((pair[0] - 2.5).abs() < 1e-6);
+            assert!((pair[1] - (-1.25)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_operator_cleanly() {
+        let model_bytes = build_single_node_model(
+            pb_node("NonExistentOp", &["x"], &["y"], &[]),
+            &[],
+            &["x"],
+            &["y"],
+        );
+        let backend = SequentialBackend::new();
+        let model = OnnxModel::<SequentialBackend>::from_bytes_with_limits(
+            &model_bytes,
+            ParseLimits::default(),
+            &backend,
+        )
+        .unwrap();
+        let x = Tensor::from_slice_on([1], &[1.0_f32], &backend).unwrap();
+        let err = model
+            .run(&[("x", OnnxValue::Float(x))], &backend)
+            .err()
+            .unwrap();
+        assert!(matches!(err, OnnxError::UnsupportedOp(op) if op == "NonExistentOp"));
+    }
+
     #[test]
     fn guards_invalid_attributes_and_edge_cases_without_panicking() {
         let backend = SequentialBackend::new();
 
-        // 1. Clip with min > max must not panic (ONNX semantics: min(max(x, min), max) == max).
+        // 1. Clip with min > max.
         let clip_bytes = build_single_node_model(
             pb_node(
                 "Clip",
@@ -3221,7 +3109,7 @@ mod tests {
             .unwrap();
         assert_eq!(y, vec![1.0, 1.0, 1.0]);
 
-        // 2. Transpose with invalid (negative or duplicate) perm returns InvalidGraph.
+        // 2. Transpose with invalid perms.
         for bad_perm in [vec![-1, 0], vec![0, 0], vec![0, 2]] {
             let bytes = build_single_node_model(
                 pb_node(
@@ -3247,7 +3135,7 @@ mod tests {
             ));
         }
 
-        // 3. Squeeze on a non-unit axis returns InvalidGraph instead of panicking in reshape.
+        // 3. Squeeze non-unit axis.
         let sq_bytes = build_single_node_model(
             pb_node("Squeeze", &["x"], &["y"], &[pb_attr_ints("axes", &[0])]),
             &[],
@@ -3266,7 +3154,7 @@ mod tests {
             Err(OnnxError::InvalidGraph(_))
         ));
 
-        // 4. Unsqueeze with duplicate axes returns InvalidGraph.
+        // 4. Unsqueeze duplicate axes.
         let unsq_bytes = build_single_node_model(
             pb_node(
                 "Unsqueeze",
@@ -3290,7 +3178,7 @@ mod tests {
             Err(OnnxError::InvalidGraph(_))
         ));
 
-        // 5. BatchNormalization with mismatched channel parameter length returns InvalidGraph.
+        // 5. BatchNormalization mismatched channel length.
         let bn_bytes = build_single_node_model(
             pb_node(
                 "BatchNormalization",
@@ -3319,8 +3207,7 @@ mod tests {
             Err(OnnxError::InvalidGraph(_))
         ));
 
-        // 6. MaxPool ceil_mode drops trailing all-padding window per ONNX spec:
-        //    in=4, k=2, s=2, pad=[0,0,1,1] -> windows at 0, 2; window at 4 starts at in_h+pt=4 -> dropped -> out=2x2.
+        // 6. MaxPool ceil_mode drops trailing all-padding window.
         let mp_bytes = build_single_node_model(
             pb_node(
                 "MaxPool",
@@ -3353,7 +3240,7 @@ mod tests {
             .iter()
             .all(|&v| v == 2.0));
 
-        // 7. Fused depthwise 3x3 Conv2d with asymmetric padding & stride 2 matches exact analytical result.
+        // 7. Depthwise 3x3 Conv2d with asymmetric padding & stride 2.
         let dw_w = pb_tensor_f32("w", &[2, 1, 3, 3], &[1.0; 18]);
         let dw_b = pb_tensor_f32("b", &[2], &[0.5, -0.5]);
         let dw_bytes = build_single_node_model(
@@ -3382,17 +3269,16 @@ mod tests {
             .run(&[("x", OnnxValue::Float(x_dw))], &backend)
             .unwrap();
         assert_eq!(y_dw[0].1.shape(), &[1, 2, 2, 2]);
-        // Window (0,0) covers 3x3=9 ones; (0,1) covers 3x2=6; (1,0) covers 2x3=6; (1,1) covers 2x2=4.
-        let y_dw_v = y_dw[0].1.to_f32_vec(&backend).unwrap();
-        assert_eq!(y_dw_v, vec![9.5, 6.5, 6.5, 4.5, 8.5, 5.5, 5.5, 3.5]);
+        assert_eq!(
+            y_dw[0].1.to_f32_vec(&backend).unwrap(),
+            vec![9.5, 6.5, 6.5, 4.5, 8.5, 5.5, 5.5, 3.5]
+        );
     }
 
     #[test]
     fn fast_conv_gemm_im2col_pad_maxpool_resize_match_reference() {
         let backend = SequentialBackend;
 
-        // 1. Pointwise 1x1 Conv2d (batch=2, c_in=3, c_out=5 -> exercises 4-row + 1-row tail,
-        //    spatial=9x9=81 -> exercises NB=64 + NR=16 + rem=1 tail) with bias.
         let (batch, c_in, c_out, h, w) = (2usize, 3, 5, 9, 9);
         let x_data: Vec<f32> = (0..batch * c_in * h * w)
             .map(|i| ((i % 17) as f32 - 8.0) * 0.25)
@@ -3438,7 +3324,6 @@ mod tests {
             }
         }
 
-        // 2. General group=1 3x3 Conv2d with stride=[2,2], dilation=[1,2], asymmetric pads=[1,0,0,1].
         let (in_h, in_w) = (5usize, 6usize);
         let x2_data: Vec<f32> = (0..2 * in_h * in_w).map(|i| (i as f32) * 0.1).collect();
         let w2_data: Vec<f32> = (0..3 * 2 * 9)
@@ -3473,7 +3358,6 @@ mod tests {
         let y2_val = conv2_m
             .run(&[("x", OnnxValue::Float(x2_t))], &backend)
             .unwrap();
-        // out_h = (5 + 1 + 0 - 3)/2 + 1 = 2, eff_kw = 2*(3-1)+1 = 5, out_w = (6 + 0 + 1 - 5)/2 + 1 = 2
         assert_eq!(y2_val[0].1.shape(), &[1, 3, 2, 2]);
         let y2 = y2_val[0].1.to_f32_vec(&backend).unwrap();
         for oc in 0..3 {
@@ -3505,7 +3389,6 @@ mod tests {
             }
         }
 
-        // 3. 4-D channel Pad fast path (like BlazeBlock skip connections) + spatial Pad fast path.
         let pad_bytes = build_single_node_model(
             pb_node("Pad", &["x", "pads"], &["y"], &[]),
             &[pb_tensor_i64("pads", &[8], &[0, 0, 1, 0, 0, 1, 0, 1])],
@@ -3521,13 +3404,11 @@ mod tests {
         let xp = Tensor::from_slice_on([1, 1, 2, 2], &[1.0_f32, 2.0, 3.0, 4.0], &backend).unwrap();
         let yp = pad_m.run(&[("x", OnnxValue::Float(xp))], &backend).unwrap();
         assert_eq!(yp[0].1.shape(), &[1, 2, 3, 3]);
-        let ypv = yp[0].1.to_f32_vec(&backend).unwrap();
-        // Channel 0: top row zeros, then [1,2,0], [3,4,0]; Channel 1: all zeros.
         assert_eq!(
-            ypv,
+            yp[0].1.to_f32_vec(&backend).unwrap(),
             vec![
-                0.0, 0.0, 0.0, 1.0, 2.0, 0.0, 3.0, 4.0, 0.0, // ch 0
-                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // ch 1
+                0.0, 0.0, 0.0, 1.0, 2.0, 0.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0,
             ]
         );
     }
@@ -3536,11 +3417,6 @@ mod tests {
     fn resize_nearest_modes_relu_nan_pad_neg_and_dilated_ceil_maxpool() {
         let backend = SequentialBackend;
 
-        // 1. ONNX Resize (nearest) respects coordinate_transformation_mode & nearest_mode:
-        //    Downsampling 4 -> 3 ([10, 20, 30, 40]) across batch=2:
-        //    - default (half_pixel + round_prefer_floor): x_orig = [0.167, 1.5, 2.833] -> [0, 1, 3] = [10, 20, 40]
-        //    - asymmetric + floor:                        x_orig = [0.0, 1.333, 2.667] -> [0, 1, 2] = [10, 20, 30]
-        //    - align_corners + round_prefer_ceil:         x_orig = [0.0, 1.5, 3.0]     -> [0, 2, 3] = [10, 30, 40]
         let x_rz = Tensor::from_slice_on(
             [2, 1, 1, 4],
             &[10.0_f32, 20.0, 30.0, 40.0, 1.0, 2.0, 3.0, 4.0],
@@ -3591,7 +3467,6 @@ mod tests {
             assert_eq!(y, expected);
         }
 
-        // Resize rejects unsupported coordinate_transformation_mode and mismatched batch/channel sizes.
         let bad_ctm = build_single_node_model(
             pb_node(
                 "Resize",
@@ -3639,7 +3514,6 @@ mod tests {
             Err(OnnxError::InvalidGraph(_))
         ));
 
-        // 2. Relu preserves NaN and zeroes negatives / -0.0.
         let relu_bytes =
             build_single_node_model(pb_node("Relu", &["x"], &["y"], &[]), &[], &["x"], &["y"]);
         let relu_m = OnnxModel::<SequentialBackend>::from_bytes_with_limits(
@@ -3658,13 +3532,8 @@ mod tests {
         assert_eq!(y_nan[0], 0.0);
         assert_eq!(y_nan[1].to_bits(), 0.0_f32.to_bits());
         assert_eq!(y_nan[2], 3.5);
-        assert!(
-            y_nan[3].is_nan(),
-            "Relu must preserve NaN, got {}",
-            y_nan[3]
-        );
+        assert!(y_nan[3].is_nan());
 
-        // 3. Pad rejects negative pad values instead of silently clamping to 0.
         let neg_pad_bytes = build_single_node_model(
             pb_node("Pad", &["x", "pads"], &["y"], &[]),
             &[pb_tensor_i64("pads", &[8], &[0, 0, -1, 0, 0, 0, 0, 0])],
@@ -3683,11 +3552,6 @@ mod tests {
             Err(OnnxError::InvalidGraph(_))
         ));
 
-        // 4. MaxPool with dilations=[2,2], ceil_mode=1, batch=2 matches exact ONNX spec.
-        //    in=4x4, k=2x2, d=2x2 -> eff_k=3x3, s=2x2, pads=[0,0,0,0], ceil_mode=1:
-        //    span = 4 - 3 = 1 -> ceil(1/2) + 1 = 2 -> out = 2x2.
-        //    (0,0) samples {(0,0),(0,2),(2,0),(2,2)}; (0,1) samples {(0,2),(2,2)};
-        //    (1,0) samples {(2,0),(2,2)}; (1,1) samples {(2,2)}.
         let mp_dil = build_single_node_model(
             pb_node(
                 "MaxPool",
@@ -3722,9 +3586,201 @@ mod tests {
             .run(&[("x", OnnxValue::Float(x_mp_t))], &backend)
             .unwrap();
         assert_eq!(y_mp[0].1.shape(), &[2, 1, 2, 2]);
-        let y_mp_v = y_mp[0].1.to_f32_vec(&backend).unwrap();
-        // Batch 0: (0,0)=0, (0,2)=2, (2,0)=8, (2,2)=10 -> maxes [10, 10, 10, 10].
-        // Batch 1: (0,0)=0, (0,2)=-2, (2,0)=-8, (2,2)=-10 -> maxes [0, -2, -8, -10].
-        assert_eq!(y_mp_v, vec![10.0, 10.0, 10.0, 10.0, 0.0, -2.0, -8.0, -10.0]);
+        assert_eq!(
+            y_mp[0].1.to_f32_vec(&backend).unwrap(),
+            vec![10.0, 10.0, 10.0, 10.0, 0.0, -2.0, -8.0, -10.0]
+        );
+    }
+
+    #[test]
+    fn fusion_conv_bn_pad_add_relu_nan_and_moirai_workspace_parity() {
+        // Build: Pad(0, spatial) -> Conv(1x1, 8->16) -> BN -> Add(skip) -> Relu
+        // Plus full-tile 8x12 GEMM check with NaN in input verifying NEON Relu preserves NaN.
+        let (c_in, c_out, h, w) = (8usize, 16usize, 4usize, 16usize);
+        let w_vals: Vec<f32> = (0..c_out * c_in)
+            .map(|i| ((i % 11) as f32 - 5.0) * 0.1)
+            .collect();
+        let b_vals: Vec<f32> = (0..c_out).map(|i| (i as f32) * 0.05 - 0.3).collect();
+        let bn_s: Vec<f32> = (0..c_out).map(|i| 0.5 + (i as f32) * 0.1).collect();
+        let bn_b: Vec<f32> = (0..c_out).map(|i| (i as f32) * -0.02).collect();
+        let bn_m: Vec<f32> = vec![0.1; c_out];
+        let bn_v: Vec<f32> = vec![0.8; c_out];
+        let skip_vals: Vec<f32> = (0..c_out * h * w)
+            .map(|i| ((i % 7) as f32 - 3.0) * 0.2)
+            .collect();
+        let pads_vals = [0i64, 0, 0, 0, 0, 0, 0, 0];
+
+        let nodes = vec![
+            pb_node("Identity", &["x"], &["x_id"], &[]),
+            pb_node("Pad", &["x_id", "pads"], &["xp"], &[]),
+            pb_node("Conv", &["xp", "w", "b"], &["c"], &[]),
+            pb_node(
+                "BatchNormalization",
+                &["c", "bn_s", "bn_b", "bn_m", "bn_v"],
+                &["bn"],
+                &[pb_attr_float("epsilon", 1e-5)],
+            ),
+            pb_node("Add", &["bn", "skip"], &["a"], &[]),
+            pb_node("Relu", &["a"], &["y"], &[]),
+            // Dead node should be eliminated by DCE.
+            pb_node("Relu", &["x"], &["dead"], &[]),
+        ];
+        let inits = vec![
+            pb_tensor_i64("pads", &[8], &pads_vals),
+            pb_tensor_f32("w", &[c_out as u64, c_in as u64, 1, 1], &w_vals),
+            pb_tensor_f32("b", &[c_out as u64], &b_vals),
+            pb_tensor_f32("bn_s", &[c_out as u64], &bn_s),
+            pb_tensor_f32("bn_b", &[c_out as u64], &bn_b),
+            pb_tensor_f32("bn_m", &[c_out as u64], &bn_m),
+            pb_tensor_f32("bn_v", &[c_out as u64], &bn_v),
+            pb_tensor_f32("skip", &[1, c_out as u64, h as u64, w as u64], &skip_vals),
+        ];
+        let model_bytes = build_graph_model(&nodes, &inits, &["x"], &["y"]);
+
+        let seq = SequentialBackend::new();
+        let moi = MoiraiBackend::new();
+        let m_seq = OnnxModel::<SequentialBackend>::from_bytes(&model_bytes).unwrap();
+        let m_moi = OnnxModel::<MoiraiBackend>::from_bytes(&model_bytes).unwrap();
+        // Entire 7-node graph must fuse/fold down to ONE single Conv node!
+        assert_eq!(m_seq.compiled_node_count(), 1);
+
+        let mut x_vals: Vec<f32> = (0..c_in * h * w)
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.25)
+            .collect();
+        // Inject NaN at (0, 0, 0, 0) to verify NEON fused Relu preserves NaN bit-wise.
+        x_vals[0] = f32::NAN;
+
+        let mut ws_seq = OnnxWorkspace::new();
+        let mut ws_moi = OnnxWorkspace::new();
+        let x_seq = Tensor::from_slice_on([1, c_in, h, w], &x_vals, &seq).unwrap();
+        let x_moi = Tensor::from_slice_on([1, c_in, h, w], &x_vals, &moi).unwrap();
+        let y_seq = m_seq
+            .run_single_f32_with_workspace(x_seq.clone(), &seq, &mut ws_seq)
+            .unwrap()[0]
+            .1
+            .to_f32_vec(&seq)
+            .unwrap();
+        // Second call exercises recycled workspace buffers.
+        let y_seq2 = m_seq
+            .run_single_f32_with_workspace(x_seq, &seq, &mut ws_seq)
+            .unwrap()[0]
+            .1
+            .to_f32_vec(&seq)
+            .unwrap();
+        let y_moi = m_moi
+            .run_single_f32_with_workspace(x_moi, &moi, &mut ws_moi)
+            .unwrap()[0]
+            .1
+            .to_f32_vec(&moi)
+            .unwrap();
+        assert_eq!(y_seq.len(), y_seq2.len());
+        assert_eq!(y_seq.len(), y_moi.len());
+
+        let hw = h * w;
+        for oc in 0..c_out {
+            let inv_std = bn_s[oc] / (bn_v[oc] + 1e-5_f32).sqrt();
+            let b_eff = (b_vals[oc] - bn_m[oc]) * inv_std + bn_b[oc];
+            for p in 0..hw {
+                let mut acc = b_eff + skip_vals[oc * hw + p];
+                for ic in 0..c_in {
+                    acc += (w_vals[oc * c_in + ic] * inv_std) * x_vals[ic * hw + p];
+                }
+                let expected = if acc <= 0.0 { 0.0 } else { acc };
+                let idx = oc * hw + p;
+                if expected.is_nan() {
+                    assert!(y_seq[idx].is_nan(), "NEON fused Relu must preserve NaN");
+                    assert!(y_moi[idx].is_nan());
+                } else {
+                    assert!((y_seq[idx] - expected).abs() < 1e-5);
+                    assert!((y_seq2[idx] - expected).abs() < 1e-5);
+                    assert!((y_moi[idx] - expected).abs() < 1e-5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dwconv3x3_s1_s2_and_maxpool_transpose_match_oracle() {
+        let seq = SequentialBackend::new();
+        let moi = MoiraiBackend::new();
+        let (c, h, w) = (10usize, 15usize, 19usize);
+        let x_data: Vec<f32> = (0..c * h * w)
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.2)
+            .collect();
+        let w_data: Vec<f32> = (0..c * 9).map(|i| ((i % 9) as f32 - 4.0) * 0.15).collect();
+        let b_data: Vec<f32> = (0..c).map(|i| (i as f32) * 0.05).collect();
+        let slope_data: Vec<f32> = (0..c).map(|i| 0.1 + (i as f32) * 0.03).collect();
+
+        for stride in [1usize, 2usize] {
+            let nodes = vec![
+                pb_node(
+                    "Conv",
+                    &["x", "w", "b"],
+                    &["c"],
+                    &[
+                        pb_attr_int("group", c as i64),
+                        pb_attr_ints("strides", &[stride as i64, stride as i64]),
+                        pb_attr_ints("pads", &[1, 1, 1, 1]),
+                    ],
+                ),
+                pb_node("PRelu", &["c", "slope"], &["y"], &[]),
+            ];
+            let inits = vec![
+                pb_tensor_f32("w", &[c as u64, 1, 3, 3], &w_data),
+                pb_tensor_f32("b", &[c as u64], &b_data),
+                pb_tensor_f32("slope", &[c as u64, 1, 1], &slope_data),
+            ];
+            let bytes = build_graph_model(&nodes, &inits, &["x"], &["y"]);
+            let ms = OnnxModel::<SequentialBackend>::from_bytes(&bytes).unwrap();
+            let mm = OnnxModel::<MoiraiBackend>::from_bytes(&bytes).unwrap();
+            assert_eq!(ms.compiled_node_count(), 1);
+            let ys = ms
+                .run_single_f32(Tensor::from_slice_on([1, c, h, w], &x_data, &seq).unwrap())
+                .unwrap();
+            let ym = mm
+                .run_single_f32(Tensor::from_slice_on([1, c, h, w], &x_data, &moi).unwrap())
+                .unwrap();
+            let out_h = (h + 2 - 3) / stride + 1;
+            let out_w = (w + 2 - 3) / stride + 1;
+            assert_eq!(ys[0].1.shape(), &[1, c, out_h, out_w]);
+            let ys_v = ys[0].1.to_f32_vec(&seq).unwrap();
+            let ym_v = ym[0].1.to_f32_vec(&moi).unwrap();
+            for ch in 0..c {
+                for oh in 0..out_h {
+                    for ow in 0..out_w {
+                        let mut acc = b_data[ch];
+                        for ky in 0..3 {
+                            let iy = (oh * stride + ky) as isize - 1;
+                            if iy < 0 || iy >= h as isize {
+                                continue;
+                            }
+                            for kx in 0..3 {
+                                let ix = (ow * stride + kx) as isize - 1;
+                                if ix < 0 || ix >= w as isize {
+                                    continue;
+                                }
+                                acc += x_data[ch * h * w + iy as usize * w + ix as usize]
+                                    * w_data[ch * 9 + ky * 3 + kx];
+                            }
+                        }
+                        let exp = if acc >= 0.0 {
+                            acc
+                        } else {
+                            acc * slope_data[ch]
+                        };
+                        let idx = (ch * out_h + oh) * out_w + ow;
+                        assert!(
+                            (ys_v[idx] - exp).abs() < 1e-4,
+                            "dwconv s={stride} seq mismatch at ({ch},{oh},{ow}): {} vs {exp}",
+                            ys_v[idx]
+                        );
+                        assert!(
+                            (ym_v[idx] - exp).abs() < 1e-4,
+                            "dwconv s={stride} moi mismatch at ({ch},{oh},{ow})"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
