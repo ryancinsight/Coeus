@@ -55,7 +55,7 @@ tyche-core = { version = "0.8.0", default-features = false }
 # Shared non-differentiable array substrate (layout/storage/views/CPU kernels).
 # Keep the Leto source aligned with the current Hephaestus provider graph.
 leto = { version = "0.58.0" }
-leto-ops = { version = "0.63.0" }
+leto-ops = { version = "0.63.1" }
 apollo-fft = { version = "0.35.0", default-features = false }
 
 # ── Numerical ──
