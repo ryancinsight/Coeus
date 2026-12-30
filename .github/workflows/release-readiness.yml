@@ -15,6 +15,10 @@ concurrency:
   group: release-readiness-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  workflow-lint:
+    uses: ryancinsight/atlas/.github/workflows/workflow-lint.yml@2a511fe8742604898423ed2e1c823eef88a36542
+    permissions:
+      contents: read
   packages:
     runs-on: ubuntu-latest
     timeout-minutes: 35
