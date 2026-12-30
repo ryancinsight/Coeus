@@ -184,3 +184,34 @@ fn segment_transpose_no_grad_and_accumulation() -> Result<(), Box<dyn std::error
     }
     Ok(())
 }
+
+#[test]
+fn modified_constant_invalidates_tape_before_gradient_writes(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut p = Messages::new(
+        [1, 1],
+        1,
+        [1; 4],
+        2,
+        vec![Path {
+            segments: [0; 3],
+            target: 0,
+            coefficient: 1.,
+        }],
+    )?;
+    p.refresh(&[0], &[0])?;
+    let p = Arc::new(p);
+    let x = leaf(1, &[2., 3.]);
+    let y = leaf(1, &[1., 2.]);
+    let mut c = Var::new(Tensor::from_slice([1, 1, 2], &[4., 5.])?, false)?;
+    let out = p.apply(&x, &y, &c)?;
+    assert!(out.grad.as_ref().expect("tracked").is_lazy());
+    c.tensor.as_mut_slice()?[0] = 0.;
+    assert!(matches!(
+        out.backward(),
+        Err(coeus_core::BackendError::VersionMismatch { .. })
+    ));
+    assert_eq!(x.grad().expect("tracked").as_slice(), &[0., 0.]);
+    assert_eq!(y.grad().expect("tracked").as_slice(), &[0., 0.]);
+    Ok(())
+}
