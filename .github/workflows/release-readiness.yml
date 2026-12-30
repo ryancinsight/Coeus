@@ -1,0 +1,53 @@
+name: Release readiness
+on:
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - "crates/**/Cargo.toml"
+      - ".github/workflows/rust-release.yml"
+      - ".github/workflows/release-readiness.yml"
+      - "scripts/release_queue.py"
+      - "scripts/publish_cpu.py"
+permissions:
+  contents: read
+concurrency:
+  group: release-readiness-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  packages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      RUSTUP_TOOLCHAIN: "1.95.0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: "1.95.0"
+      - name: Check the release map and detect missing prerequisites
+        run: |
+          set -euo pipefail
+          rustc -V | grep '^rustc 1\.95\.0 '
+          cargo -V | grep '^cargo 1\.95\.0 '
+          python3 -B -m unittest scripts.tests.test_release_route scripts.tests.test_release_queue
+          python3 -B - <<'PY'
+          import json, subprocess
+          from scripts.release_queue import choose
+          from scripts.tests.test_release_route import CPU_COHORT
+          workspace = json.loads(subprocess.check_output(
+              ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]))
+          # Empty landed checks permit discovery only, never an upload.
+          choose({p["name"]: p for p in workspace["packages"]}, CPU_COHORT, [])
+          PY
+      - name: Compile packaged prerequisites and accelerator at the declared floor
+        run: |
+          cargo package --locked --registry crates-io -j 2 \
+            -p coeus-cpu -p coeus-tensor -p coeus-sparse -p coeus-ops \
+            -p coeus-autograd -p coeus-nn -p coeus-optim -p coeus-accelerator
+          sha256sum target/package/coeus-accelerator-*.crate
+          tar -tf target/package/coeus-accelerator-*.crate
