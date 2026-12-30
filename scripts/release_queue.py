@@ -1,7 +1,10 @@
 """Choose one dependency layer for the reviewed Coeus release line."""
+import hashlib
+import io
 import json
 import os
 import subprocess
+import tarfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -16,8 +19,47 @@ PARITY = ("WGPU Coeus provider contracts (leto, ops)", "WGPU Coeus provider cont
           "WGPU Coeus provider contracts (wgpu, cuda)", "Metal Coeus provider contracts",
           "CUDA Coeus provider contracts", "ROCm Coeus provider contracts")
 
+# Receipts already established before this automatic lane advanced. Core is
+# deliberately reused from its earlier release; the 0.45 CPU layer was
+# published from the exact main revision below. Every other current layer must
+# match the revision being qualified now.
+RECEIPTS = {
+    ("coeus-core", "0.17.0"): (
+        "fa6dbb8f51318fc9b1eb870cf07f242f75cb6ea549fd9d03d12c2a31cae76e93",
+        "01c24461e3c4b9609b61dc1b777f44124e57c6e9",
+    ),
+    ("coeus-cpu", "0.45.0"): (
+        "74d3b0af60854ec153debcc330d3296d8a864b0cc182bdcec73faba2602e27bf",
+        "a8cc1bfdb7abb06763786e6542329cbe75fcef57",
+    ),
+    ("coeus-tensor", "0.45.0"): (
+        "5745d071d231abb910ebd4a56864104b30c0adacfc6c03eb0b9e39edd9dcd95c",
+        "a8cc1bfdb7abb06763786e6542329cbe75fcef57",
+    ),
+    ("coeus-sparse", "0.45.0"): (
+        "2be970d513b4197317c1b5933f66b9d92bedf3f5bb6c760114bbffe8f665f019",
+        "a8cc1bfdb7abb06763786e6542329cbe75fcef57",
+    ),
+    ("coeus-ops", "0.45.0"): (
+        "6d61cbc86389ea7782e5550f06e900737b49223795bf8d46e411cd8d45c70bc4",
+        "a8cc1bfdb7abb06763786e6542329cbe75fcef57",
+    ),
+    ("coeus-autograd", "0.45.0"): (
+        "afb7f8b0f6452198ef2365700faf71f9bd53191b0c78dec938d29f44dfd326b1",
+        "a8cc1bfdb7abb06763786e6542329cbe75fcef57",
+    ),
+    ("coeus-nn", "0.45.0"): (
+        "afce0bc28acd1cd0d846dbfed73762c2202f35ba2433663c6e7afda13a7e46fa",
+        "a8cc1bfdb7abb06763786e6542329cbe75fcef57",
+    ),
+    ("coeus-optim", "0.45.0"): (
+        "3341935f3e382d0123a3daa20a9e330c2fd83d8d72b9824c1b0e60b7e8eca3f2",
+        "a8cc1bfdb7abb06763786e6542329cbe75fcef57",
+    ),
+}
 
-def state(name, version):
+
+def state(name, version, expected_sha=None, expected_checksum=None):
     try:
         with urllib.request.urlopen(f"https://index.crates.io/co/eu/{name}", timeout=30) as response:
             rows = [json.loads(line) for line in response]
@@ -28,10 +70,29 @@ def state(name, version):
     if not rows or any(row["name"] != name for row in rows):
         raise ValueError(f"invalid index for {name}")
     for row in rows:
-        if row["vers"] == version:
-            if row["yanked"]:
-                raise ValueError(f"{name} {version} yanked")
-            return "current"
+        if row["vers"] != version:
+            continue
+        if row["yanked"]:
+            raise ValueError(f"{name} {version} yanked")
+        if expected_checksum is not None and row["cksum"] != expected_checksum:
+            raise ValueError(f"{name} {version}: unexpected index checksum")
+        if expected_sha is not None:
+            root = f"{name}-{version}"
+            with urllib.request.urlopen(
+                f"https://static.crates.io/crates/{name}/{root}.crate", timeout=30
+            ) as response:
+                data = response.read()
+            digest = hashlib.sha256(data).hexdigest()
+            if digest != row["cksum"]:
+                raise ValueError(f"{root}: archive/index checksum mismatch")
+            with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+                receipt = archive.extractfile(f"{root}/.cargo_vcs_info.json")
+                if receipt is None:
+                    raise ValueError(f"{root}: missing source receipt")
+                source = json.load(receipt)["git"]
+            if source.get("dirty") or source.get("sha1") != expected_sha:
+                raise ValueError(f"{root}: unexpected source {source}")
+        return "current"
     return "pending"
 
 
@@ -41,7 +102,7 @@ def green(checks, name):
     return bool(matches) and all(c["conclusion"] == "success" for c in matches)
 
 
-def choose(packages, cpu, checks, lookup=state):
+def choose(packages, cpu, checks, lookup=state, qualified_sha=None):
     # Spatial has its own release owner (#833). FFT, Dist, Python and LLM
     # are deliberately outside #836, even if they have new versions.
     versions = {n: p["version"] for n, p in packages.items()}
@@ -61,7 +122,12 @@ def choose(packages, cpu, checks, lookup=state):
             if key in order or lookup(key, versions[key]) != "current":
                 raise ValueError(f"{name} needs omitted or out-of-order prerequisite {key}")
         seen.add(name)
-    states = {n: lookup(n, versions[n]) for n in order}
+    states = {}
+    for name in order:
+        checksum, source = RECEIPTS.get(
+            (name, versions[name]), (None, qualified_sha)
+        )
+        states[name] = lookup(name, versions[name], source, checksum)
     for n, status in states.items():
         if status == "new":
             print(f"::warning::{n} {versions[n]} needs first publication before dependent uploads")
@@ -93,7 +159,9 @@ if __name__ == "__main__":
                                                     "--format-version", "1"]))
     pages = json.loads(Path(os.environ["CHECK_FILE"]).read_text())
     stage, cohort = choose({p["name"]: p for p in workspace["packages"]},
-                           json.loads(os.environ["CPU"]), [c for page in pages for c in page["check_runs"]])
+                           json.loads(os.environ["CPU"]),
+                           [c for page in pages for c in page["check_runs"]],
+                           qualified_sha=os.environ["GITHUB_SHA"])
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         print(f"stage={stage}", file=output)
         print("batch=" + json.dumps(cohort, separators=(",", ":")), file=output)

@@ -6,6 +6,7 @@ on:
       - Cargo.lock
       - "crates/**/Cargo.toml"
       - ".github/workflows/rust-release.yml"
+      - ".github/actionlint.yaml"
       - ".github/workflows/release-readiness.yml"
       - "scripts/release_queue.py"
       - "scripts/publish_cpu.py"
@@ -15,6 +16,10 @@ concurrency:
   group: release-readiness-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  workflow-lint:
+    uses: ryancinsight/atlas/.github/workflows/workflow-lint.yml@2a511fe8742604898423ed2e1c823eef88a36542
+    permissions:
+      contents: read
   packages:
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -36,18 +41,24 @@ jobs:
           cargo -V | grep '^cargo 1\.95\.0 '
           python3 -B -m unittest scripts.tests.test_release_route scripts.tests.test_release_queue
           python3 -B - <<'PY'
-          import json, subprocess
+          import json, os, subprocess
           from scripts.release_queue import choose
           from scripts.tests.test_release_route import CPU_COHORT
           workspace = json.loads(subprocess.check_output(
               ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]))
           # Empty landed checks permit discovery only, never an upload.
-          choose({p["name"]: p for p in workspace["packages"]}, CPU_COHORT, [])
+          choose(
+              {p["name"]: p for p in workspace["packages"]},
+              CPU_COHORT,
+              [],
+              qualified_sha=os.environ["GITHUB_SHA"],
+          )
           PY
       - name: Compile packaged prerequisites and accelerator at the declared floor
         run: |
           cargo package --locked --registry crates-io -j 2 \
             -p coeus-cpu -p coeus-tensor -p coeus-sparse -p coeus-ops \
             -p coeus-autograd -p coeus-nn -p coeus-optim -p coeus-accelerator
-          sha256sum target/package/coeus-accelerator-*.crate
-          tar -tf target/package/coeus-accelerator-*.crate
+          version="$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "coeus-accelerator") | .version')"
+          python3 -B scripts/publish_cpu.py --check-package coeus-accelerator "$version"

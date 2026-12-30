@@ -1,11 +1,15 @@
 """Exercise automatic publication decisions without credentials or uploads."""
+import hashlib
+import io
 import json
 import subprocess
+import tarfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 
+from scripts import publish_cpu as publisher
 from scripts import release_queue as q
 from scripts.tests.test_release_route import CPU_COHORT, WORKFLOW
 
@@ -24,7 +28,13 @@ class ReleaseQueue(unittest.TestCase):
         self.states.update({"coeus-core": "current", q.PROVIDER: "new"})
 
     def choose(self, cpu=CPU_COHORT):
-        return q.choose(self.packages, cpu, self.checks, lambda n, v: self.states.get(n, "current"))
+        return q.choose(
+            self.packages,
+            cpu,
+            self.checks,
+            lambda n, v, source=None, checksum=None: self.states.get(n, "current"),
+            qualified_sha="f" * 40,
+        )
 
     def test_full_dependency_order_and_first_upload(self):
         stage, batch = self.choose()
@@ -53,6 +63,74 @@ class ReleaseQueue(unittest.TestCase):
         self.states["coeus-spatial"] = "new"
         with self.assertRaisesRegex(ValueError, "coeus-spatial"):
             self.choose()
+
+    def test_every_current_prerequisite_requires_its_expected_receipt(self):
+        self.states.update(dict.fromkeys(CPU_COHORT, "current"))
+        calls = []
+
+        def lookup(name, version, source=None, checksum=None):
+            calls.append((name, version, source, checksum))
+            return self.states.get(name, "current")
+
+        self.assertEqual(
+            q.choose(
+                self.packages,
+                CPU_COHORT,
+                self.checks,
+                lookup,
+                qualified_sha="f" * 40,
+            )[0],
+            "bootstrap",
+        )
+        expected = {(name, version): (checksum, source)
+                    for (name, version), (checksum, source) in q.RECEIPTS.items()}
+        for name, version in CPU_COHORT.items():
+            self.assertIn(
+                (name, version, expected[(name, version)][1],
+                 expected[(name, version)][0]),
+                calls,
+            )
+
+        def bad_receipt(name, version, source=None, checksum=None):
+            if name == "coeus-tensor" and source is not None:
+                raise ValueError("incorrect prerequisite receipt")
+            return self.states.get(name, "current")
+
+        with self.assertRaisesRegex(ValueError, "incorrect prerequisite receipt"):
+            q.choose(
+                self.packages,
+                CPU_COHORT,
+                self.checks,
+                bad_receipt,
+                qualified_sha="f" * 40,
+            )
+
+    def test_retained_archive_checks_inventory_identity_and_source(self):
+        name, version, sha = "coeus-accelerator", "0.45.0", "a" * 40
+        root = f"{name}-{version}"
+        files = {
+            f"{root}/.cargo_vcs_info.json":
+                json.dumps({"git": {"sha1": sha, "dirty": False}}).encode(),
+            f"{root}/Cargo.toml":
+                f'[package]\nname = "{name}"\nversion = "{version}"\n'.encode(),
+            f"{root}/Cargo.toml.orig":
+                f'[package]\nname = "{name}"\nversion = "{version}"\n'.encode(),
+            f"{root}/src/lib.rs": b"",
+        }
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            for path, data in files.items():
+                member = tarfile.TarInfo(path)
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+        data = buffer.getvalue()
+        digest, count = publisher.inspect_archive(data, name, version, sha)
+        self.assertEqual(digest, hashlib.sha256(data).hexdigest())
+        self.assertEqual(count, len(files))
+        with self.assertRaisesRegex(ValueError, "unexpected source"):
+            publisher.inspect_archive(data, name, version, "b" * 40)
+        with self.assertRaisesRegex(ValueError, "invalid package file inventory"):
+            publisher.inspect_archive(data, "coeus-wgpu", version, sha)
 
     def test_outage_is_not_first_publication(self):
         with patch("urllib.request.urlopen", side_effect=HTTPError("url", 503, "", {}, None)):
