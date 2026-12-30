@@ -15,6 +15,16 @@
 - `[patch]` `coeus-spatial` uses `gaia-cartesian` 0.6.1 and its Aequitas 0.14. The crate has not been published, so it stays at 0.1.0. `coeus_ops::spatial` re-exports it, so a caller that passes it a grid or a length needs those versions too.
 - `[minor]` `coeus-spatial`: errors are a `KernelError` instead of text. `arrival` and `seed_distance` take and return `Option` where they used two different large numbers for "none". `Measure`, `Operation` and `Samples` are `#[non_exhaustive]`. `coeus_ops::spatial::SpatialError::Invalid` holds a `KernelError`. `redistance_sample` returns the centre value unchanged where it has no neighbour to use, instead of 3.4e38.
 
+## [0.46.0] - 2026-12-30 - `coeus-nn` Learned-Vision ONNX Operators & `consus-onnx 0.6.0`
+
+### Changed
+
+- `coeus-nn`: Bumped `coeus-nn` to `0.46.0` (Cargo-incompatible release line for `0.x`) because its normal optional dependency `consus-onnx` moved from `0.5.0` to `0.6.0` (`ryancinsight/consus#477`, bounded `AttributeValue::Graph` subgraphs and `TensorData::to_bool_vec`).
+
+### Added
+
+- `coeus-nn` (`onnx` feature, landed in `#850`): Added `onnx::ops_ext` operators supporting real upstream `SuperPoint`, `LightGlue`, `XFeat`, and `matching.onnx` checkpoints (`Abs`, `Neg`, `Sqrt`, `Exp`, `Log`, `Sin`, `Cos`, `Erf`, `Pow`, comparisons & logic, `Where`, reductions, `LogSoftmax`, `InstanceNormalization`, `Gather`/`GatherElements`/`GatherND`/`ScatterND`, `Expand`, `Split`, `Range`, `NonZero`, `ArgMax`, `TopK`, `GridSample` with IEEE `round_ties_even()`, `Einsum`, and `If` subgraph branching).
+
 ## [0.45.0] - 2026-12-29 - Cycle 28: Autoregressive Qwen Acceleration (`B=32`, Zero-Alloc `Q4FusedMetalLm`) & Pure-Dense Retention Evaluation
 
 ### Added
