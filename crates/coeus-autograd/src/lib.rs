@@ -27,6 +27,7 @@ pub(crate) mod grad_buffer;
 pub mod grad_mode;
 /// Backward-pass verification against central finite differences.
 pub mod gradcheck;
+pub mod message;
 /// Computation graph node trait and implementations.
 pub mod node;
 /// Differentiable operations that build the autograd graph.

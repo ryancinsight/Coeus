@@ -25,6 +25,14 @@
 
 - `coeus-nn` (`onnx` feature, landed in `#850`): Added `onnx::ops_ext` operators supporting real upstream `SuperPoint`, `LightGlue`, `XFeat`, and `matching.onnx` checkpoints (`Abs`, `Neg`, `Sqrt`, `Exp`, `Log`, `Sin`, `Cos`, `Erf`, `Pow`, comparisons & logic, `Where`, reductions, `LogSoftmax`, `InstanceNormalization`, `Gather`/`GatherElements`/`GatherND`/`ScatterND`, `Expand`, `Split`, `Range`, `NonZero`, `ArgMax`, `TopK`, `GridSample` with IEEE `round_ties_even()`, `Einsum`, and `If` subgraph branching).
 
+## [coeus-autograd 0.45.1] - Unreleased
+
+### Added
+
+- Differentiate segmented message passing in one CPU tape node with
+  `message::Messages`. Reuse Leto's execution plans and topology buffers for
+  the forward pass and all three input gradients (#847).
+
 ## [0.45.0] - 2026-12-29 - Cycle 28: Autoregressive Qwen Acceleration (`B=32`, Zero-Alloc `Q4FusedMetalLm`) & Pure-Dense Retention Evaluation
 
 ### Added
@@ -2202,7 +2210,7 @@
 - Added a LocalResponseNorm forward benchmark for Sequential and Moirai backends.
 - Added EmbeddingBag mean-mode benchmark rows against the Burn equivalent.
 
-## Unreleased
+## Historical notes already included in the 0.45.0 source
 
 ### Added
 

@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = (ROOT / ".github" / "workflows" / "rust-release.yml").read_text()
 CPU_COHORT = {
     "coeus-core": "0.17.0", "coeus-cpu": "0.45.0", "coeus-tensor": "0.45.0",
-    "coeus-sparse": "0.45.0", "coeus-ops": "0.45.0", "coeus-autograd": "0.45.0",
+    "coeus-sparse": "0.45.0", "coeus-ops": "0.45.0", "coeus-autograd": "0.45.1",
     "coeus-nn": "0.46.0", "coeus-optim": "0.45.0",
 }
 CPU_PACKAGES = set(CPU_COHORT)
