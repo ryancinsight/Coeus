@@ -585,6 +585,7 @@ dependencies = [
  "criterion",
  "eunomia 0.14.1",
  "leto-ops",
+ "moirai-runtime",
  "smallvec",
  "thiserror",
  "tracing",
