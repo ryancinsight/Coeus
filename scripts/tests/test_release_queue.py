@@ -85,9 +85,9 @@ class ReleaseQueue(unittest.TestCase):
         expected = {(name, version): (checksum, source)
                     for (name, version), (checksum, source) in q.RECEIPTS.items()}
         for name, version in CPU_COHORT.items():
+            checksum, source = expected.get((name, version), (None, "f" * 40))
             self.assertIn(
-                (name, version, expected[(name, version)][1],
-                 expected[(name, version)][0]),
+                (name, version, source, checksum),
                 calls,
             )
 

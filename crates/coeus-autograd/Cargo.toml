@@ -1,6 +1,6 @@
 [package]
 name = "coeus-autograd"
-version = "0.45.0"
+version = "0.45.1"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -23,7 +23,7 @@ coeus-tensor = { workspace = true }
 coeus-ops    = { workspace = true, default-features = false }
 coeus-sparse = { workspace = true }
 apollo-fft   = { workspace = true }
-leto-ops     = { workspace = true }
+leto-ops     = { version = "0.63.1" }
 smallvec     = { workspace = true }
 thiserror    = { workspace = true }
 
