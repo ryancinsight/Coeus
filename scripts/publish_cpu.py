@@ -7,6 +7,8 @@ import os
 import subprocess
 import tarfile
 import time
+import sys
+import release_queue
 
 
 def fetch(url: str) -> bytes:
@@ -43,16 +45,23 @@ def publish() -> None:
     cohort = json.loads(os.environ["COHORT"])
     if not cohort or subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != sha:
         raise ValueError("expected a validated cohort and the dispatched revision")
+    first = sys.argv[1:] == ["--first-accelerator"]
+    if first and (list(cohort) != [release_queue.PROVIDER] or
+                  release_queue.state(release_queue.PROVIDER, cohort[release_queue.PROVIDER]) != "new"):
+        raise ValueError("first upload is restricted to an unregistered coeus-accelerator")
     # A failed job may resume only through the original full-batch gate.
     # Verify every indexed prerequisite again before advancing past it.
     for name, version in cohort.items():
-        entry = indexed(name, version)
+        entry = None if first else indexed(name, version)
         if entry is None:
             if subprocess.check_output(["git", "status", "--porcelain"]):
                 raise ValueError("dirty release checkout")
             subprocess.run(["cargo", "publish", "--registry", "crates-io", "--locked",
                             "-p", f"{name}@{version}"], check=True, timeout=900)
             for _ in range(30):
+                if first and release_queue.state(name, version) == "new":
+                    time.sleep(4)
+                    continue
                 entry = indexed(name, version)
                 if entry is not None:
                     break

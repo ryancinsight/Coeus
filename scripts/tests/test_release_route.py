@@ -16,13 +16,13 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = (ROOT / ".github" / "workflows" / "rust-release.yml").read_text()
 CPU_COHORT = {
-    "coeus-core": "0.17.0", "coeus-cpu": "0.44.0", "coeus-tensor": "0.44.0",
-    "coeus-sparse": "0.44.0", "coeus-ops": "0.44.0", "coeus-autograd": "0.44.0",
-    "coeus-nn": "0.44.0", "coeus-optim": "0.44.0",
+    "coeus-core": "0.17.0", "coeus-cpu": "0.45.0", "coeus-tensor": "0.45.0",
+    "coeus-sparse": "0.45.0", "coeus-ops": "0.45.0", "coeus-autograd": "0.45.0",
+    "coeus-nn": "0.45.0", "coeus-optim": "0.45.0",
 }
 CPU_PACKAGES = set(CPU_COHORT)
 # The dispatch names the batch by its release line, the highest member version.
-CPU_LINE = "0.44.0"
+CPU_LINE = "0.45.0"
 
 
 @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "needs Bash and jq")
@@ -32,7 +32,7 @@ class ReleaseRouteTests(unittest.TestCase):
         publish_sha: str = "", ref: str = "refs/heads/main",
     ) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
         raw_cohort, script = re.search(
-            r"^          MANUAL_COHORT: '([^']+)'\n"
+            r"^          MANUAL_COHORT: &cpu '([^']+)'\n"
             r"        run: \|\n((?:          [^\n]*\n)+)",
             WORKFLOW,
             re.MULTILINE,
@@ -102,7 +102,7 @@ class ReleaseRouteTests(unittest.TestCase):
 
     def test_wrong_manual_version_fails_closed(self) -> None:
         # 0.16.2 is a member's version but not the batch's line.
-        for version in ("", "0.16.0", "0.44.0-alpha.1", "0.16.1", "0.16.2", "0.17.0", "0.18.0", "0.19.0", "0.20.0", "0.21.0", "0.22.0", "0.23.0", "0.24.0", "0.25.0", "0.26.0", "0.27.0", "0.28.0", "0.29.0", "0.30.0", "0.30.1", "0.31.0", "0.32.0", "0.32.1", "0.33.0", "0.33.1", "0.34.0", "0.34.1", "0.35.0", "0.36.0", "0.36.1", "0.37.0", "0.38.0", "0.39.0", "0.40.0", "0.41.0", "0.42.0", "0.42.2", "0.43.0", "0.44.1"):
+        for version in ("", "0.16.0", "0.45.0-alpha.1", "0.16.1", "0.16.2", "0.17.0", "0.18.0", "0.19.0", "0.20.0", "0.21.0", "0.22.0", "0.23.0", "0.24.0", "0.25.0", "0.26.0", "0.27.0", "0.28.0", "0.29.0", "0.30.0", "0.30.1", "0.31.0", "0.32.0", "0.32.1", "0.33.0", "0.33.1", "0.34.0", "0.34.1", "0.35.0", "0.36.0", "0.36.1", "0.37.0", "0.38.0", "0.39.0", "0.40.0", "0.41.0", "0.42.0", "0.42.2", "0.43.0", "0.44.0", "0.45.1"):
             with self.subTest(version=version):
                 result, route = self.run_route("workflow_dispatch", package="coeus-cpu-cohort", version=version)
                 self.assertNotEqual(result.returncode, 0)
@@ -117,7 +117,11 @@ class ReleaseRouteTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(route, {"mode": "none"})
         triggers = WORKFLOW.split("\non:\n")[1].split("\n\n", 1)[0]
-        self.assertNotRegex(triggers, r"(?m)^  (push|schedule|pull_request):")
+        self.assertIn("  push:\n    branches: [main]", triggers)
+        self.assertIn("  schedule:", triggers)
+        self.assertNotIn("  pull_request:", triggers)
+        self.assertIn("needs.check-registered.result == 'success'", WORKFLOW)
+        self.assertIn("needs.check-first.result == 'success'", WORKFLOW)
         self.assertFalse((ROOT / ".github" / "workflows" / "validate-cpu-cohort.yml").exists())
 
     def test_existing_individual_paths_keep_their_scope(self) -> None:

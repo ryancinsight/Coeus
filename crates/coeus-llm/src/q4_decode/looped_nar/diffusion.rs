@@ -7,7 +7,6 @@ use crate::q4_decode::looped::LoopedQ4FusedMetalLm;
 use crate::q4_decode::workspace::{
     is_stop_token, snapshot_metal_stats, validate_prompt_u32, LogitMode, StepOutput,
 };
-use crate::q4_decode::Q4_MAX_BATCH_SIZE;
 use coeus_metal::fused_q4::{ComputeDevice, FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q};
 use eunomia::F16;
 
@@ -107,15 +106,15 @@ impl LoopedQ4FusedMetalLm {
     ///
     /// # Errors
     ///
-    /// Returns an error if `block_ids` is empty or exceeds `Q4_MAX_BATCH_SIZE`, or on Metal failure.
+    /// Returns an error if `block_ids` is empty or exceeds `FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q`, or on Metal failure.
     pub fn forward_block_bidirectional_logits_f32(
         &self,
         prefix_ids: &[usize],
         block_ids: &[usize],
     ) -> Result<Vec<f32>, String> {
-        if block_ids.is_empty() || block_ids.len() > Q4_MAX_BATCH_SIZE {
+        if block_ids.is_empty() || block_ids.len() > FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q {
             return Err(format!(
-                "block_ids length ({}) must be in 1..={Q4_MAX_BATCH_SIZE}",
+                "block_ids length ({}) must be in 1..={FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q}",
                 block_ids.len()
             ));
         }

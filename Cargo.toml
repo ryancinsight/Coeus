@@ -23,7 +23,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.44.0"
+version = "0.45.0"
 edition = "2021"
 rust-version = "1.95"
 authors = ["Ryan Clanton <ryanclanton@outlook.com>"]
@@ -42,7 +42,7 @@ moirai = { package = "moirai-runtime", version = "0.12.1", features = ["melinoe"
 # Core 0.13 line, while Moirai Runtime 0.12.1 (the newest) stays on Core 0.12.
 # Taking it would put a second Aequitas and a second Moirai Core in the graph;
 # move once Moirai publishes a runtime and async pair on Aequitas 0.12.
-moirai-async = { version = "0.12.1" }
+moirai-async = { version = "0.14.0" }
 # Mnemosyne's current default carries the portable WebAssembly backend.
 # Memory 0.12.0 is published, but Leto 0.55, Moirai Runtime 0.12.1 and Apollo
 # FFT 0.34 all require 0.11, so moving Coeus alone would add a second copy.
@@ -86,16 +86,16 @@ pyo3 = { version = "0.30.1" }
 
 # ── Local ──
 coeus-core     = { version = "0.17.0", path = "crates/coeus-core" }
-coeus-tensor   = { version = "0.44.0", path = "crates/coeus-tensor" }
-coeus-ops      = { version = "0.44.0", path = "crates/coeus-ops", default-features = false }
-coeus-accelerator = { version = "0.44.0", path = "crates/coeus-accelerator" }
-coeus-autograd = { version = "0.44.0", path = "crates/coeus-autograd", default-features = false }
-coeus-nn       = { version = "0.44.0", path = "crates/coeus-nn", default-features = false }
-coeus-optim    = { version = "0.44.0", path = "crates/coeus-optim", default-features = false }
-coeus-sparse   = { version = "0.44.0", path = "crates/coeus-sparse" }
-coeus-dist     = { version = "0.44.0", path = "crates/coeus-dist", default-features = false }
-coeus-fft      = { version = "0.44.0", path = "crates/coeus-fft" }
-coeus-llm      = { version = "0.44.0", path = "crates/coeus-llm" }
+coeus-tensor   = { version = "0.45.0", path = "crates/coeus-tensor" }
+coeus-ops      = { version = "0.45.0", path = "crates/coeus-ops", default-features = false }
+coeus-accelerator = { version = "0.45.0", path = "crates/coeus-accelerator" }
+coeus-autograd = { version = "0.45.0", path = "crates/coeus-autograd", default-features = false }
+coeus-nn       = { version = "0.45.0", path = "crates/coeus-nn", default-features = false }
+coeus-optim    = { version = "0.45.0", path = "crates/coeus-optim", default-features = false }
+coeus-sparse   = { version = "0.45.0", path = "crates/coeus-sparse" }
+coeus-dist     = { version = "0.45.0", path = "crates/coeus-dist", default-features = false }
+coeus-fft      = { version = "0.45.0", path = "crates/coeus-fft" }
+coeus-llm      = { version = "0.45.0", path = "crates/coeus-llm" }
 
 [profile.bench]
 codegen-units = 1

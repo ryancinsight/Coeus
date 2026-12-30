@@ -36,13 +36,17 @@ pub use standard_batch::evaluate_answer_suite_q4;
 use crate::generate::{GenerationOutput, SpeculativeGenerationOutput};
 use coeus_metal::fused_q4::{
     HephaestusError, MetalBuffer, MetalDevice, MetalQuantizedMatmulOps, QuantizedMatmulOps,
-    FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q, Q4_GROUP_SIZE, Q8_GROUP_SIZE,
+    Q4_GROUP_SIZE, Q8_GROUP_SIZE,
 };
 use eunomia::F16;
 
 /// Maximum batch size supported by [`Q4FusedMetalLm::generate_batched_with_metrics`]
 /// and [`LoopedQ4FusedMetalLm::generate_batched_with_metrics`].
-pub const Q4_MAX_BATCH_SIZE: usize = FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q;
+///
+/// Autoregressive batched decode runs `seq_len = 1` through `flash_decode_into`,
+/// which supports arbitrary batch sizes; multi-query prefill chunks and NAR
+/// blocks remain bounded separately by `FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q`.
+pub const Q4_MAX_BATCH_SIZE: usize = 32;
 
 /// Affine group-64 weight quantization scheme for fused Metal decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -762,7 +766,7 @@ pub struct Q4SpeculativeOutput {
     pub telemetry: Q4DecodeTelemetry,
 }
 
-/// Lockstep batched Q4/Q8 generation output across `B` concurrent sequences (`1..=8`).
+/// Lockstep batched Q4/Q8 generation output across `B` concurrent sequences (`1..=32`).
 #[derive(Debug, Clone)]
 pub struct Q4BatchedOutput {
     /// Generated token IDs for each sequence in the batch.
