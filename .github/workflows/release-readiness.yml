@@ -6,6 +6,7 @@ on:
       - Cargo.lock
       - "crates/**/Cargo.toml"
       - ".github/workflows/rust-release.yml"
+      - ".github/actionlint.yaml"
       - ".github/workflows/release-readiness.yml"
       - "scripts/release_queue.py"
       - "scripts/publish_cpu.py"
