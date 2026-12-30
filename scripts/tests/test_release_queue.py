@@ -129,7 +129,7 @@ class ReleaseQueue(unittest.TestCase):
         self.assertEqual(count, len(files))
         with self.assertRaisesRegex(ValueError, "unexpected source"):
             publisher.inspect_archive(data, name, version, "b" * 40)
-        with self.assertRaisesRegex(ValueError, "unexpected package identity"):
+        with self.assertRaisesRegex(ValueError, "invalid package file inventory"):
             publisher.inspect_archive(data, "coeus-wgpu", version, sha)
 
     def test_outage_is_not_first_publication(self):
