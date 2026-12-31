@@ -18,6 +18,7 @@ thiserror    = { workspace = true }
 smallvec     = { workspace = true }
 
 [dev-dependencies]
+eunomia = { workspace = true }
 # Dev-only: exercise the sparse ops (which live in coeus-ops, itself a consumer
 # of coeus-sparse) against a dense matmul oracle. A dev-dependency cycle, which
 # Cargo permits since it does not affect the normal build graph.

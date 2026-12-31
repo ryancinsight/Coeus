@@ -12,9 +12,12 @@ keywords = ["tensor", "array", "dispatch", "const-generics", "leto"]
 description = "Const-rank dispatch shim adapting coeus dynamic-rank layouts onto leto array kernels (leto ADR 0002)."
 
 [dependencies]
-coeus-core = { version = "0.17.0", path = "../coeus-core" }
+coeus-core = { version = "0.17.1", path = "../coeus-core" }
 leto = { workspace = true }
 leto-ops = { workspace = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+eunomia = { workspace = true }
