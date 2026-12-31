@@ -57,9 +57,10 @@ pub use adamw::{AdamW, AdamWParamGroup};
 pub use clip::clip_grad_norm;
 pub use lbfgs::{lbfgs, LbfgsConfig, LbfgsError, LbfgsReport, LbfgsTermination};
 pub use least_squares::{
-    batched_levenberg_marquardt, levenberg_marquardt, BatchedLeastSquaresProblem,
-    BatchedSolverError, LeastSquaresProblem, LeastSquaresReport, LeastSquaresScalar,
-    LevenbergMarquardtConfig, ProblemError, SolverError, Termination,
+    batched_levenberg_marquardt, levenberg_marquardt, levenberg_marquardt_bounded, ActiveBound,
+    BatchedLeastSquaresProblem, BatchedSolverError, LeastSquaresProblem, LeastSquaresReport,
+    LeastSquaresScalar, LevenbergMarquardtConfig, ParameterBounds, ProblemError, SolverError,
+    Termination,
 };
 pub use objective::{Objective, ObjectiveError, ObjectiveScalar, SmoothObjective};
 pub use rmsprop::RMSProp;

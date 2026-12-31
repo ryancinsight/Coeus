@@ -185,6 +185,170 @@ impl<T: Scalar + FloatElement> LeastSquaresProblem<T> for RosenbrockProblem {
     }
 }
 
+/// Gaussian peak `A · exp(-(x - c)² / (2s²))`, parameters `[A, c, s]`.
+///
+/// The bounded-fitting oracle: data generated at `A = 2` has its constrained
+/// optimum on an `A ≤ 0.5` bound, the case the rslmfit comparison measured
+/// (constrained RSS 15.35978, `s` compensating to ≈ 2.226).
+pub(super) struct GaussianProblem<T> {
+    pub(super) x: Vec<T>,
+    pub(super) measured: Vec<T>,
+}
+
+impl<T: Scalar + FloatElement> LeastSquaresProblem<T> for GaussianProblem<T> {
+    fn residual_count(&self) -> usize {
+        self.x.len()
+    }
+
+    fn parameter_count(&self) -> usize {
+        3
+    }
+
+    fn residuals(&self, parameters: &[T], residuals: &mut [T]) -> Result<(), ProblemError> {
+        let (a, c, s) = (parameters[0], parameters[1], parameters[2]);
+        for (index, slot) in residuals.iter_mut().enumerate() {
+            let z = (self.x[index] - c) / s;
+            *slot = a * <T as FloatElement>::from_f64((-0.5 * NumericElement::to_f64(z * z)).exp())
+                - self.measured[index];
+        }
+        Ok(())
+    }
+
+    fn jacobian(&self, parameters: &[T], jacobian: &mut [T]) -> Result<(), ProblemError> {
+        let (a, c, s) = (parameters[0], parameters[1], parameters[2]);
+        for (index, x) in self.x.iter().enumerate() {
+            let z = (*x - c) / s;
+            let decay = <T as FloatElement>::from_f64((-0.5 * NumericElement::to_f64(z * z)).exp());
+            jacobian[index * 3] = decay;
+            jacobian[index * 3 + 1] = a * decay * (*x - c) / (s * s);
+            jacobian[index * 3 + 2] = a * decay * (*x - c) * (*x - c) / (s * s * s);
+        }
+        Ok(())
+    }
+}
+
+/// The audit's Gaussian dataset: noise-free samples of `A = 2, c = 0.3,
+/// s = 1.1` on `x ∈ [-5, 5]` in 41 points, so the unconstrained fit is exact
+/// and any nonzero RSS under a bound is the bound's doing.
+pub(super) fn gaussian_problem<T: LeastSquaresScalar>() -> GaussianProblem<T> {
+    let x: Vec<T> = (0..41)
+        .map(|index| <T as FloatElement>::from_f64(-5.0 + 0.25 * f64::from(index)))
+        .collect();
+    let measured: Vec<T> = x
+        .iter()
+        .map(|value| {
+            let z = (NumericElement::to_f64(*value) - 0.3) / 1.1;
+            <T as FloatElement>::from_f64(2.0 * (-0.5 * z * z).exp())
+        })
+        .collect();
+    GaussianProblem { x, measured }
+}
+
+/// NIST StRD MGH10 (Meyer): `y = b1 · exp(b2 / (x + b3))`, 16 observations.
+///
+/// Certified minimum RSS 87.945855171 at
+/// `b = [5.609636471e-3, 6181.3463463, 345.22363462]`; the hard Start1 is
+/// `[2, 400000, 25000]`. The current unbounded solver fails this case at any
+/// iteration budget (ridge lock-up, coeus #786) — the fixture exists so the
+/// bounds tests assert only what bounds can honestly change.
+pub(super) struct Mgh10Problem<T> {
+    pub(super) x: Vec<T>,
+    pub(super) measured: Vec<T>,
+}
+
+impl<T: Scalar + FloatElement> Mgh10Problem<T> {
+    pub(super) fn nist() -> Self {
+        let x: Vec<T> = (0..16)
+            .map(|index| <T as FloatElement>::from_f64(50.0 + 5.0 * f64::from(index)))
+            .collect();
+        let measured: Vec<T> = [
+            34780.0, 28610.0, 23650.0, 19630.0, 16370.0, 13720.0, 11540.0, 9744.0, 8261.0, 7030.0,
+            6005.0, 5147.0, 4427.0, 3820.0, 3307.0, 2872.0,
+        ]
+        .map(<T as FloatElement>::from_f64)
+        .to_vec();
+        Self { x, measured }
+    }
+}
+
+impl<T: Scalar + FloatElement> LeastSquaresProblem<T> for Mgh10Problem<T> {
+    fn residual_count(&self) -> usize {
+        self.x.len()
+    }
+
+    fn parameter_count(&self) -> usize {
+        3
+    }
+
+    fn residuals(&self, parameters: &[T], residuals: &mut [T]) -> Result<(), ProblemError> {
+        let (b1, b2, b3) = (parameters[0], parameters[1], parameters[2]);
+        for (index, slot) in residuals.iter_mut().enumerate() {
+            let exponent = b2 / (self.x[index] + b3);
+            *slot = b1 * <T as FloatElement>::from_f64(NumericElement::to_f64(exponent).exp())
+                - self.measured[index];
+        }
+        Ok(())
+    }
+
+    fn jacobian(&self, parameters: &[T], jacobian: &mut [T]) -> Result<(), ProblemError> {
+        let (b1, b2, b3) = (parameters[0], parameters[1], parameters[2]);
+        for (index, x) in self.x.iter().enumerate() {
+            let denominator = *x + b3;
+            let decay =
+                <T as FloatElement>::from_f64(NumericElement::to_f64(b2 / denominator).exp());
+            jacobian[index * 3] = decay;
+            jacobian[index * 3 + 1] = b1 * decay / denominator;
+            jacobian[index * 3 + 2] = T::ZERO - b1 * decay * b2 / (denominator * denominator);
+        }
+        Ok(())
+    }
+}
+
+/// A problem wrapper that records every parameter vector at which residuals
+/// are evaluated, so a test can assert the solver never evaluates — trial or
+/// accepted — outside the bounds it was given.
+pub(super) struct RecordingProblem<P> {
+    pub(super) inner: P,
+    pub(super) evaluated: std::cell::RefCell<Vec<Vec<f64>>>,
+}
+
+impl<P> RecordingProblem<P> {
+    pub(super) fn new(inner: P) -> Self {
+        Self {
+            inner,
+            evaluated: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl<T, P> LeastSquaresProblem<T> for RecordingProblem<P>
+where
+    T: Scalar + FloatElement,
+    P: LeastSquaresProblem<T>,
+{
+    fn residual_count(&self) -> usize {
+        self.inner.residual_count()
+    }
+
+    fn parameter_count(&self) -> usize {
+        self.inner.parameter_count()
+    }
+
+    fn residuals(&self, parameters: &[T], residuals: &mut [T]) -> Result<(), ProblemError> {
+        self.evaluated.borrow_mut().push(
+            parameters
+                .iter()
+                .map(|value| NumericElement::to_f64(*value))
+                .collect(),
+        );
+        self.inner.residuals(parameters, residuals)
+    }
+
+    fn jacobian(&self, parameters: &[T], jacobian: &mut [T]) -> Result<(), ProblemError> {
+        self.inner.jacobian(parameters, jacobian)
+    }
+}
+
 /// A model undefined for a negative second parameter, to exercise the
 /// domain-rejection path.
 pub(super) struct DomainLimitedProblem;
