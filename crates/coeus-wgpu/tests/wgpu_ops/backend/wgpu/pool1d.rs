@@ -9,15 +9,8 @@ const PADDING: usize = 1;
 const DILATION: usize = 2;
 
 fn assert_close(actual: &[f32], expected: &[f32]) {
-    assert_eq!(actual.len(), expected.len());
-    for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
-        let scale = actual.abs().max(expected.abs()).max(1.0);
-        let bound = 8.0 * f32::EPSILON * scale;
-        assert!(
-            (actual - expected).abs() <= bound,
-            "mismatch at {index}: {actual} vs {expected}, bound {bound}"
-        );
-    }
+    let tol = f64::from(8.0 * f32::EPSILON);
+    eunomia::assert_slice_close!(actual, expected, eunomia::Tol::rel(tol, tol));
 }
 
 #[test]

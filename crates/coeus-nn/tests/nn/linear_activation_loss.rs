@@ -4,21 +4,7 @@ use coeus_optim::{Optimizer, SGD};
 use coeus_tensor::Tensor;
 
 fn assert_slice_close(label: &str, actual: &[f64], expected: &[f64], tolerance: f64) {
-    assert_eq!(
-        actual.len(),
-        expected.len(),
-        "{label}: length mismatch: actual {}, expected {}",
-        actual.len(),
-        expected.len()
-    );
-
-    for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
-        let diff = (actual - expected).abs();
-        assert!(
-            diff <= tolerance,
-            "{label}[{index}]: actual {actual}, expected {expected}, diff {diff}, tolerance {tolerance}"
-        );
-    }
+    eunomia::assert_slice_close!(label, actual, expected, eunomia::Tol::abs(tolerance));
 }
 
 fn expected_cross_entropy_gradients(

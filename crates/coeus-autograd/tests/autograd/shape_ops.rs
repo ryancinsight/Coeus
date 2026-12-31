@@ -3,13 +3,7 @@ use coeus_core::MoiraiBackend;
 use coeus_tensor::Tensor;
 
 fn assert_close(actual: &[f32], expected: &[f32], label: &str) {
-    assert_eq!(actual.len(), expected.len(), "{label} length mismatch");
-    for (index, (&got, &want)) in actual.iter().zip(expected).enumerate() {
-        assert!(
-            (got - want).abs() <= 1e-5,
-            "{label}[{index}] = {got}, expected {want}"
-        );
-    }
+    eunomia::assert_slice_close!(label, actual, expected, eunomia::Tol::abs(1e-5));
 }
 
 #[test]

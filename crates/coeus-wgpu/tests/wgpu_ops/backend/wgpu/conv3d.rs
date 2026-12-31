@@ -64,11 +64,13 @@ fn assert_close(label: &str, actual: &[f32], expected: &[f32]) {
         let diff = (res - exp).abs();
         // Scale with f32 ULP at large gradient magnitudes (at |exp| ~ 537, 1 ULP is 6.1e-5)
         // while keeping TOL as the absolute floor near zero.
-        let tol = TOL.max(16.0 * f32::EPSILON * exp.abs());
-        assert!(
-            diff <= tol,
-            "{label}[{i}]: actual={res:.6} expected={exp:.6} diff={diff:.2e} tol={tol:.2e}"
-        );
+        let _ = diff;
+        let tol = eunomia::CloseTolerance::from(eunomia::Tol::abs(f64::from(
+            TOL.max(16.0 * f32::EPSILON * exp.abs()),
+        )));
+        if eunomia::CloseComparable::check_close(res, exp, tol).is_err() {
+            eunomia::assert_close!(&format!("{label}[{i}]"), res, exp, tol);
+        }
     }
 }
 

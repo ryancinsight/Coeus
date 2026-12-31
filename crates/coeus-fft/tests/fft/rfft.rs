@@ -14,11 +14,7 @@ use coeus_fft::{
 use coeus_tensor::Tensor;
 
 fn assert_close(actual: f64, expected: f64, label: &str) {
-    let diff = (actual - expected).abs();
-    assert!(
-        diff <= 1e-10,
-        "{label}: actual={actual}, expected={expected}, diff={diff}"
-    );
+    eunomia::assert_close!(label, actual, expected, eunomia::Tol::abs(1e-10));
 }
 
 #[test]

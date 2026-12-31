@@ -29,8 +29,11 @@ fn dense_4x5() -> Tensor<f32, Seq> {
 fn assert_close(label: &str, got: &[f32], want: &[f32]) {
     assert_eq!(got.len(), want.len(), "{label}: length mismatch");
     for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
-        let tol = 1e-5 * (1.0 + w.abs());
-        assert!((g - w).abs() <= tol, "{label}[{i}]: got {g}, want {w}");
+        let tol =
+            eunomia::CloseTolerance::from(eunomia::Tol::abs(f64::from(1e-5 * (1.0 + w.abs()))));
+        if eunomia::CloseComparable::check_close(g, w, tol).is_err() {
+            eunomia::assert_close!(&format!("{label}[{i}]"), g, w, tol);
+        }
     }
 }
 

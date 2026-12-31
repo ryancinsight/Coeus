@@ -57,7 +57,7 @@ jobs:
       - name: Compile packaged prerequisites and accelerator at the declared floor
         run: |
           cargo package --locked --registry crates-io -j 2 \
-            -p coeus-cpu -p coeus-tensor -p coeus-sparse -p coeus-ops \
+            -p coeus-core -p coeus-cpu -p coeus-tensor -p coeus-sparse -p coeus-ops \
             -p coeus-autograd -p coeus-nn -p coeus-optim -p coeus-accelerator
           version="$(cargo metadata --locked --no-deps --format-version 1 |
             jq -er '.packages[] | select(.name == "coeus-accelerator") | .version')"

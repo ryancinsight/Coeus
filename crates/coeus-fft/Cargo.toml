@@ -25,6 +25,7 @@ apollo-fft     = { workspace = true }
 leto           = { workspace = true }
 
 [dev-dependencies]
+eunomia = { workspace = true }
 criterion = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt"] }

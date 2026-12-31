@@ -657,15 +657,10 @@ fn metal_continual_distillation_pipeline_promotes_and_resumes() {
 }
 
 fn assert_slice_close_f32(actual: &[f32], expected: &[f32], tol: f32, label: &str) {
-    assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
-    for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+    for (i, &a) in actual.iter().enumerate() {
         assert!(a.is_finite(), "{label}[{i}]: non-finite Metal value {a}");
-        assert!(
-            (a - e).abs() <= tol,
-            "{label}[{i}]: metal={a}, cpu={e}, diff={}, tol={tol}",
-            (a - e).abs()
-        );
     }
+    eunomia::assert_slice_close!(label, actual, expected, eunomia::Tol::abs(f64::from(tol)));
 }
 
 #[test]

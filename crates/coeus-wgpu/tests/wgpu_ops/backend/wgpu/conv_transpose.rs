@@ -17,11 +17,11 @@ const TOL: f32 = 1e-3;
 fn assert_close(label: &str, gpu: &[f32], cpu: &[f32]) {
     assert_eq!(gpu.len(), cpu.len(), "{label}: length mismatch");
     for (i, (&g, &c)) in gpu.iter().zip(cpu).enumerate() {
-        let tol = TOL * (1.0 + c.abs());
-        assert!(
-            (g - c).abs() <= tol,
-            "{label}[{i}]: GPU={g}, CPU={c}, tol {tol}",
-        );
+        let tol =
+            eunomia::CloseTolerance::from(eunomia::Tol::abs(f64::from(TOL * (1.0 + c.abs()))));
+        if eunomia::CloseComparable::check_close(g, c, tol).is_err() {
+            eunomia::assert_close!(&format!("{label}[{i}]"), g, c, tol);
+        }
     }
 }
 
