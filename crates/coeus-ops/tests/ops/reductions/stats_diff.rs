@@ -42,13 +42,7 @@ where
 // assertion helper
 
 fn assert_close(got: &[f64], expected: &[f64], eps: f64, context: &str) {
-    assert_eq!(got.len(), expected.len(), "{context}: length mismatch");
-    for (i, (&g, &e)) in got.iter().zip(expected).enumerate() {
-        assert!(
-            (g - e).abs() <= eps,
-            "{context}[{i}]: got {g:.10}, expected {e:.10}, eps={eps}"
-        );
-    }
+    eunomia::assert_slice_close!(context, got, expected, eunomia::Tol::abs(eps));
 }
 
 // VAR / STD_DEV (global)

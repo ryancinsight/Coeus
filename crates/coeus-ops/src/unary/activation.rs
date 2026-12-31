@@ -273,13 +273,7 @@ mod tests {
     use coeus_core::SequentialBackend;
 
     fn assert_close(actual: &[f64], expected: &[f64], label: &str) {
-        assert_eq!(actual.len(), expected.len(), "{label} length mismatch");
-        for (index, (&got, &want)) in actual.iter().zip(expected).enumerate() {
-            assert!(
-                (got - want).abs() <= 1e-12,
-                "{label}[{index}] = {got}, expected {want}"
-            );
-        }
+        eunomia::assert_slice_close!(label, actual, expected, eunomia::Tol::abs(1e-12));
     }
 
     #[test]

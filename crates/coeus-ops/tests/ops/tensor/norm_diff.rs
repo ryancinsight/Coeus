@@ -22,20 +22,11 @@ where
 }
 
 fn assert_scalar_close(got: f32, expected: f32, eps: f32, context: &str) {
-    assert!(
-        (got - expected).abs() <= eps,
-        "{context}: got {got}, expected {expected}, eps={eps}",
-    );
+    eunomia::assert_close!(context, got, expected, eunomia::Tol::abs(f64::from(eps)));
 }
 
 fn assert_slice_close(got: &[f32], expected: &[f32], eps: f32, context: &str) {
-    assert_eq!(got.len(), expected.len(), "{context}: length mismatch");
-    for (i, (&g, &e)) in got.iter().zip(expected).enumerate() {
-        assert!(
-            (g - e).abs() <= eps,
-            "{context}[{i}]: got {g}, expected {e}, eps={eps}",
-        );
-    }
+    eunomia::assert_slice_close!(context, got, expected, eunomia::Tol::abs(f64::from(eps)));
 }
 
 // ── FROBENIUS NORM (2-D) ───────────────────────────────────────────────────

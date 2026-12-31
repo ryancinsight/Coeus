@@ -118,17 +118,7 @@ where
 }
 
 fn assert_close(label: &str, actual: &[f32], expected: &[f32]) {
-    assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
-    for (index, (&got, &want)) in actual.iter().zip(expected).enumerate() {
-        // The Hermes path may reassociate each kernel-row dot product. The
-        // tested cases use at most six products per output, so this bound
-        // covers row-dot reassociation plus cross-channel accumulation.
-        let tol = 64.0 * f32::EPSILON * (1.0 + want.abs());
-        assert!(
-            (got - want).abs() <= tol,
-            "{label}[{index}]: got {got}, expected {want}, tol {tol}",
-        );
-    }
+    eunomia::assert_slice_close!(label, actual, expected, eunomia::Tol::eps_scaled(64.0));
 }
 
 fn check_backend<B>(backend: &B)

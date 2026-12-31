@@ -24,13 +24,12 @@ where
 }
 
 fn assert_close(got: &[f32], expected: &[f32], eps: f32, context: &str) {
-    assert_eq!(got.len(), expected.len(), "{context}: length mismatch");
-    for (i, (&g, &e)) in got.iter().zip(expected).enumerate() {
-        assert!(
-            (g - e).abs() <= eps || (g.is_nan() && e.is_nan()),
-            "{context}[{i}]: got {g}, expected {e}, eps={eps}",
-        );
-    }
+    eunomia::assert_slice_close!(
+        context,
+        got,
+        expected,
+        eunomia::Tol::abs(f64::from(eps)).with_nan_equal()
+    );
 }
 
 fn assert_eq_i64(got: &[i64], expected: &[i64], context: &str) {

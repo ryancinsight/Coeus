@@ -11,11 +11,7 @@ use coeus_fft::{dct2, dct2_var, dct3, dct3_var, idct2, idct2_var, idct3, idct3_v
 use coeus_tensor::Tensor;
 
 fn assert_close(actual: f64, expected: f64, label: &str) {
-    let diff = (actual - expected).abs();
-    assert!(
-        diff <= 1e-10,
-        "{label}: actual={actual}, expected={expected}, diff={diff}"
-    );
+    eunomia::assert_close!(label, actual, expected, eunomia::Tol::abs(1e-10));
 }
 
 /// Direct O(N²) DCT-II reference: `Y[k] = Σ_n x[n]·cos(πk(2n+1)/2N)`.
