@@ -14,10 +14,7 @@ fn assert_transcendental_close(actual: &[f64], expected: &[f64]) {
         // implementations. Four epsilon-scaled units budget one final
         // rounding in each path plus one guard unit per implementation.
         let tolerance = 4.0 * f64::EPSILON * expected.abs().max(1.0);
-        assert!(
-            (actual - expected).abs() <= tolerance,
-            "{actual} differs from {expected} by more than {tolerance}"
-        );
+        eunomia::assert_close!(actual, expected, eunomia::Tol::abs(tolerance));
     }
 }
 

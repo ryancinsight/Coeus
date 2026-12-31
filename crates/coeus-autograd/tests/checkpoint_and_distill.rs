@@ -11,14 +11,7 @@ use coeus_core::MoiraiBackend;
 use coeus_tensor::Tensor;
 
 fn assert_close_f64(actual: &[f64], expected: &[f64], tol: f64, label: &str) {
-    assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
-    for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
-        assert!(
-            (a - e).abs() <= tol,
-            "{label}[{i}]: actual={a}, expected={e}, diff={}, tol={tol}",
-            (a - e).abs()
-        );
-    }
+    eunomia::assert_slice_close!(label, actual, expected, eunomia::Tol::abs(tol));
 }
 
 #[test]

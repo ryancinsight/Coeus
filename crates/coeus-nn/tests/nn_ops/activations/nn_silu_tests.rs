@@ -14,11 +14,7 @@ fn silu_grad_expected(x: f64) -> f64 {
 }
 
 fn assert_close(label: &str, got: f64, expected: f64) {
-    let diff = (got - expected).abs();
-    assert!(
-        diff < 1e-7,
-        "{label}: got={got:.12}, expected={expected:.12}, diff={diff:.3e}"
-    );
+    eunomia::assert_close!(label, got, expected, eunomia::Tol::abs(1e-7));
 }
 
 fn assert_silu_values(label: &str, got: &[f64], input: &[f64]) {
