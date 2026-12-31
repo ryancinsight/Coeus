@@ -465,10 +465,5 @@ fn test_cuda_avg_pool3d_forward_backward() {
 }
 
 fn assert_close(actual: &[f32], expected: &[f32], label: &str) {
-    for (index, (&actual, &expected)) in actual.iter().zip(expected.iter()).enumerate() {
-        assert!(
-            (actual - expected).abs() <= 1e-5,
-            "{label} mismatch at {index}: actual={actual} expected={expected}"
-        );
-    }
+    eunomia::assert_slice_close!(label, actual, expected, eunomia::Tol::abs(1e-5));
 }

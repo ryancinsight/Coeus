@@ -47,15 +47,9 @@ fn field() -> Vec<f32> {
 /// from the CPU sweep, so the claim is an epsilon bound rather than bitwise
 /// equality.
 fn assert_close(actual: &[f32], expected: &[f32], what: &str) {
-    assert_eq!(actual.len(), expected.len(), "{what}: length");
     let scale = expected.iter().fold(1.0_f32, |acc, v| acc.max(v.abs()));
-    let bound = 32.0 * f32::EPSILON * scale;
-    for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
-        assert!(
-            (actual - expected).abs() <= bound,
-            "{what}: cell {index}: {actual} vs {expected}, bound {bound:e}"
-        );
-    }
+    let bound = f64::from(32.0 * f32::EPSILON * scale);
+    eunomia::assert_slice_close!(what, actual, expected, eunomia::Tol::abs(bound));
 }
 
 fn through_both(axis: Axis, order: usize, divergence: bool) -> (Vec<f32>, Vec<f32>) {

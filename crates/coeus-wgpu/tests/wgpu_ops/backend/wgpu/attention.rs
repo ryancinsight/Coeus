@@ -10,16 +10,7 @@ const D_K: usize = 5;
 const D_V: usize = 3;
 
 fn assert_close(label: &str, actual: &[f32], expected: &[f32]) {
-    assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
-    for (index, (&got, &want)) in actual.iter().zip(expected).enumerate() {
-        // The CPU and provider kernels preserve the same evaluation order for
-        // this backward contract; the bound covers f32 roundoff.
-        let tol = 512.0 * f32::EPSILON * (1.0 + want.abs());
-        assert!(
-            (got - want).abs() <= tol,
-            "{label}[{index}]: got {got}, expected {want}, tol {tol}",
-        );
-    }
+    eunomia::assert_slice_close!(label, actual, expected, eunomia::Tol::eps_scaled(512.0));
 }
 
 fn attention_inputs() -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
@@ -46,11 +37,11 @@ fn attention_inputs() -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
 fn assert_close_device(label: &str, actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
     for (index, (&got, &want)) in actual.iter().zip(expected).enumerate() {
-        let tol = 1e-4 * (1.0 + want.abs());
-        assert!(
-            (got - want).abs() <= tol,
-            "{label}[{index}]: got {got}, expected {want}, tol {tol}",
-        );
+        let tol =
+            eunomia::CloseTolerance::from(eunomia::Tol::abs(f64::from(1e-4 * (1.0 + want.abs()))));
+        if eunomia::CloseComparable::check_close(got, want, tol).is_err() {
+            eunomia::assert_close!(&format!("{label}[{index}]"), got, want, tol);
+        }
     }
 }
 

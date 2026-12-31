@@ -109,11 +109,12 @@ fn assert_close(actual: &[f32], expected: &[f32], operation: &str) {
             );
             continue;
         }
-        let tolerance = f32::EPSILON * 512.0 * expected.abs().max(1.0);
-        assert!(
-            (actual - expected).abs() <= tolerance,
-            "ROCm {operation} mismatch at {index}: actual {actual}, expected {expected}, tolerance {tolerance}"
-        );
+        let tol = eunomia::CloseTolerance::from(eunomia::Tol::abs(f64::from(
+            f32::EPSILON * 512.0 * expected.abs().max(1.0),
+        )));
+        if eunomia::CloseComparable::check_close(actual, expected, tol).is_err() {
+            eunomia::assert_close!(&format!("ROCm {operation}[{index}]"), actual, expected, tol);
+        }
     }
 }
 

@@ -16,13 +16,7 @@ use coeus_wgpu::WgpuBackend;
 const TOL: f32 = 1e-5;
 
 fn assert_close(label: &str, gpu: &[f32], cpu: &[f32]) {
-    assert_eq!(gpu.len(), cpu.len(), "{label}: length mismatch");
-    for (i, (&g, &c)) in gpu.iter().zip(cpu).enumerate() {
-        assert!(
-            (g - c).abs() < TOL,
-            "{label} mismatch at {i}: GPU={g}, CPU={c}",
-        );
-    }
+    eunomia::assert_slice_close!(label, gpu, cpu, eunomia::Tol::abs(f64::from(TOL)));
 }
 
 const SHAPE: [usize; 2] = [2, 3];

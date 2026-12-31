@@ -31,11 +31,11 @@ fn backends() -> Option<(SequentialBackend, CudaBackend)> {
 fn assert_close(label: &str, actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
     for (index, (&got, &want)) in actual.iter().zip(expected).enumerate() {
-        let tol = TOL * (1.0 + want.abs());
-        assert!(
-            (got - want).abs() <= tol,
-            "{label}[{index}]: got {got}, expected {want}, tol {tol}",
-        );
+        let tol =
+            eunomia::CloseTolerance::from(eunomia::Tol::abs(f64::from(TOL * (1.0 + want.abs()))));
+        if eunomia::CloseComparable::check_close(got, want, tol).is_err() {
+            eunomia::assert_close!(&format!("{label}[{index}]"), got, want, tol);
+        }
     }
 }
 
