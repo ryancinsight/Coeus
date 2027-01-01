@@ -1,5 +1,9 @@
 # Coeus Gap Audit
 
+## [patch] ONNX reference coverage (#861)
+
+On e2b21b28 and 60b56525 the opt-in parity test accepts a FaceMesh manifest without outputs and a same-length landmark file containing 1,404 NaNs. Ordered comparisons with NaN never update the error maximum. NN 0.46.2 validates the exact graph output set and every scalar before reporting timings. It retains the strict scaled error limit and compares fresh and reused inference bitwise on reversed input. The independent OpenCV vectors cover the original input. The alternate input tests state reuse only.
+
 ## [patch] Published prerequisites (#862)
 
 At 534114fe release discovery rejected CPU 0.45.1 as coming from another commit. Eleven non-yanked registry archives match their index checksums, clean e2b21b28 source, original manifests and archived source files. Preserve exact receipts only for those package/version pairs. New versions still require the qualified revision.

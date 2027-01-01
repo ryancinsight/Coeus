@@ -24,3 +24,9 @@ API docs: <https://docs.rs/coeus-nn>
 
 Licensed under either of [Apache License, Version 2.0](../../LICENSE-APACHE) or
 [MIT license](../../LICENSE-MIT) at your option.
+
+## ONNX parity
+
+The [real-model harness](tests/onnx_real_models.rs) checks YuNet and FaceMesh on the sequential and Moirai backends. Its default tests cover malformed fixtures and the error boundary without checkpoints. The opt-in test requires model files and OpenCV reference manifests with one input, a positive median time in milliseconds and one output per graph name. Payloads contain finite little-endian binary32 values in logical order.
+
+Each timed inference uses the same workspace. Validation runs after the clock stops and requires each absolute error divided by the larger of one and the reference magnitude to be strictly below 0.0001. The harness then reverses the input, checks that the result differs from the original and compares it bitwise to a fresh run on the same backend. Finally it restores the original input and repeats the OpenCV comparison.

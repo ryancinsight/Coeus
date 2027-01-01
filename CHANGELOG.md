@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### coeus-nn 0.46.2
+
+- [patch] Reject missing, duplicate, nonfinite and shape-inconsistent ONNX reference data. Check both warmups, all ten workspace runs and a changed-input round trip before reporting results. Compute the median of the two central timings (#861).
+
 ### coeus-dist 0.45.2
 
 - [patch] Use Moirai Runtime’s async exports for TCP setup, transfers and deadlines. Remove the independent async dependency and its second Aequitas version (#856).

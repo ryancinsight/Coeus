@@ -1,5 +1,10 @@
 # Coeus release sprint checklist
 
+**NN 0.46.2 · ONNX reference and workspace checks**
+
+- [x] [patch] Reproduce both false passes. Reject nonfinite references and incomplete manifests. Check every timed result outside the measurement and verify workspace reuse with changed input (#861).
+- [ ] [patch] Verify hosted checks and published package availability. Measure temporary input storage before changing ownership (#863).
+
 **Dist 0.45.2 · Closure · Shared runtime**
 
 - [x] [patch] Reproduce duplicate normal dependencies and verify one Aequitas and Moirai graph, TCP deadlines, poisoned links and shutdown (#856).
