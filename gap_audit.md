@@ -1,5 +1,9 @@
 # Coeus Gap Audit
 
+## [patch] Published Core requirements (#868)
+
+At 1aa565cf the Atlas 750560c0 guard reports ten published packages with a raised Core requirement. The topology fix changes no public signature. Keep the existing compatible requirement for consumers, select Core 0.17.2 by path and lock, and version CPU independently for its changed manifest.
+
 ## [patch] Published prerequisites (#862)
 
 At 534114fe release discovery rejected CPU 0.45.1 as coming from another commit. Eleven non-yanked registry archives match their index checksums, clean e2b21b28 source, original manifests and archived source files. Preserve exact receipts only for those package/version pairs. New versions still require the qualified revision.

@@ -79,7 +79,9 @@ criterion = "0.8.2"
 pyo3 = { version = "0.30.1" }
 
 # ── Local ──
-coeus-core     = { version = "0.17.2", path = "crates/coeus-core" }
+# This is the oldest supported Core API for existing consumers. The local
+# path and lock select 0.17.2. Raising this floor changes published manifests.
+coeus-core     = { version = "0.17.1", path = "crates/coeus-core" }
 coeus-tensor   = { version = "0.45.1", path = "crates/coeus-tensor" }
 coeus-ops      = { version = "0.45.1", path = "crates/coeus-ops", default-features = false }
 coeus-accelerator = { version = "0.45.1", path = "crates/coeus-accelerator" }

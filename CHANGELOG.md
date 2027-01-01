@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### coeus-cpu 0.45.2
+
+- Changed CPU to inherit the shared compatible Core requirement. The workspace selects Core 0.17.2 while existing consumers keep their published minimum of 0.17.1 (#868).
+
 ### coeus-core 0.17.2
 
 - [patch] Verify 11 published prerequisites against their original registry checksums and source revision (#862).

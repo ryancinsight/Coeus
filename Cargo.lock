@@ -475,7 +475,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-cpu"
-version = "0.45.1"
+version = "0.45.2"
 dependencies = [
  "coeus-core",
  "eunomia 0.14.6",
