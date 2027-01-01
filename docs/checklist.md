@@ -2,7 +2,7 @@
 
 **NN 0.46.3 · ONNX input storage**
 
-- [x] [patch] Measure cold and warm input allocation. Check offset, transposed and alternating sizes against logical values and retained capacity (#863).
+- [x] [patch] Measure cold and warm input allocation. Check offset, transposed, alternating and descending sizes against logical values and retained capacity (#863).
 - [ ] [patch] Verify hosted checks and fresh registry consumers after the release (#863).
 
 **NN 0.46.2 · ONNX reference and workspace checks**

@@ -174,3 +174,43 @@ fn smaller_transpose_preserves_larger_contiguous_capacity() {
     );
     assert_eq!(after.bytes_allocated, warm.bytes_allocated);
 }
+
+#[test]
+fn descending_transposes_leave_room_for_larger_feeds() {
+    let _guard = trace();
+    let (graph, matrix) = info_span!("arrange").in_scope(|| {
+        (
+            model("Shape"),
+            Input::from_slice_on([8192, 2], &vec![1.; 16384], &SequentialBackend).expect("matrix"),
+        )
+    });
+    let mut ws = OnnxWorkspace::new();
+    let mut run = |feed: &[(&str, OnnxValue<SequentialBackend>)]| {
+        graph
+            .run_with_workspace(feed, &SequentialBackend, &mut ws)
+            .expect("Shape")
+    };
+    // Visit as many distinct compatible capacities as there are pool entries.
+    for rows in (4073..=4096).rev() {
+        let view = matrix.slice(&[(0, rows), (0, 2)]).t();
+        let feed = [("x", OnnxValue::Float(view))];
+        let output = info_span!("act", rows).in_scope(|| run(&feed));
+        let _assert = info_span!("assert").entered();
+        assert_eq!(
+            output[0].1.to_i64_vec(&SequentialBackend).expect("shape"),
+            [2, i64::try_from(rows).expect("rows")]
+        );
+    }
+    let feed = [("x", OnnxValue::Float(matrix))];
+    let (cold, warm) = info_span!("act").in_scope(|| {
+        let ((), cold) = measure(|| drop(run(&feed)));
+        let ((), warm) = measure(|| drop(run(&feed)));
+        (cold, warm)
+    });
+    info_span!("assert").in_scope(|| {
+        assert_eq!(
+            cold.bytes_allocated,
+            warm.bytes_allocated + 16384 * size_of::<f32>()
+        )
+    });
+}

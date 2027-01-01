@@ -252,7 +252,7 @@ where
                     let t_shape: &[usize] = if shape.is_empty() { &[1] } else { &shape };
                     let t = Tensor::from_slice_on(t_shape, &data, backend)
                         .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-                    workspace.pool.recycle(HostVal::Float { data, shape });
+                    workspace.recycle_slot(slot, HostVal::Float { data, shape });
                     OnnxValue::Float(t)
                 }
                 HostVal::ConstFloat { data, shape } => {
@@ -519,7 +519,7 @@ where
         for (slot_opt, val) in node.outputs.iter().zip(outs) {
             if let Some(slot) = slot_opt {
                 if let Some(prev) = workspace.slots[*slot].replace(val) {
-                    workspace.pool.recycle(prev);
+                    workspace.recycle_slot(*slot, prev);
                 }
             } else {
                 workspace.pool.recycle(val);
@@ -527,7 +527,7 @@ where
         }
         for &dead_slot in &plan.release_after[ni] {
             if let Some(val) = workspace.slots[dead_slot].take() {
-                workspace.pool.recycle(val);
+                workspace.recycle_slot(dead_slot, val);
             }
         }
     }

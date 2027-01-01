@@ -1,38 +1,41 @@
 //! Bind logical tensor views to independently owned graph activations.
-use super::{BufferPool, CompiledGraph, HostVal, OnnxWorkspace, SmallShape};
+use super::{CompiledGraph, HostVal, OnnxWorkspace, SmallShape};
 use crate::onnx::{OnnxError, OnnxResult, OnnxValue};
 use coeus_core::ComputeBackend;
 use std::borrow::Cow;
 
-impl BufferPool {
-    /// A slot must outlive this call without borrowing caller storage.
-    /// A borrowed span needs one copy. A materialized view already owns
-    /// exactly the logical elements, so transfer its allocation directly.
-    fn input_buffer(&mut self, values: Cow<'_, [f32]>) -> Vec<f32> {
+impl OnnxWorkspace {
+    /// Only a materialized input can retire without having checked out
+    /// storage. Keep it if it fills a gap in the cache. Ordinary activations
+    /// must return even when another compatible buffer is free, as a graph
+    /// can need multiple simultaneous buffers of the same size.
+    pub(in crate::onnx) fn recycle_slot(&mut self, slot: usize, value: HostVal) {
+        if let Some(index) = self.materialized.iter().position(|&id| id == slot) {
+            self.materialized.swap_remove(index);
+            if let HostVal::Float { data, .. } = &value {
+                if self.pool.best_fit(data.len()).is_some() {
+                    return;
+                }
+            }
+        }
+        self.pool.recycle(value);
+    }
+
+    fn input_buffer(&mut self, slot: usize, values: Cow<'_, [f32]>) -> Vec<f32> {
         match values {
             Cow::Borrowed(span) => {
-                let mut buffer = self.take_f32_raw(span.len());
+                let mut buffer = self.pool.take_f32_raw(span.len());
                 buffer.clear();
                 buffer.extend_from_slice(span);
                 buffer
             }
             Cow::Owned(buffer) => {
-                // Replace one equal-capacity spare on recycling. A smaller
-                // transpose must not evict storage for a larger borrowed feed.
-                if let Some(index) = self
-                    .free_f32
-                    .iter()
-                    .position(|spare| spare.capacity() == buffer.capacity())
-                {
-                    self.free_f32.swap_remove(index);
-                }
+                self.materialized.push(slot);
                 buffer
             }
         }
     }
-}
 
-impl OnnxWorkspace {
     pub(in crate::onnx) fn bind_inputs<B: ComputeBackend>(
         &mut self,
         plan: &CompiledGraph,
@@ -42,6 +45,10 @@ impl OnnxWorkspace {
         self.prepare_slots(plan.num_slots);
         for (name, value) in inputs {
             if let Some(pos) = plan.input_names.iter().position(|n| n == name) {
+                let slot = plan.input_slots[pos];
+                if let Some(previous) = self.slots[slot].take() {
+                    self.recycle_slot(slot, previous);
+                }
                 let shape = SmallShape::from_slice(value.shape());
                 let host = match value {
                     OnnxValue::Float(tensor) => {
@@ -49,7 +56,7 @@ impl OnnxWorkspace {
                             .host_cow_on(backend)
                             .map_err(|error| OnnxError::Backend(format!("{error:?}")))?;
                         HostVal::Float {
-                            data: self.pool.input_buffer(values),
+                            data: self.input_buffer(slot, values),
                             shape,
                         }
                     }
@@ -62,7 +69,7 @@ impl OnnxWorkspace {
                         shape,
                     },
                 };
-                self.slots[plan.input_slots[pos]] = Some(host);
+                self.slots[slot] = Some(host);
             }
         }
         Ok(())
