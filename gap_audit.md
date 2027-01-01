@@ -1,5 +1,9 @@
 # Coeus Gap Audit
 
+## [patch] Workspace dependencies
+
+The local 0.14.4 requirement already matched the workspace despite a comment describing a 0.12 split. Before versioning, locked metadata matched the base byte for byte across default, no-default and all features. The Atlas guard detected changes to the published original manifests.
+
 ## Autograd input tracking
 
 [patch] The follow-up to [#762](https://github.com/ryancinsight/Coeus/issues/762)

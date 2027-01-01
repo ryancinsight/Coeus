@@ -1,6 +1,6 @@
 [package]
 name = "coeus-spatial"
-version = "0.2.0"
+version = "0.2.1"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -11,10 +11,8 @@ repository.workspace = true
 description = "Morphology, physical distance maps and level-set operators on Cartesian grids"
 
 [dependencies]
-# The units of `gaia-cartesian`, which are part of the public API here and in the
-# re-export `coeus_ops::spatial`. Nothing else in the workspace passes a unit to this
-# crate; the rest stays on Aequitas 0.12 with its providers.
-aequitas = { version = "0.14.4", default-features = false }
+# Public units must agree with gaia-cartesian and coeus_ops::spatial.
+aequitas.workspace = true
 gaia-cartesian = "0.7.0"
 moirai.workspace = true
 thiserror.workspace = true

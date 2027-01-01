@@ -47,6 +47,8 @@ requires a selected, dependency-closed cohort and separate release authority.
   For a partly indexed batch, reconcile receipts before resuming and use a
   fresh version for changed indexed bytes.
 
+- [x] [patch] Verify normalized package manifests differ only in the package version for `coeus-spatial 0.2.1`. The local 0.14.4 requirement already matched the workspace despite a comment describing a 0.12 split.
+
 <a id="cpu-release"></a>
 ## v0.16.0–v0.16.9+ · CPU release and compatibility
 

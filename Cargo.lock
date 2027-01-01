@@ -681,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-spatial"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aequitas 0.14.4",
  "gaia-cartesian",
