@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- `[patch]` Coeus Core 0.17.2 stores CPU copy-on-write records with
+  Mnemosyne Shared. A unique writer reuses its allocation. Clones
+  detach before mutation and retain independent generations (#858).
+
 - `[patch]` `coeus-autograd` 0.42.1 records `binary_cross_entropy` and
   `kl_divergence` when either input requires gradients. Both propagate
   target gradients, including the sum over broadcast BCE targets. At zero
