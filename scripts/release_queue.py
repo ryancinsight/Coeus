@@ -19,11 +19,54 @@ PARITY = ("WGPU Coeus provider contracts (leto, ops)", "WGPU Coeus provider cont
           "WGPU Coeus provider contracts (wgpu, cuda)", "Metal Coeus provider contracts",
           "CUDA Coeus provider contracts", "ROCm Coeus provider contracts")
 
-# Receipts already established before this automatic lane advanced. Core is
-# deliberately reused from its earlier release; the 0.45 CPU layer was
-# published from the exact main revision below. Every other current layer must
-# match the revision being qualified now.
+# Only independently verified package/version pairs retain an earlier
+# source. Every other package must match the revision under qualification.
+_LANDED_CPU_AND_ACCELERATOR = "e2b21b28551e1f8cc1f3b0c4145904fe970812bc"
 RECEIPTS = {
+    ("coeus-accelerator", "0.45.1"): (
+        "16a8a7ff19269336a65efeb0a86cb9626cfb95df61d51de2a10c8c79e3e059e4",
+        _LANDED_CPU_AND_ACCELERATOR,
+    ),
+    ("coeus-autograd", "0.45.2"): (
+        "c3df2bd1498eb1990bd9f21d5d2d86f4f409f49bd993df1b50b9f3c534793d29",
+        _LANDED_CPU_AND_ACCELERATOR,
+    ),
+    ("coeus-core", "0.17.1"): (
+        "bb04e530b56069ac8bf80614a2da529319c8cb27f8de2a8ce323119dfb6ceff0",
+        _LANDED_CPU_AND_ACCELERATOR,
+    ),
+    ("coeus-cpu", "0.45.1"): (
+        "4e65b01288f801b9e39c3497be27e4112dd486553f5c3a012f2136ad3d77b455",
+        _LANDED_CPU_AND_ACCELERATOR,
+    ),
+    ("coeus-metal", "0.45.1"): (
+        "d949e65a06929eae20992f70d48c692ced9bd509a98e7c1840c3147e988b4453",
+        _LANDED_CPU_AND_ACCELERATOR,
+    ),
+    ("coeus-nn", "0.46.1"): (
+        "d4915dee29d06cb874359e9816f6936d3928d9fb2835040a3f300368bb1e2bc3",
+        _LANDED_CPU_AND_ACCELERATOR,
+    ),
+    ("coeus-ops", "0.45.1"): (
+        "1e26e0323ea6aa6ef4c99d3d818d815486cc16a279bd990312f8d3e917aa1c75",
+        _LANDED_CPU_AND_ACCELERATOR,
+    ),
+    ("coeus-optim", "0.45.1"): (
+        "db6bcdc7596b2f2fd39963c363aa96a1b70a99045bab43e1034640b67c5dba06",
+        _LANDED_CPU_AND_ACCELERATOR,
+    ),
+    ("coeus-sparse", "0.45.1"): (
+        "665c7702faaf74cbd898568a4d460dddd51fd65ace93726aaeca8f51a4e8baf3",
+        _LANDED_CPU_AND_ACCELERATOR,
+    ),
+    ("coeus-tensor", "0.45.1"): (
+        "f4fd27a1a7a3eb4e86cde3f3cd734226ae4794babe782d4b74fefb2b7603fcd3",
+        _LANDED_CPU_AND_ACCELERATOR,
+    ),
+    ("coeus-wgpu", "0.45.1"): (
+        "0953ccc07cc4b6d5388a7f1af65f80aee1f55f3a687f5feda8744598b183cf1e",
+        _LANDED_CPU_AND_ACCELERATOR,
+    ),
     ("coeus-core", "0.17.0"): (
         "fa6dbb8f51318fc9b1eb870cf07f242f75cb6ea549fd9d03d12c2a31cae76e93",
         "01c24461e3c4b9609b61dc1b777f44124e57c6e9",

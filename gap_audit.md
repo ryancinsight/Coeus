@@ -1,5 +1,9 @@
 # Coeus Gap Audit
 
+## [patch] Published prerequisites (#862)
+
+At 534114fe release discovery rejected CPU 0.45.1 as coming from another commit. Eleven non-yanked registry archives match their index checksums, clean e2b21b28 source, original manifests and archived source files. Preserve exact receipts only for those package/version pairs. New versions still require the qualified revision.
+
 ## [patch] Shared dispatch width (#808)
 
 At e2b21b28, after Moirai configured its worker count, the first Coeus query allocated five blocks totaling 180 bytes on the macOS test host. A second topology probe can also disagree with the first after an affinity change. Core 0.17.2 reads the same Moirai Core snapshot as the runtime. The [isolated test](crates/coeus-core/tests/parallelism.rs) checks width equality, zero allocation and zero-sized dispatch. The process snapshot remains subject to [Moirai #995](https://github.com/ryancinsight/Moirai/issues/995).
@@ -233,8 +237,7 @@ publication exit.
   sole file over 500 lines in that scan. Its public request-structure
   migration remains a separately reviewed change.
 
-Historical and open risks below retain their own re-open conditions.
-The [backlog](backlog.md) owns planned work.
+Historical and open risks below retain their own re-open conditions. The [backlog](backlog.md) owns planned work.
 
 <a id="reshape-reference-slice"></a>
 ## Reshape reference slice
@@ -324,8 +327,7 @@ candidate. A baseline archive build reused the candidate test executable
 path in a shared target. Four focused tests pass in each feature mode
 after rebuilding the committed source in its own clean target.
 
-The follow-on [CPU shape qualification](#cpu-shape-coordinate-allocations)
-covers broadcast, flip, masked fill, nonzero, roll, sort and triangular masks.
+The follow-on [CPU shape qualification](#cpu-shape-coordinate-allocations) covers broadcast, flip, masked fill, nonzero, roll, sort and triangular masks.
 
 <a id="cpu-shape-coordinate-allocations"></a>
 ## CPU shape coordinate allocation and triangular offset qualification
@@ -337,19 +339,7 @@ tests. Lower and upper masks specialize one generic implementation and
 compare columns to a checked mathematical `row + k`. If that sum lies
 below zero or above `usize::MAX`, every valid column lies on the same side.
 
-The checked kernels share one private row-major coordinate decoder. For each
-nonempty shape, Euclidean division by the final axis extent produces its
-coordinate and a flat index in the preceding axes. Repeating the step
-recovers the original logical index. The buffer fits inline through rank
-four and grows once with rank above four. Indexing still goes through the
-tensor layout, which applies physical strides and view offsets. Roll
-normalizes each shift before traversal. Sort decodes once per slice and
-reuses one values-and-indices vector while keeping the stable comparator.
-Broadcast uses a row-major carry over outer axes and copies each inner
-run directly from the source. An expanded singleton contributes zero to
-the physical offset. Other coordinates advance by the source stride.
-Copying contiguous runs and repeating zero-stride values avoids decoding
-each output position independently.
+The checked kernels share one private row-major coordinate decoder. For each nonempty shape, Euclidean division by the final axis extent produces its coordinate and a flat index in the preceding axes. Repeating the step recovers the original logical index. The buffer fits inline through rank four and grows once with rank above four. Indexing still goes through the tensor layout, which applies physical strides and view offsets. Roll normalizes each shift before traversal. Sort decodes once per slice and reuses one values-and-indices vector while keeping the stable comparator. Broadcast uses a row-major carry over outer axes and copies each inner run directly from the source. An expanded singleton contributes zero to the physical offset. Other coordinates advance by the source stride. Copying contiguous runs and repeating zero-stride values avoids decoding each output position independently.
 
 The [allocation regressions](crates/coeus-ops/tests/alloc_budget/shape.rs)
 exercise the real SequentialBackend with strided binary64 tensors at 48
