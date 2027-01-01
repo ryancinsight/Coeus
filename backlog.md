@@ -8,7 +8,8 @@ restates their play-by-play. Priority is one of {correctness, architecture,
 verification, tightening, feature}.
 
 - [patch] Verify Core 0.17.2 topology sharing in a clean registry consumer (#808).
-- [minor] Align distributed I/O and compute dependencies after [Apollo #833](https://github.com/ryancinsight/apollo/issues/833) and [Leto #652](https://github.com/ryancinsight/leto/issues/652). Check executor, allocator and Aequitas identities (#856).
+- [patch] Verify one Moirai and Aequitas graph for a fresh Dist 0.45.2 consumer after publication (#856).
+- [minor] Coordinate allocator versions (#858) with [Apollo #833](https://github.com/ryancinsight/apollo/issues/833) and [Leto #652](https://github.com/ryancinsight/leto/issues/652).
 
 <a id="milestone-ladder"></a>
 ## Release sprint roadmap

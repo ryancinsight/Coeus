@@ -148,7 +148,7 @@ pub(super) async fn within<F, T>(expiry: Instant, operation: F) -> io::Result<T>
 where
     F: std::future::Future<Output = io::Result<T>>,
 {
-    moirai_async::timeout(remaining(expiry)?, operation)
+    moirai::timeout(remaining(expiry)?, operation)
         .await
         .map_err(|_| deadline_elapsed())?
 }
@@ -186,7 +186,7 @@ where
         if remaining(expiry).map_or(true, |now_left| pause >= now_left) {
             return Err(error);
         }
-        moirai_async::sleep(pause).await;
+        moirai::sleep(pause).await;
         // A pause that overran the deadline ends with the attempt's error.
         left = remaining(expiry).map_err(|_| error)?;
     }

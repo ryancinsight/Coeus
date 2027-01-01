@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### coeus-dist 0.45.2
+
+- [patch] Use Moirai Runtime’s async exports for TCP setup, transfers and deadlines. Remove the independent async dependency and its second Aequitas version (#856).
+
 ### coeus-core 0.17.2
 
 - [patch] Reuse Moirai’s cached logical width for backend dispatch. This removes a second topology query and the Coeus atomic cache (#808).

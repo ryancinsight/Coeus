@@ -1,7 +1,6 @@
 use super::deadlines::{self, MeshDeadlines};
 use super::error::{StreamStep, TcpMeshError};
-use moirai::Moirai;
-use moirai_async::{AsyncReadExt, AsyncWriteExt, TcpListener, TcpStream};
+use moirai::{AsyncReadExt, AsyncWriteExt, Moirai, TcpListener, TcpStream};
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::panic;
