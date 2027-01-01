@@ -3,6 +3,9 @@
 //! pre-packed GEMM weight panels, and liveness-driven buffer recycling.
 
 mod input;
+mod pool;
+
+use pool::BufferPool;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -85,66 +88,6 @@ impl HostVal {
                 data: data.clone(),
                 shape: new_shape,
             },
-        }
-    }
-}
-
-/// Reusable activation and scratch buffer pool disjoint from slot storage.
-#[derive(Default)]
-pub(super) struct BufferPool {
-    free_f32: Vec<Vec<f32>>,
-    pub(super) im2col: Vec<f32>,
-    pub(super) packed_b: Vec<f32>,
-}
-
-impl BufferPool {
-    /// Borrow a pooled `Vec<f32>` resized to `len` (filled with `fill` when growing/reused).
-    pub(super) fn take_f32_filled(&mut self, len: usize, fill: f32) -> Vec<f32> {
-        let mut buf = self.take_f32_raw(len);
-        buf.clear();
-        buf.resize(len, fill);
-        buf
-    }
-
-    /// Borrow a pooled `Vec<f32>` of length `len` whose contents the caller will completely overwrite.
-    pub(super) fn take_f32_overwrite(&mut self, len: usize) -> Vec<f32> {
-        let mut buf = self.take_f32_raw(len);
-        if buf.len() < len {
-            buf.resize(len, 0.0);
-        } else {
-            buf.truncate(len);
-        }
-        buf
-    }
-
-    fn take_f32_raw(&mut self, len: usize) -> Vec<f32> {
-        if let Some(index) = self.best_fit(len) {
-            self.free_f32.swap_remove(index)
-        } else {
-            Vec::with_capacity(len)
-        }
-    }
-
-    fn best_fit(&self, len: usize) -> Option<usize> {
-        let cap_max = len.saturating_mul(4).max(4096);
-        let mut best_idx: Option<usize> = None;
-        let mut best_cap = usize::MAX;
-        for (i, b) in self.free_f32.iter().enumerate() {
-            let cap = b.capacity();
-            if cap >= len && cap <= cap_max && cap < best_cap {
-                best_cap = cap;
-                best_idx = Some(i);
-            }
-        }
-        best_idx
-    }
-
-    /// Return a dead activation buffer to the pool for reuse by subsequent layers.
-    pub(super) fn recycle(&mut self, val: HostVal) {
-        if let HostVal::Float { data, .. } = val {
-            if self.free_f32.len() < 24 && data.capacity() > 0 {
-                self.free_f32.push(data);
-            }
         }
     }
 }

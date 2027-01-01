@@ -565,7 +565,7 @@ where
                 .as_f32_slice()
                 .ok_or_else(|| OnnxError::InvalidGraph("Relu expects Float input".into()))?;
             let shape = SmallShape::from_slice(x.shape());
-            let mut dst = ws.pool.take_f32_overwrite(src.len());
+            let mut dst = ws.pool.take_for_overwrite(src.len());
             for (d, &v) in dst.iter_mut().zip(src.iter()) {
                 // Preserve NaN per ONNX/IEEE semantics (`NaN <= 0.0` is false -> returns `NaN`).
                 *d = if v <= 0.0 { 0.0 } else { v };
@@ -578,7 +578,7 @@ where
                 .as_f32_slice()
                 .ok_or_else(|| OnnxError::InvalidGraph("Sigmoid expects Float input".into()))?;
             let shape = SmallShape::from_slice(x.shape());
-            let mut dst = ws.pool.take_f32_overwrite(src.len());
+            let mut dst = ws.pool.take_for_overwrite(src.len());
             for (d, &v) in dst.iter_mut().zip(src.iter()) {
                 *d = 1.0 / (1.0 + (-v).exp());
             }
@@ -739,7 +739,7 @@ fn exec_constant_of_shape(
             } else {
                 shape
             };
-            let data = ws.pool.take_f32_filled(n.max(1), fill);
+            let data = ws.pool.take_filled(n.max(1), fill);
             Ok(vec![HostVal::Float {
                 data,
                 shape: out_shape,
@@ -758,7 +758,7 @@ fn exec_constant_of_shape(
             } else {
                 shape
             };
-            let data = ws.pool.take_f32_filled(n.max(1), 0.0);
+            let data = ws.pool.take_filled(n.max(1), 0.0);
             Ok(vec![HostVal::Float {
                 data,
                 shape: out_shape,
@@ -833,7 +833,7 @@ fn exec_prelu(
             || (ss == [1, channels, 1, 1])
             || (ss.len() == 1 && ss[0] == channels && spatial == 1);
         if is_channel_slope {
-            let mut out = ws.pool.take_f32_overwrite(x_buf.len());
+            let mut out = ws.pool.take_for_overwrite(x_buf.len());
             for n in 0..batch {
                 for (c, &sc) in s_buf.iter().enumerate() {
                     let base = (n * channels + c) * spatial;
@@ -849,7 +849,7 @@ fn exec_prelu(
     }
 
     let out_shape = broadcast_shapes(xs, ss)?;
-    let mut out = ws.pool.take_f32_overwrite(out_shape.iter().product());
+    let mut out = ws.pool.take_for_overwrite(out_shape.iter().product());
     binary_broadcast_f32_into(x_buf, xs, s_buf, ss, &out_shape, &mut out, |v, s| {
         if v >= 0.0 {
             v
@@ -883,7 +883,7 @@ fn exec_clip(
     } else {
         node.attr_float("max").unwrap_or(f32::INFINITY)
     };
-    let mut dst = ws.pool.take_f32_overwrite(src.len());
+    let mut dst = ws.pool.take_for_overwrite(src.len());
     for (d, &v) in dst.iter_mut().zip(src.iter()) {
         let mut r = v;
         if r < min_v {
@@ -980,7 +980,7 @@ fn exec_binary(
             let sa = a.shape();
             let sb = b.shape();
             if sa == sb {
-                let mut out = ws.pool.take_f32_overwrite(ta.len());
+                let mut out = ws.pool.take_for_overwrite(ta.len());
                 binary_same_shape(node.op.as_str(), ta, tb, &mut out);
                 return Ok(vec![HostVal::Float {
                     data: out,
@@ -988,7 +988,7 @@ fn exec_binary(
                 }]);
             }
             let out_shape = broadcast_shapes(sa, sb)?;
-            let mut out = ws.pool.take_f32_overwrite(out_shape.iter().product());
+            let mut out = ws.pool.take_for_overwrite(out_shape.iter().product());
             match node.op.as_str() {
                 "Add" => {
                     binary_broadcast_f32_into(ta, sa, tb, sb, &out_shape, &mut out, |x, y| x + y)
@@ -1223,7 +1223,7 @@ fn exec_conv2d(
         &cp.act
     };
 
-    let mut dst = ws.pool.take_f32_overwrite(out_len);
+    let mut dst = ws.pool.take_for_overwrite(out_len);
 
     if group == 1 {
         // Fast path 0: direct `3x3 stride=2 group=1` (zero `im2col`, zero `pack_b`, RGB NEON stem).
@@ -1443,7 +1443,7 @@ fn exec_conv2d(
 
     if let Some((rsl, rsh)) = deferred_add {
         let final_shape = broadcast_shapes(&out_shape, rsh)?;
-        let mut out = ws.pool.take_f32_overwrite(final_shape.iter().product());
+        let mut out = ws.pool.take_for_overwrite(final_shape.iter().product());
         binary_broadcast_f32_into(
             &dst,
             &out_shape,
@@ -1556,7 +1556,7 @@ fn exec_max_pool2d(
 
     let in_hw = in_h * in_w;
     let out_hw = out_h * out_w;
-    let mut dst = ws.pool.take_f32_overwrite(batch * channels * out_hw);
+    let mut dst = ws.pool.take_for_overwrite(batch * channels * out_hw);
 
     if kh == 2 && kw == 2 && sh == 2 && sw == 2 && dh == 1 && dw == 1 && pt == 0 && pl == 0 {
         max_pool2x2_s2(
@@ -1695,7 +1695,7 @@ fn exec_avg_pool2d(
         }
     }
 
-    let mut dst = ws.pool.take_f32_overwrite(batch * channels * out_h * out_w);
+    let mut dst = ws.pool.take_for_overwrite(batch * channels * out_h * out_w);
     for n in 0..batch {
         for c in 0..channels {
             let base_in = (n * channels + c) * in_h * in_w;
@@ -1745,7 +1745,7 @@ fn exec_global_avg_pool2d(
     }
     let (batch, channels, h, w) = (xs[0], xs[1], xs[2], xs[3]);
     let area = (h * w).max(1) as f32;
-    let mut dst = ws.pool.take_f32_overwrite(batch * channels);
+    let mut dst = ws.pool.take_for_overwrite(batch * channels);
     for (nc, slot) in dst.iter_mut().enumerate() {
         let base = nc * h * w;
         let sum: f32 = src[base..base + h * w].iter().copied().sum();
@@ -1793,7 +1793,7 @@ fn exec_batch_norm(
         )));
     }
     let spatial: usize = xs[2..].iter().product();
-    let mut vals = ws.pool.take_f32_overwrite(src.len());
+    let mut vals = ws.pool.take_for_overwrite(src.len());
     for n in 0..batch {
         for c in 0..channels {
             let denom = (var[c] + eps).max(0.0).sqrt();
@@ -1829,7 +1829,7 @@ fn exec_reshape(
         SmallVec::from_vec(new_shape)
     };
     if let Some(src) = x.as_f32_slice() {
-        let mut dst = ws.pool.take_f32_overwrite(src.len());
+        let mut dst = ws.pool.take_for_overwrite(src.len());
         dst.copy_from_slice(src);
         return Ok(vec![HostVal::Float {
             data: dst,
@@ -1874,7 +1874,7 @@ fn exec_transpose(
 
     let out_shape: SmallShape = perm.iter().map(|&a| shape[a]).collect();
     if let Some(src) = x.as_f32_slice() {
-        let mut dst = ws.pool.take_f32_overwrite(src.len());
+        let mut dst = ws.pool.take_for_overwrite(src.len());
         if rank == 4 && perm == [0, 2, 3, 1] {
             transpose_nchw_to_nhwc(src, shape[0], shape[1], shape[2], shape[3], &mut dst);
         } else {
@@ -1966,7 +1966,7 @@ fn exec_concat(
         let outer: usize = out_shape[..axis].iter().product();
         let inner: usize = out_shape[axis + 1..].iter().product();
         let total: usize = out_shape.iter().product();
-        let mut out = ws.pool.take_f32_overwrite(total);
+        let mut out = ws.pool.take_for_overwrite(total);
         let mut cursor = 0usize;
         for o in 0..outer {
             for &(data, dim) in &slices {
@@ -2086,7 +2086,7 @@ fn exec_pad(
         .iter()
         .try_fold(1usize, |a, &b| a.checked_mul(b))
         .ok_or_else(|| OnnxError::InvalidGraph("Pad output element count overflow".into()))?;
-    let mut dst = ws.pool.take_f32_filled(total, fill);
+    let mut dst = ws.pool.take_filled(total, fill);
 
     if rank == 4 {
         let (n, c, h, w) = (xs[0], xs[1], xs[2], xs[3]);
@@ -2239,7 +2239,7 @@ fn exec_slice(
     let total: usize = out_shape.iter().product();
 
     if let Some(src) = x.as_f32_slice() {
-        let mut dst = ws.pool.take_f32_overwrite(total);
+        let mut dst = ws.pool.take_for_overwrite(total);
         for (linear, slot) in dst.iter_mut().enumerate() {
             let mut rem = linear;
             let mut src_idx = 0usize;
@@ -2425,7 +2425,7 @@ where
         let src_x = map_axis(in_w, out_w, scale_w)?;
         let in_hw = in_h * in_w;
         let out_hw = out_h * out_w;
-        let mut dst = ws.pool.take_f32_overwrite(batch * channels * out_hw);
+        let mut dst = ws.pool.take_for_overwrite(batch * channels * out_hw);
         for nc in 0..batch * channels {
             let in_plane = &src[nc * in_hw..(nc + 1) * in_hw];
             let out_plane = &mut dst[nc * out_hw..(nc + 1) * out_hw];
@@ -2478,7 +2478,7 @@ fn exec_flatten(
     let ax = axis as usize;
     let d0: usize = shape[..ax].iter().product();
     let d1: usize = shape[ax..].iter().product();
-    let mut dst = ws.pool.take_f32_overwrite(src.len());
+    let mut dst = ws.pool.take_for_overwrite(src.len());
     dst.copy_from_slice(src);
     Ok(vec![HostVal::Float {
         data: dst,
@@ -2529,7 +2529,7 @@ fn exec_squeeze(
         new_shape
     };
     if let Some(src) = x.as_f32_slice() {
-        let mut dst = ws.pool.take_f32_overwrite(src.len());
+        let mut dst = ws.pool.take_for_overwrite(src.len());
         dst.copy_from_slice(src);
         return Ok(vec![HostVal::Float {
             data: dst,
@@ -2568,7 +2568,7 @@ fn exec_unsqueeze(
         new_shape.insert(ax, 1);
     }
     if let Some(src) = x.as_f32_slice() {
-        let mut dst = ws.pool.take_f32_overwrite(src.len());
+        let mut dst = ws.pool.take_for_overwrite(src.len());
         dst.copy_from_slice(src);
         return Ok(vec![HostVal::Float {
             data: dst,
@@ -2603,7 +2603,7 @@ fn exec_matmul(
             )));
         }
         let a_packed = pack_a_panels(a, m, k1);
-        let mut dst = ws.pool.take_f32_overwrite(m * n);
+        let mut dst = ws.pool.take_for_overwrite(m * n);
         gemm_f32_fused(
             m,
             k1,
@@ -2642,7 +2642,7 @@ fn exec_matmul(
     let mut out_shape = batch_shape.clone();
     out_shape.push(m);
     out_shape.push(n);
-    let mut dst = ws.pool.take_f32_overwrite(batches * m * n);
+    let mut dst = ws.pool.take_for_overwrite(batches * m * n);
     let a_batch_sz = m * k;
     let b_batch_sz = k * n;
     let a_batches = a.len() / a_batch_sz.max(1);
@@ -2727,7 +2727,7 @@ fn exec_gemm(
         )));
     }
     let ap = pack_a_panels(a, m, k);
-    let mut prod = ws.pool.take_f32_overwrite(m * n);
+    let mut prod = ws.pool.take_for_overwrite(m * n);
     gemm_f32_fused(
         m,
         k,
@@ -2753,7 +2753,7 @@ fn exec_gemm(
         let cs = c_val.shape();
         let prod_shape = [m, n];
         let out_shape = broadcast_shapes(&prod_shape, cs)?;
-        let mut out = ws.pool.take_f32_overwrite(out_shape.iter().product());
+        let mut out = ws.pool.take_for_overwrite(out_shape.iter().product());
         binary_broadcast_f32_into(&prod, &prod_shape, c, cs, &out_shape, &mut out, |p, cv| {
             p + beta * cv
         });
@@ -2786,7 +2786,7 @@ fn exec_softmax(
     let outer: usize = shape[..axis].iter().product();
     let dim = shape[axis];
     let inner: usize = shape[axis + 1..].iter().product();
-    let mut dst = ws.pool.take_f32_overwrite(src.len());
+    let mut dst = ws.pool.take_for_overwrite(src.len());
     for o in 0..outer {
         for i in 0..inner {
             let mut max_v = f32::NEG_INFINITY;

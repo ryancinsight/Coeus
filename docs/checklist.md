@@ -1,5 +1,10 @@
 # Coeus release sprint checklist
 
+**NN 0.46.4 · ONNX cache admission**
+
+- [x] [patch] Reproduce growth, oversize rejection and failed-input recovery through the public workspace. Preserve the best-fit cutoff and 24 spare limit (#867).
+- [ ] [patch] Verify hosted tests, integration and published consumer resolution (#867).
+
 **NN 0.46.3 · ONNX input storage**
 
 - [x] [patch] Measure cold and warm input allocation. Check offset, transposed, alternating and descending sizes against logical values and retained capacity (#863).
