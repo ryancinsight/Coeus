@@ -43,9 +43,8 @@ moirai = { package = "moirai-runtime", version = "0.12.1", features = ["melinoe"
 # Taking it would put a second Aequitas and a second Moirai Core in the graph;
 # move once Moirai publishes a runtime and async pair on Aequitas 0.12.
 moirai-async = { version = "0.14.0" }
-# Mnemosyne's current default carries the portable WebAssembly backend.
-# Memory 0.12.0 is published, but Leto 0.55, Moirai Runtime 0.12.1 and Apollo
-# FFT 0.34 all require 0.11, so moving Coeus alone would add a second copy.
+# Shared::get_mut is required for CPU copy-on-write storage. Keep the
+# migration staged until older transitive providers converge (#858).
 mnemosyne = { package = "mnemosyne-memory", version = "=0.18.0-alpha.7" }
 hermes-simd = { version = "0.13.0" }
 # Keep the Eunomia source aligned with the current Hephaestus provider graph.
