@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### coeus-core 0.17.2
+
+- [patch] Reuse Moirai’s cached logical width for backend dispatch. This removes a second topology query and the Coeus atomic cache (#808).
+
 ### Fixed
 
 - `[patch]` `coeus-autograd` 0.42.1 records `binary_cross_entropy` and

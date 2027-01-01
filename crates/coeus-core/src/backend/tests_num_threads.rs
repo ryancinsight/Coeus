@@ -33,9 +33,7 @@ mod tests {
     fn moirai_num_threads_is_stable_across_calls() {
         let backend = MoiraiBackend::new();
         let first = backend.num_threads();
-        // Repeated reads return the same cached value (relaxed load), even
-        // under contention. Implicit invariant: `available_parallelism()`
-        // is monotonic within a process.
+        // The first topology snapshot is shared for the process lifetime.
         let mut seen = HashSet::new();
         for _ in 0..1024 {
             seen.insert(backend.num_threads());
@@ -60,8 +58,7 @@ mod tests {
         use std::thread;
         let backend = MoiraiBackend::new();
         let first = backend.num_threads();
-        // Spawn 8 threads that simultaneously hammer `num_threads()` so
-        // any non-atomic snapshot would race against the writer.
+        // Synchronize readers before checking the shared snapshot.
         let threads = 8;
         let barrier = Arc::new(Barrier::new(threads));
         let mut handles = Vec::with_capacity(threads);

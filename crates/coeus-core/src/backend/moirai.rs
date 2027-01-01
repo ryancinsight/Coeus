@@ -4,38 +4,6 @@
 use crate::backend::{Backend, ComputeBackend};
 use crate::dtype::Scalar;
 use crate::storage::CpuStorage;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
-
-/// Cached hardware-parallelism snapshot.
-///
-/// Themis topology detection and `std::thread::available_parallelism()`
-/// both execute platform queries. Hot-path callers — the conv1d/conv2d/conv3d
-/// `Backend` kernels — invoke `num_threads()` per kernel call to decide
-/// between the parallel row-partition and the sequential short-circuit.
-/// Cache the result once with a relaxed-atomic snapshot so subsequent
-/// reads are lock-free and syscall-free.
-///
-/// # Invariant
-/// Topology is process-stable for Coeus backend dispatch purposes. A single
-/// snapshot therefore remains correct for the process lifetime; the relaxed
-/// load returns the value observed on the first call.
-static AVAILABLE_PARALLELISM: OnceLock<AtomicUsize> = OnceLock::new();
-
-#[inline]
-fn cached_parallelism() -> usize {
-    let cell = AVAILABLE_PARALLELISM.get_or_init(|| {
-        let n = themis::CpuTopology::detect()
-            .map(|topology| topology.logical_processors())
-            .or_else(|| std::thread::available_parallelism().ok().map(usize::from))
-            .unwrap_or(1);
-        AtomicUsize::new(n.max(1))
-    });
-    // Relaxed is sufficient — the cache is immutable after the first
-    // store (atomicity is structural, not ordering-driven), and we never
-    // need to synchronise-through this load.
-    cell.load(Ordering::Relaxed)
-}
 
 /// Moirai work-stealing backend.
 ///
@@ -85,10 +53,12 @@ unsafe impl ComputeBackend for MoiraiBackend {
         "moirai"
     }
 
-    /// Cached topology-parallelism snapshot (lock-free, query-free).
+    /// Share the runtime's process-lifetime logical width. This is a dispatch
+    /// hint, not a live affinity probe or a count of active workers. Reading
+    /// it does not construct the worker pool.
     #[inline]
     fn num_threads(&self) -> usize {
-        cached_parallelism()
+        moirai_core::executor::logical_parallelism()
     }
 
     #[inline]
