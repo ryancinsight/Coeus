@@ -4,6 +4,8 @@
 
 ### coeus-core 0.17.2
 
+- [patch] Verify 11 published prerequisites against their original registry checksums and source revision (#862).
+
 - [patch] Reuse Moirai’s cached logical width for backend dispatch. This removes a second topology query and the Coeus atomic cache (#808).
 
 ### Fixed

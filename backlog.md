@@ -1,5 +1,7 @@
 # Coeus Development Backlog
 
+- [patch] Recheck release readiness for the next package revisions after recording the e2b21b28 receipts (#862).
+
 [Atlas v1 dependency backlog and release checklist](docs/atlas-v1-handoffs.md)
 
 Open-work queue only. Delivered items are compacted away at the commit/PR that
