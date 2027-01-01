@@ -16,7 +16,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = (ROOT / ".github" / "workflows" / "rust-release.yml").read_text()
 CPU_COHORT = {
-    "coeus-core": "0.17.2", "coeus-cpu": "0.45.1", "coeus-tensor": "0.45.1",
+    "coeus-core": "0.17.2", "coeus-cpu": "0.45.2", "coeus-tensor": "0.45.1",
     "coeus-sparse": "0.45.1", "coeus-ops": "0.45.1", "coeus-autograd": "0.45.2",
     "coeus-nn": "0.46.3", "coeus-optim": "0.45.1",
 }

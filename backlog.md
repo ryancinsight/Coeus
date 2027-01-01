@@ -4,6 +4,7 @@
 - [patch] Verify NN 0.46.3 hosted checks and registry resolution following local input storage qualification (#863).
 - [arch] Review ONNX execution and fixture module boundaries with Consus (#864).
 
+- [patch] Verify Metal and CPU 0.45.2 and the shared Core requirement across the dependent NN branches (#868).
 - [patch] Recheck release readiness for the next package revisions after recording the e2b21b28 receipts (#862).
 
 [Atlas v1 dependency backlog and release checklist](docs/atlas-v1-handoffs.md)

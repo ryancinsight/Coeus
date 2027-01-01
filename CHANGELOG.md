@@ -6,6 +6,10 @@
 
 - Fixed redundant ONNX float input allocation. Workspace binding copies borrowed logical spans directly into pooled storage and takes ownership of materialized vectors (#863).
 
+### coeus-metal 0.45.2
+
+- Changed the NN test dependency to inherit the workspace requirement. Production dependencies retain their supported versions (#868).
+
 ### coeus-nn 0.46.2
 
 - [patch] Reject missing, duplicate, nonfinite and shape-inconsistent ONNX reference data. Check both warmups, all ten workspace runs and a changed-input round trip before reporting results. Compute the median of the two central timings (#861).
@@ -13,6 +17,10 @@
 ### coeus-dist 0.45.2
 
 - [patch] Use Moirai Runtime’s async exports for TCP setup, transfers and deadlines. Remove the independent async dependency and its second Aequitas version (#856).
+
+### coeus-cpu 0.45.2
+
+- Changed CPU to inherit the shared compatible Core requirement. The workspace selects Core 0.17.2 while existing consumers keep their published minimum of 0.17.1 (#868).
 
 ### coeus-core 0.17.2
 

@@ -1,6 +1,6 @@
 [package]
 name = "coeus-cpu"
-version.workspace = true
+version = "0.45.2"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
