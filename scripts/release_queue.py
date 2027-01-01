@@ -10,7 +10,15 @@ import urllib.request
 from pathlib import Path
 
 PROVIDER = "coeus-accelerator"
-DEVICES = ("coeus-wgpu", "coeus-metal", "coeus-cuda", "coeus-rocm")
+# Metal changes its NN test manifest independently of the provider (#868).
+# Bind each device to the reviewed patch before looking up release receipts.
+DEVICE_VERSIONS = {
+    "coeus-wgpu": "0.45.1",
+    "coeus-metal": "0.45.2",
+    "coeus-cuda": "0.45.1",
+    "coeus-rocm": "0.45.1",
+}
+DEVICES = tuple(DEVICE_VERSIONS)
 HARDWARE = {"coeus-cuda": "CUDA Coeus required-device contracts",
             "coeus-rocm": "ROCm Coeus required-device contracts"}
 CHECKS = ("Format", "Tests", "Lint and documentation",
@@ -152,7 +160,9 @@ def choose(packages, cpu, checks, lookup=state, qualified_sha=None):
     order = [*cpu, PROVIDER, *DEVICES]
     if any(versions[n] != v for n, v in cpu.items()):
         raise ValueError("stale CPU release map")
-    if any(versions[n] != versions["coeus-ops"] for n in (PROVIDER, *DEVICES)):
+    if versions[PROVIDER] != versions["coeus-ops"] or any(
+        versions[name] != expected for name, expected in DEVICE_VERSIONS.items()
+    ):
         raise ValueError("inconsistent accelerator release line")
     seen = set()
     for name in order:

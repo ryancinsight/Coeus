@@ -4,7 +4,7 @@
 
 ### coeus-metal 0.45.2
 
-- Changed the NN test dependency to inherit the workspace requirement. Production dependencies retain their supported versions (#868).
+- Changed the NN test dependency to inherit the workspace requirement. Production dependencies retain their supported versions. The release queue checks each reviewed device patch before registry discovery (#868).
 
 ### coeus-nn 0.46.2
 
