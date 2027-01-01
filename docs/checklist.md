@@ -1,10 +1,15 @@
 # Coeus release sprint checklist
 
+**NN 0.46.3 · ONNX input storage**
+
+- [x] [patch] Measure cold and warm input allocation. Check offset, transposed, alternating and descending sizes against logical values and retained capacity (#863).
+- [ ] [patch] Verify hosted checks and fresh registry consumers after the release (#863).
+
 **Metal 0.45.2 and NN 0.46.2 · ONNX reference and workspace checks**
 
 - [ ] [patch] Verify hosted Metal version guard and package qualification alongside CPU 0.45.2 (#868).
 - [x] [patch] Reproduce both false passes. Reject nonfinite references and incomplete manifests. Check every timed result outside the measurement and verify workspace reuse with changed input (#861).
-- [ ] [patch] Verify hosted checks and published package availability. Measure temporary input storage before changing ownership (#863).
+- [ ] [patch] Verify hosted checks and published package availability.
 
 **Dist 0.45.2 · Closure · Shared runtime**
 

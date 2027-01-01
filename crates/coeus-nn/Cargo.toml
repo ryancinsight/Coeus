@@ -1,6 +1,6 @@
 [package]
 name = "coeus-nn"
-version = "0.46.2"
+version = "0.46.3"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -30,6 +30,7 @@ thiserror      = { workspace = true }
 tyche-core     = { workspace = true }
 
 [dev-dependencies]
+mnemosyne = { workspace = true }
 coeus-autograd = { path = "../coeus-autograd", default-features = false }
 coeus-ops      = { path = "../coeus-ops", default-features = false }
 coeus-optim    = { path = "../coeus-optim" }

@@ -2,6 +2,8 @@
 //! `Conv+BatchNorm` folding, `Pad+Conv` fusion, `Conv[+Add][+Activation]` epilogue fusion,
 //! pre-packed GEMM weight panels, and liveness-driven buffer recycling.
 
+mod input;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -90,7 +92,7 @@ impl HostVal {
 /// Reusable activation and scratch buffer pool disjoint from slot storage.
 #[derive(Default)]
 pub(super) struct BufferPool {
-    pub(super) free_f32: Vec<Vec<f32>>,
+    free_f32: Vec<Vec<f32>>,
     pub(super) im2col: Vec<f32>,
     pub(super) packed_b: Vec<f32>,
 }
@@ -116,6 +118,14 @@ impl BufferPool {
     }
 
     fn take_f32_raw(&mut self, len: usize) -> Vec<f32> {
+        if let Some(index) = self.best_fit(len) {
+            self.free_f32.swap_remove(index)
+        } else {
+            Vec::with_capacity(len)
+        }
+    }
+
+    fn best_fit(&self, len: usize) -> Option<usize> {
         let cap_max = len.saturating_mul(4).max(4096);
         let mut best_idx: Option<usize> = None;
         let mut best_cap = usize::MAX;
@@ -126,11 +136,7 @@ impl BufferPool {
                 best_idx = Some(i);
             }
         }
-        if let Some(i) = best_idx {
-            self.free_f32.swap_remove(i)
-        } else {
-            Vec::with_capacity(len)
-        }
+        best_idx
     }
 
     /// Return a dead activation buffer to the pool for reuse by subsequent layers.
@@ -143,11 +149,15 @@ impl BufferPool {
     }
 }
 
-/// Reusable scratch and activation buffer pool for zero-churn repeated ONNX inference.
+/// Reusable scratch and activation buffers for repeated ONNX inference.
+/// Contiguous float inputs are copied into available pool storage. Strided
+/// inputs transfer ownership of their materialized logical values.
 #[derive(Default)]
 pub struct OnnxWorkspace {
     pub(super) pool: BufferPool,
     pub(super) slots: Vec<Option<HostVal>>,
+    // Only owned input reads bypass pool checkout. Track their live slots.
+    materialized: SmallVec<[usize; 4]>,
 }
 
 impl OnnxWorkspace {
@@ -159,11 +169,12 @@ impl OnnxWorkspace {
 
     /// Prepare slot storage for a graph with `num_slots` entries.
     pub(super) fn prepare_slots(&mut self, num_slots: usize) {
-        for slot in &mut self.slots {
-            if let Some(val) = slot.take() {
-                self.pool.recycle(val);
+        for slot in 0..self.slots.len() {
+            if let Some(val) = self.slots[slot].take() {
+                self.recycle_slot(slot, val);
             }
         }
+        self.materialized.clear();
         if self.slots.len() < num_slots {
             self.slots.resize_with(num_slots, || None);
         }

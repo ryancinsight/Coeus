@@ -226,35 +226,7 @@ where
         backend: &B,
         workspace: &mut OnnxWorkspace,
     ) -> OnnxResult<Vec<(String, OnnxValue<B>)>> {
-        workspace.prepare_slots(self.plan.num_slots);
-
-        for (name, val) in inputs {
-            if let Some(pos) = self.plan.input_names.iter().position(|n| n == name) {
-                let slot = self.plan.input_slots[pos];
-                let host = match val {
-                    OnnxValue::Float(t) => {
-                        let data = t
-                            .to_vec_on(backend)
-                            .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-                        let mut buf = workspace.pool.take_f32_overwrite(data.len());
-                        buf.copy_from_slice(&data);
-                        HostVal::Float {
-                            data: buf,
-                            shape: SmallVec::from_slice(t.shape()),
-                        }
-                    }
-                    OnnxValue::Int64 { data, shape } => HostVal::Int64 {
-                        data: data.clone(),
-                        shape: SmallVec::from_slice(shape),
-                    },
-                    OnnxValue::Float64 { data, shape } => HostVal::Float64 {
-                        data: data.clone(),
-                        shape: SmallVec::from_slice(shape),
-                    },
-                };
-                workspace.slots[slot] = Some(host);
-            }
-        }
+        workspace.bind_inputs(&self.plan, inputs, backend)?;
 
         let num_threads = backend.num_threads();
         execute_graph_nodes(&self.plan, workspace, backend, num_threads)?;
@@ -280,7 +252,7 @@ where
                     let t_shape: &[usize] = if shape.is_empty() { &[1] } else { &shape };
                     let t = Tensor::from_slice_on(t_shape, &data, backend)
                         .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-                    workspace.pool.recycle(HostVal::Float { data, shape });
+                    workspace.recycle_slot(slot, HostVal::Float { data, shape });
                     OnnxValue::Float(t)
                 }
                 HostVal::ConstFloat { data, shape } => {
@@ -547,7 +519,7 @@ where
         for (slot_opt, val) in node.outputs.iter().zip(outs) {
             if let Some(slot) = slot_opt {
                 if let Some(prev) = workspace.slots[*slot].replace(val) {
-                    workspace.pool.recycle(prev);
+                    workspace.recycle_slot(*slot, prev);
                 }
             } else {
                 workspace.pool.recycle(val);
@@ -555,7 +527,7 @@ where
         }
         for &dead_slot in &plan.release_after[ni] {
             if let Some(val) = workspace.slots[dead_slot].take() {
-                workspace.pool.recycle(val);
+                workspace.recycle_slot(dead_slot, val);
             }
         }
     }

@@ -565,7 +565,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-nn"
-version = "0.46.2"
+version = "0.46.3"
 dependencies = [
  "coeus-autograd",
  "coeus-core",
@@ -577,6 +577,7 @@ dependencies = [
  "criterion",
  "eunomia",
  "leto-ops",
+ "mnemosyne-memory 0.16.0",
  "moirai-runtime",
  "smallvec",
  "thiserror",

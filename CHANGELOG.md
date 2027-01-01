@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### coeus-nn 0.46.3
+
+- Fixed redundant ONNX float input allocation. Workspace binding copies borrowed logical spans directly into pooled storage and takes ownership of materialized vectors (#863).
+
 ### coeus-metal 0.45.2
 
 - Changed the NN test dependency to inherit the workspace requirement. Production dependencies retain their supported versions. The release queue checks each reviewed device patch before registry discovery (#868).

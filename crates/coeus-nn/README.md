@@ -25,6 +25,10 @@ API docs: <https://docs.rs/coeus-nn>
 Licensed under either of [Apache License, Version 2.0](../../LICENSE-APACHE) or
 [MIT license](../../LICENSE-MIT) at your option.
 
+## ONNX input storage
+
+With the `onnx` feature, `run_with_workspace` copies borrowed float spans into an independently owned activation, reusing eligible capacity. When a tensor read materializes logical elements, the workspace takes that vector directly. Strided reads can still allocate on every invocation. Graph outputs and metadata may allocate separately.
+
 ## ONNX parity
 
 The [real-model harness](tests/onnx_real_models.rs) checks YuNet and FaceMesh on the sequential and Moirai backends. Its default tests cover malformed fixtures and the error boundary without checkpoints. The opt-in test requires model files and OpenCV reference manifests with one input, a positive median time in milliseconds and one output per graph name. Payloads contain finite little-endian binary32 values in logical order.
