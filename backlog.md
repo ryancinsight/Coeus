@@ -1,7 +1,7 @@
 # Coeus Development Backlog
 
 - [patch] Verify hosted and registry qualification of NN 0.46.2 (#861).
-- [patch] Reuse logical input storage on the ONNX workspace path, measuring allocations and strided input behavior (#863).
+- [patch] Verify NN 0.46.3 hosted checks and registry resolution following local input storage qualification (#863).
 - [arch] Review ONNX execution and fixture module boundaries with Consus (#864).
 
 - [patch] Recheck release readiness for the next package revisions after recording the e2b21b28 receipts (#862).

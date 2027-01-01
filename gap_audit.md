@@ -1,5 +1,9 @@
 # Coeus Gap Audit
 
+## [patch] ONNX input storage (#863)
+
+At ab73354a a rank-two Shape graph on 8,192 contiguous floats allocates 33,049 bytes warm. NN 0.46.3 uses 281 bytes warm. Cold transposed binding falls from 66,297 to 33,529 bytes including the 32,768-byte logical read. Replacing only equal-capacity spares preserves larger feeds across smaller transposes. These are local sequential CPU measurements.
+
 ## [patch] ONNX reference coverage (#861)
 
 On e2b21b28 and 60b56525 the opt-in parity test accepts a FaceMesh manifest without outputs and a same-length landmark file containing 1,404 NaNs. Ordered comparisons with NaN never update the error maximum. NN 0.46.2 validates the exact graph output set and every scalar before reporting timings. It retains the strict scaled error limit and compares fresh and reused inference bitwise on reversed input. The independent OpenCV vectors cover the original input. The alternate input tests state reuse only.

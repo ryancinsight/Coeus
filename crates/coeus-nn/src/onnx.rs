@@ -226,35 +226,7 @@ where
         backend: &B,
         workspace: &mut OnnxWorkspace,
     ) -> OnnxResult<Vec<(String, OnnxValue<B>)>> {
-        workspace.prepare_slots(self.plan.num_slots);
-
-        for (name, val) in inputs {
-            if let Some(pos) = self.plan.input_names.iter().position(|n| n == name) {
-                let slot = self.plan.input_slots[pos];
-                let host = match val {
-                    OnnxValue::Float(t) => {
-                        let data = t
-                            .to_vec_on(backend)
-                            .map_err(|e| OnnxError::Backend(format!("{e:?}")))?;
-                        let mut buf = workspace.pool.take_f32_overwrite(data.len());
-                        buf.copy_from_slice(&data);
-                        HostVal::Float {
-                            data: buf,
-                            shape: SmallVec::from_slice(t.shape()),
-                        }
-                    }
-                    OnnxValue::Int64 { data, shape } => HostVal::Int64 {
-                        data: data.clone(),
-                        shape: SmallVec::from_slice(shape),
-                    },
-                    OnnxValue::Float64 { data, shape } => HostVal::Float64 {
-                        data: data.clone(),
-                        shape: SmallVec::from_slice(shape),
-                    },
-                };
-                workspace.slots[slot] = Some(host);
-            }
-        }
+        workspace.bind_inputs(&self.plan, inputs, backend)?;
 
         let num_threads = backend.num_threads();
         execute_graph_nodes(&self.plan, workspace, backend, num_threads)?;

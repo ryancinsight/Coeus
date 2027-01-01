@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### coeus-nn 0.46.3
+
+- Fixed redundant ONNX float input allocation. Workspace binding copies borrowed logical spans directly into pooled storage and takes ownership of materialized vectors (#863).
+
 ### coeus-nn 0.46.2
 
 - [patch] Reject missing, duplicate, nonfinite and shape-inconsistent ONNX reference data. Check both warmups, all ten workspace runs and a changed-input round trip before reporting results. Compute the median of the two central timings (#861).

@@ -2,6 +2,8 @@
 //! `Conv+BatchNorm` folding, `Pad+Conv` fusion, `Conv[+Add][+Activation]` epilogue fusion,
 //! pre-packed GEMM weight panels, and liveness-driven buffer recycling.
 
+mod input;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -90,7 +92,7 @@ impl HostVal {
 /// Reusable activation and scratch buffer pool disjoint from slot storage.
 #[derive(Default)]
 pub(super) struct BufferPool {
-    pub(super) free_f32: Vec<Vec<f32>>,
+    free_f32: Vec<Vec<f32>>,
     pub(super) im2col: Vec<f32>,
     pub(super) packed_b: Vec<f32>,
 }
@@ -143,7 +145,9 @@ impl BufferPool {
     }
 }
 
-/// Reusable scratch and activation buffer pool for zero-churn repeated ONNX inference.
+/// Reusable scratch and activation buffers for repeated ONNX inference.
+/// Contiguous float inputs are copied into available pool storage. Strided
+/// inputs transfer ownership of their materialized logical values.
 #[derive(Default)]
 pub struct OnnxWorkspace {
     pub(super) pool: BufferPool,
