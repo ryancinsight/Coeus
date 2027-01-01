@@ -1,5 +1,9 @@
 # Coeus Gap Audit
 
+## [patch] Workspace dependencies
+
+The local 0.14.4 requirement already matched the workspace despite a comment describing a 0.12 split. Locked Cargo metadata matches the base byte for byte with default features, without defaults and with all features.
+
 ## Autograd input tracking
 
 [patch] The follow-up to [#762](https://github.com/ryancinsight/Coeus/issues/762)

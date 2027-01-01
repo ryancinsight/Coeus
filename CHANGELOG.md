@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- [patch] Coeus Spatial inherits the workspace Aequitas requirement.
+
 ### Fixed
 
 - `[patch]` `coeus-autograd` 0.42.1 records `binary_cross_entropy` and
