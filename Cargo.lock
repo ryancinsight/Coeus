@@ -459,11 +459,12 @@ dependencies = [
 
 [[package]]
 name = "coeus-core"
-version = "0.17.1"
+version = "0.17.2"
 dependencies = [
  "eunomia 0.14.6",
  "hermes-simd",
  "mnemosyne-memory 0.16.0",
+ "moirai-core 0.12.1",
  "moirai-runtime",
  "smallvec",
  "themis-topology",
@@ -474,7 +475,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-cpu"
-version = "0.45.1"
+version = "0.45.2"
 dependencies = [
  "coeus-core",
  "eunomia 0.14.6",

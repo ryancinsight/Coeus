@@ -1,5 +1,14 @@
 # Coeus release sprint checklist
 
+**CPU 0.45.2 and Core 0.17.2 · Closure · Shared Moirai topology**
+
+- [ ] [patch] Verify the CPU manifest patch and unchanged Core minimum across hosted consumers (#868).
+- [x] [patch] Verify the prior CPU and accelerator receipts against e2b21b28 and repeat release discovery without credentials (#862).
+
+- [x] [patch] Verify #808 through the first public backend query after runtime configuration, concurrent readers and the sequential control.
+- [ ] [patch] Verify hosted checks and repeat the allocation test against the published Core package.
+- [ ] [minor] Qualify distributed and numerical providers together (#856).
+
 **Autograd patch target 0.42.1 · Closure · Input tracking [patch]**
 
 - [x] [patch] Audit the differentiable operands of multi-input operations

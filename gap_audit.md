@@ -1,51 +1,37 @@
 # Coeus Gap Audit
 
+## [patch] Published Core requirements (#868)
+
+At 1aa565cf the Atlas 750560c0 guard reports ten published packages with a raised Core requirement. The topology fix changes no public signature. Keep the existing compatible requirement for consumers, select Core 0.17.2 by path and lock, and version CPU independently for its changed manifest.
+
+## [patch] Published prerequisites (#862)
+
+At 534114fe release discovery rejected CPU 0.45.1 as coming from another commit. Eleven non-yanked registry archives match their index checksums, clean e2b21b28 source, original manifests and archived source files. Preserve exact receipts only for those package/version pairs. New versions still require the qualified revision.
+
+## [patch] Shared dispatch width (#808)
+
+At e2b21b28, after Moirai configured its worker count, the first Coeus query allocated five blocks totaling 180 bytes on the macOS test host. A second topology probe can also disagree with the first after an affinity change. Core 0.17.2 reads the same Moirai Core snapshot as the runtime. The [isolated test](crates/coeus-core/tests/parallelism.rs) checks width equality, zero allocation and zero-sized dispatch. The process snapshot remains subject to [Moirai #995](https://github.com/ryancinsight/Moirai/issues/995).
+
+The normal workspace graph still includes Moirai Core 0.14 through distributed I/O. A direct runtime 0.15 trial retained runtime 0.12.1 through Apollo FFT and Leto Ops. Track coordinated provider updates in #856.
+
 ## Autograd input tracking
 
-[patch] The follow-up to [#762](https://github.com/ryancinsight/Coeus/issues/762)
-found two further omissions on [main at da2534e](https://github.com/ryancinsight/Coeus/commit/da2534e1b4b8d2163a6c721f83bb6f693c67e0ac).
-Both losses accepted a target variable but retained only its tensor. A
-frozen first input suppressed graph construction. Tracking both inputs
-created a node but still left every target gradient at zero.
+[patch] The follow-up to [#762](https://github.com/ryancinsight/Coeus/issues/762) found two further omissions on [main at da2534e](https://github.com/ryancinsight/Coeus/commit/da2534e1b4b8d2163a6c721f83bb6f693c67e0ac). Both losses accepted a target variable but retained only its tensor. A frozen first input suppressed graph construction. Tracking both inputs created a node but still left every target gradient at zero.
 
 | Public call with only the target tracked | First target gradient on main | Analytic value |
 |---|---:|---:|
 | `binary_cross_entropy`, prediction 0 clamped to 1/8, four terms | 0 | log(7)/4 ≈ 0.4864775373 |
 | `kl_divergence`, P = 1/8, Q = 1/2, four terms, seed −2 | 0 | (log(4) − 1)/2 ≈ 0.1931471806 |
 
-For upstream seed `g` and `N` terms, the coefficient of the target in
-[BCE](crates/coeus-autograd/src/ops/nn/loss/bce.rs) is
-`g (log(1-q) - log(q)) / N` at clamped probability `q`. Sum these
-coefficients for each shared target. In [KL](crates/coeus-autograd/src/ops/nn/loss/kl_div.rs)
-the product rule gives `g (1 + log(P) - log(Q)) / N` for positive `P`.
-At zero mass and finite log Q the unscaled right derivative tends to
-negative infinity. The zero-seeded function is constant. The
-[public regressions](crates/coeus-autograd/tests/autograd/losses/targets.rs)
-exercise both cases and [central differences](crates/coeus-autograd/tests/autograd/gradcheck/losses/classification.rs)
-check both operands in binary32 and binary64 away from the boundaries.
+For upstream seed `g` and `N` terms, the coefficient of the target in [BCE](crates/coeus-autograd/src/ops/nn/loss/bce.rs) is `g (log(1-q) - log(q)) / N` at clamped probability `q`. Sum these coefficients for each shared target. In [KL](crates/coeus-autograd/src/ops/nn/loss/kl_div.rs) the product rule gives `g (1 + log(P) - log(Q)) / N` for positive `P`. At zero mass and finite log Q the unscaled right derivative tends to negative infinity. The zero-seeded function is constant. The [public regressions](crates/coeus-autograd/tests/autograd/losses/targets.rs) exercise both cases and [central differences](crates/coeus-autograd/tests/autograd/gradcheck/losses/classification.rs) check both operands in binary32 and binary64 away from the boundaries.
 
-The [tracking tests](crates/coeus-autograd/tests/autograd/input_tracking.rs)
-cover 38 two-input and 12 three-input cases across arithmetic, contractions,
-losses, indexing, interpolation, scans, checkpointing, attention, convolution
-and normalization. Each of the 248 subsets checks recording, frozen leaves,
-`no_grad` and equality of each requested gradient with the fully tracked run.
-These comparisons detect lost dependencies. The analytic checks above
-independently establish the corrected derivatives.
+The [tracking tests](crates/coeus-autograd/tests/autograd/input_tracking.rs) cover 38 two-input and 12 three-input cases across arithmetic, contractions, losses, indexing, interpolation, scans, checkpointing, attention, convolution and normalization. Each of the 248 subsets checks recording, frozen leaves, `no_grad` and equality of each requested gradient with the fully tracked run. These comparisons detect lost dependencies. The analytic checks above independently establish the corrected derivatives.
 
-The source review followed direct gates, shared constructors and composed
-operations through their backward inputs. Discrete indices, class labels,
-mask decisions and teacher data supplied as tensors or slices have no
-requested adjoint. BatchNorm coverage uses training mode. The separate
-[eval-mode detachment](https://github.com/ryancinsight/Coeus/issues/729)
-occurs in the NN wrapper before it calls autograd.
+The source review followed direct gates, shared constructors and composed operations through their backward inputs. Discrete indices, class labels, mask decisions and teacher data supplied as tensors or slices have no requested adjoint. BatchNorm coverage uses training mode. The separate [eval-mode detachment](https://github.com/ryancinsight/Coeus/issues/729) occurs in the NN wrapper before it calls autograd.
 
 ### Local verification of coeus-autograd 0.42.1
 
-With only the test changes applied to each of `da2534e` and
-[0.42.0 at 1ba1951](https://github.com/ryancinsight/Coeus/commit/1ba195129d93b1c3d2cb8d5cf01ce22af9d0337e),
-`cargo nextest run --locked -p coeus-autograd --test autograd_ops --no-fail-fast`
-passed 280 of 287 tests. The four analytic cases, two gradchecks and the tracking test for
-losses failed. The patch passes all 287 with identical inputs and assertions.
+With only the test changes applied to each of `da2534e` and [0.42.0 at 1ba1951](https://github.com/ryancinsight/Coeus/commit/1ba195129d93b1c3d2cb8d5cf01ce22af9d0337e), `cargo nextest run --locked -p coeus-autograd --test autograd_ops --no-fail-fast` passed 280 of 287 tests. The four analytic cases, two gradchecks and the tracking test for losses failed. The patch passes all 287 with identical inputs and assertions.
 
 On macOS arm64 with Rust 1.97.0, `cargo nextest run --locked -p coeus-autograd
 -p coeus-nn --run-ignored all` passed 851 tests and the same command with
@@ -54,36 +40,17 @@ workspace all-target Clippy and warning-denied docs. Doctests passed 26 and 31
 respectively, with two ignored NN examples per mode. Formatting, lockfile
 validation and the all-feature patch API comparison against `1ba1951` passed.
 
-The locally built Python extension passed 80-digit decimal reference
-checks for both BCE entry points and KL, including chained targets and
-repeated backward calls. These local results cover CPU execution.
-[PR #826](https://github.com/ryancinsight/Coeus/pull/826) tracks hosted checks.
-A fresh registry consumer could not resolve the unreleased
-`coeus-autograd = "=0.42.1"`.
+The locally built Python extension passed 80-digit decimal reference checks for both BCE entry points and KL, including chained targets and repeated backward calls. These local results cover CPU execution. [PR #826](https://github.com/ryancinsight/Coeus/pull/826) tracks hosted checks. A fresh registry consumer could not resolve the unreleased `coeus-autograd = "=0.42.1"`.
 
 ## Huber target gradient
 
-[patch] [#762](https://github.com/ryancinsight/Coeus/issues/762) reproduces on
-[`c95ebbe`](https://github.com/ryancinsight/Coeus/commit/c95ebbeda94a07dcdeb8125607a6e69f7fcbcefd).
-With only the target tracked, `backward()` succeeded without a creator
-and left its gradient at `[0, 0, 0]`. [PR #771](https://github.com/ryancinsight/Coeus/pull/771)
-landed the two-input check in [dcc9840](https://github.com/ryancinsight/Coeus/commit/dcc984067a9daff54dadc2c8c181da8a2a0b213b).
+[patch] [#762](https://github.com/ryancinsight/Coeus/issues/762) reproduces on [`c95ebbe`](https://github.com/ryancinsight/Coeus/commit/c95ebbeda94a07dcdeb8125607a6e69f7fcbcefd). With only the target tracked, `backward()` succeeded without a creator and left its gradient at `[0, 0, 0]`. [PR #771](https://github.com/ryancinsight/Coeus/pull/771) landed the two-input check in [dcc9840](https://github.com/ryancinsight/Coeus/commit/dcc984067a9daff54dadc2c8c181da8a2a0b213b).
 
-The [public regression](crates/coeus-autograd/tests/autograd/losses.rs)
-uses residuals `[0.5, -3, 3]` and δ = 1.5. The mean is 55/24. Differentiating
-with respect to the target gives `-clamp(pred - target, -δ, δ) / 3`,
-or `[-1/6, 1/2, -1/2]`. The same test passes locally with exact binary64
-comparisons. The prediction has no gradient buffer and `no_grad` suppresses
-recording without changing the loss.
+The [public regression](crates/coeus-autograd/tests/autograd/losses.rs) uses residuals `[0.5, -3, 3]` and δ = 1.5. The mean is 55/24. Differentiating with respect to the target gives `-clamp(pred - target, -δ, δ) / 3`, or `[-1/6, 1/2, -1/2]`. The same test passes locally with exact binary64 comparisons. The prediction has no gradient buffer and `no_grad` suppresses recording without changing the loss.
 
 ## CPU 0.16.0 publication
 
-[patch] The Themis floor correction and Trusted Publishing resolved the
-[locked packaging failure](https://github.com/ryancinsight/Coeus/actions/runs/49127849458)
-and the CPU upload rejection. The [published cohort](docs/coeus-016-cpu-release.md#published-cohort)
-matches `dbcaccc2` across all eight archives and tags. The registry consumer
-passed 29 tests. Compatibility across later patch releases remains separate
-from verification of this pinned set.
+[patch] The Themis floor correction and Trusted Publishing resolved the [locked packaging failure](https://github.com/ryancinsight/Coeus/actions/runs/49127849458) and the CPU upload rejection. The [published cohort](docs/coeus-016-cpu-release.md#published-cohort) matches `dbcaccc2` across all eight archives and tags. The registry consumer passed 29 tests. Compatibility across later patch releases remains separate from verification of this pinned set.
 
 ## Verified downstream provider migration
 
@@ -91,11 +58,7 @@ A new external Cargo project resolved the consuming package without a pre-existi
 
 ## Incremental release baseline
 
-Reviewed Coeus `main` at
-[`941f58a793ab`](https://github.com/ryancinsight/Coeus/commit/941f58a793ab49c2d8f905ae939aef3c9cfff482)
-on 2026-12-02. Fifteen Rust members inherit 0.16.0. The private
-`coeus-python` manifest is 0.12.0. [PR #707](https://github.com/ryancinsight/Coeus/pull/707)
-selects eight Rust CPU members for the v0.16.0 release.
+Reviewed Coeus `main` at [`941f58a793ab`](https://github.com/ryancinsight/Coeus/commit/941f58a793ab49c2d8f905ae939aef3c9cfff482) on 2026-12-02. Fifteen Rust members inherit 0.16.0. The private `coeus-python` manifest is 0.12.0. [PR #707](https://github.com/ryancinsight/Coeus/pull/707) selects eight Rust CPU members for the v0.16.0 release.
 
 | Package group | Highest non-yanked crates.io or public PyPI version observed |
 | --- | --- |
@@ -105,29 +68,14 @@ selects eight Rust CPU members for the v0.16.0 release.
 | `coeus-accelerator` | No same-name crates.io index entry |
 | `coeus-python` | 0.10.0 on [PyPI](https://pypi.org/project/coeus-python/0.10.0/) |
 
-The landed [read-only release validation](https://github.com/ryancinsight/Coeus/actions/runs/46893873744)
-passed the eight-crate plan/compile and API jobs. Its upload job was skipped.
-[CI](https://github.com/ryancinsight/Coeus/actions/runs/46893771921) passed both
-physical-units modes and [lockfile validation](https://github.com/ryancinsight/Coeus/actions/runs/46893771623)
-passed. The [backend parity run](https://github.com/ryancinsight/Coeus/actions/runs/46893770062)
-passed the standard provider jobs and skipped the CUDA and ROCm required-device
-jobs. The eight v0.16.0 entries were absent in the index at review time.
-All eight v0.15.0 archive hashes and VCS receipts match the registry and the
-recorded release. Historical consumer evidence lives in
-[ADR 0087](docs/adr/0087-physical-quantity-autodiff.md#release-record).
+The landed [read-only release validation](https://github.com/ryancinsight/Coeus/actions/runs/46893873744) passed the eight-crate plan/compile and API jobs. Its upload job was skipped. [CI](https://github.com/ryancinsight/Coeus/actions/runs/46893771921) passed both physical-units modes and [lockfile validation](https://github.com/ryancinsight/Coeus/actions/runs/46893771623) passed. The [backend parity run](https://github.com/ryancinsight/Coeus/actions/runs/46893770062) passed the standard provider jobs and skipped the CUDA and ROCm required-device jobs. The eight v0.16.0 entries were absent in the index at review time. All eight v0.15.0 archive hashes and VCS receipts match the registry and the recorded release. Historical consumer evidence lives in [ADR 0087](docs/adr/0087-physical-quantity-autodiff.md#release-record).
 
-The individual Rust release workflow's SemVer list omits CUDA. ROCm's
-historical locked API comparison needs a Linux ROCm environment. Validate
-both cases before selecting the accelerator cohort. [Release sprint checklist](docs/checklist.md).
+The individual Rust release workflow's SemVer list omits CUDA. ROCm's historical locked API comparison needs a Linux ROCm environment. Validate both cases before selecting the accelerator cohort. [Release sprint checklist](docs/checklist.md).
 
 <a id="version-history"></a>
 ## Historical version lines
 
-Mainline manifest changes, changelog headings, remote Git tags and registry
-records are distinct observations. The current first-parent Cargo history
-contains every opening from v0.1.0 through v0.16.0. The table preserves
-recorded patch evidence for earlier lines. The explicit ten-sprint cadence
-applies from the active line forward. [Changelog](CHANGELOG.md).
+Mainline manifest changes, changelog headings, remote Git tags and registry records are distinct observations. The current first-parent Cargo history contains every opening from v0.1.0 through v0.16.0. The table preserves recorded patch evidence for earlier lines. The explicit ten-sprint cadence applies from the active line forward. [Changelog](CHANGELOG.md).
 
 | Historical line | Mainline manifest evidence | Additional evidence |
 | --- | --- | --- |
@@ -147,12 +95,7 @@ applies from the active line forward. [Changelog](CHANGELOG.md).
 | v0.14 | v0.14.0 at `4196389a` | Eight remote package tags; Leto 0.52 cohort migration. |
 | v0.15 | v0.15.0 at `0f69d4a8` | Eight remote package tags and verified CPU archive receipts. |
 
-The early workspace also set `[workspace.package].version = "1.0.0"`
-at `19f92ab2`. The current remote has no repo-level `v1.0.0` or
-`1.0.0` tag. Stable readiness follows the current workspace and accepted
-release scope. History extraction uses
-`git log --first-parent -p -- Cargo.toml`, the changelog headings,
-and `git ls-remote --tags --refs origin`.
+The early workspace also set `[workspace.package].version = "1.0.0"` at `19f92ab2`. The current remote has no repo-level `v1.0.0` or `1.0.0` tag. Stable readiness follows the current workspace and accepted release scope. History extraction uses `git log --first-parent -p -- Cargo.toml`, the changelog headings, and `git ls-remote --tags --refs origin`.
 
 <a id="provider-type-identity"></a>
 ## Provider type identity and release graphs
@@ -296,8 +239,7 @@ publication exit.
   sole file over 500 lines in that scan. Its public request-structure
   migration remains a separately reviewed change.
 
-Historical and open risks below retain their own re-open conditions.
-The [backlog](backlog.md) owns planned work.
+Historical and open risks below retain their own re-open conditions. The [backlog](backlog.md) owns planned work.
 
 <a id="reshape-reference-slice"></a>
 ## Reshape reference slice
@@ -387,8 +329,7 @@ candidate. A baseline archive build reused the candidate test executable
 path in a shared target. Four focused tests pass in each feature mode
 after rebuilding the committed source in its own clean target.
 
-The follow-on [CPU shape qualification](#cpu-shape-coordinate-allocations)
-covers broadcast, flip, masked fill, nonzero, roll, sort and triangular masks.
+The follow-on [CPU shape qualification](#cpu-shape-coordinate-allocations) covers broadcast, flip, masked fill, nonzero, roll, sort and triangular masks.
 
 <a id="cpu-shape-coordinate-allocations"></a>
 ## CPU shape coordinate allocation and triangular offset qualification
@@ -400,19 +341,7 @@ tests. Lower and upper masks specialize one generic implementation and
 compare columns to a checked mathematical `row + k`. If that sum lies
 below zero or above `usize::MAX`, every valid column lies on the same side.
 
-The checked kernels share one private row-major coordinate decoder. For each
-nonempty shape, Euclidean division by the final axis extent produces its
-coordinate and a flat index in the preceding axes. Repeating the step
-recovers the original logical index. The buffer fits inline through rank
-four and grows once with rank above four. Indexing still goes through the
-tensor layout, which applies physical strides and view offsets. Roll
-normalizes each shift before traversal. Sort decodes once per slice and
-reuses one values-and-indices vector while keeping the stable comparator.
-Broadcast uses a row-major carry over outer axes and copies each inner
-run directly from the source. An expanded singleton contributes zero to
-the physical offset. Other coordinates advance by the source stride.
-Copying contiguous runs and repeating zero-stride values avoids decoding
-each output position independently.
+The checked kernels share one private row-major coordinate decoder. For each nonempty shape, Euclidean division by the final axis extent produces its coordinate and a flat index in the preceding axes. Repeating the step recovers the original logical index. The buffer fits inline through rank four and grows once with rank above four. Indexing still goes through the tensor layout, which applies physical strides and view offsets. Roll normalizes each shift before traversal. Sort decodes once per slice and reuses one values-and-indices vector while keeping the stable comparator. Broadcast uses a row-major carry over outer axes and copies each inner run directly from the source. An expanded singleton contributes zero to the physical offset. Other coordinates advance by the source stride. Copying contiguous runs and repeating zero-stride values avoids decoding each output position independently.
 
 The [allocation regressions](crates/coeus-ops/tests/alloc_budget/shape.rs)
 exercise the real SequentialBackend with strided binary64 tensors at 48

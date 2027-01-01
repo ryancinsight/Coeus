@@ -105,6 +105,27 @@ class ReleaseQueue(unittest.TestCase):
                 qualified_sha="f" * 40,
             )
 
+    def test_published_line_keeps_its_landed_source(self):
+        # Published packages stay bound to the commit that built them.
+        # Neither an unrelated PR revision nor a newer patch can supply it.
+        source = "e2b21b28551e1f8cc1f3b0c4145904fe970812bc"
+        published = {
+            ("coeus-accelerator", "0.45.1"),
+            ("coeus-autograd", "0.45.2"),
+            ("coeus-core", "0.17.1"),
+            ("coeus-cpu", "0.45.1"),
+            ("coeus-metal", "0.45.1"),
+            ("coeus-nn", "0.46.1"),
+            ("coeus-ops", "0.45.1"),
+            ("coeus-optim", "0.45.1"),
+            ("coeus-sparse", "0.45.1"),
+            ("coeus-tensor", "0.45.1"),
+            ("coeus-wgpu", "0.45.1"),
+        }
+        self.assertEqual({key for key, (_, sha) in q.RECEIPTS.items() if sha == source}, published)
+        for key in published:
+            self.assertRegex(q.RECEIPTS[key][0], r"^[0-9a-f]{64}$")
+
     def test_retained_archive_checks_inventory_identity_and_source(self):
         name, version, sha = "coeus-accelerator", "0.45.0", "a" * 40
         root = f"{name}-{version}"

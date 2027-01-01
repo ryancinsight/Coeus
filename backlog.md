@@ -1,11 +1,17 @@
 # Coeus Development Backlog
 
+- [patch] Verify CPU 0.45.2 and the shared Core requirement across the dependent NN branches (#868).
+- [patch] Recheck release readiness for the next package revisions after recording the e2b21b28 receipts (#862).
+
 [Atlas v1 dependency backlog and release checklist](docs/atlas-v1-handoffs.md)
 
 Open-work queue only. Delivered items are compacted away at the commit/PR that
 closed them (`git log --grep='^Item:'` or the cited PR); this file never
 restates their play-by-play. Priority is one of {correctness, architecture,
 verification, tightening, feature}.
+
+- [patch] Verify Core 0.17.2 topology sharing in a clean registry consumer (#808).
+- [minor] Align distributed I/O and compute dependencies after [Apollo #833](https://github.com/ryancinsight/apollo/issues/833) and [Leto #652](https://github.com/ryancinsight/leto/issues/652). Check executor, allocator and Aequitas identities (#856).
 
 <a id="milestone-ladder"></a>
 ## Release sprint roadmap

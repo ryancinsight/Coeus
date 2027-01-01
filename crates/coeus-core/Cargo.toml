@@ -1,6 +1,6 @@
 [package]
 name = "coeus-core"
-version = "0.17.1"
+version = "0.17.2"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -18,11 +18,12 @@ mnemosyne = { workspace = true }
 moirai    = { workspace = true }
 hermes-simd = { workspace = true }
 eunomia = { workspace = true }
-themis = { workspace = true }
+moirai-core = { workspace = true }
 smallvec   = { workspace = true }
 thiserror  = { workspace = true }
 
 [dev-dependencies]
+themis = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt"] }
 

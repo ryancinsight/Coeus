@@ -58,7 +58,7 @@ Bindings:
    call per differentiable operation. Forward kernels stay monomorphized; graph
    construction does not.
 3. **Moirai Parallel Execution**
-   Multithreading is driven by the [Moirai Threading Engine](https://github.com/ryancinsight/Moirai.git), utilizing a work-stealing parallel execution queue via `MoiraiBackend::parallel_for`.
+   Multithreading is driven by the [Moirai Threading Engine](https://github.com/ryancinsight/Moirai.git), utilizing a work-stealing parallel execution queue via `MoiraiBackend::parallel_for`. The backend reads Moirai’s process-wide logical width for dispatch. It does not refresh this hint after affinity changes.
 4. **Mnemosyne Memory Allocator**
    CPU storage owns aligned Mnemosyne allocations through private allocation records. Typed borrows and copy-on-write preserve ownership; raw pointer and deallocation-layout mutation are not exposed. See [the ownership contract and migration](docs/adr/0073-cpu-allocation-ownership.md).
 5. **Apollo FFT Integration**
