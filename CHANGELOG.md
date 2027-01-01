@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### coeus-metal 0.45.2
+
+- Changed the NN test dependency to inherit the workspace requirement. Production dependencies retain their supported versions. The release queue checks each reviewed device patch before registry discovery (#868).
+
+### coeus-nn 0.46.2
+
+- [patch] Reject missing, duplicate, nonfinite and shape-inconsistent ONNX reference data. Check both warmups, all ten workspace runs and a changed-input round trip before reporting results. Compute the median of the two central timings (#861).
+
 ### coeus-dist 0.45.2
 
 - [patch] Use Moirai Runtime’s async exports for TCP setup, transfers and deadlines. Remove the independent async dependency and its second Aequitas version (#856).

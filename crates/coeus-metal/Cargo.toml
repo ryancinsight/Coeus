@@ -1,6 +1,6 @@
 [package]
 name = "coeus-metal"
-version.workspace = true
+version = "0.45.2"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -25,7 +25,7 @@ leto-ops = { workspace = true }
 [dev-dependencies]
 coeus-cpu = { version = "0.45.1", path = "../coeus-cpu" }
 coeus-tensor = { workspace = true }
-coeus-nn = { version = "0.46.1", path = "../coeus-nn", default-features = false }
+coeus-nn = { workspace = true, default-features = false }
 tracing = { workspace = true }
 
 [lints]

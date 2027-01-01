@@ -36,6 +36,16 @@ class ReleaseQueue(unittest.TestCase):
             qualified_sha="f" * 40,
         )
 
+    def test_reject_unreviewed_accelerator_versions_before_lookup(self):
+        for name in (q.PROVIDER, *q.DEVICES):
+            for version in ("0.45.0", "0.45.1" if name == "coeus-metal" else "0.45.2",
+                            "0.45.3", "0.46.0"):
+                with self.subTest(name=name, version=version):
+                    packages = dict(self.packages)
+                    packages[name] = dict(packages[name], version=version)
+                    with self.assertRaisesRegex(ValueError, "inconsistent accelerator"):
+                        q.choose(packages, CPU_COHORT, self.checks, self.fail)
+
     def test_full_dependency_order_and_first_upload(self):
         stage, batch = self.choose()
         self.assertEqual(stage, "cpu")
@@ -90,6 +100,9 @@ class ReleaseQueue(unittest.TestCase):
                 (name, version, source, checksum),
                 calls,
             )
+
+        for name in ("coeus-cpu", "coeus-metal"):
+            self.assertIn((name, "0.45.2", "f" * 40, None), calls)
 
         def bad_receipt(name, version, source=None, checksum=None):
             if name == "coeus-tensor" and source is not None:
