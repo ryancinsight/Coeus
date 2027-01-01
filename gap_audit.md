@@ -10,9 +10,9 @@ At ab73354a a rank-two Shape graph on 8,192 contiguous floats allocates 33,049 b
 
 On e2b21b28 and 60b56525 the opt-in parity test accepts a FaceMesh manifest without outputs and a same-length landmark file containing 1,404 NaNs. Ordered comparisons with NaN never update the error maximum. NN 0.46.2 validates the exact graph output set and every scalar before reporting timings. It retains the strict scaled error limit and compares fresh and reused inference bitwise on reversed input. The independent OpenCV vectors cover the original input. The alternate input tests state reuse only.
 
-## [patch] Published prerequisites (#862)
+**[patch] Published Core requirements (#868).** At 1aa565cf the Atlas 750560c0 guard reports ten published packages with a raised Core requirement. The topology fix changes no public signature. Keep the existing compatible requirement for consumers, select Core 0.17.2 by path and lock, and version CPU independently for its changed manifest. After this correction the guard still detects the changed Metal dev dependency at 1b8e763d. Metal takes a separate patch.
 
-At 534114fe release discovery rejected CPU 0.45.1 as coming from another commit. Eleven non-yanked registry archives match their index checksums, clean e2b21b28 source, original manifests and archived source files. Preserve exact receipts only for those package/version pairs. New versions still require the qualified revision.
+**[patch] Published prerequisites (#862).** At 534114fe release discovery rejected CPU 0.45.1 as coming from another commit. Eleven non-yanked registry archives match their index checksums, clean e2b21b28 source, original manifests and archived source files. Preserve exact receipts only for those package/version pairs. New versions still require the qualified revision.
 
 ## [patch] Shared dispatch width (#808)
 

@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-cpu"
-version = "0.45.1"
+version = "0.45.2"
 dependencies = [
  "coeus-core",
  "eunomia",
@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "coeus-metal"
-version = "0.45.1"
+version = "0.45.2"
 dependencies = [
  "coeus-accelerator",
  "coeus-core",
