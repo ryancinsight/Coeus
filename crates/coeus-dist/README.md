@@ -11,7 +11,7 @@ distributing tensor work.
   the implementation's `Error` type.
 - `LocalCommunicator` — a thread-based implementation for single-process
   multi-worker runs.
-- A TCP implementation providing collectives and mesh setup using Moirai I/O.
+- A TCP implementation providing collectives and mesh setup using Moirai I/O. The runtime supplies the streams, extension traits, timeouts and retry sleeps through its async feature. The mesh uses the same runtime for blocking on these operations and joining workers at shutdown.
 - Reduce-operation tags: `Sum`, `Max`, `Min`, `Product`.
 - `synchronize_gradients` for data-parallel training.
 

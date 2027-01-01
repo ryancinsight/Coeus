@@ -9,6 +9,8 @@
 mod host_staging;
 #[path = "distributed/local/mod.rs"]
 mod local;
+#[path = "distributed/providers.rs"]
+mod providers;
 #[path = "distributed/support.rs"]
 mod support;
 #[path = "distributed/tcp/mod.rs"]

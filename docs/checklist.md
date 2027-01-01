@@ -1,5 +1,11 @@
 # Coeus release sprint checklist
 
+**Dist 0.45.2 · Closure · Shared runtime**
+
+- [x] [patch] Reproduce duplicate normal dependencies and verify one Aequitas and Moirai graph, TCP deadlines, poisoned links and shutdown (#856).
+- [ ] [patch] Verify hosted builds and fresh registry resolution after Core and Dist publication.
+- [ ] [minor] Qualify allocator alignment with upstream providers (#858).
+
 **CPU 0.45.2 and Core 0.17.2 · Closure · Shared Moirai topology**
 
 - [ ] [patch] Verify the CPU manifest patch and unchanged Core minimum across hosted consumers (#868).
@@ -7,7 +13,7 @@
 
 - [x] [patch] Verify #808 through the first public backend query after runtime configuration, concurrent readers and the sequential control.
 - [ ] [patch] Verify hosted checks and repeat the allocation test against the published Core package.
-- [ ] [minor] Qualify distributed and numerical providers together (#856).
+- [ ] [patch] Confirm Core and Dist share the same runtime after publication (#856).
 
 **Autograd patch target 0.42.1 · Closure · Input tracking [patch]**
 

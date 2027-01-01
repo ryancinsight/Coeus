@@ -12,7 +12,9 @@ At 534114fe release discovery rejected CPU 0.45.1 as coming from another commit.
 
 At e2b21b28, after Moirai configured its worker count, the first Coeus query allocated five blocks totaling 180 bytes on the macOS test host. A second topology probe can also disagree with the first after an affinity change. Core 0.17.2 reads the same Moirai Core snapshot as the runtime. The [isolated test](crates/coeus-core/tests/parallelism.rs) checks width equality, zero allocation and zero-sized dispatch. The process snapshot remains subject to [Moirai #995](https://github.com/ryancinsight/Moirai/issues/995).
 
-The normal workspace graph still includes Moirai Core 0.14 through distributed I/O. A direct runtime 0.15 trial retained runtime 0.12.1 through Apollo FFT and Leto Ops. Track coordinated provider updates in #856.
+## [patch] Distributed I/O providers (#856)
+
+At 534114fe, the [graph regression](crates/coeus-dist/tests/distributed/providers.rs) finds two identities each for Aequitas, Moirai Async, Async Macros, Core, PAL and Utils. Advancing only the runtime would split it from Apollo FFT and Leto Ops. Dist 0.45.2 consumes the runtime’s TCP and timer exports. This selects Async 0.12.1 with its own delay driver in place of Async 0.14’s PAL timer. Loopback tests exercise blocked transfers, mid-frame timeout, link poisoning and worker shutdown. Default and all-feature normal graphs resolve one Aequitas 0.14.4 and one version per Moirai package. Mnemosyne Memory 0.11 and 0.16 remain (#858).
 
 ## Autograd input tracking
 

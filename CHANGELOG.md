@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### coeus-dist 0.45.2
+
+- [patch] Use Moirai Runtime’s async exports for TCP setup, transfers and deadlines. Remove the independent async dependency and its second Aequitas version (#856).
+
 ### coeus-cpu 0.45.2
 
 - Changed CPU to inherit the shared compatible Core requirement. The workspace selects Core 0.17.2 while existing consumers keep their published minimum of 0.17.1 (#868).

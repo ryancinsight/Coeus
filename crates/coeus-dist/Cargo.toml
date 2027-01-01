@@ -1,6 +1,6 @@
 [package]
 name = "coeus-dist"
-version.workspace = true
+version = "0.45.2"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -17,8 +17,7 @@ coeus-tensor = { workspace = true }
 coeus-ops = { workspace = true, default-features = false }
 coeus-autograd = { workspace = true, default-features = false }
 smallvec = { workspace = true }
-moirai = { workspace = true }
-moirai-async = { workspace = true }
+moirai = { workspace = true, features = ["async"] }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 

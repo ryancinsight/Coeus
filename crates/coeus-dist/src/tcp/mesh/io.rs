@@ -4,7 +4,7 @@
 
 use super::super::error::TcpMeshError;
 use super::{PeerLink, TcpMesh};
-use moirai_async::{AsyncReadExt, AsyncWriteExt};
+use moirai::{AsyncReadExt, AsyncWriteExt};
 
 impl TcpMesh {
     /// Send raw bytes to a target rank.
@@ -26,10 +26,9 @@ impl TcpMesh {
         let Some(stream) = slot.as_mut() else {
             return Err(self.poisoned(target, link));
         };
-        let outcome = self.runtime.block_on(moirai_async::timeout(
-            self.io_deadline,
-            stream.write_all(bytes),
-        ));
+        let outcome = self
+            .runtime
+            .block_on(moirai::timeout(self.io_deadline, stream.write_all(bytes)));
         let failure = match outcome {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(error)) => TcpMeshError::Send {
@@ -69,10 +68,9 @@ impl TcpMesh {
         let Some(stream) = slot.as_mut() else {
             return Err(self.poisoned(source, link));
         };
-        let outcome = self.runtime.block_on(moirai_async::timeout(
-            self.io_deadline,
-            stream.read_exact(bytes),
-        ));
+        let outcome = self
+            .runtime
+            .block_on(moirai::timeout(self.io_deadline, stream.read_exact(bytes)));
         let failure = match outcome {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(error)) => TcpMeshError::Recv {
