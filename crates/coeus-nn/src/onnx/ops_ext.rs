@@ -108,7 +108,7 @@ pub(super) fn exec_unary_math(
             let src = x
                 .as_f32_slice()
                 .ok_or_else(|| OnnxError::InvalidGraph(format!("{op} expects numeric input")))?;
-            let mut dst = ws.pool.take_f32_overwrite(src.len());
+            let mut dst = ws.pool.take_for_overwrite(src.len());
             match op {
                 "Abs" => {
                     for (d, &v) in dst.iter_mut().zip(src) {
@@ -197,7 +197,7 @@ pub(super) fn exec_pow(
     }
 
     if let (Some(da), Some(db)) = (a.as_f32_slice(), b.as_f32_slice()) {
-        let mut out = ws.pool.take_f32_overwrite(total);
+        let mut out = ws.pool.take_for_overwrite(total);
         for (linear, slot) in out.iter_mut().enumerate() {
             let mut rem = linear;
             let (mut ia, mut ib) = (0usize, 0usize);
@@ -242,7 +242,7 @@ pub(super) fn exec_pow(
             shape: out_shape,
         }])
     } else {
-        let mut out = ws.pool.take_f32_overwrite(total);
+        let mut out = ws.pool.take_for_overwrite(total);
         for (linear, slot) in out.iter_mut().enumerate() {
             let mut rem = linear;
             let (mut ia, mut ib) = (0usize, 0usize);
@@ -418,7 +418,7 @@ pub(super) fn exec_where(
     }
 
     if let (Some(dx), Some(dy)) = (x.as_f32_slice(), y.as_f32_slice()) {
-        let mut out = ws.pool.take_f32_overwrite(total);
+        let mut out = ws.pool.take_for_overwrite(total);
         for (linear, slot) in out.iter_mut().enumerate() {
             let mut rem = linear;
             let (mut ic, mut ix, mut iy) = (0usize, 0usize, 0usize);
@@ -559,7 +559,7 @@ pub(super) fn exec_reduce(
     } else {
         0.0
     };
-    let mut out = ws.pool.take_f32_filled(out_total, init);
+    let mut out = ws.pool.take_filled(out_total, init);
     if in_total > 0 {
         for (linear, &val) in src.iter().enumerate() {
             let mut rem = linear;
@@ -612,7 +612,7 @@ pub(super) fn exec_log_softmax(
     let outer: usize = shape[..axis].iter().product();
     let dim = shape[axis];
     let inner: usize = shape[axis + 1..].iter().product();
-    let mut dst = ws.pool.take_f32_overwrite(src.len());
+    let mut dst = ws.pool.take_for_overwrite(src.len());
     for o in 0..outer {
         for i in 0..inner {
             let mut max_v = f32::NEG_INFINITY;
@@ -671,7 +671,7 @@ pub(super) fn exec_instance_norm(
     }
     let spatial: usize = shape[2..].iter().product::<usize>().max(1);
     let eps = node.attr_float("epsilon").unwrap_or(1e-5);
-    let mut dst = ws.pool.take_f32_overwrite(src.len());
+    let mut dst = ws.pool.take_for_overwrite(src.len());
     let inv_sp = 1.0 / (spatial as f64);
     for bi in 0..n {
         for ci in 0..c {
@@ -767,7 +767,7 @@ pub(super) fn exec_gather(
             let src = data
                 .as_f32_slice()
                 .ok_or_else(|| OnnxError::InvalidGraph("Gather data type unsupported".into()))?;
-            let mut out = ws.pool.take_f32_overwrite(total);
+            let mut out = ws.pool.take_for_overwrite(total);
             let mut pos = 0usize;
             for o in 0..outer {
                 for &j in &norm_idx {
@@ -850,7 +850,7 @@ pub(super) fn exec_gather_elements(
             let src = data
                 .as_f32_slice()
                 .ok_or_else(|| OnnxError::InvalidGraph("GatherElements unsupported data".into()))?;
-            let mut out = ws.pool.take_f32_overwrite(total);
+            let mut out = ws.pool.take_for_overwrite(total);
             for (lin, (&raw, slot)) in indices.iter().zip(out.iter_mut()).enumerate() {
                 *slot = src[map_idx(lin, raw)?];
             }
@@ -944,7 +944,7 @@ pub(super) fn exec_gather_nd(
             let src = data
                 .as_f32_slice()
                 .ok_or_else(|| OnnxError::InvalidGraph("GatherND unsupported data".into()))?;
-            let mut out = ws.pool.take_f32_overwrite(total);
+            let mut out = ws.pool.take_for_overwrite(total);
             let mut pos = 0usize;
             for bi in 0..n_batches {
                 for qi in 0..n_queries {
@@ -1035,7 +1035,7 @@ pub(super) fn exec_scatter_nd(
             let u = upd
                 .as_f32_slice()
                 .ok_or_else(|| OnnxError::InvalidGraph("ScatterND updates must be Float".into()))?;
-            let mut out = ws.pool.take_f32_overwrite(src.len());
+            let mut out = ws.pool.take_for_overwrite(src.len());
             out.copy_from_slice(src);
             for ui in 0..n_updates {
                 let off = resolve(ui)?;
@@ -1115,7 +1115,7 @@ pub(super) fn exec_expand(
             let src = x
                 .as_f32_slice()
                 .ok_or_else(|| OnnxError::InvalidGraph("Expand unsupported data".into()))?;
-            let mut out = ws.pool.take_f32_overwrite(total);
+            let mut out = ws.pool.take_for_overwrite(total);
             for (linear, slot) in out.iter_mut().enumerate() {
                 let mut rem = linear;
                 let mut ix = 0usize;
@@ -1197,7 +1197,7 @@ pub(super) fn exec_split(
                 let src = x
                     .as_f32_slice()
                     .ok_or_else(|| OnnxError::InvalidGraph("Split unsupported type".into()))?;
-                let mut dst = ws.pool.take_f32_overwrite(total);
+                let mut dst = ws.pool.take_for_overwrite(total);
                 for o in 0..outer {
                     let base = (o * dim + ax_off) * inner;
                     dst[o * chunk..(o + 1) * chunk].copy_from_slice(&src[base..base + chunk]);
@@ -1256,7 +1256,7 @@ pub(super) fn exec_range(
         return Err(OnnxError::InvalidGraph("Range delta invalid".into()));
     }
     let n = (((limit - start) / delta).ceil().max(0.0)) as usize;
-    let mut out = ws.pool.take_f32_overwrite(n);
+    let mut out = ws.pool.take_for_overwrite(n);
     for (i, slot) in out.iter_mut().enumerate() {
         *slot = start + (i as f32) * delta;
     }
@@ -1368,7 +1368,7 @@ pub(super) fn exec_topk(
     let src = x
         .as_f32_slice()
         .ok_or_else(|| OnnxError::InvalidGraph("TopK expects Float input".into()))?;
-    let mut out_vals = ws.pool.take_f32_overwrite(outer * k * inner);
+    let mut out_vals = ws.pool.take_for_overwrite(outer * k * inner);
     let mut out_idx = vec![0i64; outer * k * inner];
     let mut pairs: Vec<(f32, usize)> = Vec::with_capacity(dim);
     for o in 0..outer {
@@ -1490,7 +1490,7 @@ pub(super) fn exec_grid_sample(
     let mode = node.attr_str("mode").unwrap_or("bilinear");
     let pad = node.attr_str("padding_mode").unwrap_or("zeros");
     let align_corners = node.attr_int("align_corners").unwrap_or(0) != 0;
-    let mut out = ws.pool.take_f32_overwrite(n * c * h_out * w_out);
+    let mut out = ws.pool.take_for_overwrite(n * c * h_out * w_out);
     let in_hw = h_in * w_in;
     let out_hw = h_out * w_out;
 
@@ -1601,7 +1601,7 @@ pub(super) fn exec_einsum(
                 };
                 let mut out_shape = SmallShape::from_slice(&sa[..sa.len() - 1]);
                 out_shape.push(n);
-                let mut dst = ws.pool.take_f32_overwrite(batches * m * n);
+                let mut dst = ws.pool.take_for_overwrite(batches * m * n);
                 let mut bt = vec![0.0_f32; k * n];
                 for bi in 0..batches {
                     let a_off = bi * m * k;
@@ -1635,7 +1635,7 @@ pub(super) fn exec_einsum(
                 let batches = sa[0] * sa[1];
                 let (m, k, n) = (sa[2], sa[3], sb[3]);
                 let out_shape = SmallShape::from_slice(&[sa[0], sa[1], m, n]);
-                let mut dst = ws.pool.take_f32_overwrite(batches * m * n);
+                let mut dst = ws.pool.take_for_overwrite(batches * m * n);
                 for bi in 0..batches {
                     let a_off = bi * m * k;
                     let b_off = bi * k * n;
@@ -1663,7 +1663,7 @@ pub(super) fn exec_einsum(
                 let batches = sa[0] * sa[1];
                 let (k, m, n) = (sa[2], sa[3], sb[3]);
                 let out_shape = SmallShape::from_slice(&[sa[0], sa[1], m, n]);
-                let mut dst = ws.pool.take_f32_overwrite(batches * m * n);
+                let mut dst = ws.pool.take_for_overwrite(batches * m * n);
                 let mut at = vec![0.0_f32; m * k];
                 for bi in 0..batches {
                     let a_off = bi * k * m;
@@ -1739,7 +1739,7 @@ pub(super) fn exec_einsum(
         let sum_total: usize = sum_ids.iter().map(|&i| dims[i]).product::<usize>().max(1);
         let st_a = row_major_strides(sa);
         let st_b = row_major_strides(sb);
-        let mut dst = ws.pool.take_f32_overwrite(out_total);
+        let mut dst = ws.pool.take_for_overwrite(out_total);
         let mut idx_vals = vec![0usize; labels.len()];
         for (o_lin, slot) in dst.iter_mut().enumerate() {
             let mut rem = o_lin;

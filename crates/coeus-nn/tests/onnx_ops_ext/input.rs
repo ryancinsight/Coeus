@@ -214,3 +214,5 @@ fn descending_transposes_leave_room_for_larger_feeds() {
         )
     });
 }
+#[path = "input/admission.rs"]
+mod admission;

@@ -1,5 +1,6 @@
 # Coeus Development Backlog
 
+- [patch] Verify NN 0.46.4 cache admission on hosted runners and qualify the published consumer after #866 (#867).
 - [patch] Verify hosted and registry qualification of NN 0.46.2 (#861).
 - [patch] Verify NN 0.46.3 hosted checks and registry resolution following local input storage qualification (#863).
 - [arch] Review ONNX execution and fixture module boundaries with Consus (#864).

@@ -13,7 +13,7 @@ impl OnnxWorkspace {
         if let Some(index) = self.materialized.iter().position(|&id| id == slot) {
             self.materialized.swap_remove(index);
             if let HostVal::Float { data, .. } = &value {
-                if self.pool.best_fit(data.len()).is_some() {
+                if self.pool.spares.best_fit(data.len()).is_some() {
                     return;
                 }
             }
@@ -24,7 +24,7 @@ impl OnnxWorkspace {
     fn input_buffer(&mut self, slot: usize, values: Cow<'_, [f32]>) -> Vec<f32> {
         match values {
             Cow::Borrowed(span) => {
-                let mut buffer = self.pool.take_f32_raw(span.len());
+                let mut buffer = self.pool.spares.take(span.len());
                 buffer.clear();
                 buffer.extend_from_slice(span);
                 buffer

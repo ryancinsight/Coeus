@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### coeus-nn 0.46.4
+
+- Fixed repeated activation allocations when all 24 idle buffers are unsuitable. Returning a buffer now evicts the oldest idle allocation at capacity (#867).
+
 ### coeus-nn 0.46.3
 
 - Fixed redundant ONNX float input allocation. Workspace binding copies borrowed logical spans directly into pooled storage and takes ownership of materialized vectors (#863).

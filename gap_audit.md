@@ -1,5 +1,7 @@
 # Coeus Gap Audit
 
+**[patch] ONNX cache admission (#867).** At 69714af0, 24 growing shapes leave no space for a later 16,384-element activation. The next identical Shape call allocates 65,817 bytes. NN 0.46.4 retires buffers in order and evicts the oldest idle allocation when full. The bound counts allocations, not bytes.
+
 ## [patch] ONNX input storage (#863)
 
 At ab73354a a rank-two Shape graph on 8,192 contiguous floats allocates 33,049 bytes warm. NN 0.46.3 uses 281 bytes warm. Cold transposed binding falls from 66,297 to 33,529 bytes including the 32,768-byte logical read. Review reproduced 65,817 warm bytes for 16,384 floats after 24 descending transposes at b69a57d7. A retiring materialized input now enters the pool only if no suitable spare exists. These are local sequential CPU measurements.
