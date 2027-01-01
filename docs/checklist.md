@@ -1,7 +1,8 @@
 # Coeus release sprint checklist
 
-**NN 0.46.2 · ONNX reference and workspace checks**
+**Metal 0.45.2 and NN 0.46.2 · ONNX reference and workspace checks**
 
+- [ ] [patch] Verify hosted Metal version guard and package qualification alongside CPU 0.45.2 (#868).
 - [x] [patch] Reproduce both false passes. Reject nonfinite references and incomplete manifests. Check every timed result outside the measurement and verify workspace reuse with changed input (#861).
 - [ ] [patch] Verify hosted checks and published package availability. Measure temporary input storage before changing ownership (#863).
 
