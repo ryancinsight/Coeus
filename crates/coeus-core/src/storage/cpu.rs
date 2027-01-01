@@ -1,6 +1,6 @@
+use mnemosyne::Shared;
 use std::alloc::{GlobalAlloc, Layout as AllocLayout};
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 use crate::storage::{CpuAddressableStorage, CpuAddressableStorageMut, Storage, StorageMut};
 
@@ -64,9 +64,9 @@ unsafe impl Send for RawBlock {}
 // allows shared typed reads and detaches the allocation before mutation.
 unsafe impl Sync for RawBlock {}
 
-/// CPU-side aligned buffer with COW semantics via `Arc`.
+/// CPU-side aligned buffer with COW semantics via `Shared`.
 ///
-/// Built on Mnemosyne for allocation. Cloning is `Arc::clone` (cheap).
+/// Built on Mnemosyne for allocation. Cloning is `Shared::clone` (cheap).
 /// Mutation on a shared buffer triggers a deep copy (COW).
 ///
 /// # Examples
@@ -82,14 +82,14 @@ unsafe impl Sync for RawBlock {}
 /// assert_eq!(slice.len(), 4);
 /// ```
 ///
-/// Clone is cheap (Arc refcount); mutation triggers COW:
+/// Clone is cheap (Shared refcount); mutation triggers COW:
 ///
 /// ```
 /// use coeus_core::CpuStorage;
 /// use coeus_core::storage::{CpuAddressableStorage, CpuAddressableStorageMut};
 ///
 /// let a = CpuStorage::<f32>::from_slice(&[1.0, 2.0, 3.0])?;
-/// let b = a.clone();       // Arc clone — no data copy
+/// let b = a.clone();       // Shared clone — no data copy
 /// assert!(!a.is_unique());  // shared
 ///
 /// let mut c = a.clone();
@@ -113,7 +113,7 @@ unsafe impl Sync for RawBlock {}
 /// ```
 #[derive(Clone)]
 pub struct CpuStorage<T> {
-    block: Arc<RawBlock>,
+    block: Shared<RawBlock>,
     len: usize,
     initialized: bool,
     _marker: PhantomData<T>,
@@ -122,7 +122,7 @@ pub struct CpuStorage<T> {
 impl<T> crate::storage::traits::private::Sealed for CpuStorage<T> {}
 
 // SAFETY: initialized elements may cross threads when T is Send; shared
-// allocation ownership is synchronized by Arc and mutation detaches it.
+// allocation ownership is synchronized by Shared and mutation detaches it.
 unsafe impl<T: Send> Send for CpuStorage<T> {}
 // SAFETY: shared access reads initialized T values only; mutable access requires
 // an exclusive storage borrow and detaches any shared allocation first.
@@ -147,7 +147,7 @@ impl<T: Copy + Send + Sync + 'static> CpuStorage<T> {
                 operation: "cpu allocation",
             })?;
         Ok(Self {
-            block: Arc::new(block),
+            block: Shared::new(block),
             len,
             initialized: len == 0,
             _marker: PhantomData,
@@ -230,13 +230,13 @@ impl<T: Copy + Send + Sync + 'static> CpuStorage<T> {
     /// Returns true when this storage has exclusive ownership of its allocation.
     #[inline]
     pub fn is_unique(&self) -> bool {
-        Arc::strong_count(&self.block) == 1
+        Shared::is_unique(&self.block)
     }
 
     fn prepare_write(&mut self, preserve: bool) -> Result<(), crate::BackendError> {
         // Acquire exclusive ownership after any readers on other threads
-        // have dropped their handles. A reference count is only diagnostic.
-        if let Some(block) = Arc::get_mut(&mut self.block) {
+        // have dropped their handles. Only a checked mutable borrow grants write access.
+        if let Some(block) = Shared::get_mut(&mut self.block) {
             // The first fill of uninitialized storage constructs its value.
             if self.initialized {
                 block.generation.advance();
@@ -259,7 +259,7 @@ impl<T: Copy + Send + Sync + 'static> CpuStorage<T> {
             }
             replacement.initialized = true;
         }
-        Arc::get_mut(&mut replacement.block)
+        Shared::get_mut(&mut replacement.block)
             .expect("new block is exclusively owned")
             .generation = self.block.generation.fork();
         *self = replacement;

@@ -2,6 +2,11 @@
 
 [Atlas v1 dependency backlog and release checklist](docs/atlas-v1-handoffs.md)
 
+## CPU storage [patch] — #858
+
+Reconcile Moirai and Hermes dependencies before publishing Core 0.17.2.
+Verify the provider graph and cross-thread CPU storage after public resolution.
+
 Open-work queue only. Delivered items are compacted away at the commit/PR that
 closed them (`git log --grep='^Item:'` or the cited PR); this file never
 restates their play-by-play. Priority is one of {correctness, architecture,

@@ -11,6 +11,11 @@ Atlas audited [`4fb6400f`](https://github.com/ryancinsight/coeus/commit/4fb6400f
 
 ## Release checklist
 
+### Core 0.17.2
+
+- [x] [patch] Verify copy-on-write detachment and both ownership records in the staged graph.
+- [ ] [patch] Consolidate transitive providers and repeat the public registry consumer before publication.
+
 - [ ] Select the next local patch or an existing artifact for evidence-only work. Record the source, resolved crate graph and acceptance target for cPU core/tensor/ops/autograd, physical AD, DSP and backend parity.
 - [ ] Close the required incoming gates for the selected crate and run the normal product path. Record native target/device, independent oracle and clean consumer evidence where required.
 - [ ] Close the named outgoing handoffs. Record the reviewed artifact or Git revision, consumer lock, enabled feature and acceptance output. Repeat when a dependency or support claim changes.

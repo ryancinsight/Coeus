@@ -1,5 +1,16 @@
 # Coeus Gap Audit
 
+## Storage ownership [patch] — #858
+
+At e2b21b28 clone and first mutation produced two provider requests and
+two host control records. The regression requires four distinct provider
+addresses and zero host allocations, with all addresses returned on drop.
+A second write to a detached copy preserves its address. The original
+payload remains unchanged.
+
+The staged registry contains Memory 0.18.0-alpha.7 from Mnemosyne #499.
+Legacy transitive providers still block public release.
+
 ## Autograd input tracking
 
 [patch] The follow-up to [#762](https://github.com/ryancinsight/Coeus/issues/762)
