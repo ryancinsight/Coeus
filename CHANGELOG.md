@@ -1,8 +1,10 @@
 # Changelog
 
-## [Unreleased]
+## `coeus-spatial 0.2.1` (unreleased)
 
-- [patch] Coeus Spatial inherits the workspace Aequitas requirement.
+- [patch] Coeus Spatial inherits the workspace Aequitas requirement. Package patch versions advance because Cargo archives include the original manifests.
+
+## [Unreleased]
 
 ### Fixed
 

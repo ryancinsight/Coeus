@@ -2,7 +2,7 @@
 
 ## [patch] Workspace dependencies
 
-The local 0.14.4 requirement already matched the workspace despite a comment describing a 0.12 split. Locked Cargo metadata matches the base byte for byte with default features, without defaults and with all features.
+The local 0.14.4 requirement already matched the workspace despite a comment describing a 0.12 split. Before versioning, locked metadata matched the base byte for byte across default, no-default and all features. The Atlas guard detected changes to the published original manifests.
 
 ## Autograd input tracking
 

@@ -7,7 +7,7 @@ closed them (`git log --grep='^Item:'` or the cited PR); this file never
 restates their play-by-play. Priority is one of {correctness, architecture,
 verification, tightening, feature}.
 
-- [patch] Coeus Spatial inherits the workspace Aequitas requirement. Track integration in [Atlas #1041](https://github.com/ryancinsight/atlas/issues/1041).
+- [patch] Coeus Spatial inherits the workspace Aequitas requirement. Track patch qualification and integration in [Atlas #1041](https://github.com/ryancinsight/atlas/issues/1041).
 
 <a id="milestone-ladder"></a>
 ## Release sprint roadmap
