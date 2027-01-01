@@ -11,8 +11,9 @@
 - [ ] [patch] Verify hosted builds and fresh registry resolution after Core and Dist publication.
 - [ ] [minor] Qualify allocator alignment with upstream providers (#858).
 
-**Core 0.17.2 · Closure · Shared Moirai topology**
+**CPU 0.45.2 and Core 0.17.2 · Closure · Shared Moirai topology**
 
+- [ ] [patch] Verify the CPU manifest patch and unchanged Core minimum across hosted consumers (#868).
 - [x] [patch] Verify the prior CPU and accelerator receipts against e2b21b28 and repeat release discovery without credentials (#862).
 
 - [x] [patch] Verify #808 through the first public backend query after runtime configuration, concurrent readers and the sequential control.
