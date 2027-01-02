@@ -63,7 +63,7 @@ where
 {
     let all_valid = |_: T| true;
     // eunomia#417: libm 0.2.16 acosh masks off the sign bit for negative x.
-    let acosh_valid = |x: T| !(x < <T as NumericElement>::ONE);
+    let acosh_valid = |x: T| x >= <T as NumericElement>::ONE || <T as NumericElement>::is_nan(x);
     let cases: &[OpCase<T>] = &[
         ("floor", Float::floor, FloatElement::floor, f64::floor, true),
         ("ceil", Float::ceil, FloatElement::ceil, f64::ceil, true),
