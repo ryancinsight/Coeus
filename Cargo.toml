@@ -34,19 +34,12 @@ keywords = ["tensor", "autodiff", "gpu", "machine-learning", "simd"]
 categories = ["science", "mathematics", "data-structures"]
 
 [workspace.dependencies]
-# Every first-party provider resolves from crates.io on the Eunomia 0.13 /
-# Aequitas 0.12 / Mnemosyne Memory 0.11 cohort, so the lock carries one copy
-# of each. `coeus-spatial` alone uses the Aequitas 0.14 of Gaia's grids.
+# Retain the runtime identity re-exported by coeus-core.
 moirai = { package = "moirai-runtime", version = "0.12.1", features = ["melinoe"] }
-# Moirai Async 0.13.0 is published but requires Aequitas 0.11 and the Moirai
-# Core 0.13 line, while Moirai Runtime 0.12.1 (the newest) stays on Core 0.12.
-# Taking it would put a second Aequitas and a second Moirai Core in the graph;
-# move once Moirai publishes a runtime and async pair on Aequitas 0.12.
 moirai-async = { version = "0.14.0" }
-# Mnemosyne's current default carries the portable WebAssembly backend.
-# Memory 0.12.0 is published, but Leto 0.55, Moirai Runtime 0.12.1 and Apollo
-# FFT 0.34 all require 0.11, so moving Coeus alone would add a second copy.
-mnemosyne = { package = "mnemosyne-memory", version = "0.16.0" }
+# Direct CPU storage and Python use the same allocator. Published runtime
+# and array dependencies can still bring in earlier releases.
+mnemosyne = { package = "mnemosyne-memory", version = "0.17.2" }
 hermes-simd = { version = "0.13.0" }
 # Keep the Eunomia source aligned with the current Hephaestus provider graph.
 eunomia = { version = "0.14.6", default-features = false }
