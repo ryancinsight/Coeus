@@ -30,8 +30,7 @@ macro_rules! impl_scalar_float_half {
             }
             #[inline(always)]
             fn exp2_op(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.exp2())
+                <Self as eunomia::FloatElement>::exp2(self)
             }
             #[inline(always)]
             fn log_op(self) -> Self {
@@ -67,18 +66,15 @@ macro_rules! impl_scalar_float_half {
             }
             #[inline(always)]
             fn asin_op(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.asin())
+                <Self as eunomia::FloatElement>::asin(self)
             }
             #[inline(always)]
             fn acos_op(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.acos())
+                <Self as eunomia::FloatElement>::acos(self)
             }
             #[inline(always)]
             fn atan_op(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.atan())
+                <Self as eunomia::FloatElement>::atan(self)
             }
             #[inline(always)]
             fn sinh_op(self) -> Self {
@@ -90,38 +86,37 @@ macro_rules! impl_scalar_float_half {
             }
             #[inline(always)]
             fn log2_op(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.log2())
+                <Self as eunomia::FloatElement>::log2(self)
             }
             #[inline(always)]
             fn log10_op(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.log10())
+                <Self as eunomia::FloatElement>::log10(self)
             }
             #[inline(always)]
             fn atanh_op(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.atanh())
+                <Self as eunomia::FloatElement>::atanh(self)
             }
             #[inline(always)]
             fn asinh_op(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.asinh())
+                <Self as eunomia::FloatElement>::asinh(self)
             }
             #[inline(always)]
             fn acosh_op(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.acosh())
+                // Guard x < 1 until eunomia#417 fixes libm 0.2.16's unguarded sign bit
+                // in `acosh`, which can return finite negative values for negative x.
+                if self < Self::ONE {
+                    Self::NAN
+                } else {
+                    <Self as eunomia::FloatElement>::acosh(self)
+                }
             }
             #[inline(always)]
             fn expm1_op(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.exp_m1())
+                <Self as eunomia::FloatElement>::exp_m1(self)
             }
             #[inline(always)]
             fn log1p_op(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.ln_1p())
+                <Self as eunomia::FloatElement>::ln_1p(self)
             }
             #[inline(always)]
             fn gelu_op(self) -> Self {
@@ -146,23 +141,19 @@ macro_rules! impl_scalar_float_half {
             const INFINITY: Self = Self::INFINITY;
             #[inline(always)]
             fn floor(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.floor())
+                <Self as eunomia::FloatElement>::floor(self)
             }
             #[inline(always)]
             fn ceil(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.ceil())
+                <Self as eunomia::FloatElement>::ceil(self)
             }
             #[inline(always)]
             fn round(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.round())
+                <Self as eunomia::FloatElement>::round(self)
             }
             #[inline(always)]
             fn trunc(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.trunc())
+                <Self as eunomia::FloatElement>::trunc(self)
             }
             #[inline(always)]
             fn fract(self) -> Self {
@@ -175,8 +166,7 @@ macro_rules! impl_scalar_float_half {
             }
             #[inline(always)]
             fn signum(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.signum())
+                <Self as eunomia::FloatElement>::signum(self)
             }
             #[inline(always)]
             fn sqrt(self) -> Self {
@@ -188,8 +178,7 @@ macro_rules! impl_scalar_float_half {
             }
             #[inline(always)]
             fn exp2(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.exp2())
+                <Self as eunomia::FloatElement>::exp2(self)
             }
             #[inline(always)]
             fn ln(self) -> Self {
@@ -197,13 +186,11 @@ macro_rules! impl_scalar_float_half {
             }
             #[inline(always)]
             fn log2(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.log2())
+                <Self as eunomia::FloatElement>::log2(self)
             }
             #[inline(always)]
             fn log10(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.log10())
+                <Self as eunomia::FloatElement>::log10(self)
             }
             #[inline(always)]
             fn sin(self) -> Self {
@@ -219,18 +206,15 @@ macro_rules! impl_scalar_float_half {
             }
             #[inline(always)]
             fn asin(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.asin())
+                <Self as eunomia::FloatElement>::asin(self)
             }
             #[inline(always)]
             fn acos(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.acos())
+                <Self as eunomia::FloatElement>::acos(self)
             }
             #[inline(always)]
             fn atan(self) -> Self {
-                let v = <Self as NumericElement>::to_f64(self);
-                <Self as eunomia::FloatElement>::from_f64(v.atan())
+                <Self as eunomia::FloatElement>::atan(self)
             }
             #[inline(always)]
             fn sinh(self) -> Self {
